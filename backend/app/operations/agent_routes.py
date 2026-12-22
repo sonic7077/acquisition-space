@@ -15,11 +15,13 @@ logger = logging.getLogger(__name__)
 _FINALIZE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="agent-finalize")
 
 from fastapi import Depends, Header, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from ..db import AgentCommand, AgentPairCode, ExecutorNode, PlatformAccount, PublishAttempt, Record, now, uid
+from ..local_workshop.demo_storage import get_workshop_cos_client
+from ..local_workshop.packs import PACK_DOWNLOAD_SEMAPHORE, load_pack_catalog, parse_range_header, resolve_pack_artifact
 from .agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
 from .service import _apply_account_login_status
 from .transport import (
@@ -175,6 +177,8 @@ def register_agent_routes(app):
             eff_lane = (row.lane or "throttled").strip() or "throttled"
             if eff_lane == "instant_read":
                 lease_sec = 90
+            elif eff_lane == "skill_exec":
+                lease_sec = 600
             elif eff_lane == "throttled" and not (row.media_refs_json or []):
                 lease_sec = 120
             else:
@@ -543,7 +547,89 @@ def register_agent_routes(app):
             },
         )
 
-    @app.get("/internal/agents/assets/{asset_id}")
+    @app.get("/internal/agents/plugin-packs/catalog")
+    def get_plugin_packs_catalog(node: ExecutorNode = Depends(agent_auth)):
+        return load_pack_catalog(app.state.data_dir)
+
+    @app.get("/internal/agents/plugin-packs/{pack_id}/{version}/{platform_key}")
+    def download_plugin_pack(
+        pack_id: str,
+        version: str,
+        platform_key: str,
+        range_header: str | None = Header(default=None, alias="Range"),
+        node: ExecutorNode = Depends(agent_auth),
+    ):
+        try:
+            resolved = resolve_pack_artifact(app.state.data_dir, pack_id, version, platform_key)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        if not resolved:
+            raise HTTPException(404, f"插件包不存在: {pack_id}@{version} ({platform_key})")
+        file_path, art = resolved
+
+        # When COS/OSS is active and this pack is synced, 302 redirect straight to COS Presigned GET (0 server bandwidth!)
+        cos_client = get_workshop_cos_client(app.state.data_dir)
+        cos_key = str(art.get("cos_object_key") or "").strip()
+        if cos_client is not None and cos_key:
+            cos_url = cos_client.presign_get_url(
+                cos_key,
+                expires_in=1800,
+                attachment_filename=str(art.get("filename") or file_path.name),
+            )
+            return RedirectResponse(
+                url=cos_url,
+                status_code=302,
+                headers={
+                    "X-Pack-Sha256": str(art.get("sha256") or ""),
+                    "X-Pack-Version": str(art.get("version") or version),
+                    "X-Storage-Mode": "oss",
+                    "X-Cos-Object-Key": cos_key,
+                    "Cache-Control": "no-store",
+                },
+            )
+
+        total_size = file_path.stat().st_size
+        byte_range = parse_range_header(range_header, total_size)
+        start, end = byte_range if byte_range is not None else (0, max(0, total_size - 1))
+        chunk_len = (end - start + 1) if total_size > 0 else 0
+
+        if not PACK_DOWNLOAD_SEMAPHORE.acquire(blocking=True, timeout=15.0):
+            raise HTTPException(503, "服务端插件包下载并发已满，请稍后重试")
+
+        def _iter_file():
+            try:
+                with file_path.open("rb") as fh:
+                    fh.seek(start)
+                    remaining = chunk_len
+                    while remaining > 0:
+                        data = fh.read(min(256 * 1024, remaining))
+                        if not data:
+                            break
+                        remaining -= len(data)
+                        yield data
+            finally:
+                PACK_DOWNLOAD_SEMAPHORE.release()
+
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(chunk_len),
+            "Content-Disposition": f'attachment; filename="{art.get("filename") or file_path.name}"',
+            "X-Pack-Sha256": str(art.get("sha256") or ""),
+            "X-Pack-Version": str(art.get("version") or version),
+            "Cache-Control": "no-store",
+        }
+        status_code = 200
+        if byte_range is not None:
+            status_code = 206
+            headers["Content-Range"] = f"bytes {start}-{end}/{total_size}"
+        return StreamingResponse(
+            _iter_file(),
+            status_code=status_code,
+            media_type="application/gzip",
+            headers=headers,
+        )
+
+    @app.get("/internal/agents/assets/{asset_id:path}")
     def download_asset(asset_id: str, action_id: str, node: ExecutorNode = Depends(agent_auth)):
         with app.state.Session() as db:
             cmd = db.scalar(
@@ -558,6 +644,21 @@ def register_agent_routes(app):
             allowed_ids = {m.get("asset_id") for m in (cmd.media_refs_json or []) if isinstance(m, dict)}
             if asset_id not in allowed_ids:
                 raise HTTPException(403, "资产未在指令白名单内")
+            if asset_id.startswith("pixel_media:"):
+                parts = asset_id.split(":")
+                if len(parts) != 3:
+                    raise HTTPException(404, "历史媒体资产路径无效")
+                _, pm_id, kind = parts
+                pm_rec = db.get(Record, pm_id)
+                if not pm_rec or pm_rec.kind != "pixel_media_jobs":
+                    raise HTTPException(404, "历史媒体记录不存在")
+                fname = ((pm_rec.payload or {}).get("outputs") or {}).get(kind)
+                if not fname:
+                    raise HTTPException(404, "历史媒体文件未就绪")
+                path = app.state.data_dir / "pixel_media" / pm_id / str(fname)
+                if not path.is_file():
+                    raise HTTPException(404, "历史媒体文件缺失")
+                return FileResponse(path, filename=str(fname))
             asset = db.get(Record, asset_id)
             if not asset or asset.kind != "assets":
                 raise HTTPException(404, "资产不存在")

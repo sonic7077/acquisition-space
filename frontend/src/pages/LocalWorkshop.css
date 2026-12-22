@@ -1,0 +1,682 @@
+/* ==========================================================================
+   Local Workshop & Skill Studio — Obsidian Cyber-Studio Theme
+   Strictly scoped to `.lw-shell` so zero existing app pages are affected.
+   ========================================================================== */
+
+.lw-shell {
+  --lw-bg: #070b14;
+  --lw-bg-elevated: rgba(15, 23, 42, 0.84);
+  --lw-surface: rgba(17, 25, 44, 0.78);
+  --lw-surface-solid: #0e1628;
+  --lw-input-bg: #0a101e;
+  --lw-border: rgba(148, 163, 184, 0.17);
+  --lw-border-strong: rgba(129, 140, 248, 0.42);
+  --lw-ink: #f1f5f9;
+  --lw-muted: #94a3b8;
+  --lw-accent: #6366f1;
+  --lw-cyan: #22d3ee;
+  --lw-emerald: #10b981;
+  --lw-amber: #f59e0b;
+  --lw-violet: #a78bfa;
+
+  /* Harmonize host CSS variables locally inside the dark studio shell */
+  --surface: rgba(12, 19, 34, 0.88);
+  --line: rgba(148, 163, 184, 0.19);
+  --muted: #94a3b8;
+  --accent: #38bdf8;
+
+  position: relative;
+  color: var(--lw-ink);
+  background:
+    radial-gradient(900px 420px at 8% -5%, rgba(79, 70, 229, 0.24), transparent 62%),
+    radial-gradient(760px 380px at 94% 0%, rgba(6, 182, 212, 0.18), transparent 60%),
+    radial-gradient(640px 420px at 50% 100%, rgba(16, 185, 129, 0.11), transparent 65%),
+    var(--lw-bg);
+  border-radius: 20px;
+  padding: 20px;
+  border: 1px solid rgba(99, 102, 241, 0.24);
+  box-shadow: 0 24px 70px rgba(2, 6, 23, 0.55);
+  overflow: hidden;
+  display: grid;
+  gap: 18px;
+}
+
+.lw-shell::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: radial-gradient(rgba(148, 163, 184, 0.11) 1px, transparent 1px);
+  background-size: 24px 24px;
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.65), transparent 75%);
+}
+
+.lw-shell > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* Typography overrides inside dark studio shell */
+.lw-shell h2,
+.lw-shell h3,
+.lw-shell strong {
+  color: #f8fafc;
+  letter-spacing: -0.01em;
+}
+
+.lw-shell .muted,
+.lw-muted {
+  color: var(--lw-muted) !important;
+}
+
+.lw-shell code {
+  background: rgba(30, 41, 59, 0.9);
+  color: #67e8f9;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(34, 211, 238, 0.2);
+}
+
+/* Glass Panels */
+.lw-panel,
+.lw-hero {
+  background: linear-gradient(165deg, rgba(18, 27, 48, 0.86), rgba(10, 15, 29, 0.92));
+  border: 1px solid var(--lw-border);
+  border-radius: 16px;
+  padding: 18px;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow:
+    0 14px 36px rgba(2, 6, 23, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.lw-hero {
+  border-color: rgba(99, 102, 241, 0.32);
+  background:
+    linear-gradient(125deg, rgba(30, 27, 75, 0.72) 0%, rgba(15, 23, 42, 0.92) 48%, rgba(6, 78, 59, 0.34) 100%);
+}
+
+.lw-hero-title {
+  margin: 0;
+  font-size: 21px;
+  font-weight: 800;
+  background: linear-gradient(90deg, #ffffff 0%, #c7d2fe 52%, #67e8f9 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.lw-subbox {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(8, 13, 25, 0.66);
+  border: 1px solid rgba(148, 163, 184, 0.15);
+}
+
+/* Pulsing online indicator */
+@keyframes lw-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7);
+    opacity: 1;
+  }
+  50% {
+    box-shadow: 0 0 0 7px rgba(16, 185, 129, 0);
+    opacity: 0.85;
+  }
+}
+
+.lw-pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #34d399;
+  display: inline-block;
+  animation: lw-pulse 2.2s infinite;
+}
+
+.lw-pulse-dot.offline {
+  background: #f59e0b;
+  animation: none;
+}
+
+/* Badges */
+.lw-shell .badge,
+.lw-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(51, 65, 85, 0.62);
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+.lw-shell .badge.good,
+.lw-badge-emerald {
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+  border: 1px solid rgba(16, 185, 129, 0.36);
+}
+
+.lw-shell .badge.warn,
+.lw-badge-amber {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fcd34d;
+  border: 1px solid rgba(245, 158, 11, 0.38);
+}
+
+.lw-badge-cyan {
+  background: rgba(6, 182, 212, 0.16);
+  color: #67e8f9;
+  border: 1px solid rgba(34, 211, 238, 0.36);
+}
+
+.lw-badge-violet {
+  background: rgba(139, 92, 246, 0.18);
+  color: #ddd6fe;
+  border: 1px solid rgba(167, 139, 250, 0.4);
+}
+
+/* Form controls */
+.lw-shell input[type="text"],
+.lw-shell input[type="number"],
+.lw-shell textarea,
+.lw-shell select {
+  background: var(--lw-input-bg) !important;
+  color: var(--lw-ink) !important;
+  border: 1px solid rgba(148, 163, 184, 0.24) !important;
+  border-radius: 10px;
+  padding: 8px 11px;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.lw-shell input[type="text"]:focus,
+.lw-shell input[type="number"]:focus,
+.lw-shell textarea:focus,
+.lw-shell select:focus {
+  border-color: rgba(99, 102, 241, 0.78);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2);
+}
+
+.lw-shell input::placeholder,
+.lw-shell textarea::placeholder {
+  color: #64748b;
+}
+
+.lw-shell label {
+  color: #cbd5e1;
+}
+
+/* Buttons */
+.lw-shell button.primary {
+  background: linear-gradient(135deg, #4f46e5 0%, #2563eb 52%, #06b6d4 100%);
+  color: #ffffff;
+  border: 1px solid rgba(129, 140, 248, 0.45);
+  border-radius: 10px;
+  padding: 7px 14px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  box-shadow: 0 6px 20px rgba(59, 130, 246, 0.34);
+  transition: transform 0.15s ease, box-shadow 0.18s ease, filter 0.18s ease;
+}
+
+.lw-shell button.primary:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 10px 26px rgba(34, 211, 238, 0.38);
+  filter: brightness(1.06);
+}
+
+.lw-shell button.primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.lw-shell button.text-button,
+.lw-shell label.text-button {
+  background: rgba(30, 41, 59, 0.65);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 9px;
+  padding: 6px 11px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+}
+
+.lw-shell button.text-button:hover:not(:disabled),
+.lw-shell label.text-button:hover {
+  background: rgba(51, 65, 85, 0.86);
+  border-color: rgba(129, 140, 248, 0.5);
+  color: #ffffff;
+}
+
+/* Skill cards */
+.lw-shell .lw-skill-card,
+.lw-shell button.lw-skill-card {
+  width: 100% !important;
+  height: auto !important;
+  min-height: 0 !important;
+  flex-shrink: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  justify-content: flex-start !important;
+  text-align: left !important;
+  padding: 12px 14px !important;
+  gap: 8px !important;
+  border-radius: 13px;
+  cursor: pointer;
+  border: 1px solid rgba(148, 163, 184, 0.16) !important;
+  background: rgba(12, 19, 34, 0.72) !important;
+  color: #e2e8f0 !important;
+  transition: border-color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease, transform 0.16s ease;
+}
+
+.lw-shell .lw-skill-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+}
+
+.lw-shell .lw-skill-card-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.4;
+  color: #f8fafc;
+  word-break: break-word;
+}
+
+.lw-shell .lw-skill-card-head .badge {
+  flex-shrink: 0;
+  white-space: nowrap;
+  margin-top: 1px;
+}
+
+.lw-shell .lw-skill-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+}
+
+.lw-shell .lw-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  background: rgba(30, 41, 59, 0.75);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+.lw-shell .lw-meta-pill.mode-hybrid {
+  background: rgba(14, 165, 233, 0.12);
+  border-color: rgba(56, 189, 248, 0.28);
+  color: #7dd3fc;
+}
+
+.lw-shell .lw-meta-pill.mode-cloud {
+  background: rgba(129, 140, 248, 0.14);
+  border-color: rgba(129, 140, 248, 0.3);
+  color: #c7d2fe;
+}
+
+.lw-shell .lw-meta-pill.pack {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: #cbd5e1;
+  background: rgba(15, 23, 42, 0.85);
+}
+
+.lw-shell .lw-meta-pill.demo {
+  background: rgba(52, 211, 153, 0.1);
+  border-color: rgba(52, 211, 153, 0.24);
+  color: #6ee7b7;
+}
+
+.lw-shell .lw-skill-list-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  max-height: 520px;
+  overflow-y: auto;
+  padding: 2px 4px 2px 2px;
+}
+
+/* AI Escort (AI 保驾护航) Panel & Timeline */
+.lw-shell .lw-escort-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(49, 46, 129, 0.28), rgba(14, 116, 144, 0.2));
+  border: 1px solid rgba(56, 189, 248, 0.32);
+}
+
+.lw-shell .lw-escort-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #e0f2fe;
+  cursor: pointer;
+}
+
+.lw-shell .lw-escort-toggle input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: #22d3ee;
+  cursor: pointer;
+}
+
+.lw-shell .lw-escort-card {
+  margin-top: 8px;
+  padding: 13px 14px;
+  border-radius: 13px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(8, 13, 25, 0.84);
+  display: grid;
+  gap: 10px;
+}
+
+.lw-shell .lw-escort-card.healed {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: linear-gradient(135deg, rgba(6, 78, 59, 0.28), rgba(8, 13, 25, 0.88));
+}
+
+.lw-shell .lw-escort-card.hard_blocked,
+.lw-shell .lw-escort-card.exhausted {
+  border-color: rgba(251, 191, 36, 0.48);
+  background: linear-gradient(135deg, rgba(120, 53, 15, 0.26), rgba(8, 13, 25, 0.9));
+}
+
+.lw-shell .lw-escort-card.auto_retrying {
+  border-color: rgba(34, 211, 238, 0.5);
+  background: linear-gradient(135deg, rgba(14, 116, 144, 0.26), rgba(8, 13, 25, 0.88));
+}
+
+.lw-shell .lw-escort-round {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(15, 23, 42, 0.72);
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.lw-shell .lw-escort-checklist {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(251, 191, 36, 0.32);
+  font-size: 12px;
+  color: #fde68a;
+  display: grid;
+  gap: 5px;
+}
+
+.lw-shell .lw-escort-checklist ul {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 3px;
+}
+
+/* Current Selected Skill Summary Card (replaces tall 13-card list wall) */
+.lw-shell .lw-selected-skill-box {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  gap: 14px;
+  padding: 13px;
+  border-radius: 14px;
+  background: linear-gradient(145deg, rgba(20, 30, 56, 0.92), rgba(10, 16, 32, 0.95));
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  align-items: center;
+}
+
+.lw-shell .lw-selected-cover {
+  width: 112px;
+  height: 146px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #060913;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.lw-shell .lw-selected-cover img,
+.lw-shell .lw-selected-cover video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.lw-shell .lw-cover-text {
+  width: 100%;
+  height: 100%;
+  padding: 10px;
+  background: linear-gradient(155deg, #172038 0%, #0b1121 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  overflow: hidden;
+  text-align: left;
+}
+
+.lw-shell .lw-cover-text strong {
+  font-size: 11px;
+  color: #67e8f9;
+  line-height: 1.3;
+}
+
+.lw-shell .lw-cover-text span {
+  font-size: 10.5px;
+  color: #cbd5e1;
+  line-height: 1.45;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
+}
+
+.lw-shell .lw-skill-card:hover,
+.lw-shell button.lw-skill-card:hover {
+  border-color: rgba(99, 102, 241, 0.56) !important;
+  background: rgba(20, 30, 54, 0.88) !important;
+  transform: translateY(-1px);
+}
+
+.lw-shell .lw-skill-card.active,
+.lw-shell button.lw-skill-card.active {
+  border-color: rgba(34, 211, 238, 0.8) !important;
+  background: linear-gradient(135deg, rgba(49, 46, 129, 0.46), rgba(14, 116, 144, 0.28)) !important;
+  box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.3), 0 12px 28px rgba(6, 182, 212, 0.18) !important;
+  color: #f8fafc !important;
+}
+
+.lw-shell .lw-skill-card.customer {
+  border-style: dashed !important;
+  border-color: rgba(167, 139, 250, 0.5) !important;
+  background: linear-gradient(135deg, rgba(76, 29, 149, 0.24), rgba(15, 23, 42, 0.82)) !important;
+}
+
+.lw-shell .lw-skill-card.customer.active {
+  border-style: solid !important;
+  border-color: rgba(192, 132, 252, 0.9) !important;
+  box-shadow: 0 0 0 1px rgba(192, 132, 252, 0.35), 0 12px 28px rgba(139, 92, 246, 0.24) !important;
+}
+
+/* Cinema Preview Stage (makes bright cards & videos pop dramatically) */
+.lw-stage {
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(34, 211, 238, 0.34);
+  background:
+    radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.14), transparent 62%),
+    #050912;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  display: grid;
+  gap: 11px;
+}
+
+.lw-stage-frame {
+  background: radial-gradient(circle at 50% 50%, rgba(30, 41, 59, 0.6), rgba(3, 6, 14, 0.96));
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 12px;
+  padding: 10px;
+  display: grid;
+  place-items: center;
+}
+
+/* Emerald Zero-AI Final Export Panel */
+.lw-final-panel {
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  background: linear-gradient(145deg, rgba(6, 78, 59, 0.36), rgba(10, 22, 34, 0.88));
+  box-shadow: 0 10px 28px rgba(16, 185, 129, 0.12);
+  display: grid;
+  gap: 11px;
+}
+
+/* Feedback & Revision Timeline Panel */
+.lw-feedback-panel {
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(129, 140, 248, 0.34);
+  background: linear-gradient(145deg, rgba(30, 27, 75, 0.38), rgba(11, 17, 32, 0.88));
+  display: grid;
+  gap: 10px;
+}
+
+.lw-rev-node {
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: rgba(15, 23, 42, 0.64);
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+
+.lw-rev-node.current {
+  border-color: rgba(34, 211, 238, 0.72);
+  background: rgba(14, 116, 144, 0.18);
+}
+
+/* Animated Progress Bar */
+.lw-progress-track {
+  height: 9px;
+  border-radius: 999px;
+  background: rgba(30, 41, 59, 0.9);
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.lw-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #6366f1 0%, #3b82f6 50%, #22d3ee 100%);
+  box-shadow: 0 0 16px rgba(34, 211, 238, 0.55);
+  transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lw-progress-fill.failed {
+  background: linear-gradient(90deg, #dc2626, #f97316);
+  box-shadow: 0 0 14px rgba(239, 68, 68, 0.5);
+}
+
+/* Telemetry Strip in Hero */
+.lw-metrics-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.lw-metric-tile {
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: rgba(8, 13, 25, 0.68);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  display: grid;
+  gap: 3px;
+}
+
+.lw-metric-label {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.lw-metric-value {
+  font-size: 15px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+/* Security Audit Banner */
+.lw-audit-banner {
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(16, 185, 129, 0.13);
+  border: 1px solid rgba(16, 185, 129, 0.34);
+  color: #a7f3d0;
+  font-size: 12px;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+/* Error alert */
+.lw-error-banner {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(220, 38, 38, 0.16);
+  border: 1px solid rgba(248, 113, 113, 0.42);
+  color: #fecaca;
+  font-size: 13px;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+/* Responsive fallback */
+@media (max-width: 1060px) {
+  .lw-two-col {
+    grid-template-columns: 1fr !important;
+  }
+}

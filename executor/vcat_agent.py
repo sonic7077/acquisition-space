@@ -40,9 +40,49 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.6.3"
+AGENT_VERSION = "3.7.0"
 
 _EMBEDDED_WORKBUDDY_BRIDGE_B64: str = ""  # __EMBED_WORKBUDDY_BRIDGE__
+_EMBEDDED_SKILL_RUNTIME_B64: str = ""  # __EMBED_SKILL_RUNTIME__
+
+
+def _load_skill_runtime() -> Any | None:
+    """Load skill_runtime from bundle, sibling file, or embedded single-file hot-upgrade payload."""
+    try:
+        import skill_runtime as _sr  # type: ignore
+        return _sr
+    except Exception:
+        pass
+    try:
+        from . import skill_runtime as _sr  # type: ignore
+        return _sr
+    except Exception:
+        pass
+    try:
+        _sibling = Path(__file__).resolve().parent / "skill_runtime.py"
+        if _sibling.is_file():
+            _spec = importlib.util.spec_from_file_location("skill_runtime", str(_sibling))
+            if _spec is not None and _spec.loader is not None:
+                _mod = importlib.util.module_from_spec(_spec)
+                sys.modules["skill_runtime"] = _mod
+                _spec.loader.exec_module(_mod)
+                return _mod
+    except Exception:
+        pass
+    if _EMBEDDED_SKILL_RUNTIME_B64:
+        try:
+            _src = base64.b64decode(_EMBEDDED_SKILL_RUNTIME_B64.encode("ascii")).decode("utf-8")
+            _mod = types.ModuleType("skill_runtime")
+            _mod.__file__ = str(Path(__file__).resolve().parent / "skill_runtime.py")
+            sys.modules["skill_runtime"] = _mod
+            exec(compile(_src, "<embedded:skill_runtime.py>", "exec"), _mod.__dict__)
+            return _mod
+        except Exception:
+            pass
+    return None
+
+
+_skill_runtime = _load_skill_runtime()
 
 
 def _load_workbuddy_bridge() -> Any | None:
@@ -123,6 +163,13 @@ def _raise_for_status(resp: Any) -> Any:
 ALLOWED_AGENT_TOOLS = {
     "internal_self_upgrade",
     "internal_self_uninstall",
+    "plugin_inspect",
+    "plugin_install",
+    "plugin_uninstall",
+    "plugin_prune_cache",
+    "local_asset_probe",
+    "skill_plan_run",
+    "skill_plan_cancel",
     "vcat_list_accounts",
     "vcat_get_account_stats",
     "vcat_get_publish_options",
@@ -1797,6 +1844,15 @@ class VcatAgentRunner:
         self._last_account_snapshot_sent_ts: float = 0.0
         self._last_account_snapshot_hash: str = ""
         self._account_snapshot_dirty: bool = True
+        self.plugin_manager = _skill_runtime.PluginManager(self.state_dir) if _skill_runtime else None
+        self.local_assets = _skill_runtime.LocalAssetRegistry(self.state_dir) if _skill_runtime else None
+        self.skill_runner = (
+            _skill_runtime.SkillRunner(self.state_dir, self.plugin_manager, self.local_assets)
+            if (_skill_runtime and self.plugin_manager and self.local_assets)
+            else None
+        )
+        self._cached_host_caps: dict[str, Any] = {}
+        self._cached_host_caps_ts: float = 0.0
 
         saved: dict[str, Any] = {}
         if self.creds_path.is_file():
@@ -1870,6 +1926,7 @@ class VcatAgentRunner:
         phase: str,
         *,
         message: str = "",
+        percent: int | None = None,
         downloaded_bytes: int = 0,
         total_bytes: int = 0,
         extend_lease_sec: int = 300,
@@ -1880,19 +1937,162 @@ class VcatAgentRunner:
             except Exception:
                 pass
         try:
+            body: dict[str, Any] = {
+                "phase": phase,
+                "stage": phase,
+                "message": message,
+                "detail": message,
+                "downloaded_bytes": downloaded_bytes,
+                "total_bytes": total_bytes,
+                "extend_lease_sec": extend_lease_sec,
+            }
+            if percent is not None:
+                body["percent"] = max(0, min(100, int(percent)))
             self._post_server(
                 f"/internal/agents/commands/{action_id}/progress",
-                {
-                    "phase": phase,
-                    "message": message,
-                    "downloaded_bytes": downloaded_bytes,
-                    "total_bytes": total_bytes,
-                    "extend_lease_sec": extend_lease_sec,
-                },
+                body,
                 timeout=10.0,
             )
         except Exception:
             pass
+
+    def _download_pack_from_server(self, download_path: str, extra_headers: dict[str, str]):
+        headers = {**self._srv_headers(), **(extra_headers or {})}
+        if self._server_client is not None:
+            resp = self._server_client.get(download_path, headers=headers)
+            if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                loc = resp.headers["location"]
+                ext_client = httpx.Client(timeout=httpx.Timeout(180.0, connect=15.0), follow_redirects=True, trust_env=False)
+                ext_resp = ext_client.send(ext_client.build_request("GET", loc, headers=dict(extra_headers or {})), stream=True)
+                try:
+                    _raise_for_status(ext_resp)
+                except Exception:
+                    ext_resp.close()
+                    ext_client.close()
+                    raise
+                orig_iter = ext_resp.iter_bytes
+
+                def _ext_iter(chunk_size: int | None = None):
+                    try:
+                        yield from orig_iter(chunk_size=chunk_size)
+                    finally:
+                        ext_resp.close()
+                        ext_client.close()
+
+                ext_resp.iter_bytes = _ext_iter  # type: ignore[method-assign]
+                return ext_resp
+            _raise_for_status(resp)
+            return resp
+        client = httpx.Client(base_url=self.server_url, timeout=httpx.Timeout(180.0, connect=15.0), follow_redirects=False, trust_env=False)
+        resp = client.send(client.build_request("GET", download_path, headers=headers), stream=True)
+        # Follow COS/OSS presigned 302 redirect cleanly WITHOUT forwarding internal X-Node-Secret headers!
+        if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+            loc = resp.headers["location"]
+            resp.close()
+            client.close()
+            cos_client = httpx.Client(timeout=httpx.Timeout(180.0, connect=15.0), follow_redirects=True, trust_env=False)
+            resp = cos_client.send(cos_client.build_request("GET", loc, headers=dict(extra_headers or {})), stream=True)
+            client = cos_client
+        try:
+            _raise_for_status(resp)
+        except Exception:
+            resp.close()
+            client.close()
+            raise
+        orig_iter = resp.iter_bytes
+
+        def _wrapped_iter(chunk_size: int | None = None):
+            try:
+                yield from orig_iter(chunk_size=chunk_size)
+            finally:
+                resp.close()
+                client.close()
+
+        resp.iter_bytes = _wrapped_iter  # type: ignore[method-assign]
+        return resp
+
+    def _collect_workshop_caps(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        if not (_skill_runtime and self.plugin_manager):
+            return {"supports_local_workshop": False}
+        now_ts = time.monotonic()
+        if force_refresh or not self._cached_host_caps or (now_ts - self._cached_host_caps_ts >= 300.0):
+            try:
+                self._cached_host_caps = _skill_runtime.detect_host_capabilities(self.state_dir, self.plugin_manager)
+                self._cached_host_caps_ts = now_ts
+            except Exception:
+                pass
+        return {
+            **self._cached_host_caps,
+            "installed_packs": self.plugin_manager.list_installed(),
+        }
+
+    def _handle_workshop_tool(self, action_id: str, tool_name: str, cmd: dict[str, Any]) -> dict[str, Any]:
+        if not (self.plugin_manager and self.skill_runner):
+            raise RuntimeError("当前执行端未加载 skill_runtime 模块")
+        raw_args = cmd.get("arguments") or {}
+        if tool_name == "plugin_inspect":
+            return self._collect_workshop_caps(force_refresh=True)
+        if tool_name == "plugin_install":
+            pack_id = str(raw_args.get("pack_id") or "").strip()
+            version = str(raw_args.get("version") or "").strip()
+            download_path = str(raw_args.get("download_path") or "").strip()
+            sha256 = str(raw_args.get("sha256") or "").strip()
+            res = self.plugin_manager.install_pack(
+                pack_id=pack_id,
+                version=version,
+                download_path=download_path,
+                expected_sha256=sha256,
+                download_fn=self._download_pack_from_server,
+                progress_cb=lambda dl, tot, msg: self._report_progress(
+                    action_id,
+                    "installing_packs",
+                    message=msg,
+                    percent=(int(dl * 100 / tot) if tot else 15),
+                    downloaded_bytes=dl,
+                    total_bytes=tot,
+                    extend_lease_sec=600,
+                ),
+            )
+            self.wake_heartbeat()
+            return res
+        if tool_name == "plugin_uninstall":
+            res = self.plugin_manager.uninstall_pack(
+                str(raw_args.get("pack_id") or "").strip(),
+                str(raw_args.get("version") or "").strip() or None,
+            )
+            self.wake_heartbeat()
+            return res
+        if tool_name == "plugin_prune_cache":
+            return self.plugin_manager.prune_cache(
+                max_scratch_age_days=int(raw_args.get("max_scratch_age_days", 7)),
+            )
+        if tool_name == "local_asset_probe":
+            return self.skill_runner._op_media_probe(raw_args)
+        if tool_name == "skill_plan_cancel":
+            cancelled = self.skill_runner.cancel_job(str(raw_args.get("job_id") or "").strip())
+            return {"cancelled": cancelled}
+        if tool_name == "skill_plan_run":
+            resolved_args = self._resolve_media_for_mcp(action_id, raw_args, cmd.get("media_refs") or [])
+            job_id = str(resolved_args.get("job_id") or action_id)
+            plan = resolved_args.get("plan") or {}
+            ensure_packs = resolved_args.get("ensure_packs") or []
+            res = self.skill_runner.run_plan(
+                job_id=job_id,
+                plan=plan,
+                ensure_packs=ensure_packs,
+                download_pack_fn=self._download_pack_from_server,
+                progress_cb=lambda stage, pct, detail: self._report_progress(
+                    action_id,
+                    stage,
+                    message=detail,
+                    percent=pct,
+                    extend_lease_sec=600,
+                ),
+            )
+            if res.get("installed_packs"):
+                self.wake_heartbeat()
+            return res
+        raise RuntimeError(f"未识别的本机工坊工具: {tool_name}")
 
     @property
     def is_paired(self) -> bool:
@@ -2307,8 +2507,10 @@ class VcatAgentRunner:
             self.install_kind != "gui_app"
             or os.environ.get("ACQ_VCAT_HOT_UPGRADE_ENABLED") == "1"
         )
+        workshop_caps = self._collect_workshop_caps()
         caps = {
             **caps,
+            **workshop_caps,
             "agent_version": AGENT_VERSION,
             "supports_self_upgrade": True,
             "supports_gui_hot_upgrade": gui_hot_upgrade,
@@ -3308,6 +3510,25 @@ class VcatAgentRunner:
             _raise_for_status(self._post_server(f"/internal/agents/commands/{action_id}/result", res))
             return True
 
+        if tool_name in {
+            "plugin_inspect",
+            "plugin_install",
+            "plugin_uninstall",
+            "plugin_prune_cache",
+            "local_asset_probe",
+            "skill_plan_run",
+            "skill_plan_cancel",
+        }:
+            try:
+                payload = self._handle_workshop_tool(action_id, tool_name, cmd)
+                res = {"ok": True, "status": "SUCCEEDED", "payload": payload, "error_message": None}
+            except Exception as exc:
+                res = {"ok": False, "status": "FAILED", "payload": None, "error_message": str(exc)}
+            if cmd_lane != "instant_read":
+                self._save_receipt(action_id, res)
+            _raise_for_status(self._post_server(f"/internal/agents/commands/{action_id}/result", res))
+            return True
+
         stop_renew = threading.Event()
         renew_thread: threading.Thread | None = None
         is_instant = cmd_lane == "instant_read" and not requires_rate_limit
@@ -3551,6 +3772,82 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
             if self.path == "/health":
                 origin = self._matched_origin(allow_any_valid_http=True)
                 self._send_json(200, runner.health_snapshot(), origin=origin)
+                return
+            parsed_url = urlparse(self.path)
+            if parsed_url.path == "/local/workshop/status":
+                origin = self._matched_origin(allow_any_valid_http=True)
+                qs = parse_qs(parsed_url.query)
+                ticket = (self.headers.get("X-Local-Ticket") or (qs.get("ticket") or [""])[0]).strip()
+                ok_ticket, _ = verify_local_ticket(runner.node_secret, runner.node_id, ticket)
+                if not ok_ticket and not origin:
+                    self._send_json(403, {"detail": "无权访问本机工坊状态"})
+                    return
+                self._send_json(200, runner._collect_workshop_caps(), origin=origin)
+                return
+            if parsed_url.path.startswith("/local/workshop/preview/"):
+                origin = self._matched_origin(allow_any_valid_http=True)
+                qs = parse_qs(parsed_url.query)
+                is_probe = (qs.get("probe") or [""])[0] in ("1", "true", "yes")
+                ticket = (self.headers.get("X-Local-Ticket") or (qs.get("ticket") or [""])[0]).strip()
+                ok_ticket, err = verify_local_ticket(runner.node_secret, runner.node_id, ticket)
+                if not ok_ticket:
+                    self._send_json(403, {"exists": False, "reason": "ticket_expired", "detail": f"预览票据无效: {err}"}, origin=origin)
+                    return
+                asset_id = parsed_url.path[len("/local/workshop/preview/"):].strip("/")
+                resolved = runner.local_assets.resolve(asset_id) if runner.local_assets else None
+                if not resolved:
+                    self._send_json(404, {"exists": False, "reason": "file_deleted", "detail": "本机预览文件不存在或已被删除"}, origin=origin)
+                    return
+                fpath, meta = resolved
+                total_size = fpath.stat().st_size
+                ctype = str(meta.get("mime_type") or "application/octet-stream")
+                if is_probe:
+                    self._send_json(
+                        200,
+                        {"exists": True, "size_bytes": total_size, "mime_type": ctype, "filename": fpath.name},
+                        origin=origin,
+                    )
+                    return
+                rng_header = (self.headers.get("Range") or "").strip()
+                start, end = 0, max(0, total_size - 1)
+                is_partial = False
+                if rng_header.lower().startswith("bytes=") and "-" in rng_header[6:]:
+                    spec = rng_header[6:].split(",", 1)[0].strip()
+                    s_part, e_part = spec.split("-", 1)
+                    try:
+                        if s_part == "":
+                            suf = int(e_part)
+                            start = max(0, total_size - suf)
+                            end = total_size - 1
+                        else:
+                            start = int(s_part)
+                            end = int(e_part) if e_part else (total_size - 1)
+                        if 0 <= start <= end < total_size:
+                            is_partial = True
+                    except ValueError:
+                        start, end = 0, max(0, total_size - 1)
+                length = (end - start + 1) if total_size > 0 else 0
+                self.send_response(206 if is_partial else 200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(length))
+                self.send_header("Cache-Control", "no-store")
+                if is_partial:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
+                self._write_cors_headers(origin)
+                self.end_headers()
+                try:
+                    with fpath.open("rb") as fh:
+                        fh.seek(start)
+                        rem = length
+                        while rem > 0:
+                            chunk = fh.read(min(256 * 1024, rem))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            rem -= len(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
             origin = self._matched_origin()
             self._send_json(404, {"detail": "not found"}, origin=origin)
@@ -4417,7 +4714,7 @@ def run_agent_forever(
         )
         t.start()
         worker_threads.append(t)
-    for w_name, l_param in (("throttled", "throttled"), ("heavy-publish", "heavy_publish")):
+    for w_name, l_param in (("throttled", "throttled"), ("heavy-publish", "heavy_publish"), ("skill-exec", "skill_exec")):
         t = threading.Thread(
             target=_lane_worker,
             args=(w_name, l_param),

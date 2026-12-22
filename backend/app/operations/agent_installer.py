@@ -53,7 +53,7 @@ SUPPORTED_AGENT_OS: dict[str, dict[str, str]] = {
 
 DEFAULT_PROTOCOL_SCHEME = "acq-vcat-agent"
 DEFAULT_VCAT_DOWNLOAD_URL = "https://baoteyun.com/vcat"
-CURRENT_AGENT_VERSION = "3.6.3"
+CURRENT_AGENT_VERSION = "3.7.0"
 
 GUI_INSTALLER_SPECS: dict[str, dict[str, str]] = {
     "macos_arm64": {
@@ -329,14 +329,14 @@ def is_agent_version_outdated(ver: str | None) -> bool:
 
 
 _WORKBUDDY_EMBED_MARKER = '_EMBEDDED_WORKBUDDY_BRIDGE_B64: str = ""  # __EMBED_WORKBUDDY_BRIDGE__'
+_SKILL_RUNTIME_EMBED_MARKER = '_EMBEDDED_SKILL_RUNTIME_B64: str = ""  # __EMBED_SKILL_RUNTIME__'
 
 
 def read_current_agent_script() -> tuple[bytes, str]:
     """Return a self-contained single-file vcat_agent.py for remote hot-upgrade and its SHA-256.
 
-    Embeds `executor/workbuddy_bridge.py` as ASCII base64 so older frozen GUI desktop apps
-    (e.g. v3.2.2) that hot-load only `runtime/vcat_agent.py` never fail with ModuleNotFoundError
-    or fall back to their older bundled version.
+    Embeds `executor/workbuddy_bridge.py` and `executor/skill_runtime.py` as ASCII base64 so older
+    frozen GUI desktop apps that hot-load only `runtime/vcat_agent.py` never fail with ModuleNotFoundError.
     """
     agent_text = _read_executor_asset("vcat_agent.py").decode("utf-8")
     bridge_path = EXECUTOR_DIR / "workbuddy_bridge.py"
@@ -345,6 +345,14 @@ def read_current_agent_script() -> tuple[bytes, str]:
         agent_text = agent_text.replace(
             _WORKBUDDY_EMBED_MARKER,
             f'_EMBEDDED_WORKBUDDY_BRIDGE_B64: str = "{b64_payload}"  # __EMBED_WORKBUDDY_BRIDGE__',
+            1,
+        )
+    sr_path = EXECUTOR_DIR / "skill_runtime.py"
+    if sr_path.is_file() and _SKILL_RUNTIME_EMBED_MARKER in agent_text:
+        sr_b64 = base64.b64encode(sr_path.read_bytes()).decode("ascii")
+        agent_text = agent_text.replace(
+            _SKILL_RUNTIME_EMBED_MARKER,
+            f'_EMBEDDED_SKILL_RUNTIME_B64: str = "{sr_b64}"  # __EMBED_SKILL_RUNTIME__',
             1,
         )
     compile(agent_text, "vcat_agent.py", "exec")
@@ -755,6 +763,7 @@ def build_agent_package(os_key: str) -> tuple[str, str, bytes]:
     files: dict[str, tuple[bytes, int]] = {
         "vcat_agent.py": (_read_executor_asset("vcat_agent.py"), 0o755),
         "workbuddy_bridge.py": (_read_executor_asset("workbuddy_bridge.py"), 0o644),
+        "skill_runtime.py": (_read_executor_asset("skill_runtime.py"), 0o644),
         "requirements.txt": (_read_executor_asset("requirements.txt"), 0o644),
         "vcat_agent.env.example": (_read_executor_asset("vcat_agent.env.example"), 0o644),
     }

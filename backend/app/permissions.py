@@ -73,7 +73,6 @@ _SHARED_ROUTES = {
     '/api/schedules/options': ('ops-tasks', 'ops-calendar'),
     '/api/schedules/content-options': ('ops-calendar', 'ops-tasks'),
     '/api/ops/schedule-accounts': ('ops-calendar', 'ops-tasks'),
-    '/api/ops/my-agent/local-ticket': ('assets', 'ops-accounts', 'ops-tasks', 'ops-calendar', 'crm-wechat-sync'),
     '/api/ops/agent/deploy-config': ('assets', 'ops-accounts', 'ops-tasks', 'ops-calendar', 'crm-wechat-sync'),
     '/api/ops/agent/launch-session': ('assets', 'ops-accounts', 'ops-tasks', 'ops-calendar', 'crm-wechat-sync'),
     '/api/ops/agent/launch-session/{launch_id}': ('assets', 'ops-accounts', 'ops-tasks', 'ops-calendar', 'crm-wechat-sync'),
@@ -150,6 +149,8 @@ def check_feature_request(db, user, request):
     route = request.scope.get('route')
     path = getattr(route, 'path', '')
     if not path.startswith('/api/'):
+        return
+    if path == '/api/ops/my-agent/local-ticket':
         return
     resource, *parts = path.removeprefix('/api/').split('/')
     if path == '/api/drafts/{key}/images/{asset_id}' and request.method == 'GET':

@@ -350,6 +350,20 @@ def main() -> int:
     def _on_open_logs(icon, _item):
         _open_folder(state_dir / "logs")
 
+    def _on_open_workshop_outputs(icon, _item):
+        out_dir = state_dir / "workspace" / "outputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        _open_folder(out_dir)
+
+    def _on_prune_workshop_cache(icon, _item):
+        def _do_prune():
+            try:
+                if getattr(runner, "plugin_manager", None) is not None:
+                    runner.plugin_manager.prune_cache(max_scratch_age_days=0)
+            except Exception:
+                pass
+        threading.Thread(target=_do_prune, daemon=True).start()
+
     def _on_unbind(icon, _item):
         try:
             runner.node_id = ""
@@ -391,10 +405,23 @@ def main() -> int:
     def _open_status_label(_item) -> str:
         return f"打开本机状态页 ({runner.local_port})"
 
+    def _packs_label(_item) -> str:
+        pm = getattr(runner, "plugin_manager", None)
+        if pm is None:
+            return "本机工坊插件包：未加载"
+        try:
+            installed = pm.list_installed()
+            total_mb = sum(int(v.get("size_bytes") or 0) for v in installed.values()) / (1024 * 1024)
+            return f"本机工坊插件包：已装 {len(installed)} 个 ({total_mb:.1f} MB) · 打开成品目录"
+        except Exception:
+            return "打开本机工坊成品目录"
+
     menu = pystray.Menu(
         pystray.MenuItem(_status_text, None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(_open_status_label, _on_open_status),
+        pystray.MenuItem(_packs_label, _on_open_workshop_outputs),
+        pystray.MenuItem("清理本机工坊临时缓存", _on_prune_workshop_cache),
         pystray.MenuItem("修改本机服务端口…", _on_set_port),
         pystray.MenuItem("配置发布端服务令牌 (VCAT_MCP_TOKEN)…", _on_set_token),
         pystray.MenuItem("立即重连并上报心跳", _on_reconnect),

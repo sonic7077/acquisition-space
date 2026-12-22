@@ -1,0 +1,1640 @@
+"""Core orchestration service for the Admin-only Local Workshop (Stage 1)."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import logging
+from pathlib import Path
+import re
+from typing import Any
+
+import httpx
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm.attributes import flag_modified
+
+from ..db import AgentCommand, ExecutorNode, Record, User, now, uid
+from ..knowledge import search_documents, shared_documents, verified_document
+from ..operations.transport import classify_command_routing, sanitize_summary
+from .packs import load_pack_catalog
+from .render_profiles import (
+    infer_plan_primary_modality,
+    resolve_render_spec,
+    retarget_master_plan,
+)
+from .skills import (
+    PILOT_SKILLS,
+    audit_execution_plan,
+    compile_media_video_plan,
+    compile_social_card_plan,
+    compile_style_clone_plan,
+    get_pilot_skill,
+)
+from .style_tokens import load_style_reference_profile
+from .studio import (
+    STUDIO_SKILL_KIND,
+    compile_studio_skill_plan,
+    list_studio_skills,
+)
+from .overlays import (
+    REVISION_SESSION_KIND,
+    append_revision_entry,
+    apply_overlay_to_inputs,
+    create_revision_session,
+    empty_overlay,
+    merge_overlays,
+    parse_feedback_to_overlay_delta,
+    resolve_effective_skill,
+    sanitize_overlay,
+)
+
+LOG = logging.getLogger(__name__)
+
+JOB_KIND = "workshop_jobs"
+OUTPUT_KIND = "workshop_outputs"
+HEARTBEAT_ONLINE_WINDOW_SEC = 90.0
+
+
+def _iso_age_seconds(ts: str | None) -> float | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - dt).total_seconds())
+    except ValueError:
+        return None
+
+
+def serialize_workshop_node(node: ExecutorNode) -> dict[str, Any]:
+    caps = dict(node.capabilities_json or {})
+    age_sec = _iso_age_seconds(node.last_heartbeat_at)
+    is_reachable = (
+        node.status != "revoked"
+        and age_sec is not None
+        and age_sec <= HEARTBEAT_ONLINE_WINDOW_SEC
+    )
+    installed_packs = caps.get("installed_packs") if isinstance(caps.get("installed_packs"), dict) else {}
+    return {
+        "id": node.id,
+        "name": node.name,
+        "status": node.status,
+        "workshop_ready": bool(is_reachable and caps.get("supports_local_workshop")),
+        "reachable": is_reachable,
+        "heartbeat_age_sec": round(age_sec, 1) if age_sec is not None else None,
+        "agent_version": caps.get("agent_version") or "",
+        "os_platform": caps.get("os_platform") or "",
+        "platform_key": caps.get("platform_key") or "",
+        "arch": caps.get("arch") or "",
+        "local_port": int(caps.get("local_port") or 18899),
+        "cpu_cores": caps.get("cpu_cores"),
+        "disk_free_gb": caps.get("disk_free_gb"),
+        "hw_encoders": caps.get("hw_encoders") or [],
+        "system_browsers": caps.get("system_browsers") or [],
+        "installed_packs": installed_packs,
+        "skill_runner_protocol": caps.get("skill_runner_protocol") or "",
+        "supports_local_workshop": bool(caps.get("supports_local_workshop")),
+        "mcp_ready": bool(caps.get("mcp_ready")),
+        "owner_user_id": node.owner_user_id,
+    }
+
+
+def list_workshop_nodes(db, user: User | None = None) -> list[dict[str, Any]]:
+    q = select(ExecutorNode).where(ExecutorNode.status != "revoked")
+    if user is not None and user.role != "admin":
+        q = q.where((ExecutorNode.owner_user_id == user.id) | (ExecutorNode.owner_user_id.is_(None)))
+    rows = db.scalars(
+        q.order_by(ExecutorNode.last_heartbeat_at.desc(), ExecutorNode.created_at.desc())
+    ).all()
+    items = [serialize_workshop_node(n) for n in rows]
+    items.sort(key=lambda x: (not x["workshop_ready"], not x["reachable"], x["heartbeat_age_sec"] or 999999))
+    return items
+
+
+def list_reusable_inputs(db, user: User) -> dict[str, Any]:
+    """Aggregate existing platform texts, videos, images, and previous workshop outputs."""
+    texts: list[dict[str, Any]] = []
+    media: list[dict[str, Any]] = []
+
+    # 1. Previous workshop outputs first (easy chained reuse, scoped to current user for non-admin!)
+    out_q = select(Record).where(Record.kind == OUTPUT_KIND)
+    if user.role != "admin":
+        out_q = out_q.where(Record.owner_id == user.id)
+    ws_outputs = db.scalars(
+        out_q.order_by(Record.created_at.desc()).limit(40)
+    ).all()
+    for row in ws_outputs:
+        p = row.payload or {}
+        modality = str(p.get("modality") or "")
+        if modality == "text":
+            body = str(p.get("text") or "").strip()
+            if body:
+                texts.append({
+                    "ref_id": f"workshop_output:{row.id}",
+                    "source_type": "workshop_output",
+                    "source_label": "本机工坊产出",
+                    "title": str(p.get("title") or "工坊补全文本"),
+                    "preview": body[:140],
+                    "text": body,
+                    "created_at": row.created_at,
+                    "skill_id": p.get("skill_id") or "",
+                })
+        elif modality in ("image", "video"):
+            media.append({
+                "ref_id": f"workshop_output:{row.id}",
+                "source_type": "workshop_output",
+                "source_label": "本机工坊产出",
+                "modality": modality,
+                "title": str(p.get("title") or p.get("filename") or "本机产物"),
+                "storage_mode": str(p.get("storage_mode") or "local_path"),
+                "node_id": p.get("node_id") or "",
+                "local_asset_id": p.get("local_asset_id") or "",
+                "local_path": p.get("local_path") or "",
+                "local_port": p.get("local_port") or 18899,
+                "width": p.get("width"),
+                "height": p.get("height"),
+                "duration_sec": p.get("duration_sec"),
+                "size_bytes": p.get("size_bytes"),
+                "created_at": row.created_at,
+            })
+
+    # 2. Existing drafts (written / reviewed / approved copies, scoped to user for non-admin)
+    draft_q = select(Record).where(Record.kind == "drafts")
+    if user.role != "admin":
+        draft_q = draft_q.where(Record.owner_id == user.id)
+    drafts = db.scalars(
+        draft_q.order_by(Record.updated_at.desc()).limit(40)
+    ).all()
+    for row in drafts:
+        p = row.payload or {}
+        body = str(p.get("body") or "").strip()
+        if not body:
+            continue
+        texts.append({
+            "ref_id": f"draft:{row.id}",
+            "source_type": "draft",
+            "source_label": f"稿件（{p.get('status') or '草稿'}）",
+            "title": str(p.get("title") or "未命名稿件"),
+            "preview": body[:140],
+            "text": body,
+            "created_at": row.updated_at or row.created_at,
+        })
+
+    # 3. Existing materials (topics & transcripts, scoped to user for non-admin)
+    mat_q = select(Record).where(Record.kind == "materials")
+    if user.role != "admin":
+        mat_q = mat_q.where(Record.owner_id == user.id)
+    materials = db.scalars(
+        mat_q.order_by(Record.created_at.desc()).limit(30)
+    ).all()
+    for row in materials:
+        p = row.payload or {}
+        body = str(p.get("transcript") or p.get("description") or p.get("content") or "").strip()
+        if not body:
+            continue
+        texts.append({
+            "ref_id": f"material:{row.id}",
+            "source_type": "material",
+            "source_label": "选题/逐字稿",
+            "title": str(p.get("title") or body[:24]),
+            "preview": body[:140],
+            "text": body,
+            "created_at": row.created_at,
+        })
+
+    # 4. Existing pixel_media_jobs generated videos & covers
+    pm_jobs = db.scalars(
+        select(Record).where(Record.kind == "pixel_media_jobs").order_by(Record.updated_at.desc()).limit(25)
+    ).all()
+    for row in pm_jobs:
+        p = row.payload or {}
+        if p.get("status") not in ("ready", "succeeded", "completed"):
+            continue
+        outputs = p.get("outputs") if isinstance(p.get("outputs"), dict) else {}
+        base_title = str(p.get("title") or p.get("scheme") or "历史生成视频")
+        if outputs.get("video"):
+            media.append({
+                "ref_id": f"pixel_media:{row.id}:video",
+                "source_type": "pixel_media",
+                "source_label": "平台已生成视频",
+                "modality": "video",
+                "title": f"{base_title}（视频）",
+                "storage_mode": "server_hosted",
+                "preview_url": f"/api/pixel-media/{row.id}/video",
+                "created_at": row.updated_at or row.created_at,
+            })
+        for cov_key, cov_label in (("portrait", "3:4封面"), ("landscape", "4:3封面")):
+            if outputs.get(cov_key):
+                media.append({
+                    "ref_id": f"pixel_media:{row.id}:{cov_key}",
+                    "source_type": "pixel_media",
+                    "source_label": f"平台已生成{cov_label}",
+                    "modality": "image",
+                    "title": f"{base_title}（{cov_label}）",
+                    "storage_mode": "server_hosted",
+                    "preview_url": f"/api/pixel-media/{row.id}/{cov_key}",
+                    "created_at": row.updated_at or row.created_at,
+                })
+
+    # 5. Existing uploaded/generated assets (video / image)
+    assets = db.scalars(
+        select(Record).where(Record.kind == "assets").order_by(Record.created_at.desc()).limit(40)
+    ).all()
+    for row in assets:
+        p = row.payload or {}
+        ctype = str(p.get("content_type") or p.get("mime") or "").lower()
+        fname = str(p.get("filename") or p.get("title") or row.id)
+        ext = Path(fname).suffix.lower()
+        if ctype.startswith("video/") or ext in (".mp4", ".mov", ".webm", ".mkv"):
+            modality = "video"
+        elif ctype.startswith("image/") or ext in (".png", ".jpg", ".jpeg", ".webp"):
+            modality = "image"
+        else:
+            continue
+        storage_mode = str(p.get("storage_mode") or "server_hosted")
+        media.append({
+            "ref_id": f"asset:{row.id}",
+            "source_type": "asset",
+            "source_label": "待发布/资产库",
+            "modality": modality,
+            "title": fname,
+            "storage_mode": storage_mode,
+            "local_path": p.get("local_path") or "",
+            "node_id": p.get("node_id") or "",
+            "preview_url": "" if storage_mode == "local_path" else f"/api/assets/{row.id}/file",
+            "created_at": row.created_at,
+        })
+
+    # 6. Verified knowledge documents (for optional pinning in KB enrich skill)
+    docs = [d for d in shared_documents(db, user) if verified_document(d)]
+    knowledge_items = [
+        {
+            "id": d.id,
+            "title": str((d.payload or {}).get("title") or d.id),
+            "category_path": str((d.payload or {}).get("category_path") or ""),
+            "preview": str((d.payload or {}).get("text") or "")[:100],
+        }
+        for d in docs[:60]
+    ]
+
+    return {
+        "texts": texts,
+        "media": media,
+        "knowledge_items": knowledge_items,
+    }
+
+
+def _resolve_model_config(db) -> dict[str, Any] | None:
+    row = db.get(Record, "settings")
+    if not row or not isinstance(row.payload, dict):
+        return None
+    m = row.payload.get("model")
+    if not isinstance(m, dict):
+        return None
+    if not (m.get("base_url") and m.get("model") and m.get("api_key_encrypted")):
+        return None
+    return m
+
+
+def _call_platform_llm(app, model_cfg: dict[str, Any], system_prompt: str, user_prompt: str) -> str | None:
+    try:
+        api_key = app.state.secrets.decrypt(model_cfg["api_key_encrypted"])
+        base = str(model_cfg["base_url"]).rstrip("/")
+        endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        body = {
+            "model": str(model_cfg["model"]),
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.35,
+            "max_tokens": 2400,
+        }
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        transport = getattr(app.state, "workshop_llm_transport", None)
+        kwargs: dict[str, Any] = {"timeout": httpx.Timeout(60.0, connect=10.0), "trust_env": False}
+        if transport is not None:
+            kwargs["transport"] = transport
+        with httpx.Client(**kwargs) as client:
+            resp = client.post(endpoint, headers=headers, json=body)
+            resp.raise_for_status()
+            data = resp.json()
+        choices = data.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            content = ((choices[0].get("message") or {}).get("content") or "").strip()
+            if content:
+                return content
+    except Exception as exc:
+        LOG.warning("Local workshop LLM call failed, falling back to deterministic enrichment: %s", exc)
+    return None
+
+
+def _extract_query_terms(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    return cleaned[:240]
+
+
+def run_text_kb_enrich_job(
+    app,
+    db,
+    user: User,
+    *,
+    title: str,
+    source_text: str,
+    pinned_knowledge_ids: list[str] | None = None,
+    options: dict[str, Any] | None = None,
+    skill_override: dict[str, Any] | None = None,
+    overlay: dict[str, Any] | None = None,
+    revision_session_id: str | None = None,
+    revision_no: int = 0,
+    create_session: bool = True,
+    render_tier: str = "final",
+    initial_feedback: str = "",
+) -> dict[str, Any]:
+    raw_text = str(source_text or "").strip()
+    if not raw_text:
+        raise HTTPException(422, "请先选择平台已有文字或输入原始文本")
+    active_overlay = sanitize_overlay(overlay or (skill_override or {}).get("active_overlay"))
+    init_fb_clean = str(initial_feedback or "").strip()
+    init_delta = None
+    init_summary: list[str] | None = None
+    if init_fb_clean:
+        base_sk_for_parse = skill_override or get_pilot_skill("workshop-text-kb-enrich") or {}
+        init_delta, init_summary = parse_feedback_to_overlay_delta(init_fb_clean, base_skill=base_sk_for_parse)
+        active_overlay = merge_overlays(active_overlay, init_delta)
+    eff_title_in, raw_text, opts = apply_overlay_to_inputs(
+        title=title, source_text=raw_text, options=options, overlay=active_overlay
+    )
+    goal = str(opts.get("enrich_goal") or "事实与数据补全")
+    target_channel = str(opts.get("target_channel") or "universal")
+    eff_skill_id = str((skill_override or {}).get("id") or "workshop-text-kb-enrich")
+    eff_skill_name = str((skill_override or {}).get("name") or "已有文字 · 知识库精准补全")
+    kp = {**((skill_override or {}).get("knowledge_policy") or {}), **(active_overlay.get("knowledge_policy") or {})}
+    pref_groups = tuple(kp.get("preferred_categories") or ("product", "cases", "owner", "methods"))
+    kb_enabled = bool(kp.get("enabled", True))
+    overlay_rules = list(active_overlay.get("prompt_rules") or [])
+    copy_prompt = ""
+    if skill_override and skill_override.get("copy_dir"):
+        md_file = Path(str(skill_override["copy_dir"])) / "SKILL.md"
+        if md_file.is_file():
+            copy_prompt = md_file.read_text(encoding="utf-8", errors="ignore")[:6000]
+
+    sources: list[dict[str, Any]] = []
+    pinned = tuple(str(x).strip() for x in (pinned_knowledge_ids or []) if str(x).strip())
+    if kb_enabled:
+        all_docs = [d for d in shared_documents(db, user) if verified_document(d)]
+        sources = search_documents(
+            all_docs,
+            eff_title_in or raw_text[:80],
+            limit=6,
+            detail=_extract_query_terms(raw_text),
+            preferred_groups=pref_groups,
+            pinned_ids=pinned,
+        )
+
+    llm_used = False
+    enriched_text = ""
+    model_cfg = _resolve_model_config(db)
+    if model_cfg is not None:
+        sys_prompt = (
+            "你是专业内容编辑助手。基于用户提供的原始文字与【已核验知识库证据】，按给定 Skill 规则完成改写与精准补全。"
+            "严禁编造知识库中未记载的价格、资质、数据；引用知识库事实时在句末标注 [知识ID]；输出纯文本。"
+        )
+        if copy_prompt:
+            sys_prompt += "\n\n【云端留存 Skill 规则（永不下发客户端）】\n" + copy_prompt
+        if overlay_rules:
+            sys_prompt += "\n\n【客户级覆写规则（Overlay，优先遵循）】\n" + "\n".join(f"- {r}" for r in overlay_rules)
+        usr_prompt = (
+            f"目标渠道：{target_channel}\n目标方向：{goal}\n\n"
+            f"【原始文字】\n{raw_text}\n\n"
+            f"【已核验知识库证据】\n{json.dumps(sources, ensure_ascii=False)}"
+        )
+        llm_out = _call_platform_llm(app, model_cfg, sys_prompt, usr_prompt)
+        if llm_out:
+            enriched_text = llm_out
+            llm_used = True
+
+    if not enriched_text:
+        lines = [f"【{eff_skill_name} · 云端生成】" if skill_override else raw_text]
+        if skill_override:
+            lines.append(raw_text)
+        if overlay_rules:
+            lines.append("")
+            lines.append("【已应用本轮修改要求（Overlay）】")
+            for idx_r, rule in enumerate(overlay_rules, start=1):
+                lines.append(f"• 要求 {idx_r}：{rule}")
+        if sources:
+            lines.append("")
+            lines.append("【知识库事实补全（已核验）】")
+            for idx, src in enumerate(sources[:4], start=1):
+                sid = src.get("id") or f"kb-{idx}"
+                stitle = src.get("title") or "资料"
+                snippet = str(src.get("snippet") or src.get("text") or "").strip().replace("\n", " ")[:180]
+                lines.append(f"{idx}. {stitle}：{snippet} [{sid}]")
+        elif kb_enabled:
+            lines.append("")
+            lines.append("【知识库检索提示】当前未检索到强匹配的已核验知识条目，原文核心表述已保留。")
+        enriched_text = "\n".join(lines)
+
+    ts = now()
+    job_id = f"ws-{uid()[:12]}"
+    out_id = f"wso-{uid()[:12]}"
+    out_title = (eff_title_in or raw_text.splitlines()[0][:26] or eff_skill_name).strip()
+    out_payload = {
+        "job_id": job_id,
+        "skill_id": eff_skill_id,
+        "modality": "text",
+        "title": f"{out_title}（{eff_skill_name[:12]}）",
+        "text": enriched_text,
+        "source_ids": [s.get("id") for s in sources if s.get("id")],
+        "llm_used": llm_used,
+        "target_channel": target_channel,
+        "created_by": user.id,
+    }
+    db.add(Record(id=out_id, kind=OUTPUT_KIND, owner_id=user.id, payload=out_payload, created_at=ts, updated_at=ts))
+
+    job_payload = {
+        "job_id": job_id,
+        "skill_id": eff_skill_id,
+        "skill_name": eff_skill_name,
+        "execution_mode": "cloud_only",
+        "status": "succeeded",
+        "stage": "completed",
+        "percent": 100,
+        "detail": f"云端完成（命中 {len(sources)} 条已核验知识，{'AI 模型' if llm_used else '规则引擎'}，应用 {len(overlay_rules)} 条覆写规则）",
+        "title": out_title,
+        "input_summary": {"source_text_len": len(raw_text), "pinned_knowledge_count": len(pinned)},
+        "input_snapshot": {
+            "title": out_title,
+            "source_text": raw_text,
+            "media_ref_id": "",
+            "local_file_path": "",
+            "options": dict(options or {}),
+            "initial_feedback": str(initial_feedback or "").strip(),
+        },
+        "knowledge_hits": [{"id": s.get("id"), "title": s.get("title")} for s in sources],
+        "applied_overlay": active_overlay,
+        "revision_session_id": revision_session_id or "",
+        "revision_no": int(revision_no),
+        "plan_audit": {
+            "passed": True,
+            "contains_skill_source": False,
+            "cloud_only": True,
+        },
+        "outputs": [
+            {
+                "output_record_id": out_id,
+                "modality": "text",
+                "title": out_payload["title"],
+                "text": enriched_text,
+                "source_ids": out_payload["source_ids"],
+                "llm_used": llm_used,
+            }
+        ],
+        "created_by": user.id,
+        "created_at": ts,
+        "finished_at": ts,
+    }
+    job_rec = Record(id=job_id, kind=JOB_KIND, owner_id=user.id, payload=job_payload, created_at=ts, updated_at=ts)
+    db.add(job_rec)
+    db.commit()
+
+    if create_session and not revision_session_id:
+        base_sk = skill_override or get_pilot_skill("workshop-text-kb-enrich") or {"id": eff_skill_id, "name": eff_skill_name, "execution_mode": "cloud_only"}
+        sess = create_revision_session(
+            db,
+            user,
+            base_skill=base_sk,
+            initial_job=job_payload,
+            initial_inputs={
+                "title": title,
+                "source_text": source_text,
+                "pinned_knowledge_ids": list(pinned),
+                "options": options or {},
+            },
+            initial_overlay=active_overlay,
+            customer_skill_id=eff_skill_id if (skill_override or {}).get("is_customer_skill") else None,
+            initial_feedback=init_fb_clean,
+            initial_change_summary=init_summary,
+            initial_overlay_delta=init_delta,
+        )
+        job_payload = {**job_payload, "revision_session_id": sess["session_id"]}
+        job_rec.payload = job_payload
+        job_rec.updated_at = now()
+        db.commit()
+    return job_payload
+
+
+def _resolve_media_input(
+    db,
+    data_dir: Path,
+    *,
+    media_ref_id: str | None,
+    local_file_path: str | None,
+    target_node_id: str,
+) -> tuple[str | None, str | None, list[dict[str, Any]]]:
+    """Resolve a media input into (token_or_path, modality, media_refs_for_agent)."""
+    if local_file_path and str(local_file_path).strip():
+        raw = str(local_file_path).strip()
+        ext = Path(raw).suffix.lower()
+        mod = "video" if ext in (".mp4", ".mov", ".webm", ".mkv") else "image"
+        return raw, mod, []
+
+    ref = str(media_ref_id or "").strip()
+    if not ref:
+        return None, None, []
+
+    if ref.startswith("workshop_output:"):
+        rec_id = ref.split(":", 1)[1]
+        row = db.get(Record, rec_id)
+        if not row or row.kind != OUTPUT_KIND:
+            raise HTTPException(404, "所选工坊历史产物不存在")
+        p = row.payload or {}
+        if p.get("node_id") and p.get("node_id") != target_node_id:
+            raise HTTPException(409, "所选本机产物属于另一台执行节点，请在对应节点执行或改选服务端资产")
+        lpath = str(p.get("local_path") or "").strip()
+        if not lpath:
+            raise HTTPException(422, "所选工坊产物缺少本机路径")
+        return lpath, str(p.get("modality") or "image"), []
+
+    if ref.startswith("asset:"):
+        asset_id = ref.split(":", 1)[1]
+        row = db.get(Record, asset_id)
+        if not row or row.kind != "assets":
+            raise HTTPException(404, "所选资产不存在")
+        p = row.payload or {}
+        fname = str(p.get("filename") or f"{asset_id}.bin")
+        ext = Path(fname).suffix.lower()
+        ctype = str(p.get("content_type") or p.get("mime") or "").lower()
+        mod = "video" if (ctype.startswith("video/") or ext in (".mp4", ".mov", ".webm", ".mkv")) else "image"
+        if p.get("storage_mode") == "local_path" and p.get("local_path"):
+            return str(p["local_path"]), mod, []
+        fpath = Path(data_dir) / "assets" / asset_id
+        if not fpath.is_file():
+            raise HTTPException(404, "所选服务端资产文件缺失")
+        token = f"$ASSET:{asset_id}"
+        sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        return token, mod, [
+            {
+                "token": token,
+                "asset_id": asset_id,
+                "filename": fname,
+                "sha256": sha,
+                "size_bytes": fpath.stat().st_size,
+                "download_path": f"/internal/agents/assets/{asset_id}",
+            }
+        ]
+
+    if ref.startswith("pixel_media:"):
+        parts = ref.split(":")
+        if len(parts) != 3:
+            raise HTTPException(422, "pixel_media 引用格式无效")
+        _, pm_id, kind = parts
+        row = db.get(Record, pm_id)
+        if not row or row.kind != "pixel_media_jobs":
+            raise HTTPException(404, "所选历史生成媒体不存在")
+        outputs = (row.payload or {}).get("outputs") or {}
+        fname = outputs.get(kind)
+        if not fname:
+            raise HTTPException(404, "所选历史生成媒体文件未就绪")
+        fpath = Path(data_dir) / "pixel_media" / pm_id / str(fname)
+        if not fpath.is_file():
+            raise HTTPException(404, "所选历史生成媒体文件已丢失")
+        mod = "video" if kind == "video" else "image"
+        virtual_id = f"pixel_media:{pm_id}:{kind}"
+        token = f"$ASSET:{virtual_id}"
+        sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        return token, mod, [
+            {
+                "token": token,
+                "asset_id": virtual_id,
+                "filename": str(fname),
+                "sha256": sha,
+                "size_bytes": fpath.stat().st_size,
+                "download_path": f"/internal/agents/assets/{virtual_id}",
+            }
+        ]
+
+    raise HTTPException(422, f"不支持的媒体引用格式: {ref}")
+
+
+def enqueue_agent_workshop_command(
+    app,
+    db,
+    *,
+    node_id: str,
+    action_id: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+    media_refs: list[dict[str, Any]] | None = None,
+) -> AgentCommand:
+    lane, prio, ttl_sec, req_rl = classify_command_routing(tool_name, media_refs=media_refs)
+    ts = now()
+    expires_at = (
+        (datetime.now(timezone.utc) + timedelta(seconds=ttl_sec)).isoformat()
+        if ttl_sec
+        else None
+    )
+    cmd = AgentCommand(
+        id=uid(),
+        node_id=node_id,
+        action_id=action_id,
+        tool_name=tool_name,
+        arguments_json=arguments,
+        media_refs_json=media_refs or [],
+        lane=lane,
+        priority=prio,
+        expires_at=expires_at,
+        requires_rate_limit=req_rl,
+        status="queued",
+        created_at=ts,
+        updated_at=ts,
+    )
+    db.add(cmd)
+    db.commit()
+    relay_bus = getattr(app.state, "relay_bus", None)
+    if relay_bus is not None:
+        relay_bus.notify_command(node_id, lane=lane)
+    return cmd
+
+
+def resolve_any_workshop_skill(db, skill_id: str) -> dict[str, Any] | None:
+    pilot = get_pilot_skill(skill_id)
+    if pilot:
+        return pilot
+    rec = db.get(Record, skill_id)
+    if rec and rec.kind == STUDIO_SKILL_KIND:
+        return dict(rec.payload or {})
+    return None
+
+
+def create_hybrid_workshop_job(
+    app,
+    db,
+    user: User,
+    *,
+    skill_id: str,
+    node_id: str,
+    title: str,
+    source_text: str,
+    media_ref_id: str | None = None,
+    local_file_path: str | None = None,
+    options: dict[str, Any] | None = None,
+    auto_install_packs: bool = True,
+    skill_override: dict[str, Any] | None = None,
+    overlay: dict[str, Any] | None = None,
+    revision_session_id: str | None = None,
+    revision_no: int = 0,
+    create_session: bool = True,
+    render_tier: str = "final",
+    initial_feedback: str = "",
+) -> dict[str, Any]:
+    if skill_override is not None:
+        skill = skill_override
+        active_overlay = sanitize_overlay(overlay or skill.get("active_overlay"))
+    else:
+        skill, _, cust_ov = resolve_effective_skill(db, skill_id, resolve_any_workshop_skill)
+        active_overlay = merge_overlays(cust_ov, overlay) if overlay else cust_ov
+
+    # Optional Priority 2 & 3: if style_reference_id is provided, merge its Style Overlay DNA cleanly
+    ref_id = str((options or {}).get("style_reference_id") or (active_overlay.get("style_overrides") or {}).get("style_reference_id") or "").strip()
+    style_profile = load_style_reference_profile(app.state.data_dir, ref_id) if ref_id else None
+    if style_profile and isinstance(style_profile.get("overlay_delta"), dict):
+        active_overlay = merge_overlays(style_profile["overlay_delta"], active_overlay)
+
+    # Optional upfront user requirements on first run (Rev 0 ephemeral overlay)
+    init_fb_clean = str(initial_feedback or "").strip()
+    init_delta = None
+    init_summary: list[str] | None = None
+    if init_fb_clean:
+        init_delta, init_summary = parse_feedback_to_overlay_delta(init_fb_clean, base_skill=skill)
+        active_overlay = merge_overlays(active_overlay, init_delta)
+
+    eff_title, eff_text, merged_options = apply_overlay_to_inputs(
+        title=title, source_text=source_text, options=options, overlay=active_overlay
+    )
+    compiler_skill_id = str(skill.get("parent_skill_id") or skill.get("id") or skill_id)
+
+    node = db.get(ExecutorNode, node_id)
+    if not node or node.status == "revoked":
+        raise HTTPException(404, "目标本机执行节点不存在或已吊销")
+    node_info = serialize_workshop_node(node)
+    if not node_info["reachable"]:
+        raise HTTPException(409, "目标本机执行节点当前离线，请先在本机启动融合执行端")
+
+    media_token, media_mod, media_refs = _resolve_media_input(
+        db,
+        app.state.data_dir,
+        media_ref_id=media_ref_id,
+        local_file_path=local_file_path,
+        target_node_id=node.id,
+    )
+    image_token = media_token if media_mod == "image" else None
+    video_token = media_token if media_mod == "video" else None
+
+    eff_render_tier = str((merged_options or {}).get("render_tier") or render_tier or "final")
+    job_id = f"ws-{uid()[:12]}"
+    if compiler_skill_id == "workshop-social-card-local":
+        if not (eff_text or "").strip() and not image_token:
+            raise HTTPException(422, "请先选择已有文字或图片作为图文卡片入参")
+        plan = compile_social_card_plan(
+            job_id=job_id,
+            title=eff_title,
+            source_text=eff_text,
+            image_token=image_token,
+            options=merged_options,
+            render_tier=eff_render_tier,
+        )
+    elif compiler_skill_id == "workshop-style-clone-local":
+        if not (eff_text or "").strip():
+            raise HTTPException(422, "参考图仿版图文需要先输入用于生成的新文字内容")
+        use_html = bool((merged_options or {}).get("use_html_render")) and "pack-web-render" in (node_info.get("installed_packs") or {})
+        plan = compile_style_clone_plan(
+            job_id=job_id,
+            title=eff_title,
+            source_text=eff_text,
+            style_profile=style_profile,
+            image_token=image_token,
+            options=merged_options,
+            use_html_render=use_html,
+            render_tier=eff_render_tier,
+        )
+    elif compiler_skill_id == "workshop-media-video-local":
+        if not (eff_text or "").strip() and not video_token and not image_token:
+            raise HTTPException(422, "请先选择已有文字、图片或视频作为视频加工入参")
+        plan = compile_media_video_plan(
+            job_id=job_id,
+            title=eff_title,
+            source_text=eff_text,
+            video_token=video_token,
+            image_token=image_token,
+            options=merged_options,
+            render_tier=eff_render_tier,
+        )
+    elif skill.get("compiler_kind"):
+        plan = compile_studio_skill_plan(
+            skill,
+            job_id=job_id,
+            title=eff_title,
+            source_text=eff_text,
+            image_token=image_token,
+            video_token=video_token,
+            options={**(merged_options or {}), "render_tier": eff_render_tier},
+        )
+    else:
+        raise HTTPException(400, f"该 Skill ({skill_id}) 暂不支持端云执行编译")
+
+    audit_report = audit_execution_plan(plan)
+
+    # Determine required packs & catalog download descriptors for lazy auto-install
+    catalog = load_pack_catalog(app.state.data_dir)
+    installed_packs = node_info["installed_packs"] or {}
+    plat_key = node_info["platform_key"] or catalog.get("host_platform") or ""
+    needed_packs: list[dict[str, Any]] = []
+    optional_packs = list(plan.get("optional_packs") or [])
+    for pack_id in list((plan.get("pack_requirements") or {}).keys()) + optional_packs:
+        is_required = pack_id in (plan.get("pack_requirements") or {})
+        if pack_id in installed_packs:
+            continue
+        pack_entry = (catalog.get("packs") or {}).get(pack_id) or {}
+        artifacts = pack_entry.get("artifacts") or {}
+        art = artifacts.get(plat_key) or artifacts.get("noarch")
+        if art:
+            needed_packs.append({
+                "pack_id": pack_id,
+                "version": art["version"],
+                "platform_key": art.get("platform") or plat_key or "noarch",
+                "sha256": art["sha256"],
+                "size_bytes": art["size_bytes"],
+                "download_path": art["download_path"],
+                "required": is_required,
+            })
+        elif is_required:
+            raise HTTPException(
+                409,
+                f"服务端尚未构建适配本机平台 ({plat_key or 'unknown'}) 的插件包 {pack_id}，请先点击顶部「一键准备服务端插件包」",
+            )
+
+    action_id = f"workshop-{job_id}"
+    ts = now()
+    command_args = {
+        "job_id": job_id,
+        "plan": plan,
+        "ensure_packs": needed_packs if auto_install_packs else [],
+    }
+    cmd = enqueue_agent_workshop_command(
+        app,
+        db,
+        node_id=node.id,
+        action_id=action_id,
+        tool_name="skill_plan_run",
+        arguments=command_args,
+        media_refs=media_refs,
+    )
+
+    job_payload = {
+        "job_id": job_id,
+        "action_id": action_id,
+        "command_id": cmd.id,
+        "skill_id": skill_id,
+        "skill_name": skill["name"],
+        "execution_mode": "client_hybrid",
+        "node_id": node.id,
+        "node_name": node.name,
+        "node_local_port": node_info["local_port"],
+        "status": "queued",
+        "stage": "queued",
+        "percent": 5,
+        "detail": (
+            f"已编译执行计划并派发至【{node.name}】（将自动懒加载 {len(needed_packs)} 个插件包）"
+            if needed_packs and auto_install_packs
+            else f"已编译执行计划并派发至【{node.name}】"
+        ),
+        "title": eff_title or skill["name"],
+        "input_summary": {
+            "source_text_len": len(eff_text or ""),
+            "media_ref_id": media_ref_id or "",
+            "local_file_path": local_file_path or "",
+        },
+        "input_snapshot": {
+            "title": eff_title or "",
+            "source_text": eff_text or "",
+            "media_ref_id": media_ref_id or "",
+            "local_file_path": local_file_path or "",
+            "options": dict(options or {}),
+            "initial_feedback": str(initial_feedback or "").strip(),
+        },
+        "applied_overlay": active_overlay,
+        "revision_session_id": revision_session_id or "",
+        "revision_no": int(revision_no),
+        "render_tier": str((plan.get("render_spec") or {}).get("render_tier") or eff_render_tier),
+        "render_spec": plan.get("render_spec") or {},
+        "master_plan": plan,
+        "master_media_refs": media_refs,
+        "primary_modality": infer_plan_primary_modality(plan),
+        "zero_ai_retarget": False,
+        "parent_demo_job_id": "",
+        "final_exports": [],
+        "planned_packs": needed_packs,
+        "plan_audit": audit_report,
+        "plan_preview": {
+            "protocol_version": plan["protocol_version"],
+            "pack_requirements": plan.get("pack_requirements") or {},
+            "steps": [{"step_id": s["step_id"], "op": s["op"]} for s in plan["steps"]],
+        },
+        "outputs": [],
+        "created_by": user.id,
+        "created_at": ts,
+        "finished_at": None,
+        "error_message": None,
+    }
+    job_rec = Record(id=job_id, kind=JOB_KIND, owner_id=user.id, payload=job_payload, created_at=ts, updated_at=ts)
+    db.add(job_rec)
+    db.commit()
+
+    if create_session and not revision_session_id:
+        sess = create_revision_session(
+            db,
+            user,
+            base_skill=skill,
+            initial_job=job_payload,
+            initial_inputs={
+                "node_id": node.id,
+                "title": title,
+                "source_text": source_text,
+                "media_ref_id": media_ref_id or "",
+                "local_file_path": local_file_path or "",
+                "options": options or {},
+                "auto_install_packs": auto_install_packs,
+            },
+            initial_overlay=active_overlay,
+            customer_skill_id=skill_id if skill.get("is_customer_skill") else None,
+            initial_feedback=init_fb_clean,
+            initial_change_summary=init_summary,
+            initial_overlay_delta=init_delta,
+        )
+        job_payload = {**job_payload, "revision_session_id": sess["session_id"]}
+        job_rec.payload = job_payload
+        job_rec.updated_at = now()
+        db.commit()
+    return job_payload
+
+
+def sync_workshop_job(db, job_row: Record) -> dict[str, Any]:
+    p = dict(job_row.payload or {})
+    if p.get("execution_mode") != "client_hybrid":
+        return p
+    if p.get("status") in ("succeeded", "failed", "cancelled", "expired"):
+        return p
+    action_id = str(p.get("action_id") or "")
+    if not action_id:
+        return p
+    cmd = db.scalar(select(AgentCommand).where(AgentCommand.action_id == action_id))
+    if not cmd:
+        return p
+
+    changed = False
+    if cmd.progress_json and isinstance(cmd.progress_json, dict):
+        prog = cmd.progress_json
+        if prog.get("stage") and prog.get("stage") != p.get("stage"):
+            p["stage"] = prog["stage"]
+            changed = True
+        if prog.get("percent") is not None and prog.get("percent") != p.get("percent"):
+            p["percent"] = int(prog["percent"])
+            changed = True
+        if prog.get("detail") and prog.get("detail") != p.get("detail"):
+            p["detail"] = str(prog["detail"])
+            changed = True
+
+    if cmd.status == "leased" and p.get("status") == "queued":
+        p["status"] = "running"
+        changed = True
+    elif cmd.status in ("succeeded", "failed", "unknown", "expired"):
+        res = cmd.result_json if isinstance(cmd.result_json, dict) else {}
+        if cmd.status == "succeeded" and res.get("ok"):
+            payload = res.get("payload") if isinstance(res.get("payload"), dict) else {}
+            raw_outputs = payload.get("outputs") if isinstance(payload.get("outputs"), list) else []
+            saved_outputs: list[dict[str, Any]] = []
+            ts = now()
+            for item in raw_outputs:
+                if not isinstance(item, dict):
+                    continue
+                out_id = f"wso-{uid()[:12]}"
+                out_rec = {
+                    "job_id": job_row.id,
+                    "skill_id": p.get("skill_id") or "",
+                    "modality": str(item.get("modality") or "image"),
+                    "title": str(item.get("title") or item.get("filename") or p.get("title") or "本机产物"),
+                    "filename": str(item.get("filename") or ""),
+                    "text": item.get("text") or "",
+                    "storage_mode": "local_path",
+                    "node_id": p.get("node_id") or "",
+                    "local_port": p.get("node_local_port") or 18899,
+                    "local_asset_id": str(item.get("local_asset_id") or ""),
+                    "local_path": str(item.get("local_path") or ""),
+                    "width": item.get("width"),
+                    "height": item.get("height"),
+                    "duration_sec": item.get("duration_sec"),
+                    "size_bytes": item.get("size_bytes"),
+                    "mime_type": item.get("mime_type") or "",
+                    "created_by": job_row.owner_id,
+                }
+                db.add(Record(id=out_id, kind=OUTPUT_KIND, owner_id=job_row.owner_id, payload=out_rec, created_at=ts, updated_at=ts))
+                saved_outputs.append({"output_record_id": out_id, **out_rec})
+            p["status"] = "succeeded"
+            p["stage"] = "completed"
+            p["percent"] = 100
+            p["detail"] = str(payload.get("summary") or f"本机执行完成，产出 {len(saved_outputs)} 个本地文件")
+            p["outputs"] = saved_outputs
+            p["runner_metrics"] = payload.get("metrics") or {}
+            p["installed_packs_delta"] = payload.get("installed_packs") or []
+            p["finished_at"] = cmd.finished_at or ts
+            changed = True
+        else:
+            p["status"] = "expired" if cmd.status == "expired" else "failed"
+            p["stage"] = "failed"
+            p["error_message"] = sanitize_summary(str(res.get("error_message") or "本机执行失败"))
+            p["detail"] = p["error_message"]
+            p["finished_at"] = cmd.finished_at or now()
+            changed = True
+
+    if changed:
+        job_row.payload = p
+        flag_modified(job_row, "payload")
+        job_row.updated_at = now()
+        db.commit()
+    return p
+
+
+def hydrate_job_inputs(db, job_payload: dict[str, Any]) -> dict[str, Any]:
+    """Attach full `input_snapshot` (title, source_text, media_ref_id, options, initial_feedback)
+    to a job response so selecting any historical task cleanly restores Step 1 inputs."""
+    out = dict(job_payload)
+    snap = dict(out.get("input_snapshot") or {})
+    if snap.get("source_text") or snap.get("media_ref_id") or snap.get("local_file_path"):
+        out["input_snapshot"] = snap
+        return out
+
+    # Fallback 1: linked revision_session (or parent_demo_job's revision_session)
+    sess_id = str(out.get("revision_session_id") or "")
+    if not sess_id and out.get("parent_demo_job_id"):
+        parent_row = db.get(Record, str(out["parent_demo_job_id"]))
+        if parent_row and parent_row.kind == JOB_KIND:
+            sess_id = str((parent_row.payload or {}).get("revision_session_id") or "")
+    if sess_id:
+        sess_row = db.get(Record, sess_id)
+        if sess_row and sess_row.kind == REVISION_SESSION_KIND and isinstance(sess_row.payload, dict):
+            bi = dict(sess_row.payload.get("base_inputs") or {})
+            revs = list(sess_row.payload.get("revisions") or [])
+            rev0_fb = str((revs[0] or {}).get("feedback_text") or "") if revs else ""
+            if rev0_fb == "初始执行":
+                rev0_fb = ""
+            snap = {
+                "title": str(bi.get("title") or out.get("title") or ""),
+                "source_text": str(bi.get("source_text") or ""),
+                "media_ref_id": str(bi.get("media_ref_id") or ""),
+                "local_file_path": str(bi.get("local_file_path") or ""),
+                "options": dict(bi.get("options") or {}),
+                "initial_feedback": str(snap.get("initial_feedback") or rev0_fb),
+            }
+
+    # Fallback 2: Studio verification inputs if job came from Studio verify
+    if not snap.get("source_text") and not snap.get("media_ref_id"):
+        sid = str(out.get("skill_id") or "")
+        st_row = db.get(Record, sid) if sid else None
+        if st_row and st_row.kind == STUDIO_SKILL_KIND and isinstance(st_row.payload, dict):
+            vi = dict(st_row.payload.get("last_verify_inputs") or {})
+            if vi:
+                snap = {
+                    "title": str(vi.get("title") or out.get("title") or ""),
+                    "source_text": str(vi.get("source_text") or ""),
+                    "media_ref_id": str(vi.get("media_ref_id") or ""),
+                    "local_file_path": str(vi.get("local_file_path") or ""),
+                    "options": dict(vi.get("options") or {}),
+                    "initial_feedback": "",
+                }
+
+    # Ensure style overrides from applied_overlay are reflected in options if options lacked them
+    if not snap:
+        snap = {
+            "title": str(out.get("title") or ""),
+            "source_text": "",
+            "media_ref_id": str((out.get("input_summary") or {}).get("media_ref_id") or ""),
+            "local_file_path": str((out.get("input_summary") or {}).get("local_file_path") or ""),
+            "options": {},
+            "initial_feedback": "",
+        }
+    ov_style = dict(((out.get("applied_overlay") or {}).get("style_overrides")) or {})
+    if ov_style:
+        opts = dict(snap.get("options") or {})
+        if ov_style.get("primary_color") and not opts.get("primary_color"):
+            opts["primary_color"] = ov_style["primary_color"]
+        if ov_style.get("tone_mode") and not opts.get("tone_mode"):
+            opts["tone_mode"] = ov_style["tone_mode"]
+        snap["options"] = opts
+
+    out["input_snapshot"] = snap
+    return out
+
+
+def list_workshop_jobs(db, *, limit: int = 30, user: User | None = None) -> list[dict[str, Any]]:
+    q = select(Record).where(Record.kind == JOB_KIND)
+    if user is not None and user.role != "admin":
+        q = q.where(Record.owner_id == user.id)
+    rows = db.scalars(
+        q.order_by(Record.created_at.desc()).limit(limit)
+    ).all()
+    return [sync_workshop_job(db, r) for r in rows]
+
+
+def get_hydrated_revision_session(db, job_id: str) -> dict[str, Any] | None:
+    job_row = db.get(Record, job_id)
+    if not job_row or job_row.kind != JOB_KIND:
+        raise HTTPException(404, "工坊任务不存在")
+    jp = sync_workshop_job(db, job_row)
+    sess_id = str(jp.get("revision_session_id") or "")
+    if not sess_id:
+        return None
+    sess_row = db.get(Record, sess_id)
+    if not sess_row or sess_row.kind != REVISION_SESSION_KIND:
+        return None
+    sp = dict(sess_row.payload or {})
+    hydrated_revs: list[dict[str, Any]] = []
+    for rev in (sp.get("revisions") or []):
+        r_copy = dict(rev)
+        r_jid = str(rev.get("job_id") or "")
+        if r_jid:
+            r_jrow = db.get(Record, r_jid)
+            if r_jrow and r_jrow.kind == JOB_KIND:
+                r_jp = sync_workshop_job(db, r_jrow)
+                r_copy["job_status"] = r_jp.get("status")
+                r_copy["job_percent"] = r_jp.get("percent")
+                r_copy["job_detail"] = r_jp.get("detail")
+                r_copy["outputs"] = r_jp.get("outputs") or []
+                r_copy["node_id"] = r_jp.get("node_id") or ""
+                r_copy["plan_audit"] = r_jp.get("plan_audit")
+        hydrated_revs.append(r_copy)
+    sp["revisions"] = hydrated_revs
+    return sp
+
+
+def refine_workshop_job(
+    app,
+    db,
+    user: User,
+    *,
+    job_id: str,
+    feedback_text: str,
+    base_revision_no: int | None = None,
+    node_id: str | None = None,
+) -> dict[str, Any]:
+    """Submit user feedback on a generated result, build an ephemeral overlay, and re-run cleanly.
+
+    Never mutates the original Skill and keeps the resulting overlay invisible in Skill creation
+    unless explicitly saved as a Customer Skill later.
+    """
+    job_row = db.get(Record, job_id)
+    if not job_row or job_row.kind != JOB_KIND:
+        raise HTTPException(404, "工坊任务不存在")
+    jp = sync_workshop_job(db, job_row)
+    sess_id = str(jp.get("revision_session_id") or "")
+    if not sess_id:
+        raise HTTPException(409, "该历史任务未关联修改流程会话，请重新运行一次后再迭代")
+    sess_row = db.get(Record, sess_id)
+    if not sess_row or sess_row.kind != REVISION_SESSION_KIND:
+        raise HTTPException(404, "修改流程会话不存在")
+    sp = dict(sess_row.payload or {})
+    revs = list(sp.get("revisions") or [])
+    if not revs:
+        raise HTTPException(409, "修改流程为空")
+
+    # Select which revision to refine from (defaults to the current job's revision or latest)
+    target_rev = None
+    if base_revision_no is not None:
+        target_rev = next((r for r in revs if int(r.get("revision_no", -1)) == int(base_revision_no)), None)
+    if target_rev is None:
+        target_rev = next((r for r in revs if r.get("job_id") == job_id), revs[-1])
+
+    parent_skill_id = str(sp.get("parent_skill_id") or jp.get("skill_id") or "")
+    base_skill = resolve_any_workshop_skill(db, parent_skill_id)
+    if not base_skill:
+        raise HTTPException(404, f"原始底座 Skill 不存在: {parent_skill_id}")
+
+    prev_overlay = sanitize_overlay(target_rev.get("overlay_snapshot"))
+    delta, change_summary = parse_feedback_to_overlay_delta(feedback_text, base_skill=base_skill)
+    merged_overlay = merge_overlays(prev_overlay, delta)
+    next_rev_no = max((int(r.get("revision_no", 0)) for r in revs), default=0) + 1
+    base_inputs = dict(sp.get("base_inputs") or {})
+
+    if base_skill.get("execution_mode") == "cloud_only":
+        new_job = run_text_kb_enrich_job(
+            app,
+            db,
+            user,
+            title=str(base_inputs.get("title") or jp.get("title") or ""),
+            source_text=str(base_inputs.get("source_text") or ""),
+            pinned_knowledge_ids=list(base_inputs.get("pinned_knowledge_ids") or []),
+            options=dict(base_inputs.get("options") or {}),
+            skill_override=base_skill if parent_skill_id != "workshop-text-kb-enrich" else None,
+            overlay=merged_overlay,
+            revision_session_id=sess_id,
+            revision_no=next_rev_no,
+            create_session=False,
+        )
+    else:
+        eff_node_id = str(node_id or base_inputs.get("node_id") or jp.get("node_id") or "").strip()
+        if not eff_node_id:
+            raise HTTPException(422, "端云协同重生成需要指定在线的本机执行节点")
+        new_job = create_hybrid_workshop_job(
+            app,
+            db,
+            user,
+            skill_id=parent_skill_id,
+            node_id=eff_node_id,
+            title=str(base_inputs.get("title") or jp.get("title") or ""),
+            source_text=str(base_inputs.get("source_text") or ""),
+            media_ref_id=str(base_inputs.get("media_ref_id") or "") or None,
+            local_file_path=str(base_inputs.get("local_file_path") or "") or None,
+            options=dict(base_inputs.get("options") or {}),
+            auto_install_packs=bool(base_inputs.get("auto_install_packs", True)),
+            skill_override=base_skill,
+            overlay=merged_overlay,
+            revision_session_id=sess_id,
+            revision_no=next_rev_no,
+            create_session=False,
+            render_tier=str(jp.get("render_tier") or "final"),
+        )
+
+    append_revision_entry(
+        db,
+        sess_id,
+        job_id=new_job["job_id"],
+        feedback_text=feedback_text.strip(),
+        change_summary=change_summary,
+        overlay_delta=delta,
+        overlay_snapshot=merged_overlay,
+    )
+    return {
+        "job": new_job,
+        "revision_session": get_hydrated_revision_session(db, new_job["job_id"]),
+    }
+
+
+def render_final_from_job(
+    app,
+    db,
+    user: User,
+    *,
+    job_id: str,
+    platform_preset: str | None = None,
+    custom_width: int | None = None,
+    custom_height: int | None = None,
+    custom_fps: int | None = None,
+    quality_tier: str = "standard",
+    max_file_mb: float | None = None,
+    image_format: str | None = None,
+    node_id: str | None = None,
+    auto_install_packs: bool = True,
+) -> dict[str, Any]:
+    """Zero-AI Final Render: reuse a confirmed job's saved Master Plan at full platform/custom resolution.
+
+    NEVER calls any AI/LLM model and NEVER re-splits text/storyboards — guarantees 100% content
+    fidelity with the confirmed Demo preview while scaling cleanly to any platform specification.
+    """
+    src_row = db.get(Record, job_id)
+    if not src_row or src_row.kind != JOB_KIND:
+        raise HTTPException(404, "源预览任务不存在")
+    src = sync_workshop_job(db, src_row)
+    if src.get("execution_mode") != "client_hybrid":
+        raise HTTPException(409, "纯云端文本任务已直接输出终稿，无需二次正片渲染")
+    master_plan = src.get("master_plan")
+    if not isinstance(master_plan, dict) or not master_plan.get("steps"):
+        raise HTTPException(409, "该历史任务缺少可复用的母版执行计划，请重新生成一次后再导出正片")
+
+    eff_node_id = str(node_id or src.get("node_id") or "").strip()
+    node = db.get(ExecutorNode, eff_node_id) if eff_node_id else None
+    if not node or node.status == "revoked":
+        raise HTTPException(404, "目标本机执行节点不存在或已吊销")
+    node_info = serialize_workshop_node(node)
+    if not node_info["reachable"]:
+        raise HTTPException(409, "目标本机执行节点当前离线，请先启动本机执行端")
+
+    modality = str(src.get("primary_modality") or infer_plan_primary_modality(master_plan))
+    src_spec = src.get("render_spec") or {}
+    final_spec = resolve_render_spec(
+        render_tier="final",
+        modality=modality,
+        deck_format=str(src_spec.get("deck_format") or "xhs_3x4"),
+        aspect_ratio=str(src_spec.get("aspect_ratio") or "9:16"),
+        platform_preset=platform_preset,
+        custom_width=custom_width,
+        custom_height=custom_height,
+        custom_fps=custom_fps,
+        quality_tier=quality_tier,
+        max_file_mb=max_file_mb,
+        image_format=image_format,
+    )
+
+    new_job_id = f"ws-{uid()[:12]}"
+    retargeted_plan = retarget_master_plan(master_plan, final_spec, new_job_id=new_job_id)
+    audit_report = audit_execution_plan(retargeted_plan)
+
+    catalog = load_pack_catalog(app.state.data_dir)
+    installed_packs = node_info["installed_packs"] or {}
+    plat_key = node_info["platform_key"] or catalog.get("host_platform") or ""
+    needed_packs: list[dict[str, Any]] = []
+    optional_packs = list(retargeted_plan.get("optional_packs") or [])
+    for pack_id in list((retargeted_plan.get("pack_requirements") or {}).keys()) + optional_packs:
+        is_required = pack_id in (retargeted_plan.get("pack_requirements") or {})
+        if pack_id in installed_packs:
+            continue
+        pack_entry = (catalog.get("packs") or {}).get(pack_id) or {}
+        artifacts = pack_entry.get("artifacts") or {}
+        art = artifacts.get(plat_key) or artifacts.get("noarch")
+        if art:
+            needed_packs.append({
+                "pack_id": pack_id,
+                "version": art["version"],
+                "platform_key": art.get("platform") or plat_key or "noarch",
+                "sha256": art["sha256"],
+                "size_bytes": art["size_bytes"],
+                "download_path": art["download_path"],
+                "required": is_required,
+            })
+        elif is_required:
+            raise HTTPException(409, f"服务端尚无适配 {plat_key} 的插件包 {pack_id}")
+
+    action_id = f"workshop-{new_job_id}"
+    ts = now()
+    media_refs = list(src.get("master_media_refs") or [])
+    cmd = enqueue_agent_workshop_command(
+        app,
+        db,
+        node_id=node.id,
+        action_id=action_id,
+        tool_name="skill_plan_run",
+        arguments={
+            "job_id": new_job_id,
+            "plan": retargeted_plan,
+            "ensure_packs": needed_packs if auto_install_packs else [],
+        },
+        media_refs=media_refs,
+    )
+
+    final_payload = {
+        "job_id": new_job_id,
+        "action_id": action_id,
+        "command_id": cmd.id,
+        "skill_id": src.get("skill_id") or "",
+        "skill_name": src.get("skill_name") or "",
+        "execution_mode": "client_hybrid",
+        "node_id": node.id,
+        "node_name": node.name,
+        "node_local_port": node_info["local_port"],
+        "status": "queued",
+        "stage": "queued",
+        "percent": 5,
+        "detail": f"零 AI 复用母版计划，正在本机【{node.name}】渲染高清正片：{final_spec['preset_label']}",
+        "title": src.get("title") or "高清正片",
+        "input_summary": dict(src.get("input_summary") or {}),
+        "applied_overlay": dict(src.get("applied_overlay") or {}),
+        "revision_session_id": src.get("revision_session_id") or "",
+        "revision_no": int(src.get("revision_no") or 0),
+        "render_tier": "final",
+        "render_spec": final_spec,
+        "master_plan": retargeted_plan,
+        "master_media_refs": media_refs,
+        "primary_modality": modality,
+        "zero_ai_retarget": True,
+        "parent_demo_job_id": str(src.get("parent_demo_job_id") or job_id),
+        "final_exports": [],
+        "planned_packs": needed_packs,
+        "plan_audit": audit_report,
+        "plan_preview": {
+            "protocol_version": retargeted_plan["protocol_version"],
+            "pack_requirements": retargeted_plan.get("pack_requirements") or {},
+            "steps": [{"step_id": s["step_id"], "op": s["op"]} for s in retargeted_plan["steps"]],
+        },
+        "outputs": [],
+        "created_by": user.id,
+        "created_at": ts,
+        "finished_at": None,
+        "error_message": None,
+    }
+    db.add(Record(id=new_job_id, kind=JOB_KIND, owner_id=user.id, payload=final_payload, created_at=ts, updated_at=ts))
+
+    # Record link back on the source Demo job so users can see all multi-platform exports from one Demo
+    src_mut = dict(src_row.payload or {})
+    exports = list(src_mut.get("final_exports") or [])
+    exports.insert(0, {
+        "job_id": new_job_id,
+        "preset_id": final_spec.get("platform_preset") or "custom",
+        "preset_label": final_spec.get("preset_label") or "",
+        "width": final_spec.get("width"),
+        "height": final_spec.get("height"),
+        "created_at": ts,
+    })
+    src_mut["final_exports"] = exports[:12]
+    src_row.payload = src_mut
+    flag_modified(src_row, "payload")
+    src_row.updated_at = ts
+    db.commit()
+    return final_payload
+
+
+# ---------- Local Async Queue & One-Click Scheduled Publish (Customer-Trial Studio) ----------
+
+WORKSHOP_SCHEDULE_KIND = "workshop_scheduled_publishes"
+
+STAGE_LABELS_ZH: dict[str, str] = {
+    "queued": "排队等待本机处理",
+    "installing_packs": "准备本机运行组件",
+    "rendering": "正在本机渲染生成",
+    "uploading": "同步预览结果",
+    "completed": "已生成完成",
+    "failed": "生成失败",
+    "cancelled": "已取消",
+    "expired": "已超时",
+}
+
+PUBLISH_PLATFORM_CATALOG: list[dict[str, Any]] = [
+    {"id": "xiaohongshu", "label": "小红书", "modalities": ["image", "video", "text"]},
+    {"id": "douyin", "label": "抖音", "modalities": ["video", "image"]},
+    {"id": "wechat_mp", "label": "微信公众号", "modalities": ["image", "text"]},
+    {"id": "wechat_channels", "label": "微信视频号", "modalities": ["video", "image"]},
+    {"id": "moments", "label": "朋友圈", "modalities": ["image", "text", "video"]},
+]
+
+
+def _human_stage_label(job: dict[str, Any]) -> str:
+    st = str(job.get("status") or "queued")
+    stage = str(job.get("stage") or st)
+    if st == "queued":
+        return "排队等待中"
+    if st == "running":
+        if job.get("render_tier") == "demo":
+            return "正在快速生成预览"
+        return STAGE_LABELS_ZH.get(stage, "正在本机生成成品")
+    return STAGE_LABELS_ZH.get(st, st)
+
+
+def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: int = 30) -> dict[str, Any]:
+    """Build a clean, real-time local async queue snapshot for the current user."""
+    all_jobs = list_workshop_jobs(db, limit=max(limit, 40))
+    filtered = [
+        j for j in all_jobs
+        if (user.role == "admin" or str(j.get("created_by") or "") == user.id)
+        and (not node_id or str(j.get("node_id") or "") == node_id)
+    ]
+
+    # Separate active (running / queued) vs finished
+    running_items = [j for j in filtered if j.get("status") == "running"]
+    queued_items = sorted(
+        [j for j in filtered if j.get("status") == "queued"],
+        key=lambda x: str(x.get("created_at") or ""),
+    )
+    done_items = [j for j in filtered if j.get("status") in ("succeeded", "failed", "cancelled", "expired")][:limit]
+
+    # Attach scheduled publish count per job
+    sched_rows = db.scalars(select(Record).where(Record.kind == WORKSHOP_SCHEDULE_KIND)).all()
+    sched_by_job: dict[str, list[dict[str, Any]]] = {}
+    for sr in sched_rows:
+        sp = sr.payload or {}
+        if sp.get("status") == "cancelled":
+            continue
+        jid = str(sp.get("job_id") or "")
+        if jid:
+            sched_by_job.setdefault(jid, []).append(sp)
+
+    def _compact(j: dict[str, Any], *, queue_pos: int | None = None) -> dict[str, Any]:
+        spec = j.get("render_spec") or {}
+        return {
+            "job_id": j.get("job_id"),
+            "title": j.get("title") or j.get("skill_name") or "未命名任务",
+            "skill_id": j.get("skill_id") or "",
+            "skill_name": j.get("skill_name") or "",
+            "execution_mode": j.get("execution_mode") or "client_hybrid",
+            "node_id": j.get("node_id") or "",
+            "node_name": j.get("node_name") or "",
+            "status": j.get("status") or "queued",
+            "stage_label": _human_stage_label(j),
+            "percent": int(j.get("percent") or (100 if j.get("status") == "succeeded" else 0)),
+            "render_tier": j.get("render_tier") or "final",
+            "render_spec": spec,
+            "preset_label": spec.get("preset_label") or ("快速预览" if j.get("render_tier") == "demo" else "正式成品"),
+            "platform_preset": spec.get("platform_preset") or "",
+            "primary_modality": j.get("primary_modality") or "image",
+            "queue_position": queue_pos,
+            "can_cancel": j.get("status") in ("queued", "running"),
+            "parent_demo_job_id": j.get("parent_demo_job_id") or "",
+            "revision_session_id": j.get("revision_session_id") or "",
+            "revision_no": int(j.get("revision_no") or 0),
+            "output_count": len(j.get("outputs") or []),
+            "outputs": j.get("outputs") or [],
+            "scheduled_publishes": sched_by_job.get(str(j.get("job_id") or ""), []),
+            "created_at": j.get("created_at"),
+            "finished_at": j.get("finished_at"),
+            "error_message": j.get("error_message"),
+        }
+
+    running_view = [_compact(j, queue_pos=0) for j in running_items]
+    queued_view = [_compact(j, queue_pos=idx) for idx, j in enumerate(queued_items, start=1)]
+    done_view = [_compact(j, queue_pos=None) for j in done_items]
+
+    return {
+        "summary": {
+            "active_total": len(running_view) + len(queued_view),
+            "running_count": len(running_view),
+            "queued_count": len(queued_view),
+            "completed_count": sum(1 for j in done_view if j["status"] == "succeeded"),
+        },
+        "running": running_view,
+        "queued": queued_view,
+        "recent_done": done_view,
+    }
+
+
+def list_publish_targets(db, user: User) -> dict[str, Any]:
+    """List publish platforms & any bound platform accounts for scheduled publishing."""
+    from ..db import PlatformAccount
+
+    accts_raw = db.scalars(select(PlatformAccount).order_by(PlatformAccount.updated_at.desc())).all()
+    accounts: list[dict[str, Any]] = []
+    for a in accts_raw:
+        if user.role != "admin" and getattr(a, "owner_user_id", None) not in (None, user.id):
+            continue
+        accounts.append({
+            "id": a.id,
+            "platform": a.platform,
+            "name": getattr(a, "account_name", None) or getattr(a, "nickname", None) or a.id,
+            "status": getattr(a, "login_status", None) or getattr(a, "status", None) or "unknown",
+        })
+    return {
+        "platforms": PUBLISH_PLATFORM_CATALOG,
+        "accounts": accounts,
+    }
+
+
+def schedule_workshop_job_publish(
+    db,
+    user: User,
+    *,
+    job_id: str,
+    platform: str,
+    planned_at: str,
+    title: str = "",
+    caption: str = "",
+    tags: list[str] | None = None,
+    account_id: str = "",
+    mode: str = "scheduled",
+    content_type: str = "",
+) -> dict[str, Any]:
+    """Create a scheduled publish task from a completed formal workshop job (rejects Demo previews)."""
+    job_row = db.get(Record, job_id)
+    if not job_row or job_row.kind != JOB_KIND:
+        raise HTTPException(404, "指定的生成任务不存在")
+    job = sync_workshop_job(db, job_row)
+    if job.get("status") != "succeeded":
+        raise HTTPException(409, "请等待内容生成完成后再安排定时发布")
+    if job.get("execution_mode") == "client_hybrid" and job.get("render_tier") == "demo":
+        raise HTTPException(409, "预览小样不可直接安排发布，请先在步骤 3 生成正式成品")
+
+    clean_platform = str(platform or "").strip().lower()
+    if clean_platform == "channels":
+        clean_platform = "wechat_channels"
+    valid_plats = {p["id"] for p in PUBLISH_PLATFORM_CATALOG}
+    if clean_platform not in valid_plats:
+        raise HTTPException(422, f"不支持的发布平台: {platform}")
+
+    clean_time = str(planned_at or "").strip()
+    if not clean_time:
+        raise HTTPException(422, "请选择定时发布时间")
+
+    plat_label = next((p["label"] for p in PUBLISH_PLATFORM_CATALOG if p["id"] == clean_platform), clean_platform)
+    outputs = list(job.get("outputs") or [])
+    first_text = next((str(o.get("text") or "") for o in outputs if o.get("modality") == "text" and o.get("text")), "")
+
+    # Auto-derive publish content_type from generated outputs when omitted
+    clean_ct = str(content_type or "").strip().lower()
+    if clean_ct not in ("video", "image_text", "article"):
+        if any(o.get("modality") == "video" for o in outputs):
+            clean_ct = "video"
+        elif any(o.get("modality") == "image" for o in outputs):
+            clean_ct = "image_text"
+        else:
+            clean_ct = "article"
+    ct_labels = {"video": "视频", "image_text": "图文", "article": "纯文本 / 文章"}
+
+    ts = now()
+    sched_id = f"wss-{uid()[:12]}"
+    payload = {
+        "schedule_id": sched_id,
+        "job_id": job_id,
+        "parent_demo_job_id": str(job.get("parent_demo_job_id") or ""),
+        "skill_id": job.get("skill_id") or "",
+        "skill_name": job.get("skill_name") or "",
+        "platform": clean_platform,
+        "platform_label": plat_label,
+        "content_type": clean_ct,
+        "content_type_label": ct_labels.get(clean_ct, clean_ct),
+        "account_id": str(account_id or "").strip(),
+        "planned_at": clean_time,
+        "mode": mode if mode in ("scheduled", "draft") else "scheduled",
+        "status": "scheduled",
+        "title": (title or job.get("title") or "定时发布内容").strip()[:120],
+        "caption": (caption or first_text or job.get("title") or "").strip()[:3000],
+        "tags": [str(t).strip()[:30] for t in (tags or []) if str(t).strip()][:12],
+        "render_tier": job.get("render_tier") or "final",
+        "preset_label": (job.get("render_spec") or {}).get("preset_label") or "",
+        "platform_preset": (job.get("render_spec") or {}).get("platform_preset") or "",
+        "outputs": [
+            {
+                "modality": o.get("modality"),
+                "title": o.get("title"),
+                "filename": o.get("filename"),
+                "local_path": o.get("local_path"),
+                "local_asset_id": o.get("local_asset_id"),
+                "local_port": o.get("local_port"),
+                "width": o.get("width"),
+                "height": o.get("height"),
+                "size_bytes": o.get("size_bytes"),
+            }
+            for o in outputs
+        ],
+        "created_by": user.id,
+        "created_at": ts,
+        "updated_at": ts,
+    }
+    db.add(Record(id=sched_id, kind=WORKSHOP_SCHEDULE_KIND, owner_id=user.id, payload=payload, created_at=ts, updated_at=ts))
+    db.commit()
+    return payload
+
+
+def list_workshop_scheduled_publishes(db, user: User, *, limit: int = 30) -> list[dict[str, Any]]:
+    rows = db.scalars(
+        select(Record).where(Record.kind == WORKSHOP_SCHEDULE_KIND).order_by(Record.created_at.desc()).limit(limit)
+    ).all()
+    items = []
+    for r in rows:
+        if user.role != "admin" and r.owner_id != user.id:
+            continue
+        items.append(dict(r.payload or {}))
+    return items
+
+
+def cancel_workshop_scheduled_publish(db, user: User, schedule_id: str) -> dict[str, Any]:
+    row = db.get(Record, schedule_id)
+    if not row or row.kind != WORKSHOP_SCHEDULE_KIND:
+        raise HTTPException(404, "定时发布计划不存在")
+    if user.role != "admin" and row.owner_id != user.id:
+        raise HTTPException(403, "无权取消此发布计划")
+    p = dict(row.payload or {})
+    p["status"] = "cancelled"
+    p["updated_at"] = now()
+    row.payload = p
+    flag_modified(row, "payload")
+    row.updated_at = p["updated_at"]
+    db.commit()
+    return p

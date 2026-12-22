@@ -1,0 +1,909 @@
+"""Admin Skill Studio (Stage 2): Copy-isolated Skill ingestion, static tool audit & normalization,
+refactored cloud/client split, real dry-run verification, 6-dimension tagging, and lifecycle control.
+
+IRON RULE: Never modifies any original repository Skill files under `docs/`, `skills/`, or `scripts/`.
+All legacy and uploaded Skills are copied into `<data_dir>/workshop-skills/<skill_id>/<version>/`.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import shutil
+from typing import Any
+import zipfile
+
+from fastapi import HTTPException
+from sqlalchemy import select
+
+from ..db import Record, User, now, uid
+from .skills import (
+    ALLOWED_ATOMIC_OPS,
+    CARD_THEMES,
+    VIDEO_THEMES,
+    audit_execution_plan,
+    compile_media_video_plan,
+    compile_social_card_plan,
+    resolve_effective_card_theme,
+    resolve_effective_video_theme,
+)
+
+STUDIO_SKILL_KIND = "workshop_studio_skills"
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+# Tool normalization rules: maps legacy/third-party tools found in raw Skills -> platform standard atomic ops & packs
+TOOL_AUDIT_RULES: list[dict[str, Any]] = [
+    {
+        "pattern": r"\b(imageio[_-]ffmpeg|import\s+av\b|pyav|PYAV_FFPROBE_SHIM)\b",
+        "detected": "PyAV / imageio-ffmpeg / ffprobe-shim",
+        "severity": "normalized",
+        "target_op": "media.probe / media.assemble_video / media.video_polish",
+        "target_pack": "pack-media-core",
+        "reason": "同类音视频工具归一为唯一静态 FFmpeg/FFprobe 插件包（零画质损耗）",
+    },
+    {
+        "pattern": r"\b(ffmpeg|ffprobe)\b",
+        "detected": "ffmpeg / ffprobe",
+        "severity": "compatible",
+        "target_op": "media.probe / media.assemble_video / media.extract_audio",
+        "target_pack": "pack-media-core",
+        "reason": "已对齐标准静态音视频插件包 pack-media-core",
+    },
+    {
+        "pattern": r"\b(PIL|Pillow|ImageDraw|ImageFont)\b",
+        "detected": "Pillow (PIL)",
+        "severity": "compatible",
+        "target_op": "image.render_social_cards / image.render_storyboard_frames",
+        "target_pack": "core-agent (内置)",
+        "reason": "客户端基础壳已内置 Pillow，零额外下载体积",
+    },
+    {
+        "pattern": r"\bsharp\b",
+        "detected": "Node sharp (C++ N-API)",
+        "severity": "normalized",
+        "target_op": "image.render_social_cards (Pillow)",
+        "target_pack": "core-agent (内置)",
+        "reason": "剔除跨平台 ABI 易崩溃的 sharp 原生插件，由内置 Pillow 承担位图缩放合成（画质零损耗）",
+    },
+    {
+        "pattern": r"\b(playwright|hyperframes|@framevideo/cli|chromium|google-chrome)\b",
+        "detected": "Playwright / HyperFrames / FrameVideo / Chromium",
+        "severity": "normalized",
+        "target_op": "render.html_snapshot / render.html_frames",
+        "target_pack": "pack-web-render",
+        "reason": "多份无头浏览器归一为统一 pack-web-render（优先复用宿主机 >=120 Chrome/Edge，省 800MB+ 且保留原版 HTML/CSS/WebGL 画质）",
+    },
+    {
+        "pattern": r"\b(faster[_-]whisper|openai[_-]whisper|ctranslate2)\b",
+        "detected": "faster-whisper / Python Whisper",
+        "severity": "normalized",
+        "target_op": "asr.transcribe",
+        "target_pack": "pack-asr-local",
+        "reason": "重型 Python 推理栈归一为轻量 whisper.cpp 静态二进制 + 锁定保真量化模型 + Silero VAD",
+    },
+    {
+        "pattern": r"\b(kokoro|torch|pytorch)\b",
+        "detected": "PyTorch / Kokoro 本地重模型",
+        "severity": "normalized",
+        "target_op": "云端 TTS 音频回传 / 可选 sherpa-onnx 同权重包",
+        "target_pack": "cloud_tts / pack-tts-local",
+        "reason": "避免向客户机塞入 3GB+ PyTorch；保留云端高质感小音频回传或同权重 ONNX 轻量化推理",
+    },
+    {
+        "pattern": r"\b(swift|add-livephoto|osascript|/Applications/)\b",
+        "detected": "macOS 专属脚本/硬编码路径 (swift / osascript / /Applications)",
+        "severity": "os_warning",
+        "target_op": "声明 os_constraints 并提供跨平台替代分支",
+        "target_pack": "os-scoped",
+        "reason": "Windows 不支持 macOS Swift/硬编码路径，须显式声明 OS 约束或改写为跨平台能力",
+    },
+    {
+        "pattern": r"\bfcntl\b",
+        "detected": "Unix 专属 fcntl 文件锁",
+        "severity": "os_warning",
+        "target_op": "跨平台文件锁抽象",
+        "target_pack": "core-agent",
+        "reason": "Windows 无 fcntl 模块，改造后统一使用端侧线程/跨平台锁",
+    },
+    {
+        "pattern": r"(curl\s+[^|\n]+\|\s*(sh|bash)|rm\s+-rf\s+/|os\.system\s*\()",
+        "detected": "高危任意 Shell 执行 / 远程脚本管道",
+        "severity": "blocked",
+        "target_op": "严禁下发任意 Shell，必须改写为声明式白名单原子操作",
+        "target_pack": "BLOCKED",
+        "reason": "安全红线：端侧绝不允许执行任意 Shell 或远程管道脚本",
+    },
+]
+
+# All existing legacy Skills in the platform cataloged for 1-click read-only copy import
+LEGACY_SKILL_CATALOG: list[dict[str, Any]] = [
+    {
+        "legacy_id": "short-video-writer",
+        "skill_id": "copy-short-video-writer",
+        "name": "原创口播写手（副本）",
+        "family": "writer",
+        "source_files": ["docs/AI写手进化_可分享包/short-video-writer/SKILL.md"],
+        "execution_mode": "cloud_only",
+        "compiler_kind": "cloud_writer",
+        "required_packs": [],
+        "knowledge_policy": {"enabled": True, "mode": "hybrid", "preferred_categories": ["needs", "product", "cases"], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text"],
+            "output_modalities": ["copywriting"],
+            "target_channels": ["douyin", "channels", "xiaohongshu"],
+            "content_scenarios": ["talking_head", "knowledge_explainer"],
+        },
+    },
+    {
+        "legacy_id": "viral-rewrite-writer",
+        "skill_id": "copy-viral-rewrite-writer",
+        "name": "爆款复刻口播写手（副本）",
+        "family": "writer",
+        "source_files": ["docs/AI写手进化_可分享包/viral-rewrite-writer/SKILL.md"],
+        "execution_mode": "cloud_only",
+        "compiler_kind": "cloud_writer",
+        "required_packs": [],
+        "knowledge_policy": {"enabled": True, "mode": "hybrid", "preferred_categories": ["production", "methods", "cases"], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text"],
+            "output_modalities": ["copywriting"],
+            "target_channels": ["douyin", "channels"],
+            "content_scenarios": ["talking_head", "storytelling"],
+        },
+    },
+    {
+        "legacy_id": "tietu-writer",
+        "skill_id": "copy-tietu-writer",
+        "name": "图文贴写手（副本）",
+        "family": "writer",
+        "source_files": ["docs/AI写手进化_可分享包/tietu-writer/SKILL.md"],
+        "execution_mode": "cloud_only",
+        "compiler_kind": "cloud_writer",
+        "required_packs": [],
+        "knowledge_policy": {"enabled": True, "mode": "hybrid", "preferred_categories": ["methods", "product", "production"], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text"],
+            "output_modalities": ["copywriting"],
+            "target_channels": ["xiaohongshu", "moments"],
+            "content_scenarios": ["knowledge_explainer", "comparison"],
+        },
+    },
+    {
+        "legacy_id": "gzh-article-writer",
+        "skill_id": "copy-gzh-article-writer",
+        "name": "公众号长文写手（副本）",
+        "family": "writer",
+        "source_files": ["docs/AI写手进化_可分享包/gzh-article-writer/SKILL.md"],
+        "execution_mode": "cloud_only",
+        "compiler_kind": "cloud_writer",
+        "required_packs": [],
+        "knowledge_policy": {"enabled": True, "mode": "hybrid", "preferred_categories": ["product", "methods", "needs"], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text"],
+            "output_modalities": ["copywriting"],
+            "target_channels": ["wechat_mp"],
+            "content_scenarios": ["knowledge_explainer", "case_review"],
+        },
+    },
+    {
+        "legacy_id": "moments-writer",
+        "skill_id": "copy-moments-writer",
+        "name": "朋友圈文案写手（副本）",
+        "family": "writer",
+        "source_files": ["docs/AI写手进化_可分享包/moments-writer/SKILL.md"],
+        "execution_mode": "cloud_only",
+        "compiler_kind": "cloud_writer",
+        "required_packs": [],
+        "knowledge_policy": {"enabled": True, "mode": "hybrid", "preferred_categories": ["owner", "cases", "production"], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text"],
+            "output_modalities": ["copywriting"],
+            "target_channels": ["moments"],
+            "content_scenarios": ["storytelling", "quote_card"],
+        },
+    },
+    {
+        "legacy_id": "customer-needs-miner",
+        "skill_id": "copy-customer-needs-miner",
+        "name": "客户需求挖掘分析（副本）",
+        "family": "assistant",
+        "source_files": ["docs/AI写手进化_可分享包/customer-needs-miner/SKILL.md"],
+        "execution_mode": "cloud_only",
+        "compiler_kind": "cloud_writer",
+        "required_packs": [],
+        "knowledge_policy": {"enabled": True, "mode": "auto_prefetch", "preferred_categories": ["needs", "product"], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text"],
+            "output_modalities": ["copywriting"],
+            "target_channels": ["universal"],
+            "content_scenarios": ["case_review"],
+        },
+    },
+    {
+        "legacy_id": "ip-writer-skill-builder",
+        "skill_id": "copy-ip-writer-skill-builder",
+        "name": "12问 IP 写手构建（副本）",
+        "family": "assistant",
+        "source_files": ["docs/AI写手进化_可分享包/ip-writer-skill-builder/SKILL.md"],
+        "execution_mode": "cloud_only",
+        "compiler_kind": "cloud_writer",
+        "required_packs": [],
+        "knowledge_policy": {"enabled": True, "mode": "auto_prefetch", "preferred_categories": ["owner", "methods", "production"], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text"],
+            "output_modalities": ["copywriting"],
+            "target_channels": ["universal"],
+            "content_scenarios": ["case_review"],
+        },
+    },
+    {
+        "legacy_id": "writer-self-evolve",
+        "skill_id": "copy-writer-self-evolve",
+        "name": "写手自进化规律提炼（副本）",
+        "family": "assistant",
+        "source_files": ["docs/AI写手进化_可分享包/writer-self-evolve/SKILL.md"],
+        "execution_mode": "cloud_only",
+        "compiler_kind": "cloud_writer",
+        "required_packs": [],
+        "knowledge_policy": {"enabled": True, "mode": "auto_prefetch", "preferred_categories": ["production", "methods", "owner"], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text"],
+            "output_modalities": ["copywriting"],
+            "target_channels": ["universal"],
+            "content_scenarios": ["case_review"],
+        },
+    },
+    {
+        "legacy_id": "pixel-explainer-video",
+        "skill_id": "copy-pixel-explainer",
+        "name": "像素风讲解视频（副本 · 本机执行）",
+        "family": "video",
+        "source_files": ["scripts/video_schemes.py", "scripts/pixel_video.py", "scripts/pixel_narration.py"],
+        "execution_mode": "client_hybrid",
+        "compiler_kind": "pixel_video",
+        "required_packs": ["pack-media-core", "pack-fonts-cjk"],
+        "knowledge_policy": {"enabled": False, "mode": "none", "preferred_categories": [], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text", "image"],
+            "output_modalities": ["video_portrait", "video_landscape", "cover_image"],
+            "target_channels": ["douyin", "channels", "xiaohongshu"],
+            "content_scenarios": ["knowledge_explainer"],
+        },
+    },
+    {
+        "legacy_id": "lanshu-explainer-video",
+        "skill_id": "copy-lanshu-explainer",
+        "name": "蓝书图解视频（副本 · 本机无头渲染）",
+        "family": "video",
+        "source_files": ["scripts/lanshu_runtime.py", "scripts/lanshu_video.py"],
+        "execution_mode": "client_hybrid",
+        "compiler_kind": "lanshu_html_video",
+        "required_packs": ["pack-web-render", "pack-media-core", "pack-fonts-cjk"],
+        "knowledge_policy": {"enabled": False, "mode": "none", "preferred_categories": [], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text"],
+            "output_modalities": ["video_landscape", "cover_image"],
+            "target_channels": ["channels", "douyin", "wechat_mp"],
+            "content_scenarios": ["knowledge_explainer", "comparison"],
+        },
+    },
+    {
+        "legacy_id": "framevideo-presenter",
+        "skill_id": "copy-framevideo-compositor",
+        "name": "蝉镜数字人 · FrameVideo 合成（副本 · 本机执行）",
+        "family": "video",
+        "source_files": ["docs/vendor/framevideo-creator/SKILL.md", "scripts/framevideo_compositor.py"],
+        "execution_mode": "client_hybrid",
+        "compiler_kind": "framevideo_polish",
+        "required_packs": ["pack-media-core", "pack-fonts-cjk"],
+        "knowledge_policy": {"enabled": False, "mode": "none", "preferred_categories": [], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["video", "text"],
+            "output_modalities": ["video_portrait", "cover_image"],
+            "target_channels": ["douyin", "channels", "xiaohongshu"],
+            "content_scenarios": ["talking_head"],
+        },
+    },
+    {
+        "legacy_id": "guizang-social-card",
+        "skill_id": "copy-guizang-social-card",
+        "name": "歸藏杂志图文卡片（副本 · 本机无头高保真渲染）",
+        "family": "image",
+        "source_files": ["backend/app/integrations/guizang_social_card.py", "scripts/social_cards.py"],
+        "execution_mode": "client_hybrid",
+        "compiler_kind": "guizang_html_card",
+        "required_packs": ["pack-web-render", "pack-fonts-cjk"],
+        "knowledge_policy": {"enabled": False, "mode": "none", "preferred_categories": [], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text", "image"],
+            "output_modalities": ["card_images", "cover_image"],
+            "target_channels": ["xiaohongshu", "wechat_mp", "moments"],
+            "content_scenarios": ["knowledge_explainer", "quote_card", "comparison"],
+        },
+    },
+    {
+        "legacy_id": "local-media-transcribe",
+        "skill_id": "copy-local-media-transcribe",
+        "name": "本机音视频抽轨与转写（副本 · 零上传）",
+        "family": "audio",
+        "source_files": ["backend/app/integrations/transcript.py", "backend/app/integrations/faster_whisper_worker.py"],
+        "execution_mode": "client_hybrid",
+        "compiler_kind": "local_media_transcribe",
+        "required_packs": ["pack-media-core"],
+        "optional_packs": ["pack-asr-local"],
+        "knowledge_policy": {"enabled": False, "mode": "none", "preferred_categories": [], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["video", "audio"],
+            "output_modalities": ["copywriting"],
+            "target_channels": ["universal", "douyin", "xiaohongshu"],
+            "content_scenarios": ["case_review"],
+        },
+    },
+]
+
+LEGACY_BY_ID: dict[str, dict[str, Any]] = {x["legacy_id"]: x for x in LEGACY_SKILL_CATALOG}
+
+
+def studio_skills_root(data_dir: Path) -> Path:
+    root = Path(data_dir).resolve() / "workshop-skills"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _safe_skill_id(raw: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(raw or "").strip().lower()).strip("-")
+    if not cleaned:
+        cleaned = f"skill-{uid()[:8]}"
+    return cleaned[:64]
+
+
+def _extract_skill_summary(markdown_text: str, fallback: str) -> str:
+    for ln in str(markdown_text or "").splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#") or s.startswith("---") or s.startswith("```"):
+            continue
+        if len(s) >= 8:
+            return s[:160]
+    return fallback
+
+
+def scan_copy_directory(copy_dir: Path) -> dict[str, Any]:
+    """Static audit of a copied Skill directory: scans files, detects tools, flags OS & security issues."""
+    files_meta: list[dict[str, Any]] = []
+    combined_text_chunks: list[str] = []
+    markdown_prompt = ""
+
+    for f in sorted(copy_dir.rglob("*")):
+        if not f.is_file():
+            continue
+        rel = f.relative_to(copy_dir).as_posix()
+        size = f.stat().st_size
+        files_meta.append({"path": rel, "size_bytes": size})
+        if f.suffix.lower() in (".md", ".txt", ".py", ".js", ".mjs", ".ts", ".json", ".yaml", ".yml", ".sh", ".swift"):
+            try:
+                content = f.read_text(encoding="utf-8", errors="ignore")[:80000]
+                combined_text_chunks.append(f"\n# FILE: {rel}\n{content}")
+                if f.name.lower() == "skill.md" and not markdown_prompt:
+                    markdown_prompt = content
+            except OSError:
+                pass
+
+    corpus = "\n".join(combined_text_chunks)
+    findings: list[dict[str, Any]] = []
+    recommended_packs: list[str] = []
+    os_constraints: list[str] = ["windows", "macos"]
+    has_blocker = False
+
+    for rule in TOOL_AUDIT_RULES:
+        m = re.search(rule["pattern"], corpus, re.IGNORECASE)
+        if not m:
+            continue
+        sev = rule["severity"]
+        if sev == "blocked":
+            has_blocker = True
+        if rule["target_pack"] in ("pack-media-core", "pack-fonts-cjk", "pack-web-render", "pack-asr-local"):
+            if rule["target_pack"] not in recommended_packs:
+                recommended_packs.append(rule["target_pack"])
+        findings.append({
+            "detected": rule["detected"],
+            "matched_token": m.group(0),
+            "severity": sev,
+            "target_op": rule["target_op"],
+            "target_pack": rule["target_pack"],
+            "reason": rule["reason"],
+        })
+
+    if "pack-web-render" in recommended_packs and "pack-fonts-cjk" not in recommended_packs:
+        recommended_packs.append("pack-fonts-cjk")
+    if "pack-media-core" in recommended_packs and "pack-fonts-cjk" not in recommended_packs:
+        recommended_packs.append("pack-fonts-cjk")
+
+    return {
+        "scanned_at": datetime.now(timezone.utc).isoformat(),
+        "file_count": len(files_meta),
+        "files": files_meta[:50],
+        "has_skill_md": bool(markdown_prompt),
+        "prompt_chars": len(markdown_prompt),
+        "findings": findings,
+        "recommended_packs": recommended_packs,
+        "os_constraints": os_constraints,
+        "blocked": has_blocker,
+        "verdict": "blocked" if has_blocker else ("needs_refactor" if any(f["severity"] in ("normalized", "os_warning") for f in findings) else "clean"),
+    }
+
+
+def _build_full_tags(
+    *,
+    default_tags: dict[str, Any],
+    execution_mode: str,
+    required_packs: list[str],
+    os_constraints: list[str] | None = None,
+) -> dict[str, Any]:
+    in_mods = list(default_tags.get("input_modalities") or ["text"])
+    out_mods = list(default_tags.get("output_modalities") or ["copywriting"])
+    channels = list(default_tags.get("target_channels") or ["universal"])
+    scenarios = list(default_tags.get("content_scenarios") or ["knowledge_explainer"])
+    return {
+        "input_modalities": in_mods,
+        "output_modalities": out_mods,
+        "target_channels": channels,
+        "content_scenarios": scenarios,
+        "execution_profile": {
+            "modes": [execution_mode],
+            "required_packs": list(required_packs),
+            "supported_os": list(os_constraints or ["windows", "macos"]),
+            "duration_tier": "fast_<15s" if execution_mode == "cloud_only" or not required_packs else "medium_1-3m",
+            "external_cost": "可选消耗文字模型 Token" if execution_mode == "cloud_only" else "零外部付费（本机算力）",
+        },
+        "creation_hints": {
+            "best_length_range": "100 – 2000 字",
+            "recommended_aspect": (
+                "16:9 横屏"
+                if "video_landscape" in out_mods and "video_portrait" not in out_mods
+                else ("9:16 竖屏" if "video_portrait" in out_mods else ("3:4 图文卡片" if "card_images" in out_mods else "纯文本"))
+            ),
+            "channel_weight": {ch: 5 for ch in channels[:3]},
+        },
+    }
+
+
+def import_legacy_skill_copy(data_dir: Path, db, user: User, legacy_id: str) -> dict[str, Any]:
+    """Create an isolated copy of a legacy platform Skill (NEVER mutates original repo files)."""
+    spec = LEGACY_BY_ID.get(legacy_id)
+    if not spec:
+        raise HTTPException(404, f"未找到存量 Skill 模板: {legacy_id}")
+
+    skill_id = spec["skill_id"]
+    version = "1.0.0"
+    skill_dir = studio_skills_root(data_dir) / skill_id / version
+    copy_dir = skill_dir / "source_copy"
+    if copy_dir.exists():
+        shutil.rmtree(copy_dir, ignore_errors=True)
+    copy_dir.mkdir(parents=True, exist_ok=True)
+
+    copied_files: list[str] = []
+    skill_md_text = ""
+    for rel_src in spec["source_files"]:
+        src_path = (REPO_ROOT / rel_src).resolve()
+        if not src_path.is_file():
+            continue
+        dst_path = copy_dir / Path(rel_src).name
+        shutil.copy2(src_path, dst_path)
+        copied_files.append(rel_src)
+        if dst_path.name.lower() == "skill.md":
+            skill_md_text = dst_path.read_text(encoding="utf-8", errors="ignore")
+
+    # Also copy an isolated skill_origin.json snapshot so the copy is completely self-contained
+    (copy_dir / "skill_origin.json").write_text(
+        json.dumps({"legacy_id": legacy_id, "copied_from_readonly": copied_files, "copied_at": now()}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    audit_report = scan_copy_directory(copy_dir)
+    (skill_dir / "audit_report.json").write_text(json.dumps(audit_report, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    summary = _extract_skill_summary(skill_md_text, f"由存量 {legacy_id} 复制创建的端云协同调试副本（原 Skill 未修改）")
+    tags = _build_full_tags(
+        default_tags=spec["default_tags"],
+        execution_mode=spec["execution_mode"],
+        required_packs=spec["required_packs"],
+    )
+
+    ts = now()
+    payload = {
+        "id": skill_id,
+        "legacy_id": legacy_id,
+        "name": spec["name"],
+        "version": version,
+        "family": spec["family"],
+        "summary": summary,
+        "status": "draft",
+        "execution_mode": spec["execution_mode"],
+        "compiler_kind": spec["compiler_kind"],
+        "required_packs": list(spec["required_packs"]),
+        "optional_packs": list(spec.get("optional_packs") or []),
+        "knowledge_policy": dict(spec["knowledge_policy"]),
+        "tags": tags,
+        "copy_dir": str(copy_dir),
+        "copied_from_readonly": copied_files,
+        "cloud_prompt_excerpt": skill_md_text[:600],
+        "cloud_prompt_sha256": hashlib.sha256(skill_md_text.encode("utf-8")).hexdigest()[:16] if skill_md_text else "",
+        "audit_report": audit_report,
+        "refactor_manifest": None,
+        "verification_report": None,
+        "created_by": user.id,
+        "created_at": ts,
+        "updated_at": ts,
+    }
+
+    existing = db.get(Record, skill_id)
+    if existing and existing.kind == STUDIO_SKILL_KIND:
+        existing.payload = payload
+        existing.updated_at = ts
+    else:
+        db.add(Record(id=skill_id, kind=STUDIO_SKILL_KIND, owner_id=user.id, payload=payload, created_at=ts, updated_at=ts))
+    db.commit()
+    return payload
+
+
+def import_uploaded_skill_copy(
+    data_dir: Path,
+    db,
+    user: User,
+    *,
+    name: str,
+    skill_id: str | None = None,
+    markdown_text: str = "",
+    zip_bytes: bytes | None = None,
+    execution_mode: str = "cloud_only",
+    compiler_kind: str = "cloud_writer",
+) -> dict[str, Any]:
+    """Import an uploaded SKILL.md or ZIP archive into an isolated copy for audit & refactoring."""
+    sid = _safe_skill_id(skill_id or name)
+    version = "1.0.0"
+    skill_dir = studio_skills_root(data_dir) / sid / version
+    copy_dir = skill_dir / "source_copy"
+    if copy_dir.exists():
+        shutil.rmtree(copy_dir, ignore_errors=True)
+    copy_dir.mkdir(parents=True, exist_ok=True)
+
+    if zip_bytes:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                rel = Path(info.filename)
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise HTTPException(422, f"ZIP 包含越界路径: {info.filename}")
+                target = (copy_dir / rel).resolve()
+                if not str(target).startswith(str(copy_dir.resolve())):
+                    raise HTTPException(422, f"ZIP 目标路径越界: {info.filename}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(zf.read(info.filename))
+    if markdown_text.strip():
+        (copy_dir / "SKILL.md").write_text(markdown_text.strip(), encoding="utf-8")
+
+    audit_report = scan_copy_directory(copy_dir)
+    md_path = copy_dir / "SKILL.md"
+    raw_md = md_path.read_text(encoding="utf-8", errors="ignore") if md_path.is_file() else markdown_text
+
+    req_packs = list(audit_report.get("recommended_packs") or []) if execution_mode == "client_hybrid" else []
+    tags = _build_full_tags(
+        default_tags={"input_modalities": ["text"], "output_modalities": ["copywriting"], "target_channels": ["universal"]},
+        execution_mode=execution_mode,
+        required_packs=req_packs,
+    )
+    ts = now()
+    payload = {
+        "id": sid,
+        "legacy_id": "",
+        "name": name.strip() or sid,
+        "version": version,
+        "family": "custom",
+        "summary": _extract_skill_summary(raw_md, f"管理员导入的新 Skill 副本：{name}"),
+        "status": "draft",
+        "execution_mode": execution_mode,
+        "compiler_kind": compiler_kind,
+        "required_packs": req_packs,
+        "optional_packs": [],
+        "knowledge_policy": {"enabled": execution_mode == "cloud_only", "mode": "hybrid" if execution_mode == "cloud_only" else "none", "preferred_categories": [], "verified_only": True},
+        "tags": tags,
+        "copy_dir": str(copy_dir),
+        "copied_from_readonly": [],
+        "cloud_prompt_excerpt": raw_md[:600],
+        "cloud_prompt_sha256": hashlib.sha256(raw_md.encode("utf-8")).hexdigest()[:16] if raw_md else "",
+        "audit_report": audit_report,
+        "refactor_manifest": None,
+        "verification_report": None,
+        "created_by": user.id,
+        "created_at": ts,
+        "updated_at": ts,
+    }
+    existing = db.get(Record, sid)
+    if existing and existing.kind == STUDIO_SKILL_KIND:
+        existing.payload = payload
+        existing.updated_at = ts
+    else:
+        db.add(Record(id=sid, kind=STUDIO_SKILL_KIND, owner_id=user.id, payload=payload, created_at=ts, updated_at=ts))
+    db.commit()
+    return payload
+
+
+def refactor_studio_skill(
+    data_dir: Path,
+    db,
+    skill_id: str,
+    *,
+    execution_mode: str | None = None,
+    compiler_kind: str | None = None,
+    required_packs: list[str] | None = None,
+    knowledge_policy: dict[str, Any] | None = None,
+    override_blockers: bool = False,
+) -> dict[str, Any]:
+    row = db.get(Record, skill_id)
+    if not row or row.kind != STUDIO_SKILL_KIND:
+        raise HTTPException(404, f"未找到准入 Skill 副本: {skill_id}")
+    p = dict(row.payload or {})
+    copy_dir = Path(str(p.get("copy_dir") or ""))
+    audit_report = scan_copy_directory(copy_dir) if copy_dir.is_dir() else (p.get("audit_report") or {})
+
+    if audit_report.get("blocked") and not override_blockers:
+        raise HTTPException(422, "静态审查发现高危 Shell 阻断项，必须改写剥离或确认移除后方可改造")
+
+    eff_mode = execution_mode or p.get("execution_mode") or "cloud_only"
+    eff_compiler = compiler_kind or p.get("compiler_kind") or "cloud_writer"
+    eff_packs = list(required_packs) if required_packs is not None else list(p.get("required_packs") or [])
+    eff_kp = dict(knowledge_policy) if isinstance(knowledge_policy, dict) else dict(p.get("knowledge_policy") or {})
+
+    manifest = {
+        "schema_version": 1,
+        "skill_id": skill_id,
+        "version": p.get("version") or "1.0.0",
+        "execution_mode": eff_mode,
+        "compiler_kind": eff_compiler,
+        "cloud_assets_protected": True,
+        "required_packs": eff_packs,
+        "optional_packs": list(p.get("optional_packs") or []),
+        "knowledge_policy": eff_kp,
+        "normalized_tool_mappings": [
+            {"from": f["detected"], "to": f["target_op"], "pack": f["target_pack"]}
+            for f in (audit_report.get("findings") or [])
+            if f.get("severity") in ("normalized", "compatible")
+        ],
+        "refactored_at": now(),
+    }
+    ref_dir = copy_dir.parent / "refactored"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    (ref_dir / "skill_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    p["execution_mode"] = eff_mode
+    p["compiler_kind"] = eff_compiler
+    p["required_packs"] = eff_packs
+    p["knowledge_policy"] = eff_kp
+    p["audit_report"] = audit_report
+    p["refactor_manifest"] = manifest
+    p["status"] = "audited"
+    p["updated_at"] = now()
+    if isinstance(p.get("tags"), dict) and isinstance(p["tags"].get("execution_profile"), dict):
+        p["tags"]["execution_profile"]["modes"] = [eff_mode]
+        p["tags"]["execution_profile"]["required_packs"] = eff_packs
+    row.payload = p
+    row.updated_at = p["updated_at"]
+    db.commit()
+    return p
+
+
+def _escape_html(text: str) -> str:
+    return (
+        str(text or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def compile_guizang_html_card_plan(
+    *,
+    job_id: str,
+    skill_id: str,
+    title: str,
+    source_text: str,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Cloud-side compilation for Guizang high-fidelity HTML/CSS cards (zero Skill source shipped)."""
+    opts = options or {}
+    theme = resolve_effective_card_theme(opts)
+    raw_lines = [ln.strip() for ln in str(source_text or "").splitlines() if ln.strip()]
+    heading = (title or (raw_lines[0] if raw_lines else "杂志图文卡片"))[:36]
+    bullets = raw_lines[1:5] if len(raw_lines) > 1 else (raw_lines or [heading])
+    li_html = "".join(f"<li>{_escape_html(b)}</li>" for b in bullets)
+
+    html_doc = f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><style>
+*{{box-sizing:border-box;margin:0;padding:0}}
+body{{width:1080px;height:1440px;background:{theme['bg']};color:{theme['ink']};font-family:"PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;display:flex;align-items:center;justify-content:center;padding:64px}}
+.card{{width:100%;height:100%;background:{theme['surface']};border:3px solid {theme['line']};border-radius:32px;padding:72px;display:flex;flex-direction:column;justify-content:space-between;box-shadow:0 24px 60px rgba(0,0,0,0.08)}}
+.tag{{display:inline-block;background:{theme['accent']};color:#fff;font-size:28px;font-weight:700;padding:12px 28px;border-radius:999px;letter-spacing:2px;margin-bottom:40px}}
+h1{{font-size:64px;line-height:1.28;font-weight:800;margin-bottom:44px;border-left:10px solid {theme['accent']};padding-left:28px}}
+ul{{list-style:none;display:grid;gap:28px}}
+li{{font-size:36px;line-height:1.55;padding:24px 28px;background:{theme['bg']};border-radius:20px;border-left:6px solid {theme['accent']}}}
+footer{{border-top:2px solid {theme['line']};padding-top:28px;display:flex;justify-content:space-between;color:{theme['muted']};font-size:26px}}
+</style></head><body><div class="card"><div><div class="tag">EDITORIAL · 杂志卡片</div><h1>{_escape_html(heading)}</h1><ul>{li_html}</ul></div><footer><span>获客空间 · 本机高保真渲染</span><span>01 / 01</span></footer></div></body></html>"""
+
+    plan = {
+        "protocol_version": "v1",
+        "job_id": job_id,
+        "skill_id": skill_id,
+        "pack_requirements": {"pack-web-render": "^1.0.0", "pack-fonts-cjk": "^1.0.0"},
+        "steps": [
+            {
+                "step_id": "render_editorial_html",
+                "op": "render.html_snapshot",
+                "params": {
+                    "html": html_doc,
+                    "width": 1080,
+                    "height": 1440,
+                    "output_name": "guizang-card-01.png",
+                    "title": f"{heading}（杂志高保真卡）",
+                },
+            }
+        ],
+    }
+    audit_execution_plan(plan)
+    return plan
+
+
+def compile_lanshu_html_video_plan(
+    *,
+    job_id: str,
+    skill_id: str,
+    title: str,
+    source_text: str,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Cloud-side compilation for Lanshu 16:9 HTML explainer slides -> local Headless Chrome + FFmpeg."""
+    opts = options or {}
+    theme = resolve_effective_video_theme(opts)
+    sec_per_slide = max(1.5, min(6.0, float(opts.get("seconds_per_slide") or 2.5)))
+    raw_lines = [ln.strip() for ln in str(source_text or "").splitlines() if ln.strip()]
+    heading = (title or (raw_lines[0] if raw_lines else "蓝书图解讲解"))[:32]
+    chunks = raw_lines if raw_lines else [heading]
+    slides_html: list[dict[str, Any]] = []
+    for idx, line in enumerate(chunks[:3], start=1):
+        h_doc = f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><style>
+*{{box-sizing:border-box;margin:0;padding:0}}
+body{{width:1280px;height:720px;background:{theme['bg']};color:{theme['ink']};font-family:"PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;padding:56px;display:flex;flex-direction:column;justify-content:space-between}}
+.top{{display:flex;justify-content:space-between;align-items:center}}
+.pill{{background:{theme['accent']};color:#fff;padding:10px 24px;border-radius:999px;font-size:24px;font-weight:700}}
+.box{{background:{theme['panel']};border:3px solid {theme['accent']};border-radius:28px;padding:52px;margin:28px 0;flex:1;display:flex;flex-direction:column;justify-content:center;gap:24px}}
+h1{{font-size:48px;color:{theme['accent']};line-height:1.25}}
+p{{font-size:34px;line-height:1.55}}
+.cap{{text-align:center;font-size:28px;opacity:0.9}}
+</style></head><body><div class="top"><span class="pill">蓝书图解 · 分镜 {idx:02d}</span><span>{idx:02d} / {min(3, len(chunks)):02d}</span></div><div class="box"><h1>{_escape_html(heading)}</h1><p>{_escape_html(line)}</p></div><div class="cap">{_escape_html(line[:42])}</div></body></html>"""
+        slides_html.append({"html": h_doc, "duration_sec": sec_per_slide})
+
+    plan = {
+        "protocol_version": "v1",
+        "job_id": job_id,
+        "skill_id": skill_id,
+        "pack_requirements": {
+            "pack-web-render": "^1.0.0",
+            "pack-media-core": "^1.0.0",
+            "pack-fonts-cjk": "^1.0.0",
+        },
+        "steps": [
+            {
+                "step_id": "render_html_frames",
+                "op": "render.html_frames",
+                "params": {"width": 1280, "height": 720, "slides": slides_html},
+            },
+            {
+                "step_id": "assemble_mp4",
+                "op": "media.assemble_video",
+                "params": {
+                    "frames_manifest": "@step:render_html_frames.frames_manifest",
+                    "width": 1280,
+                    "height": 720,
+                    "fps": 24,
+                    "prefer_hw_encode": True,
+                    "extract_cover": True,
+                },
+            },
+            {
+                "step_id": "probe_output",
+                "op": "media.probe",
+                "params": {"input_file": "@step:assemble_mp4.video_path"},
+            },
+        ],
+    }
+    audit_execution_plan(plan)
+    return plan
+
+
+def compile_local_transcribe_plan(
+    *,
+    job_id: str,
+    skill_id: str,
+    media_token: str,
+) -> dict[str, Any]:
+    plan = {
+        "protocol_version": "v1",
+        "job_id": job_id,
+        "skill_id": skill_id,
+        "pack_requirements": {"pack-media-core": "^1.0.0"},
+        "optional_packs": ["pack-asr-local"],
+        "steps": [
+            {
+                "step_id": "probe_media",
+                "op": "media.probe",
+                "params": {"input_file": media_token},
+            },
+            {
+                "step_id": "extract_audio",
+                "op": "media.extract_audio",
+                "params": {"input_file": media_token, "sample_rate": 16000},
+            },
+            {
+                "step_id": "transcribe_audio",
+                "op": "asr.transcribe",
+                "params": {"audio_file": "@step:extract_audio.audio_path", "language": "zh"},
+            },
+        ],
+    }
+    audit_execution_plan(plan)
+    return plan
+
+
+def compile_studio_skill_plan(
+    skill_payload: dict[str, Any],
+    *,
+    job_id: str,
+    title: str,
+    source_text: str,
+    image_token: str | None = None,
+    video_token: str | None = None,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Dispatch plan compilation for any refactored Studio Skill copy."""
+    sid = str(skill_payload.get("id") or "")
+    ck = str(skill_payload.get("compiler_kind") or "")
+    if ck == "pixel_video":
+        return compile_media_video_plan(
+            job_id=job_id, title=title, source_text=source_text, image_token=image_token, video_token=None, options=options
+        )
+    if ck == "framevideo_polish":
+        return compile_media_video_plan(
+            job_id=job_id, title=title, source_text=source_text, video_token=video_token, image_token=image_token, options=options
+        )
+    if ck == "lanshu_html_video":
+        return compile_lanshu_html_video_plan(
+            job_id=job_id, skill_id=sid, title=title, source_text=source_text, options=options
+        )
+    if ck == "guizang_html_card":
+        return compile_guizang_html_card_plan(
+            job_id=job_id, skill_id=sid, title=title, source_text=source_text, options=options
+        )
+    if ck == "local_media_transcribe":
+        token = video_token or image_token
+        if not token:
+            raise HTTPException(422, "本机音视频转写需要先选择一个视频或音频入参")
+        return compile_local_transcribe_plan(job_id=job_id, skill_id=sid, media_token=token)
+    # Default fallback for image card custom skills
+    return compile_social_card_plan(
+        job_id=job_id, title=title, source_text=source_text, image_token=image_token, options=options
+    )
+
+
+def list_studio_skills(db, *, only_published: bool = False) -> list[dict[str, Any]]:
+    rows = db.scalars(
+        select(Record).where(Record.kind == STUDIO_SKILL_KIND).order_by(Record.updated_at.desc())
+    ).all()
+    items = [dict(r.payload or {}) for r in rows]
+    if only_published:
+        items = [x for x in items if x.get("status") == "lab_published"]
+    return items

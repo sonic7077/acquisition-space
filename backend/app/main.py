@@ -3485,6 +3485,8 @@ def create_app(data_dir=None):
     register_agent_routes(app)
     from .crm import register_crm
     register_crm(app, get_db, current, audit, authenticated_user)
+    from .local_workshop import register_local_workshop
+    register_local_workshop(app, get_db, current, audit)
     register_credit_routes(app, current=current, get_db=get_db, audit=audit)
 
     dist = Path(__file__).resolve().parents[2] / 'frontend' / 'dist'

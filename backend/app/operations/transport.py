@@ -32,6 +32,14 @@ def get_current_local_node_id() -> str | None:
 ALLOWED_TOOLS = {
     "internal_self_upgrade",
     "internal_self_uninstall",
+    # Local workshop plugin & atomic skill runner tools (Stage 1 hybrid mode)
+    "plugin_inspect",
+    "plugin_install",
+    "plugin_uninstall",
+    "plugin_prune_cache",
+    "local_asset_probe",
+    "skill_plan_run",
+    "skill_plan_cancel",
     # Read-only tools
     "vcat_list_accounts",
     "vcat_get_overview",
@@ -92,13 +100,16 @@ ALLOWED_TOOLS = {
     "vcat_create_update_visible_single_task",
 }
 
-VALID_COMMAND_LANES: tuple[str, ...] = ("instant_read", "throttled", "heavy_publish")
+VALID_COMMAND_LANES: tuple[str, ...] = ("instant_read", "throttled", "heavy_publish", "skill_exec")
 
 # Empirical vcat 3.1.0 classification:
 # Class A (instant_read): 3-16ms true concurrent local queries on 127.0.0.1:3199/mcp, zero 3s server throttle.
 INSTANT_READ_TOOLS = frozenset({
     "internal_self_upgrade",
     "internal_self_uninstall",
+    "plugin_inspect",
+    "local_asset_probe",
+    "skill_plan_cancel",
     "vcat_list_accounts",
     "vcat_list_publish_tasks",
     "vcat_get_publish_task_stat",
@@ -143,6 +154,16 @@ INTERACTIVE_WRITE_TOOLS = frozenset({
 })
 
 
+# Local workshop heavy rendering & plugin download tools: isolated in dedicated skill_exec lane
+# so local media rendering never blocks Xiaovmao MCP heartbeats, reads, or publishing.
+SKILL_EXEC_TOOLS = frozenset({
+    "plugin_install",
+    "plugin_uninstall",
+    "plugin_prune_cache",
+    "skill_plan_run",
+})
+
+
 def classify_command_routing(
     tool_name: str,
     *,
@@ -154,7 +175,9 @@ def classify_command_routing(
 ) -> tuple[str, int, float | None, bool]:
     """Return (lane, priority, ttl_sec, requires_rate_limit) for a command."""
     has_media = bool(media_refs)
-    if has_media or tool_name in HEAVY_PUBLISH_TOOLS:
+    if tool_name in SKILL_EXEC_TOOLS:
+        def_lane, def_prio, def_ttl, def_rl = "skill_exec", 60, None, False
+    elif has_media or tool_name in HEAVY_PUBLISH_TOOLS:
         def_lane, def_prio, def_ttl, def_rl = "heavy_publish", 50, None, True
     elif tool_name in INSTANT_READ_TOOLS:
         def_lane, def_prio, def_ttl, def_rl = "instant_read", 10, 25.0, False
@@ -173,7 +196,7 @@ def classify_command_routing(
         eff_rl = bool(requires_rate_limit)
     else:
         eff_rl = def_rl
-    if eff_lane == "instant_read":
+    if eff_lane in ("instant_read", "skill_exec"):
         eff_rl = False
     return eff_lane, eff_prio, eff_ttl, eff_rl
 

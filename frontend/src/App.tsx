@@ -28,6 +28,7 @@ import {
   Briefcase,
   Rocket,
   Compass,
+  Sparkles,
 } from "lucide-react";
 import { api, post, type Row } from "./api";
 
@@ -59,6 +60,8 @@ import { type WriterPreference } from "./pages/MaterialWriterDialog";
 import SettingsPage from "./pages/SettingsPage";
 import PersonalSettingsPage from "./pages/PersonalSettingsPage";
 import CreditsAdminPage from "./pages/CreditsAdminPage";
+import SkillStudioPage from "./pages/SkillStudioPage";
+import WorkshopCreatePage from "./pages/WorkshopCreatePage";
 import MyCreditsPage from "./pages/MyCreditsPage";
 import UsersPage from "./pages/UsersPage";
 import Topics, { type TopicSearchRequest } from "./pages/Topics";
@@ -89,6 +92,7 @@ const ACQUISITION_GROUPS = [
   {
     name: "内容生产",
     items: [
+      ["workshop-create", "内容创作（试用）", Sparkles],
       ["materials", "选题库", Lightbulb],
       ["pending-materials", "待处理素材", ListTodo],
       ["authors", "对标博主", Users],
@@ -149,6 +153,7 @@ const MANAGEMENT_GROUPS = [
   {
     name: "管理",
     items: [
+      ["skill-studio", "Skill 准入中心", BrainCircuit],
       ["users", "用户管理", Users],
       ["credits", "积分管理", Coins],
       ["settings", "系统设置", Settings],
@@ -194,6 +199,7 @@ function currentPage() {
   if (hash === "schedules") return "ops-tasks";
   if (hash === "crm") return "crm-overview";
   if (hash === "crm-inbox") return "crm-customers";
+  if (hash === "local-workshop") return "workshop-create";
   return ALL.some(([id]) => id === hash) ? hash : "dashboard";
 }
 function hashParam(param: string, targetPage: string) {
@@ -1286,6 +1292,10 @@ export default function App() {
             <SettingsPage {...ctx} initialTab={selectedSettingsTab} />
           ) : page === "credits" ? (
             <CreditsAdminPage {...ctx} />
+          ) : page === "workshop-create" ? (
+            <WorkshopCreatePage {...ctx} />
+          ) : page === "skill-studio" ? (
+            <SkillStudioPage {...ctx} />
           ) : page === "my-credits" ? (
             <MyCreditsPage {...ctx} />
           ) : page === "my-settings" ? (
