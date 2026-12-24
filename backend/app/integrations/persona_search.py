@@ -196,7 +196,11 @@ def resolve_user_persona(db, user: User, ip_id: str | None = None) -> dict[str, 
     writer_answers_dict = raw_answers if isinstance(raw_answers, dict) else {}
     writer_answers_list = raw_answers if isinstance(raw_answers, list) else []
     writer_industry = str(boss_writer.get('industry') or writer_answers_dict.get('industry') or '').strip()
-    rubric_industry = str(rubric.get('industry') or '').strip()
+    rubric_industry = (
+        str(rubric.get('industry') or '').strip()
+        if rubric and not rubric.get('is_default', True) and rubric.get('owner_scope') in ('self', 'team_leader')
+        else ''
+    )
     industry = writer_industry or rubric_industry
 
     boss_name = str(boss_writer.get('name') or '').strip()

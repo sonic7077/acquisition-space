@@ -224,8 +224,8 @@ _DOMAIN_TERMS: tuple[str, ...] = tuple(sorted({
     '商业保险', '百万医疗', '长期医疗', '中端医疗', '高端医疗', '小额医疗', '防癌医疗',
     '少儿重疾', '重大疾病', '定期寿险', '终身寿险', '养老年金', '健康告知', '带病投保',
     '意外保障', '意外医疗', '新手爸妈', '全屋定制', '私域流量', '企业服务', '排行榜',
-    '有娃家庭', '工薪家庭', '普通家庭', '一家三口', '个税抵扣',
-    '新生儿', '婴幼儿', '小宝宝', '小朋友', '中老年', '老年人', '刚出生',
+    '有娃家庭', '工薪家庭', '普通家庭', '一家三口', '个税抵扣', '幼小衔接', '分离焦虑',
+    '新生儿', '婴幼儿', '小宝宝', '小朋友', '中老年', '老年人', '刚出生', '幼儿园',
     '工薪族', '上班族', '打工人', '职场人', '普通人', '年轻人', '成年人', '免赔额', '等待期', '高血压', '糖尿病',
     '税优险', '岁岁享', '门诊险',
     '医疗险', '重疾险', '意外险', '防癌险', '年金险', '养老险', '增额寿', '储蓄险', '分红险',
@@ -233,6 +233,7 @@ _DOMAIN_TERMS: tuple[str, ...] = tuple(sorted({
     '健康险', '大病险', '养老金', '退休金', '交强险', '车损险', '三者险', '医保卡', '社保卡',
     '轻创业', '短视频', '汽车保险',
     '婴儿', '宝宝', '少儿', '儿童', '孩子', '小孩', '幼儿', '幼童', '小娃', '有娃', '宝妈', '宝爸', '家长', '满月', '子女',
+    '入园', '择园', '托班', '托育', '早教', '学前', '择校',
     '老人', '父母', '爸妈', '长辈', '银发', '家庭', '成人', '个人', '工薪', '上班', '职场', '白领', '中产', '退休', '养老',
     '税优', '个税', '抵扣', '抵税', '节税', '退税', '减税', '免税', '省税', '报税', '汇算',
     '结节', '三高', '保费', '保额',
@@ -347,6 +348,82 @@ def resolve_publish_time(platform, publish_time):
     return bucket, cutoff_days
 
 
+def _parse_xhs_time_text(raw_text) -> int | None:
+    """Parse XHS card relative/short date labels (e.g. '3天前', '昨天', '12-10', '2026-11-20')."""
+    if raw_text is None:
+        return None
+    s = str(raw_text).strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return timestamp(s)
+    # Strip trailing IP-location suffixes like "3天前 广东" or "编辑于 12-10"
+    s = re.sub(r'^(?:发布于|编辑于)\s*', '', s).strip()
+    token = s.split()[0] if s.split() else s
+    now_dt = datetime.now(SHANGHAI_TZ)
+    now_ts = int(now_dt.timestamp())
+    if token == '刚刚' or token.endswith('秒前'):
+        return now_ts
+    m_min = re.match(r'^(\d+)\s*分钟前', token)
+    if m_min:
+        return now_ts - int(m_min.group(1)) * 60
+    m_hr = re.match(r'^(\d+)\s*小时前', token)
+    if m_hr:
+        return now_ts - int(m_hr.group(1)) * 3600
+    if token.startswith('今天'):
+        return now_ts - 3600
+    if token.startswith('昨天'):
+        return now_ts - 86400
+    if token.startswith('前天'):
+        return now_ts - 2 * 86400
+    m_day = re.match(r'^(\d+)\s*天前', token)
+    if m_day:
+        return now_ts - int(m_day.group(1)) * 86400
+    for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%d', '%Y/%m/%d'):
+        try:
+            dt = datetime.strptime(token, fmt).replace(tzinfo=SHANGHAI_TZ)
+            return int(dt.astimezone(timezone.utc).timestamp())
+        except ValueError:
+            continue
+    m_md = re.match(r'^(\d{1,2})-(\d{1,2})$', token)
+    if m_md:
+        month_i, day_i = int(m_md.group(1)), int(m_md.group(2))
+        for yr in (now_dt.year, now_dt.year - 1):
+            try:
+                cand = datetime(yr, month_i, day_i, 12, 0, tzinfo=SHANGHAI_TZ)
+                if cand <= now_dt:
+                    return int(cand.astimezone(timezone.utc).timestamp())
+            except ValueError:
+                break
+    return None
+
+
+def _xhs_published_at(note: dict) -> int | None:
+    if not isinstance(note, dict):
+        return None
+    direct = timestamp(
+        note.get('timestamp')
+        or note.get('time')
+        or note.get('create_time')
+        or note.get('update_time')
+        or note.get('last_update_time')
+    )
+    if direct:
+        return direct
+    for key in ('publish_time', 'date', 'time_desc'):
+        parsed = _parse_xhs_time_text(note.get(key))
+        if parsed:
+            return parsed
+    tags = note.get('corner_tag_info')
+    if isinstance(tags, list):
+        for tag in tags:
+            if isinstance(tag, dict):
+                parsed = _parse_xhs_time_text(tag.get('text'))
+                if parsed:
+                    return parsed
+    return None
+
+
 def raw_published_at(platform, raw):
     if not isinstance(raw, dict):
         return None
@@ -358,13 +435,7 @@ def raw_published_at(platform, raw):
         note = raw.get('note_card') or raw.get('note') or raw
         if not isinstance(note, dict):
             return None
-        return timestamp(
-            note.get('timestamp')
-            or note.get('time')
-            or note.get('create_time')
-            or note.get('update_time')
-            or note.get('last_update_time')
-        )
+        return _xhs_published_at(note)
     return timestamp(raw.get('create_time') or raw.get('publish_time'))
 
 
@@ -1042,13 +1113,7 @@ def normalize(request, platform, raw):
         a={'platform':'小红书','platform_id':author_id,'title':user.get('nickname') or user.get('nick_name') or '未知作者','body':'','followers':num(user.get('fans')),'avatar':user.get('avatar') or user.get('image') or user.get('images') or '', 'source':f'https://www.xiaohongshu.com/user/profile/{author_id}' if author_id else '', 'source_type':'tikhub'}
         title=text(note.get('display_title') or note.get('title') or note.get('desc'))
         duration=note.get('duration') or (note.get('video') or {}).get('duration')
-        pub_ts = timestamp(
-            note.get('timestamp')
-            or note.get('time')
-            or note.get('create_time')
-            or note.get('update_time')
-            or note.get('last_update_time')
-        )
+        pub_ts = _xhs_published_at(note)
         share_val = stats.get('share_count') if stats.get('share_count') is not None else stats.get('shared_count')
         from .transcript_network import xhs_video_urls
         from .transcript import media_url

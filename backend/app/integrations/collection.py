@@ -78,6 +78,8 @@ class Collector:
         self.http = client(app)
         self.used_backup_providers: list[str] = []
         self.douyin_v3_degraded: bool = False
+        self.primary_400_platforms: set[str] = set()
+        self._fast_probe_paths: set[str] = set()
 
     @staticmethod
     def _call_bucket(path: str) -> str:
@@ -163,7 +165,8 @@ class Collector:
         mocked = getattr(self.app.state, 'integration_transport', None) is not None
         active_base = primary_base
         response = None
-        for attempt in range(4):
+        max_attempts = 1 if path in self._fast_probe_paths else 4
+        for attempt in range(max_attempts):
             try:
                 response = self.http.request(
                     'POST' if body is not None else 'GET',
@@ -224,7 +227,7 @@ class Collector:
                 except Exception:
                     pass
                 return tikhub.unwrap(response)
-            if attempt < 3:
+            if attempt + 1 < max_attempts:
                 if not mocked:
                     time.sleep(1.5 * (attempt + 1))
         # TikHub explicitly confirmed this upstream 400 is not charged; refund the reserved local call.
@@ -264,7 +267,14 @@ class Collector:
             and page == 1
             and dy_mode in ('general', 'video')
         )
-        if self.key:
+        b_ready_hint, _, _ = backup_providers.backup_provider_ready(self.settings, platform)
+        skip_broken_primary = (
+            bool(self.key)
+            and platform != 'douyin'
+            and platform in self.primary_400_platforms
+            and b_ready_hint
+        )
+        if self.key and not skip_broken_primary:
             if can_degrade_to_v3 and self.douyin_v3_degraded:
                 try:
                     return self._search_douyin_v3_fallback(keyword, opts)
@@ -281,6 +291,10 @@ class Collector:
                     if any(stop_hint in msg for stop_hint in ('预算已耗尽', '权限已变更', '已停用', '变更凭证')):
                         raise
                     primary_err = exc
+                    if self._is_retryable_tikhub_400_error(exc):
+                        self.primary_400_platforms.add(platform)
+                        if platform == 'xiaohongshu':
+                            self._fast_probe_paths.add(platforms.XHS_SEARCH)
                     if can_degrade_to_v3 and self._is_retryable_tikhub_400_error(exc):
                         mode_cn = '视频爆款搜' if dy_mode == 'video' else '综合搜索'
                         self.progress(
@@ -304,6 +318,11 @@ class Collector:
             b_ready, b_provider, b_label = backup_providers.backup_provider_ready(setting, platform)
             if not b_ready:
                 if primary_err is not None:
+                    if platform == 'xiaohongshu' and self._is_retryable_tikhub_400_error(primary_err):
+                        raise IntegrationError(
+                            'TikHub 小红书搜索接口返回 HTTP 400（上游平台接口临时异常，本次未扣费，已自动重试 3 次仍失败）；'
+                            '当前未启用备用采集源，管理员可在「系统设置 → TikHub / 多源采集」启用 JustOneAPI 或 302.ai 自动容灾'
+                        )
                     raise primary_err
                 raise IntegrationError('管理员尚未配置或启用 TikHub')
             budget = int(setting.get('daily_budget') or 100)
@@ -364,13 +383,13 @@ class Collector:
             if primary_err is not None:
                 raise primary_err
             raise IntegrationError(f'备用采集源 {b_label} 响应超时，未扣减今日配额，请稍后重试') from None
-        except IntegrationError:
+        except IntegrationError as b_exc:
             self._refund_reserved_call(
                 budget_key=bkey, owner_id=owner_id, bucket='search', feature=feature,
                 path=api_path, target_label=target_label, reason_label='备源异常退回',
             )
             if primary_err is not None:
-                raise primary_err
+                raise IntegrationError(f'{primary_err}；切换备源后：{b_exc}') from None
             raise
 
         if b_label not in self.used_backup_providers:
@@ -788,7 +807,10 @@ class Collector:
                                         db.commit()
                                 continue
                             item_cutoff_ts = cutoff_ts
-                            if item_cutoff_ts is None and platform == 'douyin' and raw.get('_v3_item'):
+                            if item_cutoff_ts is None and (
+                                (platform == 'douyin' and raw.get('_v3_item'))
+                                or raw.get('_unfiltered_time')
+                            ):
                                 raw_pt = str(opts.get('publish_time') or '').strip()
                                 if raw_pt.isdigit() and int(raw_pt) > 0:
                                     item_cutoff_ts = int(time.time()) - int(raw_pt) * 86400

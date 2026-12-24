@@ -291,3 +291,208 @@ def test_backup_provider_failover_justoneapi_and_302ai(tmp_path):
     assert r2['status'] == 'completed'
     assert r2['materials'] == 1
     assert '302.ai' in (r2.get('used_backup_provider') or '')
+
+
+def test_xhs_low_fan_month_and_half_year_failover_justoneapi_v2_and_circuit_breaker(tmp_path):
+    import time
+    from backend.app.integrations import platforms
+
+    app, client = _setup(tmp_path)
+    # 1) Verify kindergarten domain segmentation & unconfigured generic user persona
+    assert platforms._keyword_parts('幼儿园怎么选') == (['幼儿园'], False)
+    assert platforms._keyword_parts('幼儿园避坑') == (['幼儿园'], False)
+    assert platforms._keyword_parts('入园分离焦虑') == (['入园', '分离焦虑'], False)
+
+    ctx = client.get('/api/collection/persona-context').json()
+    assert ctx['industry'] == '通用'
+    assert ctx['industry_key'] == 'generic'
+
+    # 2) Multi-keyword XHS upstream 400 WITHOUT backup configured:
+    #    Keyword 1 retries 4x, Keywords 2-4 fast-probe 1x each (7 refunded calls total, not 16), 0 net quota charged.
+    no_backup_calls = []
+
+    def all_400_handler(req: httpx.Request):
+        no_backup_calls.append((req.url.host, req.url.path, req.url.params.get('keyword')))
+        return httpx.Response(400, json={
+            'detail': {
+                'code': 400,
+                'message': "Request failed. Please retry. You won't be charged for this request.",
+                'message_zh': '请求失败，请重试。本次请求不会被扣费。',
+            },
+        })
+
+    app.state.integration_transport = httpx.MockTransport(all_400_handler)
+    job_no_backup = client.post('/api/collection/search', json={
+        'platforms': ['xiaohongshu'],
+        'keywords': '幼儿园怎么选，幼儿园避坑，入园准备，入园分离焦虑',
+        'pages': 1,
+        'max_videos': 20,
+        'comment_limit': 0,
+        'publish_time': '30',
+        'low_fan_only': True,
+    }).raise_for_status().json()
+    run_collection_job(app, job_no_backup['id'])
+
+    assert len(no_backup_calls) == 7
+    assert client.get('/api/collection/status').json()['today_calls'] == 0
+    failed_run = next(r for r in client.get('/api/collection/runs').json() if r['id'] == job_no_backup['id'])
+    assert failed_run['status'] == 'failed'
+    assert 'HTTP 400' in (failed_run.get('error') or '')
+    assert '备用采集源' in (failed_run.get('error') or '')
+
+    # 3) Enable JustOneAPI backup -> verify connect failover to China direct host (47.117.133.51:30015),
+    #    v2 endpoint + noteTime=_3, circuit-breaker skipping broken TikHub on keywords 2..4,
+    #    relative time parsing ('5天前' vs '45天前' vs 240 days old), and low_fan_only admission for 30d vs 180d.
+    assert client.put('/api/settings', json={
+        'collection': {
+            'backup_provider': 'justoneapi',
+            'backup_api_key': 'joa-live-token',
+            'backup_enabled': True,
+        },
+    }).status_code == 200
+
+    now_ts = int(time.time())
+    old_240d_ts = now_ts - 240 * 86400
+    call_trace = []
+    first_v2_attempt = {'done': False}
+
+    def xhs_backup_handler(req: httpx.Request):
+        call_trace.append((req.url.host, req.url.path, req.url.params.get('keyword'), req.url.params.get('noteTime')))
+        if req.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
+            if req.url.path.endswith('fetch_user_info'):
+                return httpx.Response(200, json={
+                    'code': 200,
+                    'data': {'user_info': {'user_id': req.url.params.get('user_id'), 'nickname': '幼教林老师', 'fans': 3200}},
+                })
+            return httpx.Response(400, json={
+                'detail': {
+                    'code': 400,
+                    'message': "Request failed. Please retry. You won't be charged for this request.",
+                    'message_zh': '请求失败，请重试。本次请求不会被扣费。',
+                },
+            })
+        if req.url.host == 'api.justoneapi.com':
+            raise httpx.ConnectTimeout('global domain timeout -> failover to CN host', request=req)
+        if req.url.host == '47.117.133.51':
+            assert req.url.path == '/api/xiaohongshu/search-note/v2'
+            assert req.url.params.get('noteTime') == '_3'
+            if not first_v2_attempt['done']:
+                first_v2_attempt['done'] = True
+                return httpx.Response(200, json={'code': 301, 'data': None, 'message': 'COLLECT FAILED, SEND REQUEST AGAIN'})
+            kw = req.url.params.get('keyword') or '幼儿园怎么选'
+            return httpx.Response(200, json={
+                'code': 0,
+                'data': {
+                    'items': [
+                        {
+                            'model_type': 'note',
+                            'note': {
+                                'note_id': f'note5d_{hash(kw) & 0xffff:04x}',
+                                'title': f'{kw}实地考察必看6个细节',
+                                'desc': f'家长必读：{kw}全攻略',
+                                'corner_tag_info': [{'type': 'publish_time', 'text': '5天前 广东'}],
+                                'liked_count': 360,
+                                'comments_count': 28,
+                                'collected_count': 190,
+                                'user': {'userid': '5f112233445566778899aabb', 'nickname': '幼教林老师'},
+                            },
+                        },
+                        {
+                            'model_type': 'note',
+                            'note': {
+                                'note_id': f'note45d_{hash(kw) & 0xffff:04x}',
+                                'title': f'{kw}四十五天前干货笔记',
+                                'desc': f'{kw}经验总结',
+                                'corner_tag_info': [{'type': 'publish_time', 'text': '45天前'}],
+                                'liked_count': 410,
+                                'comments_count': 31,
+                                'collected_count': 210,
+                                'user': {'userid': '5f112233445566778899aabb', 'nickname': '幼教林老师'},
+                            },
+                        },
+                        {
+                            'model_type': 'note',
+                            'note': {
+                                'note_id': f'note240d_{hash(kw) & 0xffff:04x}',
+                                'title': f'{kw}往年老帖',
+                                'desc': f'{kw}旧帖',
+                                'timestamp': old_240d_ts,
+                                'liked_count': 800,
+                                'comments_count': 50,
+                                'user': {'userid': '5f112233445566778899aabb', 'nickname': '幼教林老师'},
+                            },
+                        },
+                    ],
+                },
+            })
+        raise AssertionError(f'Unexpected request: {req.url}')
+
+    app.state.integration_transport = httpx.MockTransport(xhs_backup_handler)
+
+    # Month search ('30'): admits ONLY the 5-day-old notes across all 4 keywords (4 notes), skipping 45d & 240d!
+    job_30 = client.post('/api/collection/search', json={
+        'platforms': ['xiaohongshu'],
+        'keywords': '幼儿园怎么选，幼儿园避坑，入园准备，入园分离焦虑',
+        'pages': 1,
+        'max_videos': 20,
+        'comment_limit': 0,
+        'enrich_authors': True,
+        'publish_time': '30',
+        'low_fan_only': True,
+    }).raise_for_status().json()
+    run_collection_job(app, job_30['id'])
+
+    tikhub_search_hits = [c for c in call_trace if c[1].endswith('search_notes')]
+    # Keyword 1 tried TikHub 4x, then Keywords 2-4 circuit-broke directly to JustOneAPI!
+    assert len(tikhub_search_hits) == 4
+    run_30 = next(r for r in client.get('/api/collection/runs').json() if r['id'] == job_30['id'])
+    assert run_30['status'] == 'completed', run_30
+    assert run_30['materials'] == 4
+    assert run_30['skipped_by_time'] == 8  # 45d + 240d dropped for all 4 keywords
+
+    # Half-year search ('180'): admits BOTH 5d and 45d notes (8 total across 4 keywords)!
+    job_180 = client.post('/api/collection/search', json={
+        'platforms': ['xiaohongshu'],
+        'keywords': '幼儿园怎么选，幼儿园避坑，入园准备，入园分离焦虑',
+        'pages': 1,
+        'max_videos': 20,
+        'comment_limit': 0,
+        'enrich_authors': True,
+        'publish_time': '180',
+        'low_fan_only': True,
+    }).raise_for_status().json()
+    run_collection_job(app, job_180['id'])
+
+    run_180 = next(r for r in client.get('/api/collection/runs').json() if r['id'] == job_180['id'])
+    assert run_180['status'] == 'completed', run_180
+    assert run_180['materials'] >= 8
+    mats = client.get('/api/records/materials').json()
+    assert any('四十五天前' in m['title'] for m in mats)
+
+    # 4) When backup fails with code=601 INSUFFICIENT BALANCE, combined error surfaces BOTH primary 400 and balance message
+    def balance_601_handler(req: httpx.Request):
+        if req.url.host in ('api.tikhub.dev', 'api.tikhub.io'):
+            return httpx.Response(400, json={
+                'detail': {
+                    'code': 400,
+                    'message': "Request failed. Please retry. You won't be charged for this request.",
+                    'message_zh': '请求失败，请重试。本次请求不会被扣费。',
+                },
+            })
+        return httpx.Response(200, json={'code': 601, 'data': None, 'message': 'INSUFFICIENT BALANCE'})
+
+    app.state.integration_transport = httpx.MockTransport(balance_601_handler)
+    job_601 = client.post('/api/collection/search', json={
+        'platforms': ['xiaohongshu'],
+        'keywords': '幼儿园怎么选',
+        'pages': 1,
+        'max_videos': 5,
+        'comment_limit': 0,
+        'publish_time': '180',
+        'low_fan_only': True,
+    }).raise_for_status().json()
+    run_collection_job(app, job_601['id'])
+    run_601 = next(r for r in client.get('/api/collection/runs').json() if r['id'] == job_601['id'])
+    assert run_601['status'] == 'failed'
+    assert 'HTTP 400' in (run_601.get('error') or '')
+    assert '余额不足' in (run_601.get('error') or '')

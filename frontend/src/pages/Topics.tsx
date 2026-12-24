@@ -422,12 +422,32 @@ export default function Topics(
       return null;
     }
     const errText = String(latestSearchRun.error || '');
-    if (latestSearchRun.status === 'failed' && /(超时|连接|网络|未扣费|400)/.test(errText)) {
+    if (latestSearchRun.status === 'failed' && /(超时|连接|网络|未扣费|400|余额不足)/.test(errText)) {
+      const runPlatforms: string[] = Array.isArray(latestSearchRun.options?.platforms)
+        ? latestSearchRun.options.platforms
+        : [];
+      const isXhsOnly = runPlatforms.length === 1 && runPlatforms[0] === 'xiaohongshu';
+      if (/余额不足/.test(errText)) {
+        return {
+          id: latestSearchRun.id,
+          tone: 'warn' as const,
+          dismissible: true,
+          text: `「${kw}」${errText}（本次未扣减今日采集配额）。`,
+        };
+      }
+      if (isXhsOnly && /400/.test(errText)) {
+        return {
+          id: latestSearchRun.id,
+          tone: 'warn' as const,
+          dismissible: true,
+          text: `「${kw}」主采集源（TikHub）小红书搜索接口当前处于上游临时异常（HTTP 400，已自动退回配额、未扣减今日次数）。管理员可在「系统设置 → TikHub / 多源采集」启用 JustOneAPI 或 302.ai 备用采集源自动容灾，或先通过小红书笔记分享链接直接导入素材。`,
+        };
+      }
       return {
         id: latestSearchRun.id,
         tone: 'warn' as const,
         dismissible: true,
-        text: `「${kw}」本次平台响应较慢，暂未获取到内容，已自动退回本次配额（未扣减今日次数）。建议稍后重试，或切换为「综合排序 + 视频爆款搜」提高获取成功率。`,
+        text: `「${kw}」本次平台响应较慢或上游临时异常，暂未获取到内容，已自动退回本次配额（未扣减今日次数）。${runPlatforms.includes('douyin') ? '建议稍后重试，或切换为「综合排序 + 视频爆款搜」提高获取成功率。' : '建议稍后重试，或联系管理员启用备用采集源自动容灾。'}`,
       };
     }
     if (latestSearchRun.status === 'completed') {

@@ -17,6 +17,10 @@ import httpx
 from . import platforms
 from .common import IntegrationError
 
+JUSTONEAPI_DEFAULT_BASE = 'https://api.justoneapi.com'
+JUSTONEAPI_CN_FALLBACK_BASE = 'http://47.117.133.51:30015'
+JUSTONEAPI_TIMEOUT = httpx.Timeout(65.0, connect=15.0)
+
 BACKUP_PROVIDERS: dict[str, dict[str, Any]] = {
     'none': {
         'label': '不启用备源（仅 TikHub）',
@@ -25,7 +29,7 @@ BACKUP_PROVIDERS: dict[str, dict[str, Any]] = {
     },
     'justoneapi': {
         'label': 'JustOneAPI（极致数据）',
-        'default_base_url': 'https://api.justoneapi.com',
+        'default_base_url': JUSTONEAPI_DEFAULT_BASE,
         'platforms': ('douyin', 'xiaohongshu'),
     },
     '302ai': {
@@ -121,6 +125,38 @@ def _extract_xhs_items(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
+def _justoneapi_get(
+    http: httpx.Client,
+    base_url: str,
+    path: str,
+    *,
+    headers: dict[str, str],
+    params: dict[str, Any],
+) -> httpx.Response:
+    """GET against JustOneAPI with 65s scrape timeout and automatic Mainland China host failover."""
+    clean_base = (base_url or JUSTONEAPI_DEFAULT_BASE).rstrip('/')
+    try:
+        return http.get(clean_base + path, headers=headers, params=params, timeout=JUSTONEAPI_TIMEOUT)
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        if clean_base == JUSTONEAPI_DEFAULT_BASE:
+            return http.get(
+                JUSTONEAPI_CN_FALLBACK_BASE + path,
+                headers=headers,
+                params=params,
+                timeout=JUSTONEAPI_TIMEOUT,
+            )
+        raise
+
+
+def _raise_justoneapi_business_error(platform_cn: str, code: Any, message: Any = '') -> None:
+    msg_upper = str(message or '').upper()
+    if code == 601 or 'BALANCE' in msg_upper:
+        raise IntegrationError(f'JustOneAPI {platform_cn}搜索失败：备用采集源账户余额不足（代码 {code}），请管理员充值或切换备源')
+    if code == 600 or 'PERMISSION' in msg_upper:
+        raise IntegrationError(f'JustOneAPI {platform_cn}搜索无接口权限（代码 {code}），请管理员核对备源 Token 权限')
+    raise IntegrationError(f'JustOneAPI {platform_cn}搜索业务异常（代码 {code}）')
+
+
 def _justoneapi_search(
     http: httpx.Client,
     base_url: str,
@@ -144,43 +180,76 @@ def _justoneapi_search(
             'sortType': dy_sort,
             'publishTime': dy_pub,
         }
-        resp = http.get(base_url + '/api/douyin/search-video/v4', headers=headers, params=params)
+        resp = _justoneapi_get(http, base_url, '/api/douyin/search-video/v4', headers=headers, params=params)
         if resp.status_code != 200:
             raise IntegrationError(f'JustOneAPI 抖音搜索返回 HTTP {resp.status_code}')
         body = resp.json()
         code = body.get('code')
         if code not in (None, 0, 200):
-            raise IntegrationError(f'JustOneAPI 抖音搜索业务异常（代码 {code}）')
+            _raise_justoneapi_business_error('抖音', code, body.get('message'))
         items = _extract_douyin_items(body)
         has_more = bool((body.get('data') or {}).get('has_more')) if isinstance(body.get('data'), dict) else False
         return items, has_more
 
     if platform == 'xiaohongshu':
-        xhs_sort = {
-            '0': '_0',
-            '1': '_1',
-            '2': '_2',
-            'comment': '_3',
-            'collect': '_4',
-        }.get(sort_raw, '_0')
-        note_type_map = {'不限': '_0', '视频笔记': '_1', '普通笔记': '_2'}
-        params = {
+        # Verified live: `/api/xiaohongshu/search-note/v2` supports full time filter (`noteTime=_0|_1|_2|_3`)
+        # and returns 20 complete note cards (`code=0`), whereas `/v4` frequently returns `code=301`.
+        v2_sort = {
+            '0': 'general',
+            '1': 'popularity_descending',
+            '2': 'time_descending',
+            'comment': 'comment_descending',
+            'collect': 'collect_descending',
+        }.get(sort_raw, 'general')
+        note_type_code = {'不限': '_0', '视频笔记': '_1', '普通笔记': '_2'}.get(
+            str(opts.get('xhs_note_type') or '不限'), '_0'
+        )
+        note_time_code = {'0': '_0', '1': '_1', '7': '_2', '180': '_3'}.get(publish_time, '_0')
+        v2_params = {
             'token': api_key,
             'keyword': keyword,
             'page': page,
-            'sort': xhs_sort,
-            'noteType': note_type_map.get(str(opts.get('xhs_note_type') or '不限'), '_0'),
+            'sort': v2_sort,
+            'noteType': note_type_code,
+            'noteTime': note_time_code,
         }
-        resp = http.get(base_url + '/api/xiaohongshu/search-note/v4', headers=headers, params=params)
-        if resp.status_code != 200:
-            raise IntegrationError(f'JustOneAPI 小红书搜索返回 HTTP {resp.status_code}')
-        body = resp.json()
-        code = body.get('code')
-        if code not in (None, 0, 200):
-            raise IntegrationError(f'JustOneAPI 小红书搜索业务异常（代码 {code}）')
-        items = _extract_xhs_items(body)
-        has_more = bool((body.get('data') or {}).get('has_more')) if isinstance(body.get('data'), dict) else False
-        return items, has_more
+        body: dict[str, Any] = {}
+        code: Any = None
+        for attempt_ep in ('v2', 'v2_retry', 'v4_fallback'):
+            if attempt_ep == 'v4_fallback':
+                v4_sort = {'0': '_0', '1': '_1', '2': '_2', 'comment': '_3', 'collect': '_4'}.get(sort_raw, '_0')
+                v4_params = {
+                    'token': api_key,
+                    'keyword': keyword,
+                    'page': page,
+                    'sort': v4_sort,
+                    'noteType': note_type_code,
+                }
+                resp = _justoneapi_get(
+                    http, base_url, '/api/xiaohongshu/search-note/v4', headers=headers, params=v4_params
+                )
+            else:
+                resp = _justoneapi_get(
+                    http, base_url, '/api/xiaohongshu/search-note/v2', headers=headers, params=v2_params
+                )
+            if resp.status_code != 200:
+                if attempt_ep != 'v4_fallback' and resp.status_code in (403, 404):
+                    continue
+                raise IntegrationError(f'JustOneAPI 小红书搜索返回 HTTP {resp.status_code}')
+            body = resp.json()
+            code = body.get('code')
+            if code in (None, 0, 200):
+                items = _extract_xhs_items(body)
+                if attempt_ep == 'v4_fallback' and publish_time != '0':
+                    items = [{**it, '_unfiltered_time': True} for it in items]
+                data_obj = body.get('data') if isinstance(body.get('data'), dict) else {}
+                has_more = bool(data_obj.get('has_more', len(items) >= 20))
+                return items, has_more
+            # 301 = transient scrape miss ("COLLECT FAILED, SEND REQUEST AGAIN"); 600 on v2 -> try v4 fallback
+            if code == 301 or (code == 600 and attempt_ep != 'v4_fallback'):
+                continue
+            break
+        _raise_justoneapi_business_error('小红书', code, body.get('message'))
 
     raise IntegrationError(f'JustOneAPI 暂不支持平台 {platform}')
 
@@ -241,6 +310,8 @@ def _302ai_search(
         if code not in (None, 0, 200):
             raise IntegrationError(f'302.ai 小红书搜索业务异常（代码 {code}）')
         items = _extract_xhs_items(body)
+        if publish_time != '0':
+            items = [{**it, '_unfiltered_time': True} for it in items]
         has_more = bool((body.get('data') or {}).get('has_more')) if isinstance(body.get('data'), dict) else False
         return items, has_more
 
