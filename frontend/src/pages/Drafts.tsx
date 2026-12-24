@@ -381,20 +381,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                   <button className="text-button" type="button" onClick={() => setRewrite(current)}>适配改写</button>
                 </div>
               </div>
-              {current.writer_snapshot && (
-                <Notice>
-                  写手：{current.writer_snapshot.name}
-                  {current.owner_manual_integrated?.title ? ` · 已集成《${current.owner_manual_integrated.title}》` : ""}
-                  {current.skill !== "viral-rewrite-writer" && current.word_limit ? ` · 正文上限${current.word_limit}字` : ""}
-                  {current.writing_strategy?.koubo?.name
-                    ? ` · 口播规范：${current.writing_strategy.koubo.name}${current.writing_strategy.koubo.ai_matched ? " · 大模型智能分流" : ""}`
-                    : ""}
-                  {current.writing_strategy?.style_pack?.primary_style
-                    ? ` · 风格规范（writing-agent-pro）：${current.writing_strategy.style_pack.primary_style}${current.writing_strategy.style_pack.secondary_style ? ` + ${current.writing_strategy.style_pack.secondary_style}` : ""}${current.writing_strategy.style_pack.auto_matched ? (current.writing_strategy.style_pack.ai_matched ? " · 大模型智能匹配" : " · 智能匹配") : ""}`
-                    : ""}
-                  {current.parent_draft_id ? " · 由原稿生成" : ""}
-                </Notice>
-              )}
               {demandHighlights.length > 0 && (
                 <section
                   data-testid="demand-highlights-card"
@@ -541,7 +527,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                   )}
                 </details>
               )}
-              {current.knowledge_snapshot&&<details className="draft-output-details"><summary>本次知识与规则快照 · {current.knowledge_snapshot.count} 条有效知识</summary><p>实际引用 {current.sources?.length||0} 条</p>{current.sources?.map((s:Row)=><p key={s.id}>{s.title}</p>)}{current.writer_snapshot?.rules?.map((r:Row)=><p key={r.id}>{r.title}：{r.after}</p>)}</details>}
               {current.knowledge_change_reason && <Notice>{current.knowledge_change_reason}</Notice>}
               {current.source_evidence_restricted&&<Notice>部分来源素材或评论当前无访问权限，原始证据快照已隐藏。</Notice>}
               <article className="script-body">
