@@ -114,6 +114,7 @@ type PixelConfig = {
   minimax_voice_record_id?: string;
   minimax_voices?: PersonalVoiceOption[];
   minimax_model?: string;
+  audio_warnings?: { minimax?: string; chanjing?: string };
   clone_available: boolean;
   reference_configured?: boolean;
   clone_engine?: "spark" | "qwen";
@@ -1040,6 +1041,24 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         <p role="alert" className="error-text" data-testid="voice-panel-error" style={{ margin: "4px 0 8px" }}>
           {activeErrorText}
         </p>
+      )}
+      {!activeErrorText && audioProvider && config.audio_warnings?.[audioProvider] && (
+        <div
+          role="status"
+          data-testid="voice-preflight-warning"
+          style={{
+            margin: "4px 0 10px",
+            padding: "9px 12px",
+            borderRadius: 8,
+            border: "1px solid #f59e0b",
+            background: "#fffbeb",
+            color: "#92400e",
+            fontSize: 12.5,
+            lineHeight: 1.5,
+          }}
+        >
+          <strong>配音前置提醒：</strong>该配音服务最近一次调用返回「{config.audio_warnings[audioProvider]}」。为避免排队渲染失败，建议先确认账户余额/配置，或切换另一项可用配音服务。
+        </div>
       )}
 
       {audioProvider === "minimax" && (

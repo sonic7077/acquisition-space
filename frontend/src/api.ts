@@ -479,7 +479,7 @@ export const patch = (path: string, data: any) =>
 export const del = (path: string) =>
   api(path, { method: "DELETE" });
 
-export function uploadAsset(
+function uploadAssetViaServer(
   form: FormData,
   onProgress: (percent: number) => void,
   onTransferred: () => void,
@@ -510,6 +510,92 @@ export function uploadAsset(
     request.onabort = () => reject(new Error("上传已中断"));
     request.send(form);
   });
+}
+
+function putFileToPresignedUrl(
+  uploadUrl: string,
+  file: File,
+  contentType: string,
+  onProgress: (percent: number) => void,
+): Promise<{ ok: boolean; corsOrNetworkBlocked?: boolean; status: number }> {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", uploadUrl);
+    if (contentType) {
+      xhr.setRequestHeader("Content-Type", contentType);
+    }
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        onProgress(Math.min(98, Math.floor((event.loaded * 100) / event.total)));
+      }
+    };
+    xhr.onload = () => {
+      resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status });
+    };
+    xhr.onerror = () => {
+      resolve({ ok: false, corsOrNetworkBlocked: true, status: xhr.status || 0 });
+    };
+    xhr.onabort = () => {
+      resolve({ ok: false, status: 0 });
+    };
+    xhr.send(file);
+  });
+}
+
+export async function uploadAsset(
+  form: FormData,
+  onProgress: (percent: number) => void,
+  onTransferred: () => void,
+): Promise<Row> {
+  const rawFile = form.get("file");
+  const draftId = String(form.get("draft_id") || "").trim();
+  if (typeof File !== "undefined" && rawFile instanceof File && rawFile.size > 0 && draftId) {
+    const rawVer = form.get("draft_version");
+    const mediaRole = form.get("media_role");
+    const assetType = form.get("asset_type");
+    const sortOrder = form.get("sort_order");
+    let ticket: Row | null = null;
+    try {
+      ticket = await post("/assets/upload-url", {
+        draft_id: draftId,
+        draft_version: rawVer != null && String(rawVer).trim() !== "" ? Number(rawVer) : undefined,
+        media_role: mediaRole ? String(mediaRole) : undefined,
+        asset_type: assetType ? String(assetType) : undefined,
+        filename: rawFile.name,
+        bytes: rawFile.size,
+      });
+    } catch (err: any) {
+      if (err?.status && [403, 409, 422].includes(Number(err.status))) {
+        throw err;
+      }
+      ticket = null;
+    }
+
+    if (ticket?.direct_upload_enabled && ticket.upload_url && ticket.asset_id) {
+      const putRes = await putFileToPresignedUrl(
+        String(ticket.upload_url),
+        rawFile,
+        String(ticket.content_type || rawFile.type || "application/octet-stream"),
+        onProgress,
+      );
+      if (putRes.ok) {
+        onTransferred();
+        return await post("/assets/complete", {
+          draft_id: draftId,
+          draft_version: rawVer != null && String(rawVer).trim() !== "" ? Number(rawVer) : undefined,
+          asset_id: String(ticket.asset_id),
+          filename: rawFile.name,
+          bytes: rawFile.size,
+          media_role: mediaRole ? String(mediaRole) : undefined,
+          asset_type: assetType ? String(assetType) : undefined,
+          sort_order: sortOrder != null && String(sortOrder).trim() !== "" ? Number(sortOrder) : undefined,
+        });
+      }
+      // Automatically fall back to server relay if Bucket CORS isn't configured yet
+      onProgress(0);
+    }
+  }
+  return uploadAssetViaServer(form, onProgress, onTransferred);
 }
 
 export function saveText(name: string, text: string) {

@@ -477,6 +477,7 @@ def delete_customer_cascade(
             if live_record(r, 'crm_file')
         }
         files_dir = Path(app.state.data_dir) / 'crm-files'
+        storage = getattr(app.state, 'storage', None)
         for dname in deleted_disk_names - still_used_disk:
             if dname and '/' not in dname and '\\' not in dname:
                 p_disk = files_dir / dname
@@ -485,6 +486,10 @@ def delete_customer_cascade(
                         p_disk.unlink()
                     except OSError:
                         pass
+                if storage is not None:
+                    client = storage.read_client(db)
+                    if client is not None:
+                        client.delete_object(client.build_key(f'crm-files/{dname}'))
 
     # Remove `7-客户档案/<客户名>` directory node from `knowledge_tree`
     rem_ids = {kb_cat_id} if kb_cat_id else set()
@@ -835,12 +840,14 @@ def save_crm_binary_file(app, db, user, *, filename: str, raw: bytes, customer_i
     digest = hashlib.sha256(raw).hexdigest()
     folder = Path(app.state.data_dir) / 'crm-files'
     folder.mkdir(parents=True, exist_ok=True)
+    storage = getattr(app.state, 'storage', None)
     # Deduplicate identical binary files for the same customer so repeated syncs never duplicate files on disk
     for existing in visible_crm(db, user, 'crm_file'):
         ep = existing.payload or {}
         if ep.get('customer_id') == customer_id and ep.get('sha256') == digest:
             existing_disk = folder / str(ep.get('disk_name') or '')
-            if existing_disk.is_file():
+            exists = storage.record_file_exists(ep, existing_disk) if storage is not None else existing_disk.is_file()
+            if exists:
                 return {
                     'file_id': existing.id,
                     'file_name': str(ep.get('file_name') or safe_name),
@@ -854,7 +861,19 @@ def save_crm_binary_file(app, db, user, *, filename: str, raw: bytes, customer_i
                 }
     file_id = uid()
     disk_name = f'{file_id}{ext}'
-    (folder / disk_name).write_bytes(raw)
+    import mimetypes
+    crm_mime = mimetypes.guess_type(safe_name)[0] or 'application/octet-stream'
+    oss_meta: dict[str, Any] = {}
+    if storage is not None:
+        oss_meta = storage.save_bytes(
+            f'crm-files/{disk_name}',
+            raw,
+            local_path=folder / disk_name,
+            content_type=crm_mime,
+            db=db,
+        )
+    else:
+        (folder / disk_name).write_bytes(raw)
     meta_row = Record(
         id=file_id,
         kind='crm_file',
@@ -868,6 +887,7 @@ def save_crm_binary_file(app, db, user, *, filename: str, raw: bytes, customer_i
             'ext': ext,
             'bytes': len(raw),
             'sha256': digest,
+            **oss_meta,
         },
     )
     db.add(meta_row)
@@ -1334,11 +1354,10 @@ def backfill_customer_media_extractions(app, db, user, cust: Record, *, max_item
             inner_files = list(fp.get('inner_files') or [])
         else:
             disk_path = folder / str(fp.get('disk_name') or '')
-            if not disk_path.is_file():
-                continue
+            storage = getattr(app.state, 'storage', None)
             try:
-                raw_b = disk_path.read_bytes()
-            except OSError:
+                raw_b = storage.read_record_bytes(fp, disk_path, db=db) if storage is not None else disk_path.read_bytes()
+            except Exception:
                 continue
             ex_res = extract_attachment_text(
                 app,

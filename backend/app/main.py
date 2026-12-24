@@ -255,6 +255,8 @@ def create_app(data_dir=None):
     engine, Session = database(folder / 'system.db')
     app.state.Session = Session
     app.state.secrets = SecretStore(folder)
+    from .storage import StorageManager
+    app.state.storage = StorageManager(app)
     from .credits import init_credits, register_credit_routes
     init_credits(app, folder, Session)
     metrics_tracker = MetricsTracker()
@@ -890,7 +892,25 @@ def create_app(data_dir=None):
         data = setting_data(db)
         col = dict(data.get('collection') or {})
         col['low_fan_rules'] = low_fan_rules_for(col)
-        return mask_settings({**data, 'collection': col, 'discovery': rules_for(data)})
+        oss_cfg = app.state.storage.resolve_config(db)
+        oss_raw = dict(data.get('oss') or {})
+        oss_view = {
+            'enabled': oss_cfg.enabled,
+            'provider': oss_cfg.provider,
+            'resolved_provider': oss_cfg.resolved_provider,
+            'bucket': oss_cfg.bucket,
+            'endpoint': oss_cfg.endpoint,
+            'internal_endpoint': oss_cfg.internal_endpoint,
+            'public_domain': oss_cfg.public_domain,
+            'region': oss_cfg.region,
+            'prefix': oss_cfg.prefix,
+            'access_key_id': oss_cfg.access_key_id,
+            'path_style': oss_cfg.path_style,
+            'direct_upload': oss_cfg.direct_upload,
+            'is_configured': oss_cfg.is_configured,
+            **({'access_key_secret_encrypted': '1'} if oss_cfg.access_key_secret or oss_raw.get('access_key_secret_encrypted') else {}),
+        }
+        return mask_settings({**data, 'collection': col, 'discovery': rules_for(data), 'oss': oss_view})
 
     @app.put('/api/settings')
     def update_settings(data: dict, user=Depends(current), db=Depends(get_db)):
@@ -910,6 +930,11 @@ def create_app(data_dir=None):
             'framevideo': {'enabled', 'app_id', 'secret_key', 'voice_id', 'voice_name', 'voice_source'},
             'chanjing_agent': {'enabled', 'app_id', 'secret_key'},
             'wechat': {'enabled', 'app_id', 'app_secret', 'author', 'enable_freepublish', 'need_open_comment', 'webhook'},
+            'oss': {
+                'enabled', 'provider', 'bucket', 'endpoint', 'internal_endpoint',
+                'public_domain', 'region', 'prefix', 'access_key_id', 'access_key_secret',
+                'path_style', 'direct_upload',
+            },
             'executor': {
                 'prepublish_lead_minutes', 'catchup_minutes', 'preflight_minutes',
                 'draft_retry_max', 'draft_retry_interval_minutes',
@@ -941,6 +966,8 @@ def create_app(data_dir=None):
                     raise HTTPException(422, '请选择可用的声音克隆引擎')
                 if section == 'feishu' and key == 'auth_mode' and val not in ('app', 'cli'):
                     raise HTTPException(422, '飞书认证方式为app或cli')
+                if section == 'oss' and key == 'provider' and val not in ('auto', 'aliyun_oss', 'tencent_cos', 's3_compatible'):
+                    raise HTTPException(422, '对象存储厂商类型无效')
                 if section == 'collection' and key == 'low_fan_rules':
                     from .integrations.platforms import validate_low_fan_rules
                     try:
@@ -961,7 +988,7 @@ def create_app(data_dir=None):
                         prev_urls.update(cleaned_urls)
                         merged['agent_download_urls'] = {k: v for k, v in prev_urls.items() if v}
                     continue
-                if key in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled') and not isinstance(val, bool):
+                if key in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled', 'path_style', 'direct_upload') and not isinstance(val, bool):
                     raise HTTPException(422, '启用开关必须是布尔值')
                 if key == 'daily_budget' and (not isinstance(val, (int, float)) or isinstance(val, bool) or not 1 <= val <= 100000):
                     raise HTTPException(422, '每日调用预算须为1至100000')
@@ -975,9 +1002,9 @@ def create_app(data_dir=None):
                     raise HTTPException(422, '草稿重试间隔须为1至120分钟')
                 if key == 'voice_source' and (not isinstance(val, int) or isinstance(val, bool) or val not in (0, 1)):
                     raise HTTPException(422, '禅境音色来源须为 0（公共音色）或 1（定制音色）')
-                if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'account_active_probe_interval_minutes', 'draft_retry_max', 'draft_retry_interval_minutes', 'voice_source') and val is not None and (not isinstance(val, str) or len(val) > 10000):
+                if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled', 'path_style', 'direct_upload', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'account_active_probe_interval_minutes', 'draft_retry_max', 'draft_retry_interval_minutes', 'voice_source') and val is not None and (not isinstance(val, str) or len(val) > 10000):
                     raise HTTPException(422, '配置字段必须为文本且不超过10000字符')
-                if section in ('framevideo', 'chanjing_agent', 'minimax_tts', 'wechat') and isinstance(val, str):
+                if section in ('framevideo', 'chanjing_agent', 'minimax_tts', 'wechat', 'oss') and isinstance(val, str):
                     val = val.strip()
                 if section == 'chanjing_agent' and key in ('app_id', 'secret_key'):
                     shared = dict(value.get('framevideo') or {})
@@ -1001,7 +1028,7 @@ def create_app(data_dir=None):
                 ):
                     for vk in ('audio_verified', 'audio_verified_app_id', 'audio_common_count', 'audio_custom_count', 'audio_verified_at'):
                         merged.pop(vk, None)
-                if key in ('api_key', 'backup_api_key', 'app_secret', 'token', 'webhook', 'secret_key'):
+                if key in ('api_key', 'backup_api_key', 'app_secret', 'token', 'webhook', 'secret_key', 'access_key_secret'):
                     if val is None:
                         merged.pop(key + '_encrypted', None)
                     elif isinstance(val, str) and val:
@@ -1015,6 +1042,13 @@ def create_app(data_dir=None):
                 # Table and field IDs belong to one destination. Re-detect before writing.
                 for binding in ('authors_table_id','works_table_id','comments_table_id','field_mapping'):
                     merged.pop(binding,None)
+            if section == 'oss' and merged.get('enabled'):
+                has_secret = bool(merged.get('access_key_secret_encrypted') or os.environ.get('ACQUISITION_OSS_ACCESS_KEY_SECRET', '').strip())
+                has_bucket = bool((merged.get('bucket') or os.environ.get('ACQUISITION_OSS_BUCKET') or '').strip())
+                has_ep = bool((merged.get('endpoint') or merged.get('internal_endpoint') or os.environ.get('ACQUISITION_OSS_ENDPOINT') or '').strip())
+                has_ak = bool((merged.get('access_key_id') or os.environ.get('ACQUISITION_OSS_ACCESS_KEY_ID') or '').strip())
+                if not (has_bucket and has_ep and has_ak and has_secret):
+                    raise HTTPException(422, '启用对象存储前请完整填写 Bucket 名称、Endpoint、AccessKey ID 与 AccessKey Secret')
             value[section] = merged
             if section == 'image_generation' and (merged.get('enabled') or (merged.get('base_url') or '').strip()):
                 from .integrations.video_covers import endpoint
@@ -1113,7 +1147,26 @@ def create_app(data_dir=None):
         from .integrations.platforms import low_fan_rules_for
         col_view = dict(value.get('collection') or {})
         col_view['low_fan_rules'] = low_fan_rules_for(col_view)
-        return mask_settings({**value, 'collection': col_view, 'discovery': rules_for(value)})
+        db.flush()
+        oss_cfg = app.state.storage.resolve_config(db)
+        oss_raw = dict(value.get('oss') or {})
+        oss_view = {
+            'enabled': oss_cfg.enabled,
+            'provider': oss_cfg.provider,
+            'resolved_provider': oss_cfg.resolved_provider,
+            'bucket': oss_cfg.bucket,
+            'endpoint': oss_cfg.endpoint,
+            'internal_endpoint': oss_cfg.internal_endpoint,
+            'public_domain': oss_cfg.public_domain,
+            'region': oss_cfg.region,
+            'prefix': oss_cfg.prefix,
+            'access_key_id': oss_cfg.access_key_id,
+            'path_style': oss_cfg.path_style,
+            'direct_upload': oss_cfg.direct_upload,
+            'is_configured': oss_cfg.is_configured,
+            **({'access_key_secret_encrypted': '1'} if oss_cfg.access_key_secret or oss_raw.get('access_key_secret_encrypted') else {}),
+        }
+        return mask_settings({**value, 'collection': col_view, 'discovery': rules_for(value), 'oss': oss_view})
 
     def check_chanjing_connection(db, section, client, *, fallback=True):
         from .chanjing_voice import record_system_chanjing_audio_verified
@@ -1170,6 +1223,60 @@ def create_app(data_dir=None):
         if not res.ok:
             raise HTTPException(502, res.error_message or '微信公众号接口连通校验失败')
         return {'ok': True, 'draft_count': res.draft_count}
+
+    @app.post('/api/settings/oss/test')
+    def check_oss_connection(data: dict | None = None, user=Depends(current), db=Depends(get_db)):
+        from .storage import ObjectStorageClient, ObjectStorageError
+        admin_only(user)
+        cfg = app.state.storage.resolve_config(db, override=data if isinstance(data, dict) else None)
+        db.rollback()
+        if not cfg.is_configured:
+            raise HTTPException(422, '请完整填写 Bucket 名称、Endpoint、AccessKey ID 与 AccessKey Secret 后再测试')
+        client = ObjectStorageClient(cfg, transport=getattr(app.state, 'storage_transport', None))
+        try:
+            return client.test_connection()
+        except ObjectStorageError as exc:
+            raise HTTPException(502, str(exc)) from exc
+
+    @app.post('/api/settings/oss/migrate')
+    def migrate_oss_storage(data: dict | None = None, user=Depends(current), db=Depends(get_db)):
+        from .storage import ObjectStorageError
+        admin_only(user)
+        payload = data if isinstance(data, dict) else {}
+        apply_flag = bool(payload.get('apply', False))
+        cleanup_local = bool(payload.get('cleanup_local', False))
+        raw_limit = payload.get('limit', 0)
+        limit = int(raw_limit) if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit > 0 else 0
+        try:
+            res = app.state.storage.migrate_existing_data(
+                db,
+                apply=apply_flag,
+                cleanup_local=cleanup_local,
+                limit=limit,
+            )
+        except ObjectStorageError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        if apply_flag:
+            audit(db, user, f"迁移存量媒体至对象存储（{res.get('migrated_count', 0)} 个文件）")
+        return res
+
+    @app.post('/api/settings/oss/backup')
+    def backup_db_to_oss(user=Depends(current), db=Depends(get_db)):
+        from .storage import ObjectStorageError
+        admin_only(user)
+        cfg = app.state.storage.resolve_config(db)
+        if not cfg.is_configured:
+            raise HTTPException(422, '请先保存有效的对象存储配置后再执行云端数据库备份')
+        db.rollback()
+        try:
+            res = app.state.storage.backup_database_to_oss()
+        except ObjectStorageError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        with Session() as audit_db:
+            audit_db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            audit(audit_db, user, f"备份数据库快照至对象存储（{res['object_key']}）")
+            audit_db.commit()
+        return res
 
     from .personal_wechat import register as register_personal_wechat
     register_personal_wechat(app, get_db, current, audit)
@@ -1249,7 +1356,7 @@ def create_app(data_dir=None):
                 ap.get('type') == 'video'
                 and ap.get('draft_id') in family_ids
                 and (ap.get('storage_mode') or 'server') != 'local_path'
-                and (app.state.data_dir / 'assets' / a.id).is_file()
+                and app.state.ops_service._asset_record_available(a)
             ):
                 video_options.append({
                     'id': a.id,
@@ -1616,6 +1723,28 @@ def create_app(data_dir=None):
         ignored = []
         kb_files_dir = app.state.data_dir / 'knowledge-files'
         items = expand_uploads(uploads, ignored, file_store_dir=kb_files_dir)
+        uploaded_oss_items: list[dict] = []
+        try:
+            if app.state.storage.active_client() is not None:
+                for item in items:
+                    fid = item.get('kb_file_id')
+                    if fid and Path(fid).name == fid:
+                        local_kb_file = kb_files_dir / fid
+                        if local_kb_file.is_file():
+                            oss_meta = app.state.storage.save_file(
+                                f'knowledge-files/{fid}',
+                                local_kb_file,
+                                content_type=item.get('mime_type') or 'application/octet-stream',
+                                cleanup_source_on_oss=True,
+                            )
+                            item.update(oss_meta)
+                            uploaded_oss_items.append(oss_meta)
+        except Exception:
+            for item in items:
+                fid = item.get('kb_file_id')
+                local_kb_file = (kb_files_dir / fid) if (fid and Path(fid).name == fid) else None
+                app.state.storage.delete_file(item, local_kb_file)
+            raise
         with Session() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             try:
@@ -1633,11 +1762,8 @@ def create_app(data_dir=None):
                 db.rollback()
                 for item in items:
                     fid = item.get('kb_file_id')
-                    if fid and Path(fid).name == fid:
-                        try:
-                            (kb_files_dir / fid).unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                    local_kb_file = (kb_files_dir / fid) if (fid and Path(fid).name == fid) else None
+                    app.state.storage.delete_file(item, local_kb_file)
                 raise
         return {
             'id': row_id,
@@ -1712,9 +1838,14 @@ def create_app(data_dir=None):
         if not item:
             raise HTTPException(404, '预览文件不存在')
         path = app.state.data_dir / 'knowledge-files' / file_id
-        if not path.is_file():
-            raise HTTPException(404, '预览文件不存在')
-        return FileResponse(path, media_type=item.get('mime_type') or 'application/octet-stream')
+        return app.state.storage.serve_record_file(
+            item,
+            path,
+            media_type=item.get('mime_type') or 'application/octet-stream',
+            inline=True,
+            db=db,
+            not_found_detail='预览文件不存在',
+        )
 
     @app.get('/api/knowledge/{key}/file')
     def document_file(key: str, inline: bool = False, user=Depends(current), db=Depends(get_db)):
@@ -1723,13 +1854,17 @@ def create_app(data_dir=None):
         if not fid or '/' in fid or '\\' in fid or '..' in fid or Path(fid).name != fid:
             raise HTTPException(404, '该知识资料无原始图片文件')
         path = app.state.data_dir / 'knowledge-files' / fid
-        if not path.is_file():
-            raise HTTPException(404, '原始图片文件不存在')
         mime = (row.payload or {}).get('mime_type') or 'application/octet-stream'
         fname = (row.payload or {}).get('file_name') or f'{row.payload.get("title") or "image"}{path.suffix}'
-        if inline:
-            return FileResponse(path, media_type=mime)
-        return FileResponse(path, media_type=mime, filename=fname)
+        return app.state.storage.serve_record_file(
+            row.payload,
+            path,
+            media_type=mime,
+            filename=fname,
+            inline=inline,
+            db=db,
+            not_found_detail='原始图片文件不存在',
+        )
 
     @app.get('/api/knowledge/{key}')
     def document(key: str, user=Depends(current), db=Depends(get_db)):
@@ -1771,10 +1906,7 @@ def create_app(data_dir=None):
                 for other in db.scalars(select(Record).where(Record.kind == 'knowledge'))
             )
             if not still_used:
-                try:
-                    (app.state.data_dir / 'knowledge-files' / kb_file_id).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                app.state.storage.delete_file(row.payload, app.state.data_dir / 'knowledge-files' / kb_file_id, db=db)
         return result
 
     @app.patch('/api/knowledge/{key}')
@@ -2142,10 +2274,35 @@ def create_app(data_dir=None):
         audit(db, user, '归档写手规则', key)
         return public_record(db, user, row)
 
+    def draft_summary(db, user, row):
+        p = row.payload or {}
+        return {
+            'id': row.id,
+            'ip_id': row.ip_id,
+            'owner_id': row.owner_id,
+            'created_at': row.created_at,
+            'updated_at': row.updated_at,
+            'read_only': not can_record(db, user, row, write=True),
+            'title': p.get('title') or '',
+            'status': p.get('status') or 'pending',
+            'version': p.get('version') or 1,
+            'approved_version': p.get('approved_version'),
+            'skill': p.get('skill'),
+            'material_id': p.get('material_id'),
+            'parent_draft_id': p.get('parent_draft_id'),
+            'root_draft_id': p.get('root_draft_id'),
+            'is_generic_draft': is_generic_draft(p),
+            'body_length': len(str(p.get('body') or '')),
+            '_summary_only': True,
+        }
+
     @app.get('/api/drafts')
-    def drafts(user=Depends(current), db=Depends(get_db)):
+    def drafts(view: str = 'full', user=Depends(current), db=Depends(get_db)):
+        rows = visible(db, user, 'drafts')
+        if view == 'summary':
+            return [draft_summary(db, user, r) for r in rows]
         config = setting_data(db).get('rules', {})
-        return [draft_review(db, user, r, config) for r in visible(db, user, 'drafts')]
+        return [draft_review(db, user, r, config) for r in rows]
 
     def can_review_transcript(db, user, payload):
         material_id = payload.get('material_id')
@@ -2407,21 +2564,28 @@ def create_app(data_dir=None):
         image, raw, mime = commons_images.download(data.page_id)
         asset_id = uid()
         path = folder / 'assets' / asset_id
+        oss_meta: dict = {}
         try:
+            oss_meta = app.state.storage.save_bytes(
+                f'assets/{asset_id}',
+                raw,
+                local_path=path,
+                content_type=mime,
+            )
             with Session.begin() as db:
                 db.connection().exec_driver_sql('BEGIN IMMEDIATE')
                 user, row, ids = check_placement(db)
-                path.write_bytes(raw)
                 asset = Record(id=asset_id, kind='assets', ip_id=row.ip_id, owner_id=row.owner_id, payload={
                     **image, 'draft_id': row.id, 'draft_version': data.version, 'type': 'image',
                     'after_paragraph': data.after_paragraph, 'mime': mime, 'review_image': True,
                     'filename': image['title'], 'hash': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw),
+                    **oss_meta,
                 })
                 db.add(asset)
                 db.flush()
                 return update_image_layout(db, user, row, [*ids, asset_id], '插入图文贴配图')
         except Exception:
-            path.unlink(missing_ok=True)
+            app.state.storage.delete_file(oss_meta, path)
             raise
 
     @app.delete('/api/drafts/{key}/images/{asset_id}')
@@ -2443,9 +2607,16 @@ def create_app(data_dir=None):
             raise HTTPException(404, '稿件中没有此配图')
         asset = row_for(db, user, asset_id, 'assets')
         path = folder / 'assets' / asset.id
-        if asset.payload.get('draft_id') != key or not path.is_file():
+        if asset.payload.get('draft_id') != key:
             raise HTTPException(404, '稿件中没有此配图')
-        return FileResponse(path, media_type=asset.payload['mime'])
+        return app.state.storage.serve_record_file(
+            asset.payload,
+            path,
+            media_type=asset.payload.get('mime') or 'image/png',
+            inline=True,
+            db=db,
+            not_found_detail='稿件中没有此配图',
+        )
 
     @app.delete('/api/drafts/{key}')
     def delete_draft(key: str, user=Depends(current), db=Depends(get_db)):
@@ -2686,6 +2857,18 @@ def create_app(data_dir=None):
             final_type = 'video' if is_video else (requested_type or default_image_type)
             filename = Path(file.filename or f'{key}{ext}').name
             digest = hasher.hexdigest()
+            detected_mime = (
+                ('video/quicktime' if ext == '.mov' else 'video/mp4')
+                if is_video
+                else ({'.png': 'image/png', '.webp': 'image/webp'}.get(ext, 'image/jpeg'))
+            )
+            oss_meta = app.state.storage.save_file(
+                f'assets/{key}',
+                asset_path,
+                content_type=detected_mime,
+                sha256_hex=digest,
+                cleanup_source_on_oss=True,
+            )
 
             with Session() as db:
                 db.connection().exec_driver_sql('BEGIN IMMEDIATE')
@@ -2706,8 +2889,9 @@ def create_app(data_dir=None):
                     row = Record(id=key, kind='assets', ip_id=draft.ip_id,
                                  owner_id=draft.owner_id if derivative or skill in SHORT_SKILLS else user.id, payload={
                         'draft_id': draft_id, 'draft_version': version, 'filename': filename,
-                        'type': final_type, 'sort_order': next_sort,
+                        'type': final_type, 'sort_order': next_sort, 'mime': detected_mime,
                         'hash': digest, 'bytes': total_bytes, 'storage_mode': 'server',
+                        **oss_meta,
                     })
                     db.add(row)
                     db.flush()
@@ -2719,10 +2903,173 @@ def create_app(data_dir=None):
                     return result
                 except Exception:
                     db.rollback()
+                    app.state.storage.delete_file(oss_meta, asset_path)
                     raise
         except Exception:
             asset_path.unlink(missing_ok=True)
             raise
+
+    def _validate_direct_asset_meta(draft, *, filename: str, total_bytes: int, requested_type: str, media_role: str | None):
+        max_bytes = 100 * 1024 * 1024
+        if total_bytes <= 0 or total_bytes > max_bytes:
+            raise HTTPException(422, '媒体文件上限100MB')
+        ext = Path(filename or '').suffix.lower()
+        is_video = ext in ('.mp4', '.mov')
+        is_image = ext in ('.jpg', '.jpeg', '.png', '.webp')
+        if not is_video and not is_image:
+            raise HTTPException(422, '请上传有效 MP4/MOV 视频或 PNG/JPEG/WebP 图片')
+        req_t = (requested_type or media_role or '').strip().lower()
+        if req_t and req_t not in ('video', 'cover', 'cover2', 'image'):
+            raise HTTPException(422, '素材类型仅支持 video / cover / cover2 / image')
+        if is_video and (media_role is not None or req_t in ('cover', 'cover2', 'image')):
+            raise HTTPException(422, '图片位置只接收 PNG / JPEG / WebP 图片')
+        if is_image and req_t == 'video':
+            raise HTTPException(422, '视频类型仅支持 MP4 / MOV 视频文件')
+        derivative = draft.payload.get('publish_derivative')
+        skill = draft.payload.get('skill')
+        if derivative and is_video and skill in ('gzh-writer', 'tietu-writer'):
+            raise HTTPException(422, '此文体只支持上传图片')
+        if derivative and media_role == 'cover' and skill in ('tietu-writer', 'moments-writer'):
+            raise HTTPException(422, '此文体请上传配图')
+        if derivative and media_role == 'image' and skill == 'original-video-writer':
+            raise HTTPException(422, '短视频图片请作为封面上传')
+        default_image_type = 'image' if derivative and skill != 'original-video-writer' else 'cover'
+        final_type = 'video' if is_video else (req_t or default_image_type)
+        detected_mime = (
+            ('video/quicktime' if ext == '.mov' else 'video/mp4')
+            if is_video
+            else ({'.png': 'image/png', '.webp': 'image/webp'}.get(ext, 'image/jpeg'))
+        )
+        return final_type, detected_mime
+
+    @app.post('/api/assets/upload-url')
+    def create_asset_direct_upload_url(data: dict, user=Depends(current), db=Depends(get_db)):
+        draft_id = str(data.get('draft_id') or '').strip()
+        if not draft_id:
+            raise HTTPException(422, '请选择关联稿件')
+        draft = row_for(db, user, draft_id, 'drafts', write=True)
+        derivative = draft.payload.get('publish_derivative')
+        version = draft.payload['version']
+        req_ver = data.get('draft_version')
+        if req_ver is not None and int(req_ver) != version:
+            raise HTTPException(409, '稿件版本已变化，请刷新后重新选择上传')
+        if draft.payload.get('approved_version') != version and not derivative:
+            raise HTTPException(409, '请先批准当前稿件版本')
+        if derivative and req_ver is None:
+            raise HTTPException(422, '请选择媒体对应的子稿版本')
+
+        cfg = app.state.storage.resolve_config(db)
+        if not (cfg.is_active and cfg.direct_upload):
+            return {'direct_upload_enabled': False}
+
+        filename = Path(str(data.get('filename') or '')).name
+        total_bytes = int(data.get('bytes') or 0)
+        final_type, detected_mime = _validate_direct_asset_meta(
+            draft,
+            filename=filename,
+            total_bytes=total_bytes,
+            requested_type=str(data.get('asset_type') or ''),
+            media_role=data.get('media_role'),
+        )
+        client = app.state.storage.active_client(db)
+        if client is None:
+            return {'direct_upload_enabled': False}
+        asset_id = uid()
+        object_key = client.build_key(f'assets/{asset_id}')
+        upload_url = client.presign_url('PUT', object_key, expires=900, use_public=True)
+        return {
+            'direct_upload_enabled': True,
+            'asset_id': asset_id,
+            'object_key': object_key,
+            'upload_url': upload_url,
+            'content_type': detected_mime,
+            'final_type': final_type,
+        }
+
+    @app.post('/api/assets/complete')
+    def complete_asset_direct_upload(data: dict, user=Depends(current), db=Depends(get_db)):
+        from .storage import ObjectStorageError
+        draft_id = str(data.get('draft_id') or '').strip()
+        asset_id = str(data.get('asset_id') or '').strip()
+        if not draft_id or not asset_id or '/' in asset_id or '\\' in asset_id or '..' in asset_id:
+            raise HTTPException(422, '直传参数不完整')
+        draft = row_for(db, user, draft_id, 'drafts', write=True)
+        derivative = draft.payload.get('publish_derivative')
+        version = draft.payload['version']
+        req_ver = data.get('draft_version')
+        if req_ver is not None and int(req_ver) != version:
+            raise HTTPException(409, '稿件版本已变化，请刷新后重新选择上传')
+        if draft.payload.get('approved_version') != version and not derivative:
+            raise HTTPException(409, '请先批准当前稿件版本')
+        if db.get(Record, asset_id) is not None:
+            raise HTTPException(409, '该媒体资产已登记')
+
+        client = app.state.storage.read_client(db)
+        if client is None:
+            raise HTTPException(409, '对象存储未启用')
+        expected_key = client.build_key(f'assets/{asset_id}')
+        filename = Path(str(data.get('filename') or asset_id)).name
+        declared_bytes = int(data.get('bytes') or 0)
+        final_type, detected_mime = _validate_direct_asset_meta(
+            draft,
+            filename=filename,
+            total_bytes=declared_bytes if declared_bytes > 0 else 1,
+            requested_type=str(data.get('asset_type') or ''),
+            media_role=data.get('media_role'),
+        )
+        db.rollback()
+        try:
+            head_meta = client.head_object(expected_key)
+        except ObjectStorageError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        if not head_meta.get('exists') or not (0 < int(head_meta.get('bytes') or 0) <= 100 * 1024 * 1024):
+            raise HTTPException(422, '未检测到已上传至 OSS 的有效媒体对象，或文件超出 100MB 上限')
+
+        actual_bytes = int(head_meta['bytes'])
+        raw_hash = str(data.get('sha256') or data.get('hash') or head_meta.get('etag') or '').strip()
+        sort_order = data.get('sort_order')
+
+        db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        draft = row_for(db, user, draft_id, 'drafts', write=True)
+        skill = draft.payload.get('skill')
+        next_sort = 0
+        if final_type == 'image':
+            existing_imgs = [
+                r for r in visible(db, user, 'assets')
+                if r.payload.get('draft_id') == draft_id
+                and r.payload.get('draft_version') == version
+                and r.payload.get('type') == 'image'
+            ]
+            if len(existing_imgs) >= 35:
+                client.delete_object(expected_key)
+                raise HTTPException(422, '单篇稿件最多关联 35 张图文图片')
+            next_sort = int(sort_order) if sort_order is not None else len(existing_imgs)
+
+        row = Record(
+            id=asset_id,
+            kind='assets',
+            ip_id=draft.ip_id,
+            owner_id=draft.owner_id if derivative or skill in SHORT_SKILLS else user.id,
+            payload={
+                'draft_id': draft_id,
+                'draft_version': version,
+                'filename': filename,
+                'type': final_type,
+                'sort_order': next_sort,
+                'mime': detected_mime,
+                'hash': raw_hash,
+                'bytes': actual_bytes,
+                'storage_mode': 'server',
+                'storage_backend': 'oss',
+                'object_key': expected_key,
+            },
+        )
+        db.add(row)
+        db.flush()
+        if final_type == 'video' and skill in SHORT_SKILLS:
+            draft.payload = {**draft.payload, 'manual_media_version': version}
+        audit(db, user, '浏览器直传 OSS 并关联媒体', asset_id)
+        return public_record(db, user, row)
 
     @app.post('/api/assets/register-local')
     def register_local_asset(data: dict, user=Depends(current), db=Depends(get_db)):
@@ -2901,7 +3248,10 @@ def create_app(data_dir=None):
                     break
         if linked:
             raise HTTPException(409, '媒体仍用于发布排期，请先删除关联排期')
-        return delete_record(db, user, row, '媒体资产')
+        old_payload = dict(row.payload or {})
+        res = delete_record(db, user, row, '媒体资产')
+        app.state.storage.delete_file(old_payload, folder / 'assets' / key, db=db)
+        return res
 
     @app.get('/api/assets/{key}/download')
     def download(key: str, user=Depends(current), db=Depends(get_db)):
@@ -2909,9 +3259,14 @@ def create_app(data_dir=None):
         if (row.payload or {}).get('storage_mode') == 'local_path':
             raise HTTPException(409, '本机路径素材保存在操作者电脑本地，未上传至服务端，无法从服务端下载')
         asset_path = folder / 'assets' / key
-        if not asset_path.is_file():
-            raise HTTPException(404, '媒体文件不存在或已被清理')
-        return FileResponse(asset_path, filename=row.payload['filename'])
+        return app.state.storage.serve_record_file(
+            row.payload,
+            asset_path,
+            filename=row.payload.get('filename') or f'{key}.bin',
+            inline=False,
+            db=db,
+            not_found_detail='媒体文件不存在或已被清理',
+        )
 
     def ensure_draft_ready(db, user, draft):
         p = draft.payload

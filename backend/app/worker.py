@@ -384,7 +384,13 @@ def _post_writer_completion(
     for attempt in range(1, max_attempts + 1):
         try:
             # Fresh httpx.Client per attempt avoids reusing a half-closed keep-alive socket after disconnects.
-            with httpx.Client(timeout=httpx.Timeout(180, connect=15), follow_redirects=False, trust_env=False) as client:
+            with httpx.Client(
+                transport=getattr(app.state, 'integration_transport', None),
+                timeout=httpx.Timeout(180, connect=15),
+                follow_redirects=False,
+                trust_env=False,
+            ) as client:
+                can_retry_connect = callable(getattr(client, 'stream', None))
                 resp = post_chat_completions(
                     app,
                     base_url=base_url,
@@ -419,12 +425,23 @@ def _post_writer_completion(
                     time.sleep(delay)
                 continue
             return resp
-        except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
-            if attempt >= max_attempts:
+        except (
+            httpx.RemoteProtocolError,
+            httpx.ReadError,
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.PoolTimeout,
+            httpx.WriteError,
+        ) as exc:
+            is_connect_err = isinstance(
+                exc,
+                (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.WriteError),
+            )
+            if (is_connect_err and not locals().get('can_retry_connect', False)) or attempt >= max_attempts:
                 raise
             delay = delays[attempt - 1]
             log.warning(
-                'Writer job %s hit transient disconnect %s from %s (attempt %d/%d): %s; retrying in %.1fs',
+                'Writer job %s hit transient network error %s from %s (attempt %d/%d): %s; retrying in %.1fs',
                 job_id, type(exc).__name__, urlsplit(base_url).hostname or 'unknown', attempt, max_attempts,
                 str(exc)[:160], delay,
             )
@@ -434,7 +451,7 @@ def _post_writer_completion(
                     j.payload = {
                         **j.payload,
                         'progress': max(int(j.payload.get('progress') or 0), progress_on_retry),
-                        'stage': f'模型连接中途波动，正在自动重连重试（第 {attempt + 1} 次）',
+                        'stage': f'模型连接临时波动，正在自动重连重试（第 {attempt + 1} 次）',
                     }
                     j.updated_at = now()
                     db.commit()

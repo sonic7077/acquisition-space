@@ -182,7 +182,8 @@ def _social_card_job_view(row: Record | None) -> dict | None:
     }
 
 
-def _find_existing_photo_path(app, db, draft_id: str, version: int) -> Path | None:
+def _find_existing_photo_row(app, db, draft_id: str, version: int) -> Record | None:
+    storage = getattr(app.state, 'storage', None)
     rows = list(db.scalars(
         select(Record).where(Record.kind == 'assets').order_by(Record.created_at.desc(), Record.id.desc())
     ))
@@ -198,8 +199,9 @@ def _find_existing_photo_path(app, db, draft_id: str, version: int) -> Path | No
             and p.get('storage_mode') != 'local_path'
         ):
             candidate = app.state.data_dir / 'assets' / row.id
-            if candidate.is_file():
-                return candidate
+            exists = storage.record_file_exists(p, candidate) if storage else candidate.is_file()
+            if exists:
+                return row
     return None
 
 
@@ -624,13 +626,35 @@ def _execute_wechat_job(app, job_id: str, cfg: dict, title: str, body: str, opts
             on_progress=set_progress,
             transport=transport,
         )
-        written_files: list[Path] = []
+        storage = getattr(app.state, 'storage', None)
+        prepared_items: list[tuple[str, dict, Path, dict]] = []
         created_views: list[dict] = []
         try:
+            for item in generated:
+                asset_id = uid()
+                raw = item['bytes']
+                target = folder / asset_id
+                oss_meta: dict = {}
+                if storage is not None:
+                    oss_meta = storage.save_bytes(
+                        f'assets/{asset_id}',
+                        raw,
+                        local_path=target,
+                        content_type='image/png',
+                    )
+                else:
+                    target.write_bytes(raw)
+                prepared_items.append((asset_id, item, target, oss_meta))
+
             with app.state.Session() as db:
                 db.connection().exec_driver_sql('BEGIN IMMEDIATE')
                 job = db.get(Record, job_id)
                 if not job:
+                    for _, _, target, oss_meta in prepared_items:
+                        if storage is not None:
+                            storage.delete_file(oss_meta, target)
+                        else:
+                            target.unlink(missing_ok=True)
                     return
                 draft_id = job.payload['draft_id']
                 version = job.payload['version']
@@ -639,6 +663,11 @@ def _execute_wechat_job(app, job_id: str, cfg: dict, title: str, body: str, opts
                     job.payload = {**job.payload, 'status': 'failed', 'error': '稿件版本已变更，请重新生成'}
                     job.updated_at = now()
                     db.commit()
+                    for _, _, target, oss_meta in prepared_items:
+                        if storage is not None:
+                            storage.delete_file(oss_meta, target)
+                        else:
+                            target.unlink(missing_ok=True)
                     if op_cm is not None:
                         op_cm.__exit__(None, None, None)
                         op_cm = None
@@ -646,12 +675,8 @@ def _execute_wechat_job(app, job_id: str, cfg: dict, title: str, body: str, opts
                         credits_svc.settle_by_op_id(credits_op_id, success=False, error_message='稿件版本已变更')
                     return
                 sort_order = _next_image_sort_order(db, draft_id, version)
-                for item in generated:
-                    asset_id = uid()
+                for asset_id, item, _, oss_meta in prepared_items:
                     raw = item['bytes']
-                    target = folder / asset_id
-                    target.write_bytes(raw)
-                    written_files.append(target)
                     is_cover = item['role'] == 'cover'
                     payload = {
                         'draft_id': draft_id,
@@ -666,6 +691,7 @@ def _execute_wechat_job(app, job_id: str, cfg: dict, title: str, body: str, opts
                         'ratio': item['ratio'],
                         'dimensions': item['dimensions'],
                         'label': item['label'],
+                        **oss_meta,
                     }
                     if not is_cover:
                         payload['sort_order'] = sort_order
@@ -703,8 +729,11 @@ def _execute_wechat_job(app, job_id: str, cfg: dict, title: str, body: str, opts
                 ))
                 db.commit()
         except Exception:
-            for p in written_files:
-                p.unlink(missing_ok=True)
+            for _, _, p_local, meta in prepared_items:
+                if storage is not None:
+                    storage.delete_file(meta, p_local)
+                else:
+                    p_local.unlink(missing_ok=True)
             raise
         if op_cm is not None:
             op_cm.__exit__(None, None, None)
@@ -780,18 +809,16 @@ def register(app, get_db, current, audit):
         row = db.get(Record, asset_id)
         if not live_record(row, 'assets') or not can_record(db, user, row):
             raise HTTPException(404, '媒体不存在')
-        if (row.payload or {}).get('storage_mode') == 'local_path':
+        payload = row.payload or {}
+        if payload.get('storage_mode') == 'local_path':
             raise HTTPException(409, '本机路径素材不在服务端存储')
         path = app.state.data_dir / 'assets' / asset_id
-        if not path.is_file():
-            raise HTTPException(404, '媒体文件不存在')
-        payload = row.payload or {}
         media_type = str(payload.get('mime') or '').strip()
         if not media_type:
             guessed, _ = mimetypes.guess_type(str(payload.get('filename') or ''))
             if guessed:
                 media_type = guessed
-            else:
+            elif path.is_file():
                 try:
                     head = path.read_bytes()[:12]
                     if head.startswith(b'\x89PNG\r\n\x1a\n'):
@@ -802,6 +829,18 @@ def register(app, get_db, current, audit):
                         media_type = 'image/webp'
                 except OSError:
                     pass
+        storage = getattr(app.state, 'storage', None)
+        if storage is not None:
+            return storage.serve_record_file(
+                payload,
+                path,
+                media_type=media_type or 'application/octet-stream',
+                inline=True,
+                db=db,
+                not_found_detail='媒体文件不存在',
+            )
+        if not path.is_file():
+            raise HTTPException(404, '媒体文件不存在')
         return FileResponse(path, media_type=media_type or 'application/octet-stream')
 
     @app.get('/api/assets/wechat-images/{draft_id}/status')
@@ -1000,7 +1039,8 @@ def register(app, get_db, current, audit):
         work = app.state.data_dir / 'ai-covers' / job_id
         assets_dir = app.state.data_dir / 'assets'
         assets_dir.mkdir(parents=True, exist_ok=True)
-        written: list[Path] = []
+        storage = getattr(app.state, 'storage', None)
+        written: list[tuple[Path, dict]] = []
         created: list[dict] = []
         try:
             sort_order = _next_image_sort_order(db, draft.id, p['version'])
@@ -1027,8 +1067,12 @@ def register(app, get_db, current, audit):
                 filename = f'AI封面-{meta["file_tag"]}.png'
                 asset_id = uid()
                 target = assets_dir / asset_id
-                target.write_bytes(raw)
-                written.append(target)
+                oss_meta: dict = {}
+                if storage is not None:
+                    oss_meta = storage.save_bytes(f'assets/{asset_id}', raw, local_path=target, content_type='image/png', db=db)
+                else:
+                    target.write_bytes(raw)
+                written.append((target, oss_meta))
                 payload = {
                     'draft_id': draft.id,
                     'draft_version': p['version'],
@@ -1042,6 +1086,7 @@ def register(app, get_db, current, audit):
                     'ratio': meta['ratio'],
                     'dimensions': meta['dimensions'],
                     'label': meta['label'],
+                    **oss_meta,
                 }
                 if asset_type == 'image':
                     payload['sort_order'] = sort_order
@@ -1067,8 +1112,11 @@ def register(app, get_db, current, audit):
             audit(db, user, f'按文案生成并关联 {len(created)} 张封面', draft.id)
             db.commit()
         except Exception:
-            for path in written:
-                path.unlink(missing_ok=True)
+            for path, meta in written:
+                if storage is not None:
+                    storage.delete_file(meta, path)
+                else:
+                    path.unlink(missing_ok=True)
             raise
         return {'assets': created, 'job': _cover_job_view(job)}
 
@@ -1144,9 +1192,20 @@ def register(app, get_db, current, audit):
 
         folder = app.state.data_dir / 'assets'
         folder.mkdir(parents=True, exist_ok=True)
-        written: list[Path] = []
+        storage = getattr(app.state, 'storage', None)
+        prepared_downloads: list[tuple[WebAttachItem, bytes, str, tuple[int, int], str, Path, dict]] = []
         created: list[dict] = []
         try:
+            for item, raw, mime, dims in downloaded:
+                asset_id = uid()
+                target = folder / asset_id
+                oss_meta: dict = {}
+                if storage is not None:
+                    oss_meta = storage.save_bytes(f'assets/{asset_id}', raw, local_path=target, content_type=mime)
+                else:
+                    target.write_bytes(raw)
+                prepared_downloads.append((item, raw, mime, dims, asset_id, target, oss_meta))
+
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             draft = _require_draft(db, user, draft_id, write=True, version=data.version)
             existing_count = sum(
@@ -1156,17 +1215,13 @@ def register(app, get_db, current, audit):
                 and a.payload.get('draft_version') == data.version
                 and a.payload.get('type') == 'image'
             )
-            if existing_count + len(downloaded) > 35:
+            if existing_count + len(prepared_downloads) > 35:
                 raise HTTPException(422, f'当前稿件已有 {existing_count} 张配图，最多关联 35 张')
             sort_order = _next_image_sort_order(db, draft_id, data.version)
-            for idx, (item, raw, mime, dims) in enumerate(downloaded, start=1):
+            for idx, (item, raw, mime, dims, asset_id, _, oss_meta) in enumerate(prepared_downloads, start=1):
                 ext = {'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp'}[mime]
                 safe_title = ''.join(ch for ch in (item.title or f'配图{idx}') if ch not in '/\\:*?"<>|\n\r')[:40].strip() or f'联网配图-{idx}'
                 filename = safe_title if safe_title.lower().endswith(ext) else f'{safe_title}{ext}'
-                asset_id = uid()
-                target = folder / asset_id
-                target.write_bytes(raw)
-                written.append(target)
                 payload = {
                     'draft_id': draft_id,
                     'draft_version': data.version,
@@ -1184,6 +1239,7 @@ def register(app, get_db, current, audit):
                     'creator': item.creator,
                     'section': item.section,
                     'dimensions': list(dims),
+                    **oss_meta,
                 }
                 sort_order += 1
                 db.add(Record(
@@ -1203,8 +1259,11 @@ def register(app, get_db, current, audit):
             audit(db, user, f'联网匹配并关联 {len(created)} 张{target_label}', draft_id)
             db.commit()
         except Exception:
-            for p in written:
-                p.unlink(missing_ok=True)
+            for _, _, _, _, _, p_local, meta in prepared_downloads:
+                if storage is not None:
+                    storage.delete_file(meta, p_local)
+                else:
+                    p_local.unlink(missing_ok=True)
             raise
         return {'assets': created}
 
@@ -1221,7 +1280,7 @@ def register(app, get_db, current, audit):
             'job': _social_card_job_view(job),
             'default_cover_title': base_title,
             'default_short_title': social_cards.shorten_title_for_square(base_title),
-            'has_existing_photo': bool(_find_existing_photo_path(app, db, draft_id, version)),
+            'has_existing_photo': bool(_find_existing_photo_row(app, db, draft_id, version)),
         }
 
     @app.post('/api/assets/cards/{draft_id}/generate', status_code=202)
@@ -1243,11 +1302,16 @@ def register(app, get_db, current, audit):
 
         cover_photo: bytes | None = None
         if data.use_existing_photo:
-            photo_path = _find_existing_photo_path(app, db, draft_id, data.version)
-            if photo_path:
+            photo_row = _find_existing_photo_row(app, db, draft_id, data.version)
+            if photo_row is not None:
+                local_photo = app.state.data_dir / 'assets' / photo_row.id
+                storage = getattr(app.state, 'storage', None)
                 try:
-                    cover_photo = photo_path.read_bytes()
-                except OSError:
+                    if storage is not None:
+                        cover_photo = storage.read_record_bytes(photo_row.payload, local_photo, db=db)
+                    else:
+                        cover_photo = local_photo.read_bytes()
+                except Exception:
                     cover_photo = None
 
         job_id = uid()
@@ -1355,7 +1419,8 @@ def register(app, get_db, current, audit):
         work = app.state.data_dir / 'social-cards' / job_id
         assets_dir = app.state.data_dir / 'assets'
         assets_dir.mkdir(parents=True, exist_ok=True)
-        written: list[Path] = []
+        storage = getattr(app.state, 'storage', None)
+        written: list[tuple[Path, dict]] = []
         created: list[dict] = []
         try:
             sort_order = _next_image_sort_order(db, draft.id, p['version'])
@@ -1368,8 +1433,12 @@ def register(app, get_db, current, audit):
                 role = item.get('role') if item.get('role') in ('cover', 'cover2', 'image') else 'image'
                 asset_id = uid()
                 target = assets_dir / asset_id
-                target.write_bytes(raw)
-                written.append(target)
+                oss_meta: dict = {}
+                if storage is not None:
+                    oss_meta = storage.save_bytes(f'assets/{asset_id}', raw, local_path=target, content_type='image/png', db=db)
+                else:
+                    target.write_bytes(raw)
+                written.append((target, oss_meta))
                 payload = {
                     'draft_id': draft.id,
                     'draft_version': p['version'],
@@ -1385,6 +1454,7 @@ def register(app, get_db, current, audit):
                     'label': item.get('label') or fname,
                     'card_style': p.get('style'),
                     'card_palette': p.get('palette'),
+                    **oss_meta,
                 }
                 if role == 'image':
                     payload['sort_order'] = sort_order
@@ -1411,7 +1481,10 @@ def register(app, get_db, current, audit):
             audit(db, user, f'排版生成并关联 {len(created)} 张内容卡片', draft.id)
             db.commit()
         except Exception:
-            for path in written:
-                path.unlink(missing_ok=True)
+            for path, meta in written:
+                if storage is not None:
+                    storage.delete_file(meta, path)
+                else:
+                    path.unlink(missing_ok=True)
             raise
         return {'assets': created, 'job': _social_card_job_view(job)}

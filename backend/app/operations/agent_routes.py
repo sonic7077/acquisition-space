@@ -14,7 +14,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 _FINALIZE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="agent-finalize")
 
-from fastapi import Depends, Header, HTTPException
+from fastapi import Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -676,7 +676,7 @@ def register_agent_routes(app):
         )
 
     @app.get("/internal/agents/assets/{asset_id:path}")
-    def download_asset(asset_id: str, action_id: str, node: ExecutorNode = Depends(agent_auth)):
+    def download_asset(asset_id: str, action_id: str, request: Request, node: ExecutorNode = Depends(agent_auth)):
         with app.state.Session() as db:
             cmd = db.scalar(
                 select(AgentCommand).where(
@@ -708,10 +708,20 @@ def register_agent_routes(app):
             asset = db.get(Record, asset_id)
             if not asset or asset.kind != "assets":
                 raise HTTPException(404, "资产不存在")
-            if (asset.payload or {}).get("storage_mode") == "local_path":
+            asset_payload = dict(asset.payload or {})
+            if asset_payload.get("storage_mode") == "local_path":
                 raise HTTPException(409, "本机路径资产不支持从服务端下载")
-            filename = asset.payload.get("filename") or f"{asset_id}.bin"
+            filename = asset_payload.get("filename") or f"{asset_id}.bin"
         path = app.state.data_dir / "assets" / asset_id
+        supports_redirect = request.headers.get("x-supports-oss-redirect", "").strip() == "1"
+        storage = getattr(app.state, "storage", None)
+        if storage is not None:
+            return storage.stream_or_redirect_for_agent(
+                asset_payload,
+                path,
+                filename=filename,
+                supports_redirect=supports_redirect,
+            )
         if not path.is_file():
             raise HTTPException(404, "资产文件缺失")
         return FileResponse(path, filename=filename)

@@ -494,13 +494,16 @@ def package_assets(db, app, user, draft, package):
     asset_ids = package.payload.get('asset_ids') or []
     if not asset_ids:
         return {}
+    storage = getattr(app.state, 'storage', None)
     assets = {}
     for key in asset_ids:
         row = db.get(Record, key)
+        local_p = app.state.data_dir / 'assets' / key
+        exists = storage.record_file_exists(row.payload if row else None, local_p) if storage else local_p.is_file()
         if (live_record(row, 'assets') and row.payload.get('draft_id') == draft.id
                 and row.payload.get('draft_version') == draft.payload['version']
                 and row.payload.get('source_type') == 'ai_generated'
-                and can_record(db, user, row) and (app.state.data_dir / 'assets' / key).is_file()):
+                and can_record(db, user, row) and exists):
             assets[row.payload['type']] = row
     return assets if 'video' in assets and len(assets) == len(asset_ids) else {}
 
@@ -520,6 +523,60 @@ def matching_reference(app, db, row):
 def file_digest(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+_QUOTA_OR_AUTH_HINT_TOKENS = ('余额不足', '欠费', '配额', '额度', 'API Key', '认证', '鉴权', 'code=50000')
+
+
+def _recent_audio_provider_warnings(
+    db,
+    user: User,
+    minimax_cred_source: str,
+    chanjing_audio_source: str,
+) -> dict[str, str]:
+    """Surface an early preflight warning if the most recent job on an audio provider hit quota/auth failure."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=12)).isoformat()
+    rows = db.scalars(
+        select(Record)
+        .where(Record.kind == 'pixel_media_jobs', Record.created_at >= cutoff)
+        .order_by(Record.created_at.desc())
+        .limit(30)
+    )
+    seen: set[str] = set()
+    warnings: dict[str, str] = {}
+    for row in rows:
+        if not live_record(row, 'pixel_media_jobs'):
+            continue
+        p = row.payload or {}
+        st = str(p.get('status') or '')
+        if st not in ('ready', 'attached', 'failed'):
+            continue
+        voice = str(p.get('voice') or '')
+        prov = 'chanjing' if voice in CHANJING_AUDIO_VOICES else 'minimax'
+        if prov in seen:
+            continue
+        # Match credential scope: personal credentials only inspect user's own jobs; system credentials inspect system jobs
+        if prov == 'minimax':
+            if minimax_cred_source == 'none':
+                continue
+            job_scope = p.get('minimax_credential_scope') or 'system'
+            if minimax_cred_source == 'personal' and row.owner_id != user.id:
+                continue
+            if minimax_cred_source == 'system' and job_scope == 'personal' and row.owner_id != user.id:
+                continue
+        else:
+            if chanjing_audio_source == 'none':
+                continue
+            if chanjing_audio_source == 'personal' and row.owner_id != user.id:
+                continue
+        seen.add(prov)
+        if st == 'failed':
+            err = str(p.get('error') or '').strip()
+            if err and any(tok in err for tok in _QUOTA_OR_AUTH_HINT_TOKENS):
+                warnings[prov] = err
+        if len(seen) >= 2:
+            break
+    return warnings
 
 
 def register(app, get_db, current, audit):
@@ -673,6 +730,7 @@ def register(app, get_db, current, audit):
                 for v in user_voices
             ],
             'minimax_model': (minimax_cfg.get('model') or minimax_tts.DEFAULT_MODEL) if minimax_enabled else '',
+            'audio_warnings': _recent_audio_provider_warnings(db, user, minimax_cred_source, chanjing_audio_source),
             'clone_available': False,
             'clone_unavailable_reason': None,
             'reference_configured': False,
@@ -1160,31 +1218,50 @@ def register(app, get_db, current, audit):
             asset_kind = 'cover' if index == 0 else 'cover2'
             media.append((cover_kind, asset_kind,
                           f'{label}封面-' + ('3x4' if cover_kind == 'portrait' else '4x3') + '.png'))
-        written = []
+        written: list[tuple[str, Path, dict]] = []
+        storage = getattr(app.state, 'storage', None)
         try:
             for output, kind, name in media:
-                filename, _ = OUTPUTS[output]
+                filename, mime = OUTPUTS[output]
                 source = source_dir / filename
                 if not source.is_file() or not 0 < source.stat().st_size <= MEDIA_LIMIT:
                     raise HTTPException(409, '生成文件不可用，请联系管理员')
                 asset_id = uid()
                 target = app.state.data_dir / 'assets' / asset_id
-                os.link(source, target)
-                written.append(target)
+                digest = file_digest(source)
+                oss_meta: dict = {}
+                if storage is not None:
+                    oss_meta = storage.save_file(
+                        f'assets/{asset_id}',
+                        source,
+                        local_target=target,
+                        content_type=mime,
+                        sha256_hex=digest,
+                        keep_local=False,
+                        link_local=True,
+                        db=db,
+                    )
+                else:
+                    os.link(source, target)
+                written.append((asset_id, target, oss_meta))
                 db.add(Record(id=asset_id, kind='assets', ip_id=draft.ip_id, owner_id=draft.owner_id, payload={
                     'draft_id': draft.id, 'draft_version': p['version'], 'type': kind, 'filename': name,
-                    'bytes': source.stat().st_size, 'hash': file_digest(source), 'source_type': 'ai_generated',
+                    'mime': mime, 'bytes': source.stat().st_size, 'hash': digest, 'source_type': 'ai_generated',
+                    **oss_meta,
                 }))
             row.payload = {**p, 'status': 'attached', 'cover': selected_covers[0] if selected_covers else None,
-                           'covers': selected_covers, 'asset_ids': [path.name for path in written]}
+                           'covers': selected_covers, 'asset_ids': [aid for aid, _, _ in written]}
             row.updated_at = now()
             if manual_media(draft):
                 draft.payload = {key: value for key, value in draft.payload.items() if key != 'manual_media_version'}
             audit(db, user, '预览并关联视频与封面' if selected_covers else '预览并关联视频', draft.id)
             db.commit()
         except Exception:
-            for path in written:
-                path.unlink(missing_ok=True)
+            for _, path, meta in written:
+                if storage is not None:
+                    storage.delete_file(meta, path)
+                else:
+                    path.unlink(missing_ok=True)
             raise
         return job_view(row)
 

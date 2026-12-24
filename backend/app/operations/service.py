@@ -4763,7 +4763,11 @@ class VcatOperationsService:
         p = asset.payload or {}
         if (p.get("storage_mode") or "server") == "local_path":
             return bool(str(p.get("local_path") or "").strip())
-        return (self.app.state.data_dir / "assets" / asset.id).is_file()
+        local_p = self.app.state.data_dir / "assets" / asset.id
+        storage = getattr(self.app.state, "storage", None)
+        if storage is not None:
+            return storage.record_file_exists(p, local_p)
+        return local_p.is_file()
 
     def _asset_snapshot_meta(self, asset: Record | None) -> dict[str, Any] | None:
         if not asset:
@@ -5681,8 +5685,53 @@ class VcatOperationsService:
         actor_label: str,
         wx_call: dict[str, Any],
     ) -> dict[str, Any]:
+        from contextlib import ExitStack
+
+        call_args = dict(wx_call)
+        oss_assets: dict[str, dict[str, Any]] = call_args.pop("_oss_assets", None) or {}
+        storage = getattr(self.app.state, "storage", None)
+
+        def _mat(stack: ExitStack, p: Path | None) -> Path | None:
+            if p is None or p.is_file():
+                return p
+            meta = oss_assets.get(p.name)
+            if meta and storage is not None:
+                try:
+                    return stack.enter_context(storage.materialize_record_path(meta, p))
+                except FileNotFoundError:
+                    return None
+            return p
+
         # Run WeChat cover/image upload & draft push completely outside any DB session.
-        wres = push_official_account_draft(**wx_call)
+        with ExitStack() as stack:
+            if oss_assets and storage is not None:
+                call_args["cover_path"] = _mat(stack, call_args.get("cover_path"))
+                call_args["body_image_paths"] = [
+                    mp for mp in (_mat(stack, bp) for bp in (call_args.get("body_image_paths") or [])) if mp is not None
+                ]
+                if isinstance(call_args.get("blocks_assets"), dict):
+                    call_args["blocks_assets"] = {
+                        aid: mp
+                        for aid, bp in call_args["blocks_assets"].items()
+                        if (mp := _mat(stack, bp)) is not None
+                    }
+                if isinstance(call_args.get("extra_articles"), list):
+                    mat_extras = []
+                    for art in call_args["extra_articles"]:
+                        art_copy = dict(art)
+                        art_copy["cover_path"] = _mat(stack, art_copy.get("cover_path"))
+                        art_copy["body_image_paths"] = [
+                            mp for mp in (_mat(stack, bp) for bp in (art_copy.get("body_image_paths") or [])) if mp is not None
+                        ]
+                        if isinstance(art_copy.get("blocks_assets"), dict):
+                            art_copy["blocks_assets"] = {
+                                aid: mp
+                                for aid, bp in art_copy["blocks_assets"].items()
+                                if (mp := _mat(stack, bp)) is not None
+                            }
+                        mat_extras.append(art_copy)
+                    call_args["extra_articles"] = mat_extras
+            wres = push_official_account_draft(**call_args)
         with self.Session() as db2:
             db2.connection().exec_driver_sql("BEGIN IMMEDIATE")
             a2 = db2.get(PublishAttempt, attempt_id)
@@ -5857,8 +5906,22 @@ class VcatOperationsService:
                 app_id = wx_creds["app_id"]
                 app_secret = wx_creds["app_secret"]
                 wx_opts = snap.get("platform_options") or {}
+                oss_assets: dict[str, dict[str, Any]] = {}
+
+                def _server_asset_path(aid: str | None) -> Path | None:
+                    if not aid:
+                        return None
+                    p_local = self.app.state.data_dir / "assets" / aid
+                    if p_local.is_file():
+                        return p_local
+                    arow = db.get(Record, aid)
+                    if self._asset_record_available(arow) and (arow.payload or {}).get("storage_mode") != "local_path":
+                        oss_assets[aid] = dict(arow.payload or {})
+                        return p_local
+                    return None
+
                 cover_path = (
-                    (self.app.state.data_dir / "assets" / snap["cover_asset_id"])
+                    _server_asset_path(snap["cover_asset_id"])
                     if snap.get("cover_asset_id") and (snap.get("cover_storage_mode") or "server") != "local_path"
                     else None
                 )
@@ -5868,26 +5931,26 @@ class VcatOperationsService:
                         continue
                     aid = img_meta.get("asset_id")
                     if aid and (img_meta.get("storage_mode") or "server") != "local_path":
-                        p_img = self.app.state.data_dir / "assets" / aid
-                        if p_img.is_file():
+                        p_img = _server_asset_path(aid)
+                        if p_img is not None:
                             body_image_paths.append(p_img)
                 # If cover/images were not captured in the initial snapshot (e.g. user uploaded cover before clicking retry),
                 # dynamically inspect the live draft's attached server media so retry immediately picks it up.
-                if (not cover_path or not cover_path.is_file()) and draft is not None:
+                if cover_path is None and draft is not None:
                     live_media = self.schedule_media(db, owner, draft)
                     live_cov = live_media.get("cover")
                     if live_cov and (live_cov.payload or {}).get("storage_mode", "server") != "local_path":
-                        p_cov = self.app.state.data_dir / "assets" / live_cov.id
-                        if p_cov.is_file():
+                        p_cov = _server_asset_path(live_cov.id)
+                        if p_cov is not None:
                             cover_path = p_cov
                     if not body_image_paths:
                         for live_img in (live_media.get("images") or []):
                             if (live_img.payload or {}).get("storage_mode", "server") != "local_path":
-                                p_img = self.app.state.data_dir / "assets" / live_img.id
-                                if p_img.is_file():
+                                p_img = _server_asset_path(live_img.id)
+                                if p_img is not None:
                                     body_image_paths.append(p_img)
                 # WeChat draft/add requires a cover thumb_media_id; fallback to first body image if cover wasn't set
-                if (not cover_path or not cover_path.is_file()) and body_image_paths:
+                if cover_path is None and body_image_paths:
                     cover_path = body_image_paths[0]
                     body_image_paths = body_image_paths[1:]
 
@@ -5946,8 +6009,8 @@ class VcatOperationsService:
                                 require_record(db, owner, arow)
                             except HTTPException:
                                 continue
-                            fp = self.app.state.data_dir / "assets" / aid
-                            if fp.is_file():
+                            fp = _server_asset_path(aid)
+                            if fp is not None:
                                 resolved_map[aid] = fp
                     return resolved_map
 
@@ -5971,17 +6034,17 @@ class VcatOperationsService:
                         ex_media = self.schedule_media(db, owner, ex_draft)
                         ex_cov = ex_media.get("cover")
                         ex_cov_path = (
-                            self.app.state.data_dir / "assets" / ex_cov.id
+                            _server_asset_path(ex_cov.id)
                             if ex_cov and (ex_cov.payload or {}).get("storage_mode", "server") != "local_path"
                             else None
                         )
                         ex_img_paths: list[Path] = []
                         for ex_img in (ex_media.get("images") or []):
                             if (ex_img.payload or {}).get("storage_mode", "server") != "local_path":
-                                ep = self.app.state.data_dir / "assets" / ex_img.id
-                                if ep.is_file():
+                                ep = _server_asset_path(ex_img.id)
+                                if ep is not None:
                                     ex_img_paths.append(ep)
-                        if (not ex_cov_path or not ex_cov_path.is_file()) and ex_img_paths:
+                        if ex_cov_path is None and ex_img_paths:
                             ex_cov_path = ex_img_paths[0]
                             ex_img_paths = ex_img_paths[1:]
                         ex_layout = (ex_draft.payload or {}).get("wechat_layout")
@@ -6018,6 +6081,7 @@ class VcatOperationsService:
                         "blocks_assets": blocks_assets,
                         "extra_articles": extra_articles or None,
                         "auto_default_cover": True,
+                        "_oss_assets": oss_assets,
                     },
                 }
 

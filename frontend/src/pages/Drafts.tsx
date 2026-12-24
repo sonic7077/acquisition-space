@@ -2,19 +2,19 @@ import { Pagination, usePagination, PaginatedList } from "../components/Paginati
 import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Search, Plus, Sparkles, ArrowDownToLine, Trash2, ArrowUpRight, FileText } from "lucide-react";
-import { post, patch, type Row } from "../api";
+import { api, post, patch, type Row } from "../api";
 import { Badge, Empty, Card, Modal, Field, Notice, fmt, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import { type Ctx, useRows, useRowsState, verifiedKnowledge } from "../context";
 import RewriteDialog from "./RewriteDialog";
 import { LiveReviewChecks, ReviewChecks, type CleanedFields, type ReviewCheck } from "./ReviewChecks";
 import RuleWarningConfirmModal, { collectDraftRuleWarnings, type UnifiedWarningItem } from "../components/RuleWarningConfirmModal";
-import { materialJumpTarget, resolveDraftMaterialId, sourcePlatform } from "./materialHelpers";
+import { materialJumpTarget, sourcePlatform } from "./materialHelpers";
 
 const PUBLISH_COPY_LIMIT = 500;
 
 export default function Drafts(c: Ctx & { initialDraftId?: string }) {
-  const { rows, loading: draftsLoading } = useRowsState("/drafts", c.version),
+  const { rows, loading: draftsLoading } = useRowsState("/drafts?view=summary", c.version),
     skills = useRows("/skills", c.version),
     [selected, setSelected] = useState(c.initialDraftId || ""),
     [q, setQ] = useState(""),
@@ -24,8 +24,10 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     [approving, setApproving] = useState(false),
     [approveWarnings, setApproveWarnings] = useState<UnifiedWarningItem[] | null>(null),
     [rewrite, setRewrite] = useState<Row | null>(null),
-    knowledge = useRows(c.can("knowledge") && (rows.length > 0 || Boolean(edit)) ? "/knowledge" : "", c.version),
-    materials = useRows(c.can("materials") && rows.length > 0 ? "/records/materials" : "", c.version);
+    [detailDraft, setDetailDraft] = useState<Row | null>(null),
+    [detailLoading, setDetailLoading] = useState(false),
+    detailCacheRef = useRef<Map<string, Row>>(new Map()),
+    knowledge = useRows(c.can("knowledge") && Boolean(edit) ? "/knowledge" : "", c.version);
 
   const sensitiveRefreshTriggered = useRef(false);
   useEffect(() => {
@@ -47,31 +49,56 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
       draftPage.goTo(Math.floor(index / draftPage.pageSize) + 1);
     }
   }, [c.initialDraftId, filteredDrafts, draftPage]);
-  const current = rows.find((d) => d.id === selected) || rows[0];
-  const draftById = useMemo(() => {
-    const map = new Map<string, Row>();
-    for (const d of rows) {
-      if (d?.id) map.set(String(d.id), d);
+  const selectedSummary = rows.find((d) => d.id === selected) || rows[0];
+  useEffect(() => {
+    if (!selectedSummary?.id) {
+      setDetailDraft(null);
+      setDetailLoading(false);
+      return;
     }
-    return map;
-  }, [rows]);
+    if (!selectedSummary._summary_only) {
+      setDetailDraft(selectedSummary);
+      setDetailLoading(false);
+      return;
+    }
+    const cacheKey = `${selectedSummary.id}:${selectedSummary.version ?? 1}:${c.version}`;
+    const cached = detailCacheRef.current.get(cacheKey);
+    if (cached) {
+      setDetailDraft(cached);
+      setDetailLoading(false);
+      return;
+    }
+    let active = true;
+    const controller = new AbortController();
+    setDetailLoading(true);
+    api<Row>(`/drafts/${encodeURIComponent(selectedSummary.id)}`, { signal: controller.signal, retries: 1 })
+      .then((full) => {
+        if (!active) return;
+        detailCacheRef.current.set(cacheKey, full);
+        setDetailDraft(full);
+        setDetailLoading(false);
+      })
+      .catch((err) => {
+        if (!active || (err instanceof DOMException && err.name === "AbortError")) return;
+        setDetailLoading(false);
+        c.notify(getError(err));
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [selectedSummary?.id, selectedSummary?.version, c.version]);
+
+  const current =
+    detailDraft && detailDraft.id === selectedSummary?.id
+      ? detailDraft
+      : selectedSummary && !selectedSummary._summary_only
+        ? selectedSummary
+        : null;
+
   const originMaterialInfo = useMemo(() => {
     if (!current) return null;
-    const resolvedId = resolveDraftMaterialId(current, draftById);
-    const liveMat = resolvedId ? materials.find((m) => m.id === resolvedId) : undefined;
     const serverOrigin = current.origin_material as Row | null | undefined;
-    if (liveMat) {
-      const target = materialJumpTarget(liveMat, true);
-      return {
-        id: String(liveMat.id),
-        title: String(liveMat.title || serverOrigin?.title || "未命名素材"),
-        platform: sourcePlatform(liveMat),
-        author: String(liveMat.author || serverOrigin?.author || ""),
-        canJump: c.can("materials"),
-        targetPage: target.page,
-        targetLabel: target.sectionLabel,
-      };
-    }
     if (serverOrigin && (serverOrigin.title || serverOrigin.id)) {
       const exists = Boolean(serverOrigin.exists && serverOrigin.id);
       const target = materialJumpTarget(serverOrigin, true);
@@ -86,7 +113,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
       };
     }
     return null;
-  }, [current, draftById, materials, c]);
+  }, [current, c]);
   const demand = current?.demand_snapshot;
   const demandHighlights: string[] = Array.isArray(current?.demand_highlights) ? current.demand_highlights : [];
   const isAnalysisOnly = (current?.checks as ReviewCheck[] | undefined)?.some(check => check.id === "analysis" && !check.passed);
@@ -562,6 +589,8 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 </PaginatedList>
               </div>
             </>
+          ) : selectedSummary && detailLoading ? (
+            <CartoonLoading compact text="正在读取稿件详情与合规体检…" />
           ) : (
             <Empty
               title="选择一条稿件开始审核"

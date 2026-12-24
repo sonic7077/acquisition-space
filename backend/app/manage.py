@@ -57,11 +57,13 @@ def backup(app, destination):
 
 def main():
     parser = argparse.ArgumentParser(description='获客空间本机管理工具')
-    parser.add_argument('action', choices=['reset-password', 'backup', 'import-legacy', 'chanjing-verify'])
+    parser.add_argument('action', choices=['reset-password', 'backup', 'import-legacy', 'chanjing-verify', 'migrate-oss'])
     parser.add_argument('--username')
     parser.add_argument('--destination')
     parser.add_argument('--source')
     parser.add_argument('--apply', action='store_true', help='实际写入；不传时仅预览')
+    parser.add_argument('--cleanup-local', action='store_true', help='迁移至 OSS 校验通过后清理本地副本')
+    parser.add_argument('--upload-oss', action='store_true', help='执行备份时同步将数据库快照归档上传至 OSS')
     args = parser.parse_args()
     if args.action == 'chanjing-verify':
         if not args.apply:
@@ -92,9 +94,24 @@ def main():
             if args.apply:
                 db.commit()
             print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif args.action == 'migrate-oss':
+        with app.state.Session() as db:
+            if args.apply:
+                db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            res = app.state.storage.migrate_existing_data(
+                db,
+                apply=args.apply,
+                cleanup_local=bool(args.cleanup_local and args.apply),
+            )
+            if args.apply:
+                db.commit()
+            print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
         target = args.destination or ('backups/' + datetime.now().strftime('%Y%m%d-%H%M%S'))
         print('备份已保存：' + str(backup(app, target)))
+        if args.upload_oss:
+            oss_res = app.state.storage.backup_database_to_oss()
+            print('云端 OSS 数据库快照已上传：' + json.dumps(oss_res, ensure_ascii=False))
 
 
 if __name__ == '__main__':

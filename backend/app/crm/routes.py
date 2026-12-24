@@ -999,11 +999,25 @@ def register_crm(app, get_db, current, audit, authenticated_user):
 
         row = require_crm_row(db, user, file_id, 'crm_file')
         p = row.payload or {}
-        path = Path(app.state.data_dir) / 'crm-files' / str(p.get('disk_name') or '')
-        if not path.exists():
+        dname = str(p.get('disk_name') or '').strip()
+        if not dname or '/' in dname or '\\' in dname:
             raise HTTPException(404, '附件文件已不存在')
+        path = Path(app.state.data_dir) / 'crm-files' / dname
         fname = str(p.get('file_name') or path.name)
         guessed_mime, _ = mimetypes.guess_type(fname)
+        storage = getattr(app.state, 'storage', None)
+        if storage is not None:
+            return storage.serve_record_file(
+                p,
+                path,
+                media_type=guessed_mime or 'application/octet-stream',
+                filename=fname,
+                inline=inline,
+                db=db,
+                not_found_detail='附件文件已不存在',
+            )
+        if not path.exists():
+            raise HTTPException(404, '附件文件已不存在')
         if inline:
             return FileResponse(path, media_type=guessed_mime or 'application/octet-stream')
         return FileResponse(path, filename=fname, media_type=guessed_mime or 'application/octet-stream')

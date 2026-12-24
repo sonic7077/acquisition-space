@@ -3159,13 +3159,26 @@ class VcatAgentRunner:
                         last_report = now_m
 
         try:
+            req_headers = {**self._srv_headers(), "X-Supports-Oss-Redirect": "1"}
+            redirect_url: str | None = None
             if self._server_client is not None:
-                with self._server_client.stream("GET", path, headers=self._srv_headers(), params=params) as resp:
-                    _consume_stream(resp)
+                with self._server_client.stream("GET", path, headers=req_headers, params=params) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                        redirect_url = resp.headers["location"]
+                    else:
+                        _consume_stream(resp)
             else:
                 with httpx.Client(base_url=self.server_url, timeout=httpx.Timeout(30.0, read=120.0), follow_redirects=False, trust_env=False) as c:
-                    with c.stream("GET", path, headers=self._srv_headers(), params=params) as resp:
-                        _consume_stream(resp)
+                    with c.stream("GET", path, headers=req_headers, params=params) as resp:
+                        if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                            redirect_url = resp.headers["location"]
+                        else:
+                            _consume_stream(resp)
+            if redirect_url:
+                self._validate_external_url(redirect_url)
+                with httpx.Client(timeout=httpx.Timeout(30.0, read=180.0), follow_redirects=True, trust_env=False) as oss_c:
+                    with oss_c.stream("GET", redirect_url) as oss_resp:
+                        _consume_stream(oss_resp)
             digest = h.hexdigest()
             if expected and digest != expected:
                 raise ValueError(f"媒体文件校验失败(SHA-256不匹配): {asset_id}")

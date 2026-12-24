@@ -215,6 +215,21 @@ const CONFIG: Record<
       ["author", "默认作者名（最多 8 字，可选）"],
     ],
   },
+  oss: {
+    name: "对象存储 OSS",
+    desc: "对接阿里云 OSS / 腾讯云 COS / S3 兼容私有数据桶，统一托管视频、封面、图文配图、知识库原件、客户附件与数据库异地快照；保持历史本地文件无缝双读兼容。",
+    fields: [
+      ["provider", "对象存储厂商", "oss_provider"],
+      ["bucket", "Bucket 数据桶名称"],
+      ["endpoint", "公网 Endpoint（外网访问地域域名）"],
+      ["internal_endpoint", "内网 Endpoint（同地域免流量直连，可选）"],
+      ["public_domain", "自定义 CDN / 绑定域名（可选）"],
+      ["region", "所属地域 Region（可选，留空自动推断）"],
+      ["prefix", "对象路径前缀（默认 acq）"],
+      ["access_key_id", "AccessKey ID / SecretId"],
+      ["access_key_secret", "AccessKey Secret / SecretKey", "password"],
+    ],
+  },
   executor: {
     name: "发布执行器",
     desc: "1:1 本机伴生模式：每位操作者在个人电脑运行本机执行端，此处仅配置定时调度窗口、安全开关与安装包地址。",
@@ -280,7 +295,11 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
     [discoveryPlat, setDiscoveryPlat] = useState<"douyin" | "xiaohongshu" | "wechat_channels">("douyin"),
     [discoveryDraft, setDiscoveryDraft] = useState<Record<string, Record<string, string>>>(() => buildDiscoveryDraft(null)),
     [discoveryVerify, setDiscoveryVerify] = useState<Row | null>(null),
-    [verifyingDiscovery, setVerifyingDiscovery] = useState(false);
+    [verifyingDiscovery, setVerifyingDiscovery] = useState(false),
+    [ossMigrateInfo, setOssMigrateInfo] = useState<Row | null>(null),
+    [ossCleanupLocal, setOssCleanupLocal] = useState(false),
+    [ossBackupResult, setOssBackupResult] = useState<Row | null>(null),
+    [ossActionBusy, setOssActionBusy] = useState(false);
   const isChanjing = tab === "framevideo";
   useEffect(() => {
     if (settings?.discovery) {
@@ -391,6 +410,75 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
       setBusy(false);
     }
   }
+  async function checkOssConnection() {
+    setBusy(true);
+    setConnectionCheck(previous => ({
+      ...previous,
+      oss: { message: "正在执行数据桶闭环读写探针（写入 → 读取校验 → 签名链接 → 清理探针）…" },
+    }));
+    try {
+      const formEl = document.querySelector("form.settings-form") as HTMLFormElement | null;
+      const override: Row = {};
+      if (formEl) {
+        const fd = new FormData(formEl);
+        for (const k of ["provider", "bucket", "endpoint", "internal_endpoint", "public_domain", "region", "prefix", "access_key_id"]) {
+          const val = fd.get(k);
+          if (val !== null) override[k] = String(val).trim();
+        }
+        const rawSecret = String(fd.get("access_key_secret") || "").trim();
+        if (rawSecret) override.access_key_secret = rawSecret;
+        override.path_style = fd.get("path_style") === "on";
+      }
+      const res = await post("/settings/oss/test", override);
+      const providerNames: Record<string, string> = {
+        aliyun_oss: "阿里云 OSS (V1 原生签名)",
+        tencent_cos: "腾讯云 COS (SigV4)",
+        s3_compatible: "S3 兼容存储 (SigV4)",
+      };
+      setConnectionCheck(previous => ({
+        ...previous,
+        oss: {
+          message: `OSS 读写连接测试通过：${providerNames[res.provider] || res.provider} · Bucket「${res.bucket}」· 地域 ${res.region} · 签名域名 ${res.presigned_host} · 耗时 ${res.latency_ms}ms`,
+        },
+      }));
+    } catch (err) {
+      setConnectionCheck(previous => ({
+        ...previous,
+        oss: { message: getError(err), error: true },
+      }));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function scanOrRunOssMigration(apply: boolean) {
+    setOssActionBusy(true);
+    try {
+      const res = await post("/settings/oss/migrate", {
+        apply,
+        cleanup_local: apply ? ossCleanupLocal : false,
+      });
+      setOssMigrateInfo(res);
+      if (apply) {
+        c.notify(`已完成存量迁移：共同步 ${res?.migrated_count ?? 0} 个媒体文件至 OSS 数据桶`);
+      }
+    } catch (err) {
+      c.notify(getError(err));
+    } finally {
+      setOssActionBusy(false);
+    }
+  }
+  async function runOssDatabaseBackup() {
+    setOssActionBusy(true);
+    try {
+      const res = await post("/settings/oss/backup", {});
+      setOssBackupResult(res);
+      c.notify(`数据库异地备份已上传至 OSS：${res?.object_key}`);
+    } catch (err) {
+      c.notify(getError(err));
+    } finally {
+      setOssActionBusy(false);
+    }
+  }
   async function verifyDiscoveryRulesLive() {
     setVerifyingDiscovery(true);
     try {
@@ -439,7 +527,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
         } else data[key] = key === "overlap_max" ? Number(v) / 100 : type === "number" ? Number(v) : v;
       });
     }
-    if (isChanjing || ["model","collection","feishu","image_generation","minimax_tts","wechat"].includes(tab)) data.enabled = f.get("enabled") === "on";
+    if (isChanjing || ["model","collection","feishu","image_generation","minimax_tts","wechat","oss"].includes(tab)) data.enabled = f.get("enabled") === "on";
     if (tab === "collection") {
       data.backup_enabled = f.get("backup_enabled") === "on";
       const lowFanRules: Row = {};
@@ -490,6 +578,10 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
     if (tab === "wechat") {
       data.enable_freepublish = f.get("enable_freepublish") === "on";
       data.need_open_comment = f.get("need_open_comment") === "on";
+    }
+    if (tab === "oss") {
+      data.direct_upload = f.get("direct_upload") === "on";
+      data.path_style = f.get("path_style") === "on";
     }
     if (tab === "pixel_media") {
       data.enabled = f.get("enabled") === "on";
@@ -667,7 +759,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                     : tab === "wechat" && key === "app_secret"
                       ? "AppSecret 寻找位置：登录微信公众平台（https://mp.weixin.qq.com）→ 左侧菜单「设置与开发 → 基本配置」→「公众号开发信息」→「开发者密码(AppSecret)」点击「启用 / 重置」并管理员扫码验证后复制保存（仅生成时明文展示一次）；同时记得在同一页「IP白名单」添加本系统服务器出口 IP。"
                       : "";
-                const control = type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "tikhub_base_url" ? <select name={key} defaultValue={settings[tab]?.base_url || "https://api.tikhub.dev"}><option value="https://api.tikhub.dev">https://api.tikhub.dev（中国大陆加速线路，推荐）</option><option value="https://api.tikhub.io">https://api.tikhub.io（国际主线路）</option></select> : type === "backup_provider" ? <select name={key} defaultValue={settings[tab]?.backup_provider || "none"}><option value="none">不启用备源（仅使用 TikHub 双线路）</option><option value="justoneapi">JustOneAPI（极致数据 · 支持抖音/小红书）</option><option value="302ai">302.ai 工具 API（支持抖音/小红书）</option></select> : type === "minimax_model" ? <select name={key} defaultValue={settings[tab]?.model || "speech-2.8-hd"}><option value="speech-2.8-hd">高拟真标准版（推荐）</option><option value="speech-2.8-turbo">极速低延迟版</option><option value="speech-02-hd">经典高拟真版</option><option value="speech-02-turbo">经典极速版</option><option value="speech-2.6-hd">标准版 2.6</option><option value="speech-2.6-turbo">极速版 2.6</option></select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
+                const control = type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "oss_provider" ? <select id={`sys-setting-${tab}-${key}`} name={key} defaultValue={settings.oss?.provider || "auto"}><option value="auto">自动识别（按 Endpoint 自动匹配阿里云 OSS / 腾讯云 COS / S3）</option><option value="aliyun_oss">阿里云 OSS（原生 V1 签名）</option><option value="tencent_cos">腾讯云 COS（AWS SigV4 兼容）</option><option value="s3_compatible">通用 S3 兼容（华为云 OBS / 火山 TOS / MinIO / R2）</option></select> : type === "tikhub_base_url" ? <select name={key} defaultValue={settings[tab]?.base_url || "https://api.tikhub.dev"}><option value="https://api.tikhub.dev">https://api.tikhub.dev（中国大陆加速线路，推荐）</option><option value="https://api.tikhub.io">https://api.tikhub.io（国际主线路）</option></select> : type === "backup_provider" ? <select name={key} defaultValue={settings[tab]?.backup_provider || "none"}><option value="none">不启用备源（仅使用 TikHub 双线路）</option><option value="justoneapi">JustOneAPI（极致数据 · 支持抖音/小红书）</option><option value="302ai">302.ai 工具 API（支持抖音/小红书）</option></select> : type === "minimax_model" ? <select name={key} defaultValue={settings[tab]?.model || "speech-2.8-hd"}><option value="speech-2.8-hd">高拟真标准版（推荐）</option><option value="speech-2.8-turbo">极速低延迟版</option><option value="speech-02-hd">经典高拟真版</option><option value="speech-02-turbo">经典极速版</option><option value="speech-2.6-hd">标准版 2.6</option><option value="speech-2.6-turbo">极速版 2.6</option></select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
                     id={`sys-setting-${tab}-${key}`}
                     name={key}
                     type={type === "int" || type === "float" ? "number" : (type || "text")}
@@ -679,14 +771,22 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                     defaultValue={
                       key === "overlap_max" ? Number(((settings.rules?.overlap_max ?? .08) * 100).toPrecision(15))
                       : key === "overlap_min" ? (settings.rules?.overlap_min ?? 8)
-                      : type === "password" ? "" : ((isChanjing && key === "app_id" ? (settings.framevideo?.app_id || settings.chanjing_agent?.app_id || "") : settings[tab]?.[key]) ?? (key === "base_url" && tab === "collection" ? "https://api.tikhub.dev" : key === "base_url" && tab === "minimax_tts" ? "https://api.minimaxi.com/v1" : key === "daily_budget" ? 100 : key === "prepublish_lead_minutes" ? 120 : key === "catchup_minutes" || key === "preflight_minutes" ? 30 : key === "draft_retry_max" ? 3 : key === "draft_retry_interval_minutes" ? 10 : key === "account_active_probe_interval_minutes" ? 60 : ""))
+                      : type === "password" ? "" : ((isChanjing && key === "app_id" ? (settings.framevideo?.app_id || settings.chanjing_agent?.app_id || "") : settings[tab]?.[key]) ?? (key === "base_url" && tab === "collection" ? "https://api.tikhub.dev" : key === "base_url" && tab === "minimax_tts" ? "https://api.minimaxi.com/v1" : key === "prefix" && tab === "oss" ? "acq" : key === "daily_budget" ? 100 : key === "prepublish_lead_minutes" ? 120 : key === "catchup_minutes" || key === "preflight_minutes" ? 30 : key === "draft_retry_max" ? 3 : key === "draft_retry_interval_minutes" ? 10 : key === "account_active_probe_interval_minutes" ? 60 : ""))
                     }
                     placeholder={
                       type === "password"
                         ? "留空保留原值，输入新值替换"
                         : key === "backup_base_url"
                           ? "例如 https://api.justoneapi.com 或 https://api.302.ai（留空自动填充）"
-                          : undefined
+                          : tab === "oss" && key === "bucket"
+                            ? "例如 acq-media-prod（腾讯云 COS 请带 APPID 后缀如 acq-1250000000）"
+                            : tab === "oss" && key === "endpoint"
+                              ? "例如 oss-cn-beijing.aliyuncs.com 或 cos.ap-shanghai.myqcloud.com"
+                              : tab === "oss" && key === "internal_endpoint"
+                                ? "同云同地域可填内网域名如 oss-cn-beijing-internal.aliyuncs.com，跨云请留空"
+                                : tab === "oss" && key === "public_domain"
+                                  ? "已绑定 CNAME/CDN 时填写（如 https://cdn.example.com），未绑定请留空"
+                                  : undefined
                     }
                   />;
                 if (wechatTip) {
@@ -887,6 +987,23 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                   未认证订阅号可正常自动推草稿箱（含封面与正文插图）；已认证公众号勾选上方开关后支持定时自动正式发表与自动回填文章链接。
                 </p>
               </>}
+              {tab === "oss" && <>
+                <label className="check-row">
+                  <input name="enabled" type="checkbox" defaultChecked={Boolean(settings.oss?.enabled)} />
+                  启用对象存储 OSS（新上传与生成的媒体、知识库原件、客户附件自动写入数据桶；历史本地文件自动双读兼容）
+                </label>
+                <label className="check-row">
+                  <input name="direct_upload" type="checkbox" defaultChecked={Boolean(settings.oss?.direct_upload)} />
+                  开启浏览器大文件直传 OSS（需在数据桶跨域设置 CORS 放行 PUT；未配置 CORS 时自动无感回退服务端中转）
+                </label>
+                <label className="check-row">
+                  <input name="path_style" type="checkbox" defaultChecked={Boolean(settings.oss?.path_style)} />
+                  使用 Path-Style 路径访问（仅自建 MinIO 使用，阿里云 OSS / 腾讯云 COS 请保持不勾选）
+                </label>
+                <p className="muted" style={{ fontSize: 12, lineHeight: 1.6 }}>
+                  推荐将数据桶读写权限设为<strong>私有（Private）</strong>：系统会在核验成员权限后自动签发 15 分钟短期访问地址（302 跳转直出），图片预览、视频拖拽播放与本机执行端拉取素材均不占用业务服务器带宽，且无需配置 CORS 即可预览下载。
+                </p>
+              </>}
               {isChanjing && <>
                 <label className="check-row"><input name="enabled" type="checkbox"
                   defaultChecked={Boolean(settings.framevideo?.enabled || settings.chanjing_agent?.enabled)} />启用数字人</label>
@@ -918,6 +1035,11 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                 {tab === "wechat" && (
                   <button type="button" disabled={busy} onClick={checkWechatConnection}>
                     测试微信连通性
+                  </button>
+                )}
+                {tab === "oss" && (
+                  <button type="button" data-testid="btn-test-oss" disabled={busy} onClick={checkOssConnection}>
+                    测试 OSS 读写连接
                   </button>
                 )}
                 {tab === "discovery" && (
@@ -955,6 +1077,12 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                 <p role={connectionCheck.wechat.error ? "alert" : "status"}
                   className={connectionCheck.wechat.error ? "error-text" : "muted"}>
                   {connectionCheck.wechat.message}
+                </p>
+              )}
+              {tab === "oss" && connectionCheck.oss && (
+                <p role={connectionCheck.oss.error ? "alert" : "status"}
+                  className={connectionCheck.oss.error ? "error-text" : "muted"}>
+                  {connectionCheck.oss.message}
                 </p>
               )}
               {tab === "discovery" && discoveryVerify && (
@@ -1036,6 +1164,99 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
               run={c.run}
               onSettingsUpdated={setSettings}
             />
+          )}
+          {tab === "oss" && settings && (
+            <div className="schema-preview" style={{ marginTop: 18, display: "grid", gap: 12 }}>
+              <h3 style={{ margin: 0, fontSize: 15 }}>存量媒体迁移与数据库异地备份</h3>
+              <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+                保存并测试通过数据桶后，可一键扫描并迁移服务器本地历史媒体（视频、封面、配图、知识库原件、客户附件）至 OSS，支持断点续传与幂等跳过；同时可随时将主数据库在线快照压缩归档至数据桶 <code>backups/</code> 目录。
+              </p>
+              <div className="button-row" style={{ alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+                <button
+                  type="button"
+                  disabled={busy || ossActionBusy}
+                  onClick={() => scanOrRunOssMigration(false)}
+                >
+                  扫描本地待迁移文件
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={busy || ossActionBusy || !settings.oss?.is_configured}
+                  onClick={() => scanOrRunOssMigration(true)}
+                >
+                  一键迁移存量媒体至 OSS
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || ossActionBusy || !settings.oss?.is_configured}
+                  onClick={runOssDatabaseBackup}
+                >
+                  立即备份数据库快照至 OSS
+                </button>
+              </div>
+              <label className="check-row" style={{ fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  checked={ossCleanupLocal}
+                  onChange={(ev) => setOssCleanupLocal(ev.target.checked)}
+                />
+                存量迁移远端大小校验通过后，同步清理服务器本地旧副本以释放磁盘（默认不勾选，保留双副本过渡）
+              </label>
+              {ossMigrateInfo && (
+                <div
+                  style={{
+                    padding: "10px 14px",
+                    borderRadius: 8,
+                    border: "1px solid #cbd5e1",
+                    background: "#f8fafc",
+                    fontSize: 13,
+                    lineHeight: 1.7,
+                  }}
+                >
+                  {ossMigrateInfo.apply ? (
+                    <div>
+                      <strong>存量迁移完成：</strong>本次成功上传 <strong>{ossMigrateInfo.migrated_count}</strong> 个文件（
+                      {((Number(ossMigrateInfo.migrated_bytes || 0)) / 1024 / 1024).toFixed(2)} MB），累计已在 OSS 托管{" "}
+                      <strong>{ossMigrateInfo.already_oss_count}</strong> 个文件
+                      {ossMigrateInfo.cleaned_local_count ? `，已清理本地副本 ${ossMigrateInfo.cleaned_local_count} 个` : ""}。
+                    </div>
+                  ) : (
+                    <div>
+                      <strong>本地扫描结果：</strong>待迁移 <strong>{ossMigrateInfo.pending_count}</strong> 个文件（共{" "}
+                      {((Number(ossMigrateInfo.pending_bytes || 0)) / 1024 / 1024).toFixed(2)} MB）· 已在 OSS 托管{" "}
+                      <strong>{ossMigrateInfo.already_oss_count}</strong> 个。
+                      {ossMigrateInfo.categories && (
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          明细：媒体资产 {ossMigrateInfo.categories.assets?.pending ?? 0} 个 · 知识图库{" "}
+                          {ossMigrateInfo.categories.kb_images?.pending ?? 0} 个 · 知识库原件{" "}
+                          {ossMigrateInfo.categories.knowledge_files?.pending ?? 0} 个 · 客户附件{" "}
+                          {ossMigrateInfo.categories.crm_files?.pending ?? 0} 个
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+              {ossBackupResult && (
+                <div
+                  style={{
+                    padding: "10px 14px",
+                    borderRadius: 8,
+                    border: "1px solid #86efac",
+                    background: "#f0fdf4",
+                    fontSize: 13,
+                    lineHeight: 1.6,
+                    color: "#166534",
+                  }}
+                >
+                  <strong>✓ 云端数据库快照归档成功：</strong>
+                  <code>{ossBackupResult.object_key}</code>（
+                  {((Number(ossBackupResult.bytes || 0)) / 1024 / 1024).toFixed(2)} MB · SHA-256 前缀{" "}
+                  <code>{String(ossBackupResult.sha256 || "").slice(0, 12)}</code>）
+                </div>
+              )}
+            </div>
           )}
           {tab === "rules" && <div className="schema-preview">
             <h3>自动阻塞项</h3>

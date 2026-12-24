@@ -387,7 +387,18 @@ def save_kb_image(
 
     rec_id = uid()
     target = _kb_images_dir(app) / f'{rec_id}.{ext}'
-    target.write_bytes(raw_bytes)
+    storage = getattr(app.state, 'storage', None)
+    oss_meta: dict[str, Any] = {}
+    if storage is not None:
+        oss_meta = storage.save_bytes(
+            f'kb-images/{rec_id}.{ext}',
+            raw_bytes,
+            local_path=target,
+            content_type=final_mime,
+            db=db,
+        )
+    else:
+        target.write_bytes(raw_bytes)
 
     payload = {
         'title': str(title or '未命名图片').strip()[:120] or '未命名图片',
@@ -416,6 +427,7 @@ def save_kb_image(
         'tags': clean_tags,
         'draft_id': draft_id,
         'created_by_name': getattr(user, 'name', '') or getattr(user, 'username', ''),
+        **oss_meta,
     }
     row = Record(id=rec_id, kind=KB_IMAGE_KIND, ip_id=None, owner_id=user.id, payload=payload)
     db.add(row)
@@ -964,6 +976,17 @@ def register(app, get_db, current, audit):
             raise HTTPException(404, '图库图片不存在')
         require_record(db, user, row)
         path = _kb_image_file_path(app, row)
+        storage = getattr(app.state, 'storage', None)
+        if storage is not None:
+            return storage.serve_record_file(
+                row.payload,
+                path,
+                media_type=(row.payload or {}).get('mime') or 'image/png',
+                inline=True,
+                cache_control='private, max-age=3600',
+                db=db,
+                not_found_detail='图片文件不存在',
+            )
         if not path.is_file():
             raise HTTPException(404, '图片文件不存在')
         return FileResponse(path, media_type=(row.payload or {}).get('mime') or 'image/png', headers={'Cache-Control': 'private, max-age=3600'})
@@ -1044,11 +1067,16 @@ def register(app, get_db, current, audit):
             raise HTTPException(404, '图库图片不存在')
         require_record(db, user, row, write=True)
         path = _kb_image_file_path(app, row)
-        title = (row.payload or {}).get('title') or image_id
+        old_payload = dict(row.payload or {})
+        title = old_payload.get('title') or image_id
         db.delete(row)
         audit(db, user, f'删除知识库图库图片：{title}', image_id)
         db.commit()
-        path.unlink(missing_ok=True)
+        storage = getattr(app.state, 'storage', None)
+        if storage is not None:
+            storage.delete_file(old_payload, path)
+        else:
+            path.unlink(missing_ok=True)
         return {'deleted': True, 'id': image_id}
 
     @app.post('/api/assets/kb-images/{draft_id}/attach')
@@ -1056,7 +1084,8 @@ def register(app, get_db, current, audit):
         draft = _require_draft(db, user, draft_id, write=True, version=data.version)
         assets_dir = app.state.data_dir / 'assets'
         assets_dir.mkdir(parents=True, exist_ok=True)
-        written: list[Path] = []
+        storage = getattr(app.state, 'storage', None)
+        written: list[tuple[Path, dict[str, Any]]] = []
         created: list[dict[str, Any]] = []
         try:
             sort_order = _next_image_sort_order(db, draft.id, data.version)
@@ -1065,9 +1094,10 @@ def register(app, get_db, current, audit):
                 if not live_record(kb_row, KB_IMAGE_KIND) or not can_record(db, user, kb_row):
                     raise HTTPException(404, f'图库图片不存在：{img_id}')
                 src = _kb_image_file_path(app, kb_row)
-                if not src.is_file():
-                    raise HTTPException(404, f'图库图片文件缺失：{img_id}')
-                raw = src.read_bytes()
+                try:
+                    raw = storage.read_record_bytes(kb_row.payload, src, db=db) if storage is not None else src.read_bytes()
+                except FileNotFoundError:
+                    raise HTTPException(404, f'图库图片文件缺失：{img_id}') from None
                 kp = kb_row.payload or {}
                 if data.target_role in ('cover', 'cover2', 'image'):
                     role = data.target_role
@@ -1077,8 +1107,13 @@ def register(app, get_db, current, audit):
                     role = 'image'
                 asset_id = uid()
                 target = assets_dir / asset_id
-                target.write_bytes(raw)
-                written.append(target)
+                img_mime = kp.get('mime') or 'image/png'
+                oss_meta: dict[str, Any] = {}
+                if storage is not None:
+                    oss_meta = storage.save_bytes(f'assets/{asset_id}', raw, local_path=target, content_type=img_mime, db=db)
+                else:
+                    target.write_bytes(raw)
+                written.append((target, oss_meta))
                 ext = kp.get('ext') or 'png'
                 fname = f'kb-{img_id[:8]}.{ext}'
                 payload = {
@@ -1086,7 +1121,7 @@ def register(app, get_db, current, audit):
                     'draft_version': data.version,
                     'type': role,
                     'filename': fname,
-                    'mime': kp.get('mime') or 'image/png',
+                    'mime': img_mime,
                     'bytes': len(raw),
                     'hash': kp.get('sha256') or hashlib.sha256(raw).hexdigest(),
                     'storage_mode': 'server_managed',
@@ -1095,6 +1130,7 @@ def register(app, get_db, current, audit):
                     'ratio': kp.get('ratio') or '3:4',
                     'dimensions': [int(kp.get('width') or 0), int(kp.get('height') or 0)],
                     'label': kp.get('title') or fname,
+                    **oss_meta,
                 }
                 if role == 'image':
                     payload['sort_order'] = sort_order
@@ -1110,7 +1146,10 @@ def register(app, get_db, current, audit):
             audit(db, user, f'从知识库存储图库关联 {len(created)} 张图片至稿件', draft.id)
             db.commit()
         except Exception:
-            for path in written:
-                path.unlink(missing_ok=True)
+            for path, meta in written:
+                if storage is not None:
+                    storage.delete_file(meta, path)
+                else:
+                    path.unlink(missing_ok=True)
             raise
         return {'assets': created, 'attached': len(created)}
