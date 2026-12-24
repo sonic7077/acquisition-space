@@ -557,7 +557,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                   <p style={{ whiteSpace: "pre-wrap" }}>{current.reference}</p>
                 </details>
               )}
-              {current.writer_snapshot&&<details className="draft-output-details"><summary>标签、评论洞察与事实核查</summary><p>标签：{current.tags?.join(" / ")||"未提供"}</p><h4>评论洞察</h4><p>{current.comment_insights||"无"}</p><h4>事实核查（仍需人工核实）</h4><p>{current.fact_check||"未提供，需人工核实"}</p>{current.extras&&<p>{current.extras}</p>}<details><summary>本次写手SKILL快照</summary><pre className="writer-history">{current.writer_snapshot.skill_text || "写手来源未共享"}</pre></details></details>}
               {current.return_reason && (
                 <p className="error-text">退回原因：{current.return_reason}</p>
               )}
