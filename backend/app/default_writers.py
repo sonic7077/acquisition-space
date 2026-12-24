@@ -538,6 +538,9 @@ def register(app, get_db, current, audit):
         db.rollback()
         raw = file.file.read(MAX_ORAL_MEDIA_FILE + 1)
         transcript_text = _extract_oral_text_from_upload(filename, raw)
+        if Path(filename).suffix.lower() in ORAL_MEDIA_EXTENSIONS:
+            from .integrations.transcript import polish_asr_transcript
+            transcript_text = polish_asr_transcript(app, transcript_text, title=Path(filename).stem)
         result = _analyze_oral_transcript(app, db, transcript_text, filename, speaker=speaker.strip(), model_cfg=model_cfg)
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         audit(db, user, '解析老板日常口播文件', f'{skill}:{result["filename"]}')

@@ -337,19 +337,14 @@ def register(app,get_db,current,audit):
                 if j.payload.get('status') in ('completed', 'failed') and _is_recent_iso(j.updated_at or j.created_at, minutes=20):
                     recent = j
                     break
-        hide_ref = (
-            source_kind == 'materials'
-            and user.role != 'admin'
-            and (bool(supported_identity(mat.payload or {})) or not _is_manual_material_payload(mat.payload or {}))
-        )
         return {
-            'active_job': _job_for_dialog(active, user, hide_reference=hide_ref) if active else None,
-            'recent_job': _job_for_dialog(recent, user, hide_reference=hide_ref) if recent else None,
+            'active_job': _job_for_dialog(active, user) if active else None,
+            'recent_job': _job_for_dialog(recent, user) if recent else None,
         }
 
     @app.post('/api/materials/{key}/writing/context')
     def preview(key:str,data:MaterialInput,user=Depends(current),db=Depends(get_db)):
-        return assemble(db,user,key,data,allow_auto_transcript=(user.role == 'admin'))
+        return assemble(db,user,key,data)
 
     @app.post('/api/materials/{key}/writing')
     def submit(key:str,data:MaterialInput,user=Depends(current),db=Depends(get_db)):

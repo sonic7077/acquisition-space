@@ -170,6 +170,8 @@ export default function RewriteDialog({
   const [recentJob, setRecentJob] = useState<Row | null>(null);
   const [checkingJob, setCheckingJob] = useState(false);
   const [pollError, setPollError] = useState('');
+  const [proofreading, setProofreading] = useState(false);
+  const [proofreadNote, setProofreadNote] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const jobPanel = useRef<HTMLDivElement>(null);
 
@@ -260,6 +262,32 @@ export default function RewriteDialog({
   }, [jobId, generating]);
 
   const valid = !!chosen && (skill !== 'viral-rewrite-writer' || (!!reference.trim() && confirmed));
+
+  async function runTranscriptProofread() {
+    const currentText = reference.trim();
+    if (!currentText || proofreading) return;
+    setProofreading(true);
+    setProofreadNote('正在通过 AI 模型校验纠正原始口播错别字…');
+    try {
+      const res = await c.run(() =>
+        post('/transcripts/proofread', {
+          text: currentText,
+          title: String(draft.title || ''),
+        }),
+      );
+      if (res?.text) {
+        setReference(String(res.text));
+        invalidate();
+        const msg = res.changed ? '✓ AI 已修正口播同音错别字与标点，请核对' : '✓ AI 校验完成，未发现明显口播错别字';
+        setProofreadNote(msg);
+        c.notify(msg);
+      } else {
+        setProofreadNote('');
+      }
+    } finally {
+      setProofreading(false);
+    }
+  }
 
   async function submit(generate: boolean) {
     if (!chosen) return;
@@ -354,17 +382,33 @@ export default function RewriteDialog({
         </Field>
       </div>
       {!writers.length && <Notice>默认写手正在加载。老板档案可在「规则管理」完善内容并生成老板说明书。</Notice>}
-      <Field label="对标逐字稿">
+      <Field label="原始口播文案（对标逐字稿）">
         <textarea
           aria-label="对标逐字稿"
           rows={5}
           maxLength={20000}
           disabled={!!job}
           value={reference}
-          onChange={(e) => { setReference(e.target.value); if (skill !== 'viral-rewrite-writer') setConfirmed(false); invalidate(); }}
-          placeholder="粘贴已核对的口播全文；视频标题、描述不能代替逐字稿。"
+          onChange={(e) => { setReference(e.target.value); setProofreadNote(''); if (skill !== 'viral-rewrite-writer') setConfirmed(false); invalidate(); }}
+          placeholder="粘贴或核对原始口播全文；视频标题、描述不能代替逐字稿。"
         />
       </Field>
+      {!job && reference.trim().length >= 8 && (
+        <div className="button-row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          <button
+            type="button"
+            disabled={busy || proofreading}
+            onClick={() => void runTranscriptProofread()}
+          >
+            {proofreading ? 'AI 校验纠错中…' : 'AI 校验纠错'}
+          </button>
+          {proofreadNote && (
+            <span className="muted" role="status" style={{ fontSize: 12 }}>
+              {proofreadNote}
+            </span>
+          )}
+        </div>
+      )}
       <label className="check-row">
         <input
           aria-label="我确认这是已核对的逐字稿"

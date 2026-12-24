@@ -3633,8 +3633,7 @@ def create_app(data_dir=None):
             and transcript.payload.get('text')
         )
         if has_transcript:
-            text = transcript.payload['text'] if (user.role == 'admin' or is_own_or_manual) else ''
-            return material, text
+            return material, transcript.payload['text']
         if is_own_or_manual:
             return material, str(p.get('body') or '')
         raise HTTPException(409, '素材逐字稿提取完成后可查看复盘')

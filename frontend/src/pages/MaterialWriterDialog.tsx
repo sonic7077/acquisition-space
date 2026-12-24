@@ -17,6 +17,9 @@ type TranscriptResult = {
   stage?: string;
   text?: string;
   has_text?: boolean;
+  proofread?: boolean;
+  proofread_changed?: boolean;
+  model_proofread_available?: boolean;
   cached?: boolean;
   error?: string;
   feishu?: FeishuTranscriptResult;
@@ -63,7 +66,6 @@ export default function MaterialWriterDialog({
   const isMaterial = sourceKind === 'materials';
   const isManual = isMaterial && isManualMaterial(material);
   const extract = sourceKind === 'materials' && material.transcript_supported === true;
-  const hideTranscriptSection = isMaterial && !isAdmin && (extract || !isManual);
   const [manualWriterId,setManualWriterId]=useState<string|null>(null),[reference,setReference]=useState(() => (isManual && material.body ? String(material.body) : '')),[confirmed,setConfirmed]=useState(false),[instructions,setInstructions]=useState(''),[commentIds,setCommentIds]=useState<string[]>([]),[needId,setNeedId]=useState(initialTopicLead?.id || ''),[topicTitle,setTopicTitle]=useState(initialTopicTitle || ''),[evidenceIds,setEvidenceIds]=useState<string[]>([]),[strategy,setStrategy]=useState<WritingStrategyValue>(() => emptyWritingStrategy('viral-rewrite-writer')),[context,setContext]=useState<Row|null>(null),[busy,setBusy]=useState(false),[job,setJob]=useState<Row|null>(null),[recentJob,setRecentJob]=useState<Row|null>(null),[checkingJob,setCheckingJob]=useState(true),[requestId,setRequestId]=useState(()=>crypto.randomUUID()),[pollError,setPollError]=useState(''),[showDirectionChoice,setShowDirectionChoice]=useState(false),[directSkill,setDirectSkill]=useState('original-video-writer'),[savingDirect,setSavingDirect]=useState(false),[nowMs,setNowMs]=useState(() => Date.now());
   const transcriptPath = `/materials/${material.id}/transcript`;
   const [transcript, setTranscript] = useState<TranscriptResult>({});
@@ -72,8 +74,11 @@ export default function MaterialWriterDialog({
   const [attempt, setAttempt] = useState(0);
   const [feishuBusy, setFeishuBusy] = useState(false);
   const [feishuError, setFeishuError] = useState('');
+  const [proofreading, setProofreading] = useState(false);
+  const [proofreadNote, setProofreadNote] = useState('');
   const referenceEdited = useRef(false);
   const receivedTranscript = useRef(false);
+  const autoProofreadTriggered = useRef(false);
   const jobPanel = useRef<HTMLDivElement>(null);
   const directionPanel = useRef<HTMLDivElement>(null);
 
@@ -88,7 +93,7 @@ export default function MaterialWriterDialog({
         if (res.active_job) {
           setJob(res.active_job);
           setRecentJob(null);
-          if (!hideTranscriptSection && res.active_job.reference_preview && !referenceEdited.current) {
+          if (res.active_job.reference_preview && !referenceEdited.current) {
             setReference(String(res.active_job.reference_preview));
           }
         } else if (res.recent_job) {
@@ -102,7 +107,7 @@ export default function MaterialWriterDialog({
         if (!controller.signal.aborted) setCheckingJob(false);
       });
     return () => controller.abort();
-  }, [material.id, sourceKind, isMaterial, hideTranscriptSection]);
+  }, [material.id, sourceKind, isMaterial]);
 
   useEffect(() => {
     if (!extract) return;
@@ -113,7 +118,7 @@ export default function MaterialWriterDialog({
       setTranscript(result);
       if (result.text && !receivedTranscript.current) {
         receivedTranscript.current = true;
-        if (!referenceEdited.current && !hideTranscriptSection) {
+        if (!referenceEdited.current) {
           setReference(result.text);
           setConfirmed(false);
           setContext(null);
@@ -126,10 +131,10 @@ export default function MaterialWriterDialog({
       setTranscriptPending(running);
       setTranscriptError(
         result.status === 'failed'
-          ? result.error || (hideTranscriptSection ? '逐字稿提取失败，请重试提取。' : '逐字稿提取失败，请重试或手工补录。')
+          ? result.error || '逐字稿提取失败，请重试或手工补录。'
           : '',
       );
-      return running || (!hideTranscriptSection && result.feishu?.status === 'pending');
+      return running || result.feishu?.status === 'pending';
     };
     async function poll() {
       try {
@@ -144,10 +149,8 @@ export default function MaterialWriterDialog({
         else {
           setTranscriptPending(false);
           if (receivedTranscript.current) {
-            if (!hideTranscriptSection) {
-              setTranscript(current => ({...current, feishu: {status: 'failed', message: '读取同步状态失败。'}}));
-            }
-          } else setTranscriptError(hideTranscriptSection ? '读取转写进度失败，请重试提取。' : '读取转写进度失败，请重试或手工补录。');
+            setTranscript(current => ({...current, feishu: {status: 'failed', message: '读取同步状态失败。'}}));
+          } else setTranscriptError('读取转写进度失败，请重试或手工补录。');
         }
       }
     }
@@ -166,12 +169,88 @@ export default function MaterialWriterDialog({
       } catch (error) {
         if (controller.signal.aborted) return;
         setTranscriptPending(false);
-        setTranscriptError(error instanceof Error ? error.message : (hideTranscriptSection ? '转写请求失败，请重试提取。' : '转写请求失败，请重试或手工补录。'));
+        setTranscriptError(error instanceof Error ? error.message : '转写请求失败，请重试或手工补录。');
       }
     }
     timer = window.setTimeout(start, 0);
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [extract, transcriptPath, attempt, hideTranscriptSection]);
+  }, [extract, transcriptPath, attempt]);
+
+  // Automatically proofread legacy cached transcripts that were saved before AI typo-checking was enabled
+  useEffect(() => {
+    if (
+      !extract
+      || autoProofreadTriggered.current
+      || transcript.status !== 'completed'
+      || !transcript.text
+      || transcript.proofread
+      || !transcript.model_proofread_available
+    ) {
+      return;
+    }
+    autoProofreadTriggered.current = true;
+    const controller = new AbortController();
+    setProofreading(true);
+    setProofreadNote('正在通过 AI 模型校验纠正原始口播同音错别字…');
+    api<{ ok?: boolean; proofread?: boolean; changed?: boolean; text?: string }>(
+      `${transcriptPath}/proofread`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ manual: false, persist: true }),
+        signal: controller.signal,
+      },
+    )
+      .then((res) => {
+        if (controller.signal.aborted || !res?.ok || !res.text) return;
+        setTranscript((prev) => ({
+          ...prev,
+          text: res.text,
+          proofread: true,
+          proofread_changed: Boolean(res.changed),
+        }));
+        if (!referenceEdited.current) {
+          setReference(res.text);
+          setContext(null);
+          setRequestId(crypto.randomUUID());
+        }
+        setProofreadNote(res.changed ? '✓ AI 已自动校验并修正原始口播同音错别字' : '✓ AI 已校验原始口播文案，未发现明显错别字');
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setProofreadNote('');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setProofreading(false);
+      });
+    return () => controller.abort();
+  }, [extract, transcriptPath, transcript.status, transcript.text, transcript.proofread, transcript.model_proofread_available]);
+
+  async function runManualProofread() {
+    const currentText = reference.trim();
+    if (!currentText || proofreading) return;
+    setProofreading(true);
+    setProofreadNote('正在通过 AI 模型校验纠正口播错别字…');
+    try {
+      const endpoint = isMaterial && extract ? `${transcriptPath}/proofread` : '/transcripts/proofread';
+      const payload = isMaterial && extract
+        ? { text: currentText, manual: true, persist: !referenceEdited.current }
+        : { text: currentText, title: String(material.title || '') };
+      const res = await c.run(() => post(endpoint, payload));
+      if (res?.text) {
+        setReference(String(res.text));
+        if (isMaterial && extract && !referenceEdited.current) {
+          setTranscript((prev) => ({ ...prev, text: String(res.text), proofread: true, proofread_changed: Boolean(res.changed) }));
+        }
+        invalidate();
+        const msg = res.changed ? '✓ AI 已修正口播同音错别字与标点，请对照核实' : '✓ AI 校验完成，未发现明显口播错别字';
+        setProofreadNote(msg);
+        c.notify(msg);
+      } else {
+        setProofreadNote('');
+      }
+    } finally {
+      setProofreading(false);
+    }
+  }
   async function retryFeishu() {
     setFeishuBusy(true);
     setFeishuError('');
@@ -268,7 +347,7 @@ export default function MaterialWriterDialog({
       const inputs = {
         writer_id: chosen.id,
         writer_version: chosen.version,
-        reference: hideTranscriptSection ? '' : reference,
+        reference,
         need_id: selectedNeedId || null,
         allow_any_lead: allowAnyLead,
         topic_title: allowAnyLead ? topicTitle.trim() : '',
@@ -340,9 +419,9 @@ export default function MaterialWriterDialog({
       : anyWritersLoading && !chosen
         ? '正在加载初始化写手，请稍等…'
         : '';
-  const canSubmit = isManual && !hideTranscriptSection
+  const canSubmit = isManual
     ? Boolean(reference.trim() || String(material.body || '').trim())
-    : (!!chosen && (!isMaterial || (hideTranscriptSection ? (!extract || transcriptDone) : !!reference.trim())));
+    : (!!chosen && (!isMaterial || !!reference.trim()));
   const jobDisplay = job ? computeJobDisplay(job, nowMs) : null;
 
   return <Modal title={sourceKind==='drafts'?'稿件辅助分析':'素材调用写手'} onClose={onClose} closeOnBackdrop={false}>
@@ -399,7 +478,12 @@ export default function MaterialWriterDialog({
         <progress aria-label="逐字稿提取进度" max={100} value={transcriptDone ? 100 : transcript.progress ?? 0}/>
       </>}
       {showTranscriptLoader && <CartoonLoading compact text={transcript.stage || '正在后台提取逐字稿，请稍等…'} />}
-      {!hideTranscriptSection && transcript.text && <p>视频语音已转写{transcript.cached ? ' · 已复用转写结果' : ''}。可对照原视频修改。</p>}
+      {transcript.text && (
+        <p>
+          视频语音已转写{transcript.cached ? ' · 已复用转写结果' : ''}
+          {transcript.proofread ? ' · 已通过 AI 错别字校验' : ''}。可查看或直接对照原视频微调。
+        </p>
+      )}
       {transcriptError && <>
         <p className="error-text" role="alert">{transcriptError}</p>
         <button type="button" disabled={!!job||busy} onClick={()=>{
@@ -409,7 +493,7 @@ export default function MaterialWriterDialog({
           setAttempt(value=>value+1);
         }}>重试提取</button>
       </>}
-      {!hideTranscriptSection && transcript.feishu && <div className="transcript-feishu">
+      {transcript.feishu && <div className="transcript-feishu">
         <p className={['failed', 'conflict'].includes(transcript.feishu.status) ? 'error-text' : 'muted'} role="status">
           {feishuBusy ? '正在同步' : transcript.feishu.message ||
             (transcript.feishu.status === 'pending' ? '正在同步' :
@@ -423,15 +507,51 @@ export default function MaterialWriterDialog({
     {isManual ? (
       <Notice>此素材为本人手工录入，点击「提交写手任务」后可选择直接保存为稿件并转入审稿，或继续交由 AI 写手进行改写。</Notice>
     ) : (
-      isMaterial && !extract && !hideTranscriptSection && <Notice>此素材不支持语音自动转写（如图文笔记或超长视频）；列表“已同步”仅代表作品基础信息已同步，可手工粘贴或一键填入原作品文案。</Notice>
+      isMaterial && !extract && <Notice>此素材不支持语音自动转写（如图文笔记或超长视频）；列表“已同步”仅代表作品基础信息已同步，可手工粘贴或一键填入原作品文案。</Notice>
     )}
-    {!hideTranscriptSection && (
-      <>
-        <Field label={isManual ? '素材正文 / 逐字稿' : '对标逐字稿'}><textarea aria-label={isManual ? '素材正文 / 逐字稿' : '对标逐字稿'} disabled={!!job} rows={4} maxLength={20000} value={reference} onChange={e=>{referenceEdited.current=true;setReference(e.target.value);setConfirmed(false);invalidate()}} placeholder={transcriptPending?'等待自动提取，也可手工粘贴原视频的口播全文。':'可手工粘贴原视频的口播全文或素材正文。'}/></Field>
-        {isMaterial && !extract && !reference.trim() && material.body && !job && <button type="button" disabled={busy} onClick={()=>{referenceEdited.current=true;setReference(String(material.body));setConfirmed(false);invalidate()}}>填入原作品文案</button>}
-        {transcript.text && referenceEdited.current && !job && reference!==transcript.text && <button type="button" disabled={busy} onClick={()=>{referenceEdited.current=false;setReference(transcript.text || '');setConfirmed(false);invalidate()}}>填入自动转写结果</button>}
-      </>
-    )}
+    <Field label={isManual ? '素材正文 / 逐字稿' : '原始口播文案（对标逐字稿）'}>
+      <textarea
+        aria-label={isManual ? '素材正文 / 逐字稿' : '对标逐字稿'}
+        disabled={!!job}
+        rows={5}
+        maxLength={20000}
+        value={reference}
+        onChange={e=>{
+          referenceEdited.current=true;
+          setReference(e.target.value);
+          setConfirmed(false);
+          setProofreadNote('');
+          invalidate();
+        }}
+        placeholder={transcriptPending?'正在自动提取原始口播逐字稿，也可手工粘贴原视频口播全文。':'展示原视频语音转写的原始口播文案，也可手工粘贴或修改。'}
+      />
+    </Field>
+    <div className="button-row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+      {!job && reference.trim().length >= 8 && (
+        <button
+          type="button"
+          disabled={busy || proofreading}
+          onClick={() => void runManualProofread()}
+        >
+          {proofreading ? 'AI 校验纠错中…' : 'AI 校验纠错'}
+        </button>
+      )}
+      {isMaterial && !extract && !reference.trim() && material.body && !job && (
+        <button type="button" disabled={busy} onClick={()=>{referenceEdited.current=true;setReference(String(material.body));setConfirmed(false);invalidate()}}>
+          填入原作品文案
+        </button>
+      )}
+      {transcript.text && referenceEdited.current && !job && reference!==transcript.text && (
+        <button type="button" disabled={busy} onClick={()=>{referenceEdited.current=false;setReference(transcript.text || '');setConfirmed(false);invalidate()}}>
+          填入自动转写结果
+        </button>
+      )}
+      {proofreadNote && (
+        <span className="muted" role="status" style={{ fontSize: 12 }}>
+          {proofreadNote}
+        </span>
+      )}
+    </div>
     {!isMaterial && <>
       <label className="check-row"><input type="checkbox" disabled={!!job||!reference.trim()} checked={confirmed} onChange={e=>{setConfirmed(e.target.checked);invalidate()}}/>我已核对逐字稿</label>
       <Field label="任务要求"><textarea aria-label="任务要求" disabled={!!job} rows={2} maxLength={2000} value={instructions} onChange={e=>{setInstructions(e.target.value);invalidate()}}/></Field>

@@ -551,6 +551,12 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 <h3 id="publish-copy-heading">简述</h3>
                 <p>{current.publish_copy?.trim() || "未填写视频发布说明。"}</p>
               </section>
+              {!current.reference_restricted && Boolean(current.reference?.trim()) && (
+                <details className="draft-output-details">
+                  <summary>原始口播文案（对标逐字稿）</summary>
+                  <p style={{ whiteSpace: "pre-wrap" }}>{current.reference}</p>
+                </details>
+              )}
               {current.writer_snapshot&&<details className="draft-output-details"><summary>标签、评论洞察与事实核查</summary><p>标签：{current.tags?.join(" / ")||"未提供"}</p><h4>评论洞察</h4><p>{current.comment_insights||"无"}</p><h4>事实核查（仍需人工核实）</h4><p>{current.fact_check||"未提供，需人工核实"}</p>{current.extras&&<p>{current.extras}</p>}<details><summary>本次写手SKILL快照</summary><pre className="writer-history">{current.writer_snapshot.skill_text || "写手来源未共享"}</pre></details></details>}
               {current.return_reason && (
                 <p className="error-text">退回原因：{current.return_reason}</p>
@@ -689,7 +695,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
             <p id="publish-copy-length" className={publishCopyTooLong ? "error-text" : "muted"}>
               视频发布说明 · {publishCopyLength}/{PUBLISH_COPY_LIMIT} 字
             </p>
-            {!edit.reference_restricted && <Field label="对标逐字稿">
+            {!edit.reference_restricted && <Field label="原始口播文案（对标逐字稿）">
               <textarea
                 name="reference"
                 aria-label="对标逐字稿"
@@ -699,6 +705,27 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 value={edit.reference ?? ""}
                 onChange={event => setEdit({ ...edit, reference: event.target.value })}
               />
+              {Boolean(String(edit.reference ?? "").trim().length >= 8) && (
+                <div className="button-row" style={{ marginTop: 6 }}>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void c.run(async () => {
+                        const res = await post("/transcripts/proofread", {
+                          text: String(edit.reference ?? ""),
+                          title: String(edit.title ?? ""),
+                        });
+                        if (res?.text) {
+                          setEdit((prev) => (prev ? { ...prev, reference: String(res.text) } : prev));
+                        }
+                        return res;
+                      }, "已完成原始口播逐字稿 AI 错别字校验")
+                    }
+                  >
+                    AI 校验纠错
+                  </button>
+                </div>
+              )}
             </Field>}
             <fieldset className="field">
               <legend>引用的共享知识（用于变更追踪）</legend>

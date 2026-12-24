@@ -28,7 +28,7 @@ from ..discovery import number
 from ..security import can_record, require_record
 from ..permissions import has_feature
 from . import tikhub
-from .common import client, IntegrationError, tikhub_budget_key, tikhub_budget_calls, append_tikhub_event
+from .common import client, config as integration_config, IntegrationError, tikhub_budget_key, tikhub_budget_calls, append_tikhub_event
 from .platforms import WX_DETAIL
 from .transcript_network import platform_media_candidates
 
@@ -1005,7 +1005,23 @@ def transcript_states(db):
     }
 
 
-def progress_view(payload, *, include_text=False, include_feishu=True):
+def _is_model_proofread_ready(app) -> bool:
+    if os.environ.get('ACQUISITION_DISABLE_ASR_PROOFREAD', '').strip() == '1':
+        return False
+    try:
+        model_cfg = integration_config(app, 'model')
+    except Exception:
+        return False
+    return bool(
+        isinstance(model_cfg, dict)
+        and model_cfg.get('enabled')
+        and model_cfg.get('api_key_encrypted')
+        and model_cfg.get('base_url')
+        and model_cfg.get('model')
+    )
+
+
+def progress_view(payload, *, include_text=False, include_feishu=True, model_ready=False):
     status = payload.get('status', 'completed' if payload.get('text') else 'idle')
     retries = int(payload.get('retries') or 0)
     if status == 'running' and payload.get('lease_until', 0) <= time.time():
@@ -1035,6 +1051,9 @@ def progress_view(payload, *, include_text=False, include_feishu=True):
         result['updated_at'] = payload['_updated_at']
     if status == 'completed':
         result['has_text'] = bool(payload.get('text'))
+        result['proofread'] = bool(payload.get('proofread'))
+        result['proofread_changed'] = bool(payload.get('proofread_changed'))
+        result['model_proofread_available'] = bool(model_ready)
         if include_feishu:
             feishu = payload.get('feishu', {'status': 'skipped', 'message': '本地逐字稿已保存，可同步至飞书'})
             if feishu['status'] == 'pending' and payload.get('sync_token') and payload.get('sync_until', 0) <= time.time():
@@ -1205,6 +1224,183 @@ def sync_transcript(app, key, user_id, material_id, *, automatic=False):
     return result
 
 
+def _split_proofread_chunks(text: str, max_chars: int = 2200) -> list[str]:
+    clean = (text or '').strip()
+    if len(clean) <= max_chars:
+        return [clean] if clean else []
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for line in clean.splitlines():
+        piece = line.strip()
+        if not piece:
+            continue
+        if cur and cur_len + len(piece) + 1 > max_chars:
+            chunks.append('\n'.join(cur))
+            cur, cur_len = [], 0
+        if len(piece) > max_chars:
+            for start in range(0, len(piece), max_chars):
+                chunks.append(piece[start:start + max_chars])
+            continue
+        cur.append(piece)
+        cur_len += len(piece) + 1
+    if cur:
+        chunks.append('\n'.join(cur))
+    return chunks
+
+
+def polish_asr_transcript_with_meta(
+    app,
+    raw_text: str,
+    *,
+    title: str = '',
+    description: str = '',
+    http_client=None,
+    raise_on_unavailable: bool = False,
+) -> tuple[str, bool, bool]:
+    """Proofread ASR spoken homophone/terminology typos via LLM while strictly preserving original wording.
+
+    Returns ``(final_text, proofread_applied, text_changed)``.
+    When ``raise_on_unavailable=False``, never raises so automatic transcription stays 100% fault-tolerant.
+    """
+    base_text = (raw_text or '').strip()
+    if len(base_text) < 8:
+        return base_text, False, False
+    if os.environ.get('ACQUISITION_DISABLE_ASR_PROOFREAD', '').strip() == '1':
+        if raise_on_unavailable:
+            raise HTTPException(409, '当前环境已关闭逐字稿 AI 校对开关')
+        return base_text, False, False
+    try:
+        model_cfg = integration_config(app, 'model')
+    except Exception:
+        model_cfg = {}
+    if not (
+        isinstance(model_cfg, dict)
+        and model_cfg.get('enabled')
+        and model_cfg.get('api_key_encrypted')
+        and model_cfg.get('base_url')
+        and model_cfg.get('model')
+    ):
+        if raise_on_unavailable:
+            raise HTTPException(409, '请管理员先在「系统设置 → AI模型」启用并配置模型服务后再执行 AI 错别字校验')
+        return base_text, False, False
+
+    try:
+        api_key = app.state.secrets.decrypt(model_cfg['api_key_encrypted'])
+    except Exception:
+        api_key = ''
+    if not api_key:
+        if raise_on_unavailable:
+            raise HTTPException(409, 'AI 模型密钥无效，请管理员在「系统设置 → AI模型」重新保存密钥')
+        return base_text, False, False
+
+    # Short texts (< 20 chars) can still be manually proofread, while automatic ASR skips tiny fragments < 16 chars
+    if not raise_on_unavailable and len(base_text) < 16:
+        return base_text, True, False
+
+    from ..credits import post_chat_completions
+    from ..worker import model_body
+
+    sys_prompt = (
+        '你是中文口播语音转写（ASR）逐字稿错别字校验与纠错专家。'
+        '你的唯一任务是校验并纠正原始口播表达在语音识别后产生的同音错别字、近音误听词、吞音连读错字、专业术语误识以及缺失或断错的中文标点。\n'
+        '重点纠错范围：\n'
+        '1. 商业与内容获客高频同音错字（如：货客→获客、生根→深耕、职业官→职业观、日常去世→日常趣事、私鱼→私域、流亮→流量、转话→转化等）；\n'
+        '2. 保险、医疗、金融、家庭规划等专业词误听（如：米培/里赔→理赔、头发案例→投保案例、百万一聊显→百万医疗险、重及显→重疾险、免陪额→免赔额、等待其→等待期、现金加值→现金价值、核宝/健告→核保/健康告知、保额、保费、保证续保、年金险、增额终身寿、防癌险、癌症复发险、社保、医保目录等）；\n'
+        '3. 口语表达中明显造成语意错乱的“的/地/得”或同音错字，并补齐自然易读的标点断句。\n'
+        '严格铁律：\n'
+        '1. 100% 保留说话人原始口播句式、语序、口语口吻与完整篇幅，严禁润色改写文风、严禁摘要缩写、严禁删减句子或凭空添加原文没有的信息；\n'
+        '2. 保留原有数字、金额、年龄与专有名词，原本通顺无误的词语必须原样保留；\n'
+        '3. 直接输出纠错后的简体中文纯文本，不要输出任何解释、标题、前缀或 Markdown 代码块标记。'
+    )
+    title_clean = ' '.join(str(title or '').split()).strip()[:100]
+    desc_clean = ' '.join(str(description or '').split()).strip()[:220]
+    chunks = _split_proofread_chunks(base_text, max_chars=2200)
+    if not chunks:
+        return base_text, False, False
+
+    ref_header = ''
+    if title_clean:
+        ref_header += f'原视频标题参考：{title_clean}\n'
+    if desc_clean and desc_clean != title_clean:
+        ref_header += f'原作品简介参考（仅供核对专有名词，切勿混入逐字稿）：{desc_clean}\n'
+    if ref_header:
+        ref_header += '\n'
+
+    polished_parts: list[str] = []
+    any_chunk_applied = False
+    try:
+        own_client = http_client is None
+        c = client(app, timeout=30) if own_client else http_client
+        try:
+            for chunk in chunks:
+                user_msg = f'{ref_header}待校验纠错的原始口播逐字稿：\n{chunk}'
+                resp = post_chat_completions(
+                    app,
+                    base_url=model_cfg['base_url'],
+                    api_key=api_key,
+                    model=model_cfg['model'],
+                    payload={
+                        'model': model_cfg['model'],
+                        'temperature': 0.1,
+                        'max_tokens': min(4096, max(512, int(len(chunk) * 1.85))),
+                        'messages': [
+                            {'role': 'system', 'content': sys_prompt},
+                            {'role': 'user', 'content': user_msg},
+                        ],
+                    },
+                    client=c,
+                    action_key='non_billable_transcript_proofread',
+                )
+                if not resp.is_success:
+                    if raise_on_unavailable:
+                        raise HTTPException(502, f'AI 错别字校验服务响应异常（HTTP {resp.status_code}），请稍后重试')
+                    return base_text, False, False
+                fixed = (model_body(resp) or '').strip()
+                if fixed.startswith('```'):
+                    fixed = re.sub(r'^```[a-zA-Z0-9_-]*\s*|\s*```$', '', fixed).strip()
+                # Safety guard: reject hallucinations / over-truncation / summaries
+                if not fixed or not (0.72 * len(chunk) <= len(fixed) <= 1.38 * len(chunk)):
+                    polished_parts.append(chunk)
+                else:
+                    polished_parts.append(fixed)
+                    any_chunk_applied = True
+        finally:
+            if own_client:
+                c.close()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        LOGGER.warning('ASR LLM proofreading skipped due to %s: %s', type(exc).__name__, exc)
+        if raise_on_unavailable:
+            raise HTTPException(502, 'AI 错别字校验连接超时或网络波动，请稍后重试') from None
+        return base_text, False, False
+
+    merged = '\n'.join(p for p in polished_parts if p).strip()
+    final_text = transcript_text(merged) if merged else base_text
+    return final_text, any_chunk_applied, (final_text != base_text)
+
+
+def polish_asr_transcript(
+    app,
+    raw_text: str,
+    *,
+    title: str = '',
+    description: str = '',
+    http_client=None,
+) -> str:
+    """Fix obvious ASR homophone/industry-term typos via enabled LLM while strictly preserving original meaning."""
+    final_text, _, _ = polish_asr_transcript_with_meta(
+        app,
+        raw_text,
+        title=title,
+        description=description,
+        http_client=http_client,
+        raise_on_unavailable=False,
+    )
+    return final_text
+
+
 def execute_transcript(app, key, prepared, audit):
     collection, settings, whisper, token = prepared
     stage = '读取视频来源'
@@ -1269,6 +1465,7 @@ def execute_transcript(app, key, prepared, audit):
             _, material_row, identity = authorized_material(db, user_id, material_id, key)
             saved_urls = cached_material_media_urls(material_row.payload)
             material_title = (material_row.payload.get('title') or '视频素材')[:60]
+            material_desc = str(material_row.payload.get('body') or '')[:220]
             retries_so_far = int(row.payload.get('retries') or 0)
             credits_op_id = row.payload.get('credits_op_id')
             if not credits_op_id and credits_svc is not None:
@@ -1408,6 +1605,14 @@ def execute_transcript(app, key, prepared, audit):
                     lambda percent: progress(60 + percent * 35 // 100, '识别语音'),
                     progress,
                 )
+        raw_asr_text = text
+        progress(96, 'AI 模型校验纠正口播错别字')
+        text, proofread_ok, proofread_changed = polish_asr_transcript_with_meta(
+            app,
+            raw_asr_text,
+            title=material_title,
+            description=material_desc,
+        )
         with app.state.Session() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             user, _, _ = authorized_material(db, user_id, material_id, key)
@@ -1415,7 +1620,11 @@ def execute_transcript(app, key, prepared, audit):
             if not row or row.payload.get('token') != token:
                 raise HTTPException(409, '转写任务已变更，请重新提取')
             row.payload = {'material_id': material_id, 'status': 'completed', 'progress': 100,
-                           'stage': '逐字稿已保存', 'text': text,
+                           'stage': '逐字稿已保存（已完成 AI 错别字校验）' if proofread_ok else '逐字稿已保存',
+                           'text': text,
+                           'raw_asr_text': raw_asr_text,
+                           'proofread': proofread_ok,
+                           'proofread_changed': proofread_changed,
                            'feishu': {'status': 'pending', 'message': '等待写入飞书作品表'}}
             row.updated_at = now()
             audit(db, user, '提取素材逐字稿', material_id)
@@ -1519,20 +1728,25 @@ def run_next_transcript(app):
 def register(app, audit, authenticated_user):
     @app.get('/api/materials/{key}/transcript')
     def transcript_status(key: str, request: Request):
+        model_ready = _is_model_proofread_ready(app)
         with app.state.Session() as db:
             user = authenticated_user(request, db)
             material = require_material(db, user, key)
             identity = supported_identity(material.payload)
             row = db.get(Record, transcript_key(material.id, identity)) if identity else None
-            is_admin = user.role == 'admin'
-            return progress_view(row.payload if row else {}, include_text=is_admin, include_feishu=is_admin)
+            return progress_view(
+                row.payload if row else {},
+                include_text=True,
+                include_feishu=True,
+                model_ready=model_ready,
+            )
 
     @app.post('/api/materials/{key}/transcript')
     def material_transcript(key: str, request: Request, background: bool = False):
+        model_ready = _is_model_proofread_ready(app)
         with app.state.Session() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             user = authenticated_user(request, db)
-            is_admin = user.role == 'admin'
             material = require_material(db, user, key)
             if not video_identity(material.payload):
                 raise HTTPException(422, '素材缺少支持的公开视频来源，请手工补充对标逐字稿')
@@ -1540,7 +1754,12 @@ def register(app, audit, authenticated_user):
             if not identity:
                 raise HTTPException(422, SUPPORTED_AUDIO_ERROR)
             row = db.get(Record, transcript_key(material.id, identity))
-            status = progress_view(row.payload if row else {}, include_text=is_admin, include_feishu=is_admin)
+            status = progress_view(
+                row.payload if row else {},
+                include_text=True,
+                include_feishu=True,
+                model_ready=model_ready,
+            )
             if status['status'] == 'completed':
                 return {**status, 'source': 'speech_recognition'}
             if status['status'] in ('running', 'queued'):
@@ -1570,21 +1789,119 @@ def register(app, audit, authenticated_user):
             cache_id = row.id
             if background:
                 db.commit()
-                return JSONResponse(progress_view(row.payload, include_text=False, include_feishu=is_admin), status_code=202)
+                return JSONResponse(
+                    progress_view(row.payload, include_text=False, include_feishu=True, model_ready=model_ready),
+                    status_code=202,
+                )
             prepared = prepare_transcript(db, row, app=app)
             db.commit()
         text, user_id = execute_transcript(app, cache_id, prepared, audit)
         feishu = sync_transcript(app, cache_id, user_id, key, automatic=True)
-        if not is_admin:
-            return {
-                'status': 'completed',
-                'progress': 100,
-                'stage': '逐字稿已保存',
-                'has_text': bool(text),
-                'source': 'speech_recognition',
-                'cached': False,
-            }
-        return {'text': text, 'has_text': bool(text), 'source': 'speech_recognition', 'cached': False, 'feishu': feishu}
+        with app.state.Session() as db:
+            done_row = db.get(Record, cache_id)
+            proofread_done = bool((done_row.payload or {}).get('proofread')) if done_row else False
+            proofread_changed = bool((done_row.payload or {}).get('proofread_changed')) if done_row else False
+        return {
+            'status': 'completed',
+            'progress': 100,
+            'stage': '逐字稿已保存（已完成 AI 错别字校验）' if proofread_done else '逐字稿已保存',
+            'text': text,
+            'has_text': bool(text),
+            'proofread': proofread_done,
+            'proofread_changed': proofread_changed,
+            'model_proofread_available': model_ready,
+            'source': 'speech_recognition',
+            'cached': False,
+            'feishu': feishu,
+        }
+
+    @app.post('/api/materials/{key}/transcript/proofread')
+    async def proofread_material_transcript(key: str, request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        custom_text = str(body.get('text') or '').strip()
+        manual = bool(body.get('manual', True))
+        persist_cache = bool(body.get('persist', True))
+
+        with app.state.Session() as db:
+            user = authenticated_user(request, db)
+            material = require_material(db, user, key)
+            can_write = can_record(db, user, material, write=True)
+            mat_title = str((material.payload or {}).get('title') or '')[:100]
+            mat_desc = str((material.payload or {}).get('body') or '')[:220]
+            identity = supported_identity(material.payload)
+            t_id = transcript_key(material.id, identity) if identity else None
+            t_row = db.get(Record, t_id) if t_id else None
+            cached_text = str((t_row.payload or {}).get('text') or '').strip() if t_row else ''
+
+        source_text = custom_text or cached_text
+        if not source_text:
+            raise HTTPException(422, '当前暂无可校验的逐字稿内容')
+
+        fixed_text, applied, changed = polish_asr_transcript_with_meta(
+            app,
+            source_text,
+            title=mat_title,
+            description=mat_desc,
+            raise_on_unavailable=manual,
+        )
+
+        if applied and persist_cache and can_write and t_id and (not custom_text or custom_text == cached_text):
+            with app.state.Session() as db:
+                db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                row = db.get(Record, t_id)
+                if row and (row.payload or {}).get('status') == 'completed':
+                    prev = dict(row.payload or {})
+                    row.payload = {
+                        **prev,
+                        'text': fixed_text,
+                        'raw_asr_text': prev.get('raw_asr_text') or prev.get('text') or source_text,
+                        'proofread': True,
+                        'proofread_changed': bool(prev.get('proofread_changed') or changed),
+                        'stage': '逐字稿已保存（已完成 AI 错别字校验）',
+                    }
+                    row.updated_at = now()
+                    db.commit()
+
+        return {
+            'ok': applied,
+            'proofread': applied,
+            'changed': changed,
+            'text': fixed_text,
+        }
+
+    @app.post('/api/transcripts/proofread')
+    async def proofread_raw_transcript(request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        with app.state.Session() as db:
+            authenticated_user(request, db)
+        raw_text = str(body.get('text') or '').strip()
+        if not raw_text:
+            raise HTTPException(422, '请先输入或提取待校验的逐字稿文案')
+        if len(raw_text) > 20000:
+            raise HTTPException(422, '逐字稿内容不能超过 20000 字')
+        title = str(body.get('title') or '').strip()[:100]
+        fixed_text, applied, changed = polish_asr_transcript_with_meta(
+            app,
+            raw_text,
+            title=title,
+            raise_on_unavailable=True,
+        )
+        return {
+            'ok': applied,
+            'proofread': applied,
+            'changed': changed,
+            'text': fixed_text,
+        }
 
     @app.post('/api/materials/{key}/transcript/feishu')
     def retry_transcript_sync(key: str, request: Request):
