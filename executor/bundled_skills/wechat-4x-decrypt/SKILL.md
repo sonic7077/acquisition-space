@@ -1,11 +1,11 @@
 ---
 name: wechat-4x-decrypt
-version: 1.2.3
+version: 1.2.4
 description: 在 Windows 和 macOS 上解密并检索微信 4.x（Weixin.exe / WeChat.app、xwechat_files、db_storage）的本地聊天数据库，用于导出、搜索、总结聊天记录，并把语音消息转成文字、把图片消息解密导出为可看图、把其他往来文件（PDF / Office / 视频 / 压缩包 / 链接等）按业务语义与文件类型自动分类归档整理。当用户要求"从微信里找/总结/导出聊天记录"、"导出某人的沟通记录"、"语音转文字"、"整理微信往来文件"、"解密微信数据库"、"读取微信本地消息"、"分析某个群最近的讨论"时使用。导出聊天记录默认包含语音转写 + 图片导出 + 其他文件分类归档整理（嵌回消息上下文并生成分类归档清单）。要求微信正在运行且已登录（密钥从进程内存提取）。微信 3.x 不适用，改用 pywxdump。
 agent_created: true
 ---
 
-> **出品**：skill 出品 · 周一 · 皮皮未来（v1.2.3 · 含增量合并导出不覆盖历史 + 微信标签关键字包含筛选 + 语音转写 + 图片解密 + 往来文件十类智能归档）
+> **出品**：skill 出品 · 周一 · 皮皮未来（v1.2.4 · 含增量合并导出不覆盖历史 + 微信标签与备注模糊匹配筛选 + 重名联系人自动区分 + 语音转写 + 图片解密 + 往来文件十类智能归档）
 
 # 微信 4.x 数据库解密与消息检索（Windows / macOS）
 
@@ -16,7 +16,7 @@ agent_created: true
 
 本目录脚本：
 - `scripts/find_wechat.py` — 自动探测版本 / 进程 / 数据目录 / 活跃账号（纯标准库）
-- `scripts/query_contacts_by_tag.py` — **按微信通讯录标签包含关键字筛出个人联系人**（解析 `contact.db` 的 `contact_label` 表与 `contact.extra_buffer` 标签关联，纯标准库；默认只要微信标签名包含任一关键字即命中，如 `抖音` 自动命中 `抖音客户`、`抖音高意向`，支持 `--exact` 切回精确匹配；严格不搜聊天正文或备注，不导群聊）
+- `scripts/query_contacts_by_tag.py` — **按微信通讯录「标签 + 备注」模糊匹配筛出个人联系人**（解析 `contact.db` 的 `contact_label` 表、`contact.extra_buffer` 标签关联与 `contact.remark` 备注，纯标准库；默认只要微信标签名或通讯录备注包含任一关键字即命中，同时自动识别重名联系人并给出 `export_folder_name`；严格不搜聊天正文，不导群聊）
 - `scripts/query_messages.py` — 在解密结果中按关键词与时间窗检索并导出（纯标准库）
 - `scripts/export_chat.py` — 导出单个会话的完整记录（MD/CSV/HTML），**自动嵌入微信标签、语音回填转写文字、图片内嵌回消息位置、往来文件自动按类别归档并内嵌带分类标签的链接**
 - `scripts/prepare_voices.py` — 语音解码（SILK_V3 + 新版 OPUS_RAW_V1）→ 按天拼接长音频 + 时间戳清单（供批量转录）

@@ -1829,6 +1829,23 @@ def create_app(data_dir=None):
     from .writing_evolution import register as register_writing_evolution
     register_writing_evolution(app, get_db, current, audit)
 
+    @app.get('/api/knowledge/export-zip')
+    def export_knowledge_zip(category_id: str = 'all', user=Depends(current), db=Depends(get_db)):
+        from urllib.parse import quote
+        from fastapi import Response
+        from .knowledge import build_knowledge_export_zip
+
+        fname, zip_bytes = build_knowledge_export_zip(app, db, user, category_id=category_id)
+        audit(db, user, f'打包下载知识库目录（{category_id}）', category_id)
+        encoded = quote(fname)
+        return Response(
+            content=zip_bytes,
+            media_type='application/zip',
+            headers={
+                'Content-Disposition': f"attachment; filename=\"knowledge_export.zip\"; filename*=UTF-8''{encoded}",
+            },
+        )
+
     @app.get('/api/knowledge/batch/{batch_id}/file/{file_id}')
     def batch_knowledge_file(batch_id: str, file_id: str, user=Depends(current), db=Depends(get_db)):
         batch = row_for(db, user, batch_id, 'import_batch')

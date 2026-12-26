@@ -42,19 +42,17 @@ def test_leaf_required_and_preview_confirm_destination(env):
     assert c.post('/api/knowledge/confirm',json={'batch_id':batch['id']}).json()['items'][0]['id']==doc['id']
 
 
-def test_dedup_scoped_to_directory_and_zip_keeps_paths(env):
+def test_dedup_scoped_to_directory_and_folder_upload_keeps_paths(env):
     app,c,ip,team,path=env
-    z=io.BytesIO()
-    with zipfile.ZipFile(z,'w') as archive:
-        archive.writestr('原库/条款.md','真实条款资料')
-    first=upload(c,ip['id'],name='资料.zip',content=z.getvalue()).json()
+    rel_content='真实条款资料'.encode()
+    first=upload(c,ip['id'],name='原库/条款.md',content=rel_content).json()
     c.post('/api/knowledge/confirm',json={'batch_id':first['id']})
     other_ip=c.post('/api/ips',json={'name':'其他IP','team_id':team['id']}).json()
-    again=upload(c,other_ip['id'],name='资料.zip',content=z.getvalue()).json()
+    again=upload(c,other_ip['id'],name='原库/条款.md',content=rel_content).json()
     assert again['items'][0]['duplicate'] is True
     reused=c.post('/api/knowledge/confirm',json={'batch_id':again['id']}).json()['items'][0]
     assert reused['id']==c.get('/api/knowledge').json()[0]['id']
-    other=upload(c,ip['id'],'product-life-increasing',name='资料.zip',content=z.getvalue()).json()
+    other=upload(c,ip['id'],'product-life-increasing',name='原库/条款.md',content=rel_content).json()
     assert not other['items'][0]['duplicate']
     d=c.post('/api/knowledge/confirm',json={'batch_id':other['id']}).json()['items'][0]
     assert d['path']=='原库/条款.md' and d['category_path']=='2-产品库/终身寿险/增额终身寿险'

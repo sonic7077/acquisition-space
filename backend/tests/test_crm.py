@@ -860,13 +860,26 @@ def test_strict_wechat_contact_tag_recognition_and_direct_paste_overview(tmp_pat
     )
     tag_res = json.loads(proc.stdout)
     assert tag_res['ok'] is True
-    assert tag_res['match_mode'] == 'contains'
-    assert tag_res['count'] == 1
+    assert tag_res['match_mode'] == 'fuzzy_tag_and_remark'
+    assert tag_res['count'] == 2
     assert set(tag_res['matched_labels']) == {'抖音客户', '资深保险顾问'}
-    assert tag_res['contacts'][0]['username'] == 'wxid_tagged_lin'
-    assert tag_res['contacts'][0]['display_name'] == '林女士'
-    assert tag_res['contacts'][0]['matched_tags'] == ['抖音客户', '资深保险顾问']
-    assert tag_res['contacts'][0]['matched_keywords'] == ['抖音', '保险顾问']
+    by_user = {c['username']: c for c in tag_res['contacts']}
+    assert set(by_user) == {'wxid_tagged_lin', 'wxid_remark_only'}
+    assert by_user['wxid_tagged_lin']['display_name'] == '林女士'
+    assert by_user['wxid_tagged_lin']['matched_tags'] == ['抖音客户', '资深保险顾问']
+    assert by_user['wxid_remark_only']['match_sources'] == ['remark']
+    assert by_user['wxid_remark_only']['matched_keywords'] == ['抖音', '保险顾问']
+
+    # Verify optional `--tags-only` restricts matching strictly to WeChat labels
+    proc_tags_only = subprocess.run(
+        [sys.executable, str(script_path), '--decrypted-dir', str(tmp_path / 'decrypted'), '--tags', '抖音,保险顾问', '--tags-only', '--json'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    to_res = json.loads(proc_tags_only.stdout)
+    assert to_res['match_mode'] == 'contains'
+    assert [c['username'] for c in to_res['contacts']] == ['wxid_tagged_lin']
 
     # Verify optional `--exact` mode requires full tag equality
     proc_exact_miss = subprocess.run(
@@ -1278,7 +1291,7 @@ def test_wechat_decrypt_skill_v12_categorized_file_archiving_and_crm_classificat
     with TestClient(app) as admin:
         _login(admin)
         b_info = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
-        assert b_info['decrypt_skill_version'] == '1.2.3'
+        assert b_info['decrypt_skill_version'] == '1.2.4'
 
         sync_res = admin.post('/api/crm/wechat-sync/sync-daily', json={'files': bridged['files'], 'required_tags': ['抖音']})
         assert sync_res.status_code == 200, sync_res.text
@@ -2089,7 +2102,7 @@ def test_incremental_sync_watermark_merge_and_skill_incremental_export(tmp_path)
     spec2 = importlib.util.spec_from_file_location('prepare_files_mod', scripts_dir / 'prepare_files.py')
     pf = importlib.util.module_from_spec(spec2)
     spec2.loader.exec_module(pf)
-    assert pf.SKILL_VERSION == '1.2.3'
+    assert pf.SKILL_VERSION == '1.2.4'
     from datetime import datetime as _dt
     t_from = int(_dt(2026, 12, 21).timestamp())
     assert pf._in_window({'time': '2026-12-21 09:00:00'}, t_from, None) is True
@@ -2138,3 +2151,201 @@ def test_incremental_sync_watermark_merge_and_skill_incremental_export(tmp_path)
         assert '预算一年两万' in by_day['2026-12-21']['raw_content']
         assert '明天可以视频聊方案' in by_day['2026-12-21']['raw_content']
         assert det['customer']['last_chat_msg_at'] == '2026-12-21 20:30:15'
+
+
+def test_crm_revamped_customer_schema_template_import_duplicate_alerts_and_smart_local_kb_sync(tmp_path):
+    """Cover:
+    1) Revamped Screenshot-4 customer fields (`customer_type`, `follow_level` A/B/C/D, `proposal_need`, `deal_status`, `communication_notes`);
+    2) Exact duplicate customer name `409` prompt on manual creation & `allow_duplicate=True` override;
+    3) `.xlsx` customer import template generation + filled `.xlsx` import with duplicate detection & `update_existing`;
+    4) Smart local folder sync matching local files into `7-客户档案/<客户名>` + full KB folder `.zip` export;
+    5) Batch medical report upload without `report_date` (auto date inference + long-screenshot tiling + Vision 502 failover);
+    6) `wechat-4x-decrypt` v1.2.4 `标签 + 备注` fuzzy matching & duplicate display name detection.
+    """
+    import importlib.util
+    import json
+    from pathlib import Path
+    import sqlite3
+    import httpx
+    from openpyxl import load_workbook
+    from PIL import Image
+
+    app = create_app(tmp_path / 'revamp_data')
+    with TestClient(app) as admin:
+        _login(admin)
+
+        # 1) Create customer with Screenshot-4 schema & verify initial follow-up created from `communication_notes`
+        c1 = admin.post('/api/crm/customers', json={
+            'name': '张女士',
+            'source': '抖音',
+            'customer_type': '新客户',
+            'follow_level': 'A',
+            'last_contact_at': '2026-12-25',
+            'next_follow_up_at': '2026-12-28',
+            'proposal_need': '需要做方案',
+            'deal_status': '未成交',
+            'summary': '一家三口，丈夫有甲状腺结节，预算1.5万/年',
+            'communication_notes': '约定周末发家庭重疾+医疗方案',
+        })
+        assert c1.status_code == 200, c1.text
+        c1_data = c1.json()
+        assert c1_data['customer_type'] == '新客户'
+        assert c1_data['follow_level'] == 'A'
+        assert c1_data['proposal_need'] == '需要做方案'
+        assert c1_data['deal_status'] == '未成交'
+        det1 = admin.get(f"/api/crm/customers/{c1_data['id']}").json()
+        assert len(det1['followups']) == 1
+        assert '约定周末发家庭重疾+医疗方案' in det1['followups'][0]['summary']
+        # Overview counts grade 'A' as high_intent_count
+        ov = admin.get('/api/crm/overview').json()
+        assert ov['high_intent_count'] == 1
+
+        # 2) Exact duplicate name triggers 409 warning unless `allow_duplicate=True`
+        dup_res = admin.post('/api/crm/customers', json={'name': '张女士', 'source': '小红书'})
+        assert dup_res.status_code == 409
+        assert '同名客户' in dup_res.json()['detail']
+        assert dup_res.headers.get('X-Duplicate-Customer-Id') == c1_data['id']
+
+        forced_dup = admin.post('/api/crm/customers', json={'name': '张女士', 'wechat_name': '张女士-小红书', 'source': '小红书', 'allow_duplicate': True})
+        assert forced_dup.status_code == 200
+
+        # 3) Download `.xlsx` import template, fill rows (including a duplicate name), and import
+        tpl_res = admin.get('/api/crm/customers/import-template')
+        assert tpl_res.status_code == 200
+        wb = load_workbook(io.BytesIO(tpl_res.content))
+        assert '客户资料导入' in wb.sheetnames and '填写说明' in wb.sheetnames
+        ws = wb['客户资料导入']
+        # Row 3 is the `【示例】` row -> must be auto-skipped; add Row 4 (new) & Row 5 (duplicate `张女士`)
+        ws.append(['刘朝阳', '转介绍', '老客户', 'B', '2026-12-26', '2026-12-30', '已出方案', '跟进中', '母亲体检复查核保', '已收体检照片'])
+        ws.append(['张女士', '视频号', '新客户', 'C', '2026-12-26', '', '没聊到方案', '未成交', '重名测试', ''])
+        out_xlsx = io.BytesIO()
+        wb.save(out_xlsx)
+
+        imp_res = admin.post(
+            '/api/crm/customers/import-template',
+            data={'duplicate_strategy': 'skip_warn'},
+            files={'file': ('客户导入.xlsx', out_xlsx.getvalue(), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')},
+        )
+        assert imp_res.status_code == 200, imp_res.text
+        imp_data = imp_res.json()
+        assert imp_data['created_count'] == 1
+        assert imp_data['duplicate_count'] == 1
+        assert imp_data['duplicates'][0]['name'] == '张女士'
+        liu_id = imp_data['created'][0]['id']
+
+        # 4) Smart local folder sync -> matches files to `张女士` & `刘朝阳` KB folders + export customer KB as `.zip`
+        local_folder = tmp_path / 'local_customer_docs'
+        (local_folder / '刘朝阳').mkdir(parents=True)
+        (local_folder / '刘朝阳' / '好医保电子保单.txt').write_text(
+            '中国人民健康保险股份有限公司 保单号码：P20268899 投保人：刘朝阳 被保险人：刘朝阳 险种名称：好医保长期医疗 基本保险金额：400万元 保险费：560元',
+            encoding='utf-8',
+        )
+        (local_folder / '张女士_家庭重疾方案.md').write_text('# 张女士家庭保障配置方案\n- 重疾险 50 万', encoding='utf-8')
+        sync_kb = admin.post('/api/crm/customers/sync-local-files', json={'dir_path': str(local_folder)})
+        assert sync_kb.status_code == 200, sync_kb.text
+        sk_data = sync_kb.json()
+        assert sk_data['matched_files'] == 2
+        liu_det = admin.get(f'/api/crm/customers/{liu_id}').json()
+        assert len(liu_det['policies']) == 1
+        kb_zip = admin.get(f"/api/knowledge/export-zip?category_id={liu_det['customer']['kb_category_id']}")
+        assert kb_zip.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(kb_zip.content)) as zf:
+            assert any('好医保电子保单.txt' in n for n in zf.namelist())
+
+        # 5) Batch upload 2 tall medical long-screenshot images WITHOUT `report_date`, with primary Vision model returning 502
+        #    and backup Vision model (`transcription`) succeeding via automatic failover!
+        from backend.app.db import Record
+
+        with app.state.Session() as db:
+            settings_row = db.get(Record, 'system-settings')
+            sp = dict(settings_row.payload if settings_row and isinstance(settings_row.payload, dict) else {})
+            sp['model'] = {'base_url': 'https://mock-llm.local/v1', 'api_key': 'sk-primary', 'model': 'gpt-primary-502'}
+            sp['transcription'] = {'base_url': 'https://mock-llm.local/v1', 'api_key': 'sk-backup', 'model': 'qwen-vision-backup'}
+            if settings_row:
+                settings_row.payload = sp
+            else:
+                db.add(Record(id='system-settings', kind='settings', payload=sp))
+            db.commit()
+
+        vision_calls: list[str] = []
+
+        def _mock_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode('utf-8'))
+            mdl = body.get('model', '')
+            vision_calls.append(mdl)
+            if mdl == 'gpt-primary-502':
+                return httpx.Response(502, text='Bad Gateway')
+            return httpx.Response(200, json={
+                'choices': [{
+                    'message': {
+                        'content': '检查日期：2026-09-01\n超声提示：甲状腺右叶低回声结节 5x4mm（TI-RADS 3类）；轻度脂肪肝。'
+                    }
+                }]
+            })
+
+        app.state.integration_transport = httpx.MockTransport(_mock_handler)
+
+        tall_img_1 = Image.new('RGB', (400, 2600), color=(255, 255, 255))
+        buf1 = io.BytesIO()
+        tall_img_1.save(buf1, format='JPEG')
+        tall_img_2 = Image.new('RGB', (400, 900), color=(250, 250, 250))
+        buf2 = io.BytesIO()
+        tall_img_2.save(buf2, format='JPEG')
+
+        med_batch = admin.post(
+            f'/api/crm/customers/{liu_id}/medical-reports',
+            data={'member_name': '母亲', 'relation': '母亲'},
+            files=[
+                ('files', ('微信图片_20260901174217_1.jpg', buf1.getvalue(), 'image/jpeg')),
+                ('files', ('微信图片_20260901174221_2.jpg', buf2.getvalue(), 'image/jpeg')),
+            ],
+        )
+        assert med_batch.status_code == 200, med_batch.text
+        mb = med_batch.json()
+        assert mb['uploaded_files_count'] == 2
+        assert mb['report_date'] == '2026-09-01'
+        assert '未识别到清晰文字' not in mb['ai_summary']
+        assert any('甲状腺' in it['item'] for it in mb['abnormal_items'])
+        assert 'gpt-primary-502' in vision_calls and 'qwen-vision-backup' in vision_calls
+
+        # Both uploaded photos are archived individually in `kb_docs` without overwriting `体检报告总结_母亲.md`
+        liu_det_after = admin.get(f'/api/crm/customers/{liu_id}').json()
+        med_imgs = [d for d in liu_det_after['kb_docs'] if d['file_category'] == 'medical' and d['media_kind'] == 'image']
+        assert len(med_imgs) == 2
+
+    # 6) Verify `query_contacts_by_tag.py` v1.2.4 fuzzy matches `标签 + 备注` (even remark-only contacts) & flags duplicate display names
+    scripts_dir = Path(__file__).resolve().parents[2] / 'executor' / 'bundled_skills' / 'wechat-4x-decrypt' / 'scripts'
+    spec_q = importlib.util.spec_from_file_location('q_tag_mod', scripts_dir / 'query_contacts_by_tag.py')
+    qmod = importlib.util.module_from_spec(spec_q)
+    spec_q.loader.exec_module(qmod)
+
+    dec_dir = tmp_path / 'decrypted_v124'
+    (dec_dir / 'contact').mkdir(parents=True)
+    cdb = sqlite3.connect(dec_dir / 'contact' / 'contact.db')
+    cdb.execute('CREATE TABLE contact_label (label_id_ INTEGER, label_name_ TEXT)')
+    cdb.execute("INSERT INTO contact_label VALUES (1, '小红书高意向')")
+    cdb.execute('CREATE TABLE contact (username TEXT, remark TEXT, nick_name TEXT, alias TEXT, delete_flag INTEGER, label_id_list TEXT, extra_buffer BLOB)')
+    cdb.execute("INSERT INTO contact VALUES ('wxid_tag_hit', '李哥', '李哥', '', 0, '1', NULL)")
+    cdb.execute("INSERT INTO contact VALUES ('wxid_rem_hit1', '王总-抖音重疾咨询', 'NickWang1', '', 0, '', NULL)")
+    cdb.execute("INSERT INTO contact VALUES ('wxid_rem_hit2', '王总-抖音重疾咨询', 'NickWang2', '', 0, '', NULL)")
+    cdb.execute("INSERT INTO contact VALUES ('12345@chatroom', '抖音交流群', '抖音交流群', '', 0, '1', NULL)")
+    cdb.commit()
+    cdb.close()
+
+    import subprocess, sys
+    proc = subprocess.run(
+        [sys.executable, str(scripts_dir / 'query_contacts_by_tag.py'), '--decrypted-dir', str(dec_dir), '--tags', '抖音,小红书', '--json'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    qout = json.loads(proc.stdout)
+    assert qout['ok'] is True
+    assert qout['match_mode'] == 'fuzzy_tag_and_remark'
+    assert qout['count'] == 3
+    usernames = {c['username'] for c in qout['contacts']}
+    assert usernames == {'wxid_tag_hit', 'wxid_rem_hit1', 'wxid_rem_hit2'}
+    assert len(qout['duplicate_display_names']) == 1
+    assert qout['duplicate_display_names'][0]['display_name'] == '王总-抖音重疾咨询'
+    folder_names = {c['export_folder_name'] for c in qout['contacts'] if c['username'].startswith('wxid_rem_hit')}
+    assert len(folder_names) == 2

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""query_contacts_by_tag.py -- 严格根据微信 4.x「通讯录标签包含关键字」筛出个人联系人（纯标准库）。
+"""query_contacts_by_tag.py -- 根据微信 4.x 通讯录「标签 + 备注」模糊匹配筛出个人联系人（纯标准库 · v1.2.4）。
 
 原理（微信 4.0 / 4.1 Windows & macOS 通用）：
 1. 在解密目录中定位 `contact/contact.db`（或 `contact.db`）；
 2. 从 `contact_label` 表读取所有自定义标签：`label_id_` (或 `label_id`) -> `label_name_` (或 `label_name`)；
 3. 从 `contact` 表读取联系人行（跳过已删除、群聊 `@chatroom`、公众号 `gh_*` 及系统号）：
-   - 优先解析 `contact.extra_buffer`（Protobuf 二进制扩展字段，Field 30 存放逗号分隔的标签 ID，如 `"1,4"` 或 `",1,4,"`）；
-   - 同时兼容明文列 `label_id_list` / `LabelIDList`（若存在）及自动校准兜底；
-4. 默认按「微信通讯录标签名包含关键字」（大小写不敏感）匹配，例如 `--tags "抖音"` 会命中标签为 `抖音`、`抖音客户`、`抖音高意向` 的个人联系人（传 `--exact` 可切换为完全一致匹配）；绝不按聊天内容关键词、备注名或昵称匹配，也绝不导出群聊。
+   - 解析 `contact.extra_buffer`（Protobuf 二进制扩展字段，Field 30 存放逗号分隔的标签 ID）及明文标签列；
+   - 同时读取联系人的 `remark`（微信通讯录备注）；
+4. 默认从「微信通讯录标签 + 通讯录备注」中进行大小写不敏感的模糊（子串包含）匹配，例如 `--tags "抖音,保险"` 会命中：
+   - 微信标签含 `抖音` / `抖音客户` / `保险咨询` 的个人联系人，或
+   - 微信备注含 `抖音` / `保险`（如备注为 `张女士-抖音咨询重疾`）的个人联系人；
+   绝不搜索聊天正文关键词，也绝不导出任何群聊（`@chatroom`）。
 
 用法：
     # 查看当前微信所有标签及人数
@@ -265,8 +268,6 @@ def load_all_tagged_contacts(decrypted_dir: str) -> tuple[dict[int, str], list[d
         con = open_ro(db_path)
         try:
             label_map = load_label_map(con)
-            if not label_map:
-                continue
             merged_labels.update(label_map)
             valid_ids = set(label_map.keys())
 
@@ -357,19 +358,27 @@ def load_all_tagged_contacts(decrypted_dir: str) -> tuple[dict[int, str], list[d
     return merged_labels, list(contacts_by_user.values())
 
 
-def get_tags_for_session(decrypted_dir: str, session_username: str) -> list[str]:
-    """Convenience helper used by `export_chat.py` to auto-embed a contact's WeChat tags."""
+def get_contact_meta_for_session(decrypted_dir: str, session_username: str) -> dict[str, Any]:
+    """Return `{'tags': [...], 'remark': '...'}` for a personal contact session."""
     target = (session_username or "").strip()
     if not target or not is_personal_contact(target):
-        return []
+        return {"tags": [], "remark": ""}
     try:
         _, contacts = load_all_tagged_contacts(decrypted_dir)
     except Exception:
-        return []
+        return {"tags": [], "remark": ""}
     for c in contacts:
         if c["username"] == target:
-            return list(c.get("all_tags") or [])
-    return []
+            return {
+                "tags": list(c.get("all_tags") or []),
+                "remark": str(c.get("remark") or "").strip(),
+            }
+    return {"tags": [], "remark": ""}
+
+
+def get_tags_for_session(decrypted_dir: str, session_username: str) -> list[str]:
+    """Convenience helper used by `export_chat.py` to auto-embed a contact's WeChat tags."""
+    return list(get_contact_meta_for_session(decrypted_dir, session_username).get("tags") or [])
 
 
 def parse_tag_arg(raw: str) -> list[str]:
@@ -378,20 +387,25 @@ def parse_tag_arg(raw: str) -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="严格根据微信 4.x 通讯录标签（contact_label + extra_buffer）按标签名包含关键字筛出个人联系人"
+        description="根据微信 4.x 通讯录「标签 + 备注」模糊匹配筛出个人联系人（不搜聊天正文、不导群聊）"
     )
     ap.add_argument("--decrypted-dir", required=True, help="解密后的数据库目录（含 contact/contact.db）")
     ap.add_argument(
         "--tags",
         default="",
-        help="目标微信标签关键字，多个用逗号分隔（默认按微信标签名包含关键字匹配，如 --tags '抖音' 可命中 '抖音客户'；严格不搜聊天正文或备注，不导群聊）",
+        help="目标关键字，多个用逗号分隔（默认从微信通讯录『标签 + 备注』模糊包含匹配；严格不搜聊天正文，不导群聊）",
+    )
+    ap.add_argument(
+        "--tags-only",
+        action="store_true",
+        help="仅匹配微信通讯录标签（不匹配通讯录备注）",
     )
     ap.add_argument(
         "--exact",
         action="store_true",
-        help="改用微信标签名完全一致匹配（默认按标签名包含关键字匹配）",
+        help="改用完全一致匹配（默认模糊包含匹配）",
     )
-    ap.add_argument("--all-tagged", action="store_true", help="列出所有打有任意微信通讯录标签的联系人")
+    ap.add_argument("--all-tagged", action="store_true", help="列出所有打有任意微信通讯录标签（或填写了备注）的个人联系人")
     ap.add_argument("--list-tags", action="store_true", help="列出当前微信通讯录全部自定义标签及对应人数")
     ap.add_argument("--json", action="store_true", help="以 JSON 输出结果（供自动化批量导出使用）")
     args = ap.parse_args()
@@ -425,20 +439,23 @@ def main() -> int:
 
     wanted = parse_tag_arg(args.tags)
     if not wanted and not args.all_tagged:
-        ap.error("请通过 --tags 指定至少一个微信标签关键字，或传 --all-tagged / --list-tags")
+        ap.error("请通过 --tags 指定至少一个标签/备注关键字，或传 --all-tagged / --list-tags")
 
-    match_mode = "exact" if args.exact else "contains"
+    include_remark = not args.tags_only
+    match_mode = "exact" if args.exact else "fuzzy_tag_and_remark" if include_remark else "contains"
     wanted_pairs = [(w, w.strip().lower()) for w in wanted if w.strip()]
 
-    def _tag_matches(tag_name: str, kw_low: str) -> bool:
-        t_low = tag_name.strip().lower()
-        return (t_low == kw_low) if args.exact else (kw_low in t_low)
+    def _text_matches(candidate: str, kw_low: str) -> bool:
+        c_low = candidate.strip().lower()
+        if not c_low:
+            return False
+        return (c_low == kw_low) if args.exact else (kw_low in c_low)
 
     matched_label_names = (
         [
             lname
             for lname in label_map.values()
-            if any(_tag_matches(lname, w_low) for _, w_low in wanted_pairs)
+            if any(_text_matches(lname, w_low) for _, w_low in wanted_pairs)
         ]
         if wanted_pairs
         else list(label_map.values())
@@ -446,39 +463,78 @@ def main() -> int:
 
     matched_contacts: list[dict[str, Any]] = []
     for c in contacts:
-        ctags = c["all_tags"]
-        if not ctags:
+        ctags = list(c["all_tags"])
+        cremark = str(c.get("remark") or "").strip()
+        if not ctags and not (include_remark and cremark):
             continue
+        match_sources: list[str] = []
+        remark_kw_hits: list[str] = []
         if args.all_tagged and not wanted_pairs:
-            hits = list(ctags)
+            tag_hits = list(ctags)
+            if tag_hits:
+                match_sources.append("tag")
+            elif include_remark and cremark:
+                match_sources.append("remark")
+            if not match_sources:
+                continue
             hit_keywords: list[str] = []
         else:
-            # Match strictly against WeChat Contact Label names only:
-            # default (`contains`): contact's WeChat tag contains the keyword (e.g. `抖音` -> `抖音`, `抖音客户`, `抖音高意向`).
-            hits = [
+            tag_hits = [
                 t for t in ctags
-                if any(_tag_matches(t, w_low) for _, w_low in wanted_pairs)
+                if any(_text_matches(t, w_low) for _, w_low in wanted_pairs)
             ]
-            hit_keywords = [
-                w_orig for w_orig, w_low in wanted_pairs
-                if any(_tag_matches(t, w_low) for t in hits)
-            ]
-        if not hits:
-            continue
+            if tag_hits:
+                match_sources.append("tag")
+            if include_remark and cremark:
+                remark_kw_hits = [
+                    w_orig for w_orig, w_low in wanted_pairs
+                    if _text_matches(cremark, w_low)
+                ]
+                if remark_kw_hits:
+                    match_sources.append("remark")
+            if not match_sources:
+                continue
+            hit_keywords = list(dict.fromkeys([
+                *[w_orig for w_orig, w_low in wanted_pairs if any(_text_matches(t, w_low) for t in tag_hits)],
+                *remark_kw_hits,
+            ]))
+
         matched_contacts.append(
             {
                 "username": c["username"],
                 "display_name": c["display_name"],
-                "remark": c["remark"],
+                "remark": cremark,
                 "nick_name": c["nick_name"],
                 "alias": c["alias"],
-                "matched_tags": hits,
+                "matched_tags": tag_hits,
+                "matched_remark_keywords": remark_kw_hits,
+                "match_sources": match_sources,
                 "matched_keywords": hit_keywords,
                 "all_tags": ctags,
             }
         )
 
-    matched_contacts.sort(key=lambda x: x["display_name"])
+    matched_contacts.sort(key=lambda x: (x["display_name"], x["username"]))
+
+    # Detect exact duplicate display names across different WeChat contacts and assign safe export folder names
+    name_buckets: dict[str, list[dict[str, Any]]] = {}
+    for item in matched_contacts:
+        name_buckets.setdefault(item["display_name"].strip().lower(), []).append(item)
+    duplicate_display_names: list[dict[str, Any]] = []
+    for _, bucket in name_buckets.items():
+        if len(bucket) > 1:
+            duplicate_display_names.append({
+                "display_name": bucket[0]["display_name"],
+                "count": len(bucket),
+                "usernames": [b["username"] for b in bucket],
+            })
+            for b in bucket:
+                suf = b["username"][-6:] if len(b["username"]) >= 6 else b["username"]
+                b["export_folder_name"] = f"{b['display_name']}-{suf}"
+                b["is_duplicate_name"] = True
+        else:
+            bucket[0]["export_folder_name"] = bucket[0]["display_name"]
+            bucket[0]["is_duplicate_name"] = False
 
     if args.json:
         print(
@@ -490,6 +546,7 @@ def main() -> int:
                     "matched_labels": matched_label_names,
                     "available_tags": list(label_map.values()),
                     "count": len(matched_contacts),
+                    "duplicate_display_names": duplicate_display_names,
                     "contacts": matched_contacts,
                 },
                 ensure_ascii=False,
@@ -498,15 +555,21 @@ def main() -> int:
         )
     else:
         if wanted:
-            mode_zh = "精确匹配" if args.exact else "包含关键字"
-            scope_label = f"标签{mode_zh}「{'、'.join(wanted)}」"
+            scope_zh = "标签" if args.tags_only else "标签+备注"
+            mode_zh = "精确匹配" if args.exact else "模糊匹配"
+            scope_label = f"{scope_zh}{mode_zh}「{'、'.join(wanted)}」"
         else:
-            scope_label = "任意微信标签"
+            scope_label = "任意微信标签/备注"
         print(f"按微信通讯录{scope_label}命中 {len(matched_contacts)} 位个人联系人：")
         for c in matched_contacts:
+            dup_flag = " [⚠️重名联系人]" if c.get("is_duplicate_name") else ""
+            rem_txt = f" | 微信备注: {c['remark']}" if c.get("remark") else ""
             print(
-                f"  - {c['display_name']} ({c['username']}) | 命中标签: {', '.join(c['matched_tags'])} | 全部微信标签: {', '.join(c['all_tags'])}"
+                f"  - {c['display_name']}{dup_flag} ({c['username']}) | 命中标签: {', '.join(c['matched_tags']) or '-'}{rem_txt} | 全部微信标签: {', '.join(c['all_tags']) or '-'}"
             )
+        if duplicate_display_names:
+            dup_names = "、".join(d["display_name"] for d in duplicate_display_names)
+            print(f"[提示] 检测到完全重名的微信联系人：{dup_names}，导出时建议使用 export_folder_name 区分目录。")
     return 0
 
 

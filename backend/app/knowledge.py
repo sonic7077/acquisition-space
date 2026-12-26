@@ -14,11 +14,12 @@ from sqlalchemy import select
 from .db import Record, business_today, live_record
 
 MAX_FILE = 50 * 1024 * 1024
-MAX_FILES = 10
+MAX_FILES = 50
 MAX_BATCH = MAX_FILE * MAX_FILES
 MAX_DOCX_UNCOMPRESSED = 100 * 1024 * 1024
-DOC_EXTENSIONS = {'.md', '.txt', '.csv', '.json', '.pdf', '.docx'}
+DOC_EXTENSIONS = {'.md', '.txt', '.csv', '.pdf', '.docx'}
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'}
+ARCHIVE_EXTENSIONS = {'.zip', '.rar', '.7z', '.tar', '.gz', '.tgz', '.bz2'}
 EXTENSIONS = DOC_EXTENSIONS | IMAGE_EXTENSIONS
 IMAGE_MIME_TYPES = {
     '.png': 'image/png',
@@ -145,8 +146,6 @@ def text_from(name, content):
                 text = content.decode('utf-8-sig')
             except UnicodeDecodeError:
                 text = content.decode('gb18030')
-            if ext == '.json':
-                text = json.dumps(json.loads(text), ensure_ascii=False, indent=2)
         if len(text) > 2_000_000:
             raise ValueError('文本超过200万字符')
         if not text.strip():
@@ -189,60 +188,12 @@ def expand_uploads(files, ignored=None, *, file_store_dir: Path | None = None):
             violations.append('批次总大小超过限制')
             break
 
-        if path.lower().endswith('.zip'):
-            try:
-                with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-                    infos = archive.infolist()
-                    member_count = 0
-                    for info in infos:
-                        if info.is_dir():
-                            continue
-                        try:
-                            child = safe_path(info.filename)
-                        except HTTPException as exc:
-                            violations.append(f'{path} -> {info.filename}：{exc.detail}')
-                            continue
-                        if _is_os_metadata(child):
-                            ignored.append({'path': child, 'reason': '压缩包系统元数据，未导入'})
-                            continue
-                        member_count += 1
-                        if stat.S_ISLNK(info.external_attr >> 16):
-                            violations.append(f'{child}：禁止包含符号链接')
-                            continue
-                        if info.flag_bits & 0x1:
-                            violations.append(f'{child}：不支持加密 ZIP 压缩包')
-                            continue
-                        child_ext = PurePosixPath(child).suffix.lower()
-                        if child_ext not in EXTENSIONS:
-                            violations.append(f'{child}：不支持的文件格式（禁止导入非规范文件）')
-                            continue
-                        if info.file_size > MAX_FILE:
-                            violations.append(f'{child}：解压后超过单文件 50MB 上限')
-                            continue
-                        if len(expanded) + 1 > MAX_FILES:
-                            violations.append(f'压缩包解压后总文件数超过单批 {MAX_FILES} 个上限')
-                            break
-                        try:
-                            member_bytes = _read_zip_bounded(
-                                archive, info, MAX_FILE, max(0, MAX_BATCH - total_extracted_bytes),
-                            )
-                        except (ValueError, RuntimeError, zipfile.BadZipFile, zlib.error) as exc:
-                            violations.append(f'{child}：{exc}')
-                            continue
-                        if not member_bytes:
-                            violations.append(f'{child}：文件内容为空')
-                            continue
-                        total_extracted_bytes += len(member_bytes)
-                        expanded.append((child, member_bytes))
-                    if member_count == 0 and not violations:
-                        violations.append(f'{path}：ZIP 压缩包内没有可导入的文件')
-            except zipfile.BadZipFile:
-                violations.append(f'{path}：ZIP 压缩包无效或已损坏')
-            continue
-
         ext = PurePosixPath(path).suffix.lower()
+        if ext in ARCHIVE_EXTENSIONS:
+            violations.append(f'{path}：不支持压缩包上传，请解压后直接上传文件或文件夹')
+            continue
         if ext not in EXTENSIONS:
-            violations.append(f'{path}：不支持的文件格式（仅支持 MD/TXT/PDF/DOCX/CSV/JSON 及 PNG/JPG/JPEG/WebP/GIF/BMP 图片）')
+            violations.append(f'{path}：不支持的文件格式（仅支持 MD/TXT/PDF/DOCX/CSV 及 PNG/JPG/JPEG/WebP/GIF/BMP 图片，不支持 JSON 与压缩包）')
             continue
         if not raw:
             violations.append(f'{path}：文件内容为空')
@@ -392,3 +343,162 @@ def search_documents(documents, topic, limit=8, *, detail='', preferred_groups=(
         if len(sources) >= limit:
             break
     return sources
+
+
+def _sanitize_zip_seg(seg: str) -> str:
+    clean = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', '_', str(seg or '').strip()).strip('. ')
+    return clean or '未命名'
+
+
+def _unique_arcname(desired: str, used: set[str]) -> str:
+    if desired not in used:
+        used.add(desired)
+        return desired
+    p = PurePosixPath(desired)
+    stem = p.stem
+    suffix = p.suffix
+    parent = str(p.parent)
+    idx = 2
+    while True:
+        cand_name = f'{stem}_{idx}{suffix}'
+        cand = f'{parent}/{cand_name}' if parent and parent != '.' else cand_name
+        if cand not in used:
+            used.add(cand)
+            return cand
+        idx += 1
+
+
+def build_knowledge_export_zip(app, db, user, category_id: str = 'all') -> tuple[str, bytes]:
+    """Package the selected Knowledge Base directory tree (or entire KB) together with all files inside it."""
+    from .kb_images import KB_IMAGE_KIND, _kb_image_file_path
+    from .knowledge_categories import flatten, get_user_tree
+    from .security import can_record
+
+    tree = get_user_tree(db, user)
+    cats = flatten(tree)
+    cat_by_id = {c['id']: c for c in cats}
+
+    req_id = str(category_id or 'all').strip() or 'all'
+    if req_id != 'all':
+        target_cat = cat_by_id.get(req_id)
+        if not target_cat:
+            raise HTTPException(404, '所选知识库目录不存在')
+        root_prefix = target_cat['path']
+        zip_label = _sanitize_zip_seg(target_cat['name'])
+        scoped_cats = [c for c in cats if c['path'] == root_prefix or c['path'].startswith(root_prefix + '/')]
+    else:
+        root_prefix = ''
+        zip_label = '全部知识库'
+        scoped_cats = cats
+
+    storage = getattr(app.state, 'storage', None)
+    kb_files_dir = Path(app.state.data_dir) / 'knowledge-files'
+    crm_files_dir = Path(app.state.data_dir) / 'crm-files'
+
+    buf = io.BytesIO()
+    used_arcnames: set[str] = set()
+
+    def _safe_rel_dir(cat_path: str) -> str:
+        segs = [_sanitize_zip_seg(s) for s in str(cat_path or '').split('/') if s.strip()]
+        return '/'.join(segs) if segs else '未归类'
+
+    with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        # 1. Materialize directory structure (including empty folders)
+        for c in scoped_cats:
+            dir_arc = _safe_rel_dir(c['path']) + '/'
+            if dir_arc not in used_arcnames:
+                used_arcnames.add(dir_arc)
+                zf.writestr(dir_arc, b'')
+
+        # 2. Materialize all visible knowledge documents & original binaries
+        for doc in shared_documents(db, user):
+            p = doc.payload or {}
+            cpath = str(p.get('category_path') or '').strip()
+            if root_prefix and not (cpath == root_prefix or cpath.startswith(root_prefix + '/')):
+                continue
+            dir_arc = _safe_rel_dir(cpath)
+            raw_bytes: bytes | None = None
+            out_name = ''
+
+            crm_fid = str(p.get('crm_file_id') or '').strip()
+            kb_fid = str(p.get('kb_file_id') or '').strip()
+            if crm_fid:
+                f_row = db.get(Record, crm_fid)
+                if live_record(f_row, 'crm_file') and can_record(db, user, f_row):
+                    fp = f_row.payload or {}
+                    disk_p = crm_files_dir / str(fp.get('disk_name') or '')
+                    try:
+                        raw_bytes = (
+                            storage.read_record_bytes(fp, disk_p, db=db)
+                            if storage is not None
+                            else (disk_p.read_bytes() if disk_p.is_file() else None)
+                        )
+                    except Exception:
+                        raw_bytes = disk_p.read_bytes() if disk_p.is_file() else None
+                    out_name = _sanitize_zip_seg(p.get('file_name') or fp.get('file_name') or p.get('title') or f'{crm_fid}{fp.get("ext") or ""}')
+            elif kb_fid and Path(kb_fid).name == kb_fid:
+                disk_p = kb_files_dir / kb_fid
+                try:
+                    raw_bytes = (
+                        storage.read_record_bytes(p, disk_p, db=db)
+                        if storage is not None
+                        else (disk_p.read_bytes() if disk_p.is_file() else None)
+                    )
+                except Exception:
+                    raw_bytes = disk_p.read_bytes() if disk_p.is_file() else None
+                out_name = _sanitize_zip_seg(p.get('file_name') or f'{p.get("title") or "image"}{Path(kb_fid).suffix}')
+
+            # Preserve category sub-path (e.g. `files/体检与医疗/...`) if stored inside `7-客户档案/<客户>`
+            sub_dir = ''
+            raw_rel = str(p.get('path') or '').replace('\\', '/').strip('/')
+            if raw_rel and '/' in raw_rel:
+                rel_parent = str(PurePosixPath(raw_rel).parent)
+                if rel_parent and rel_parent != '.':
+                    sub_segs = [_sanitize_zip_seg(s) for s in rel_parent.split('/') if s.strip() and s != cpath.split('/')[-1]]
+                    if sub_segs:
+                        sub_dir = '/'.join(sub_segs)
+
+            if raw_bytes is not None:
+                base_dir = f'{dir_arc}/{sub_dir}' if sub_dir else dir_arc
+                arc = _unique_arcname(f'{base_dir}/{out_name}', used_arcnames)
+                zf.writestr(arc, raw_bytes)
+            else:
+                orig_ext = PurePosixPath(raw_rel).suffix.lower()
+                text_ext = orig_ext if orig_ext in ('.md', '.txt', '.csv') else '.md'
+                base_title = _sanitize_zip_seg(p.get('title') or PurePosixPath(raw_rel).stem or doc.id)
+                if not base_title.lower().endswith(text_ext):
+                    base_title = f'{base_title}{text_ext}'
+                base_dir = f'{dir_arc}/{sub_dir}' if sub_dir else dir_arc
+                arc = _unique_arcname(f'{base_dir}/{base_title}', used_arcnames)
+                zf.writestr(arc, str(p.get('text') or '').encode('utf-8'))
+
+        # 3. Also include `6-内容生产/图片` (`kb_images`) when exporting all or image directory
+        include_img_lib = (not root_prefix) or root_prefix == '6-内容生产' or root_prefix.startswith('6-内容生产/图片')
+        if include_img_lib:
+            for img_row in db.scalars(select(Record).where(Record.kind == KB_IMAGE_KIND)):
+                if not live_record(img_row, KB_IMAGE_KIND) or not can_record(db, user, img_row):
+                    continue
+                ip = img_row.payload or {}
+                icpath = str(ip.get('category_path') or '6-内容生产/图片').strip()
+                if root_prefix and not (icpath == root_prefix or icpath.startswith(root_prefix + '/')):
+                    continue
+                disk_p = _kb_image_file_path(app, img_row)
+                raw_b: bytes | None = None
+                try:
+                    raw_b = (
+                        storage.read_record_bytes(ip, disk_p, db=db)
+                        if storage is not None
+                        else (disk_p.read_bytes() if disk_p.is_file() else None)
+                    )
+                except Exception:
+                    raw_b = disk_p.read_bytes() if disk_p.is_file() else None
+                if raw_b:
+                    ext = disk_p.suffix or '.png'
+                    fname = _sanitize_zip_seg(ip.get('file_name') or ip.get('title') or img_row.id)
+                    if not PurePosixPath(fname).suffix:
+                        fname = f'{fname}{ext}'
+                    arc = _unique_arcname(f'{_safe_rel_dir(icpath)}/{fname}', used_arcnames)
+                    zf.writestr(arc, raw_b)
+
+    filename = f'知识库_{zip_label}_{business_today()}.zip'
+    return filename, buf.getvalue()

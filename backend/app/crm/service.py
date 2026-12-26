@@ -54,15 +54,18 @@ from .archive_dispatcher import (
     unpack_and_dispatch_zip_archive,
 )
 
-FOLLOW_LEVELS = ('A-高意向', 'B-持续跟进', 'C-潜在培育', 'D-已成交老客', 'E-暂缓')
+FOLLOW_LEVELS = ('A', 'B', 'C', 'D', 'A-高意向', 'B-持续跟进', 'C-潜在培育', 'D-已成交老客', 'E-暂缓')
+FOLLOW_GRADE_OPTIONS = ('A', 'B', 'C', 'D')
+CUSTOMER_TYPES = ('新客户', '老客户', '转介绍客户', '潜在客户', '同行/合作')
+PROPOSAL_NEEDS = ('没聊到方案', '需要做方案', '方案制作中', '已出方案', '暂不需要')
 CUSTOMER_SOURCES = ('抖音', '小红书', '视频号', '公众号', '转介绍', '缘故', '老客复购', '微信私域', '其他')
-DEAL_STATUSES = ('潜在沟通', '需求调研', '已出方案', '核保中', '已成交', '已流失')
+DEAL_STATUSES = ('未成交', '跟进中', '已出方案', '核保中', '已成交', '已流失', '潜在沟通', '需求调研')
 POLICY_CATEGORIES = ('医疗险', '重疾险', '意外险', '定期寿险', '终身寿险', '年金险', '护理险', '财产险', '其他')
 
 ALLOWED_CRM_FILE_EXTS = {
     '.pdf', '.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt',
     '.csv', '.md', '.txt', '.rtf', '.ofd',
-    '.png', '.jpg', '.jpeg', '.webp', '.gif',
+    '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp',
     '.mp4', '.mov', '.mp3', '.m4a', '.wav',
     '.zip', '.rar', '.7z',
 }
@@ -275,13 +278,19 @@ def purge_duplicate_chat_kb_docs(
 
 
 def is_tag_sourced_customer(payload: dict[str, Any] | None) -> bool:
-    """Return True iff the customer is a personal contact carrying at least one WeChat Contact Label."""
+    """Return True iff the customer is a valid personal customer (matched by WeChat Label/Remark or manually created/imported)."""
     p = payload or {}
     wxid = str(p.get('wechat_id') or '').strip().lower()
     if wxid.endswith('@chatroom'):
         return False
     tags = [str(t).strip() for t in (p.get('wechat_tags') or []) if str(t).strip()]
-    return len(tags) > 0
+    if tags:
+        return True
+    if str(p.get('wechat_remark') or '').strip():
+        return True
+    if str(p.get('source_channel') or '').strip() in ('manual', 'template_import'):
+        return True
+    return False
 
 
 def _remove_customer_kb_tree_nodes(
@@ -623,7 +632,7 @@ def purge_untagged_customers(
                             if '@chatroom' in head_txt:
                                 has_valid_tag = False
                                 break
-                            if re.search(r'^>\s*(?:微信)?标签[：:]\s*\S+', head_txt, flags=re.M):
+                            if re.search(r'^>\s*(?:微信)?(?:标签|备注)[：:]\s*\S+', head_txt, flags=re.M):
                                 has_valid_tag = True
                         if not has_valid_tag:
                             if _move_to_recycle(item, export_root):
@@ -645,32 +654,82 @@ def purge_untagged_customers(
     }
 
 
-def find_customer_by_wechat(db, user, wechat_name: str, wechat_id: str = '') -> Record | None:
-    target_name = (wechat_name or '').strip().lower()
-    target_id = (wechat_id or '').strip().lower()
+def find_duplicate_name_customers(
+    db,
+    user,
+    name: str,
+    wechat_name: str = '',
+    *,
+    exclude_id: str = '',
+) -> list[Record]:
+    """Find writable live CRM customers whose `name` or `wechat_name` matches exactly (case-insensitive)."""
+    targets = {str(x or '').strip().lower() for x in (name, wechat_name) if str(x or '').strip()}
+    if not targets:
+        return []
+    dups: list[Record] = []
     for row in visible_crm(db, user, 'crm_customer'):
-        if not can_record(db, user, row, write=True):
+        if row.id == exclude_id or not can_record(db, user, row, write=True):
             continue
         p = row.payload or {}
-        if target_id and str(p.get('wechat_id') or '').strip().lower() == target_id:
-            return row
-        if target_name and (
-            str(p.get('wechat_name') or '').strip().lower() == target_name
-            or str(p.get('name') or '').strip().lower() == target_name
-        ):
-            return row
+        existing_names = {
+            str(p.get('name') or '').strip().lower(),
+            str(p.get('wechat_name') or '').strip().lower(),
+        } - {''}
+        if targets & existing_names:
+            dups.append(row)
+    return dups
+
+
+def find_customer_by_wechat(
+    db,
+    user,
+    wechat_name: str,
+    wechat_id: str = '',
+    *,
+    allow_same_name_without_wxid: bool = True,
+) -> Record | None:
+    target_name = (wechat_name or '').strip().lower()
+    target_id = (wechat_id or '').strip().lower()
+    writable_rows = [r for r in visible_crm(db, user, 'crm_customer') if can_record(db, user, r, write=True)]
+    if target_id:
+        for row in writable_rows:
+            p = row.payload or {}
+            if str(p.get('wechat_id') or '').strip().lower() == target_id:
+                return row
+    if target_name:
+        for row in writable_rows:
+            p = row.payload or {}
+            row_wxid = str(p.get('wechat_id') or '').strip().lower()
+            # Never merge two distinct non-empty WeChat IDs just because they share the same display name!
+            if target_id and row_wxid and row_wxid != target_id:
+                continue
+            if not allow_same_name_without_wxid and target_id and not row_wxid:
+                continue
+            if (
+                str(p.get('wechat_name') or '').strip().lower() == target_name
+                or str(p.get('name') or '').strip().lower() == target_name
+            ):
+                return row
     return None
+
+
+def normalize_follow_grade(level: str | None) -> str:
+    """Return leading grade letter (`A`/`B`/`C`/`D`/`E`) for compatible filtering across `A` and `A-高意向`."""
+    s = str(level or '').strip().upper()
+    if s and s[0] in ('A', 'B', 'C', 'D', 'E'):
+        return s[0]
+    return ''
 
 
 def create_customer(db, user, data: dict[str, Any]) -> Record:
     name = str(data.get('name') or data.get('wechat_name') or '').strip()
     wechat_name = str(data.get('wechat_name') or name).strip()
     if not name:
-        raise HTTPException(422, '请填写客户姓名或微信名称')
+        raise HTTPException(422, '请填写客户名')
     kb_dest = ensure_customer_category(db, user, wechat_name)
     raw_tags = data.get('wechat_tags') or []
     if isinstance(raw_tags, str):
-        wechat_tags = [t.strip() for t in raw_tags.replace('，', ',').split(',') if t.strip()]
+        wechat_tags = [t.strip() for t in re.split(r'[,，、;；]+', raw_tags) if t.strip()]
     elif isinstance(raw_tags, list):
         wechat_tags = [str(t).strip() for t in raw_tags if str(t).strip()]
     else:
@@ -685,6 +744,18 @@ def create_customer(db, user, data: dict[str, Any]) -> Record:
             'occupation': str(data.get('occupation') or '').strip(),
             'health_notes': str(data.get('health_notes') or '').strip(),
         }]
+    is_auto = bool(data.get('auto_synced', False))
+    customer_type = str(data.get('customer_type') or '新客户').strip()[:30]
+    proposal_need = str(data.get('proposal_need') or '没聊到方案').strip()[:30]
+    deal_status = str(data.get('deal_status') or ('潜在沟通' if is_auto else '未成交')).strip()[:30]
+    follow_level = str(data.get('follow_level') or ('B-持续跟进' if is_auto else 'C')).strip()[:30]
+    has_proposal = bool(data.get('has_proposal', False)) or proposal_need == '已出方案' or deal_status == '已出方案'
+    comm_notes = str(data.get('communication_notes') or '').strip()[:2000]
+    raw_last_contact = data.get('last_contact_at')
+    if raw_last_contact is None:
+        last_contact_at = business_today()
+    else:
+        last_contact_at = str(raw_last_contact).strip()[:20] or business_today()
     payload = {
         'name': name[:60],
         'wechat_name': wechat_name[:60],
@@ -692,24 +763,28 @@ def create_customer(db, user, data: dict[str, Any]) -> Record:
         'wechat_id': str(data.get('wechat_id') or '').strip()[:64],
         'phone': str(data.get('phone') or '').strip()[:30],
         'source': str(data.get('source') or '微信私域').strip()[:30],
+        'customer_type': customer_type,
         'wechat_tags': wechat_tags[:20],
-        'follow_level': str(data.get('follow_level') or 'B-持续跟进').strip()[:30],
-        'deal_status': str(data.get('deal_status') or '潜在沟通').strip()[:30],
-        'has_proposal': bool(data.get('has_proposal', False)),
+        'follow_level': follow_level,
+        'proposal_need': proposal_need,
+        'deal_status': deal_status,
+        'has_proposal': has_proposal,
         'next_follow_up_at': str(data.get('next_follow_up_at') or '').strip()[:20] or None,
-        'last_contact_at': str(data.get('last_contact_at') or business_today()).strip()[:20],
+        'last_contact_at': last_contact_at,
         'budget': str(data.get('budget') or '').strip()[:60],
         'summary': str(data.get('summary') or '').strip()[:2000],
+        'communication_notes': comm_notes,
+        'local_files_dir': str(data.get('local_files_dir') or '').strip()[:400],
         'family_members': family_members,
         'kb_category_id': kb_dest['category_id'],
         'kb_category_path': kb_dest['category_path'],
-        'auto_synced': bool(data.get('auto_synced', False)),
+        'auto_synced': is_auto,
         'source_channel': str(data.get('source_channel') or 'manual'),
     }
     row = Record(kind='crm_customer', ip_id=None, owner_id=user.id, payload=payload)
     db.add(row)
     db.flush()
-    initial_note = str(data.get('initial_followup') or '').strip()
+    initial_note = str(data.get('initial_followup') or comm_notes or '').strip()
     if initial_note:
         create_followup(
             db,
@@ -717,7 +792,7 @@ def create_customer(db, user, data: dict[str, Any]) -> Record:
             row,
             {
                 'record_type': 'manual',
-                'contact_date': business_today(),
+                'contact_date': last_contact_at or business_today(),
                 'summary': initial_note,
                 'next_follow_up_at': payload['next_follow_up_at'],
             },
@@ -729,16 +804,20 @@ def update_customer(db, user, customer_row: Record, data: dict[str, Any]) -> Rec
     p = dict(customer_row.payload or {})
     allowed = (
         'name', 'wechat_name', 'wechat_remark', 'wechat_id', 'phone', 'source',
-        'follow_level', 'deal_status', 'has_proposal', 'next_follow_up_at',
-        'last_contact_at', 'budget', 'summary', 'family_members', 'ai_insight',
+        'customer_type', 'follow_level', 'proposal_need', 'deal_status', 'has_proposal',
+        'next_follow_up_at', 'last_contact_at', 'budget', 'summary', 'communication_notes',
+        'local_files_dir', 'family_members', 'ai_insight',
     )
     for k in allowed:
         if k in data:
             p[k] = data[k]
+    if p.get('proposal_need') == '已出方案' or p.get('deal_status') == '已出方案':
+        if 'has_proposal' not in data:
+            p['has_proposal'] = True
     if 'wechat_tags' in data:
         raw_tags = data['wechat_tags']
         if isinstance(raw_tags, str):
-            p['wechat_tags'] = [t.strip() for t in raw_tags.replace('，', ',').split(',') if t.strip()][:20]
+            p['wechat_tags'] = [t.strip() for t in re.split(r'[,，、;；]+', raw_tags) if t.strip()][:20]
         elif isinstance(raw_tags, list):
             p['wechat_tags'] = [str(t).strip() for t in raw_tags if str(t).strip()][:20]
     if not p.get('kb_category_id') and (p.get('wechat_name') or p.get('name')):
@@ -990,10 +1069,12 @@ def archive_customer_exchange_media(
     extract_method = ''
     inner_files: list[str] = []
     cached_method = str((file_meta or {}).get('extract_method') or '').strip()
-    if cached_method:
-        extracted_excerpt = str((file_meta or {}).get('extracted_text') or '').strip()[:12000]
+    cached_text = str((file_meta or {}).get('extracted_text') or '').strip()
+    cached_inners = list((file_meta or {}).get('inner_files') or [])
+    if cached_method and (cached_text or cached_inners):
+        extracted_excerpt = cached_text[:12000]
         extract_method = cached_method
-        inner_files = list((file_meta or {}).get('inner_files') or [])
+        inner_files = cached_inners
     elif raw_bytes and ext in EXTRACTABLE_FILE_EXTENSIONS:
         ex_res = extract_attachment_text(
             app,
@@ -1006,7 +1087,7 @@ def archive_customer_exchange_media(
         extracted_excerpt = str(ex_res.get('text') or '').strip()[:12000]
         extract_method = str(ex_res.get('method') or '').strip()
         inner_files = list(ex_res.get('inner_files') or [])
-        if file_meta and file_meta.get('file_id') and extract_method:
+        if file_meta and file_meta.get('file_id') and extract_method and (extracted_excerpt or inner_files):
             cache_crm_file_extraction(
                 db,
                 file_meta['file_id'],
@@ -1333,7 +1414,7 @@ def backfill_customer_media_extractions(app, db, user, cust: Record, *, max_item
             continue
         if dp.get('crm_doc_type') in DUPLICATE_CHAT_KB_DOC_TYPES or dp.get('crm_doc_type') == 'wechat_raw':
             continue
-        if dp.get('extract_method') or dp.get('extracted_excerpt'):
+        if dp.get('extracted_excerpt') or (dp.get('extract_method') and dp.get('extract_method') not in ('ocr_low_confidence', 'empty')):
             continue
         file_id = dp.get('crm_file_id')
         if not file_id:
@@ -1348,10 +1429,12 @@ def backfill_customer_media_extractions(app, db, user, cust: Record, *, max_item
             continue
 
         cached_method = str(fp.get('extract_method') or '').strip()
-        if cached_method:
-            extracted_excerpt = str(fp.get('extracted_text') or '').strip()[:12000]
+        cached_text = str(fp.get('extracted_text') or '').strip()
+        cached_inners = list(fp.get('inner_files') or [])
+        if cached_method and (cached_text or cached_inners):
+            extracted_excerpt = cached_text[:12000]
             extract_method = cached_method
-            inner_files = list(fp.get('inner_files') or [])
+            inner_files = cached_inners
         else:
             disk_path = folder / str(fp.get('disk_name') or '')
             storage = getattr(app.state, 'storage', None)
@@ -1370,7 +1453,7 @@ def backfill_customer_media_extractions(app, db, user, cust: Record, *, max_item
             extracted_excerpt = str(ex_res.get('text') or '').strip()[:12000]
             extract_method = str(ex_res.get('method') or '').strip()
             inner_files = list(ex_res.get('inner_files') or [])
-            if extract_method:
+            if extract_method and (extracted_excerpt or inner_files):
                 cache_crm_file_extraction(
                     db,
                     frow.id,
@@ -1865,24 +1948,32 @@ def ingest_wechat_daily_to_followups(
         if contact_kw and contact_kw not in wname.lower() and contact_kw not in str(conv.get('file_name') or '').lower():
             continue
         conv_tags = [str(t).strip() for t in (conv.get('wechat_tags') or []) if str(t).strip()]
+        conv_remark = str(conv.get('wechat_remark') or '').strip()
         existing_for_tag = find_customer_by_wechat(db, user, wname, conv.get('wechat_id', ''))
         existing_tags = (
             [str(t).strip() for t in ((existing_for_tag.payload or {}).get('wechat_tags') or []) if str(t).strip()]
             if (existing_for_tag and is_tag_sourced_customer(existing_for_tag.payload))
             else []
         )
+        existing_remark = (
+            str((existing_for_tag.payload or {}).get('wechat_remark') or '').strip()
+            if existing_for_tag
+            else ''
+        )
         effective_tags = list(dict.fromkeys([*conv_tags, *existing_tags]))
+        effective_remark = conv_remark or existing_remark
         if wanted_tag_set:
-            # Match personal contacts whose WeChat Contact Label contains any requested tag keyword (case-insensitive)
-            if not effective_tags or not any(
-                any(w in t.lower() for w in wanted_tag_set)
-                for t in effective_tags
-            ):
+            # Fuzzy match personal contacts across WeChat Contact Labels + Contact Remark (case-insensitive substring)
+            tag_hit = any(any(w in t.lower() for w in wanted_tag_set) for t in effective_tags)
+            remark_hit = bool(effective_remark) and any(w in effective_remark.lower() for w in wanted_tag_set)
+            if not (tag_hit or remark_hit):
                 continue
-        elif strict_tag_only and not effective_tags:
+        elif strict_tag_only and not (effective_tags or effective_remark):
             continue
         if effective_tags and not conv_tags:
             conv['wechat_tags'] = effective_tags
+        if effective_remark and not conv_remark:
+            conv['wechat_remark'] = effective_remark
         daily_buckets = split_chat_text_by_day(conv['raw_text'], since_date=since_date)
         if not daily_buckets:
             continue
@@ -1910,6 +2001,7 @@ def ingest_wechat_daily_to_followups(
         'customers': [],
         'customers_unchanged': 0,
         'unchanged_customers': [],
+        'duplicate_name_warnings': [],
         'sync_started_at': local_now_seconds(),
         'previous_sync_at': str(cfg.get('last_sync_local_at') or ''),
     }
@@ -1938,31 +2030,52 @@ def ingest_wechat_daily_to_followups(
         media_pct = min(slice_end - 2, slice_start + max(1, int((slice_end - slice_start) * 0.35)))
         mid_pct = min(slice_end - 1, slice_start + max(2, int((slice_end - slice_start) * 0.72)))
 
-        existing_cust = find_customer_by_wechat(db, user, wname, conv.get('wechat_id', ''))
+        conv_wxid = str(conv.get('wechat_id') or '').strip()
+        conv_remark_val = str(conv.get('wechat_remark') or '').strip()
+        same_name_rows = find_duplicate_name_customers(db, user, wname, wname)
+        existing_cust = find_customer_by_wechat(db, user, wname, conv_wxid)
         is_new_customer = existing_cust is None
         latest_day = daily_buckets[-1]['date']
         ts_now = now()
         conv_tag_list = [str(t).strip() for t in (conv.get('wechat_tags') or []) if str(t).strip()]
-        initial_source = infer_source_from_tags(conv_tag_list, cfg.get('source_tag_rules')) if conv_tag_list else '微信私域'
+        initial_source = infer_source_from_tags(conv_tag_list, cfg.get('source_tag_rules'), conv_remark_val)
 
         if existing_cust is None:
+            kb_wname = wname
+            if same_name_rows:
+                suffix = conv_wxid[-6:] if len(conv_wxid) >= 6 else (conv_wxid or uid()[:4])
+                kb_wname = f'{wname}-{suffix}'
+                warn_msg = f'检测到重名客户「{wname}」（微信号 {conv_wxid or "未知"} 与系统中已有同名客户不同），已区分建档为「{kb_wname}」，请核对！'
+                stats['duplicate_name_warnings'].append(warn_msg)
             cust = create_customer(
                 db,
                 user,
                 {
                     'name': wname,
-                    'wechat_name': wname,
-                    'wechat_remark': conv.get('wechat_remark') or '',
-                    'wechat_id': conv.get('wechat_id') or '',
+                    'wechat_name': kb_wname,
+                    'wechat_remark': conv_remark_val,
+                    'wechat_id': conv_wxid,
                     'wechat_tags': conv_tag_list,
                     'source': initial_source,
                     'follow_level': 'B-持续跟进',
                     'last_contact_at': latest_day,
+                    'auto_synced': True,
+                    'source_channel': channel,
                 },
             )
+            wname = kb_wname
             stats['customers_created'] += 1
         else:
             cust = existing_cust
+            ex_p = existing_cust.payload or {}
+            if len(same_name_rows) > 1:
+                stats['duplicate_name_warnings'].append(
+                    f'系统中已存在 {len(same_name_rows)} 位完全同名的「{wname}」，本次同步已关联客户 ID {existing_cust.id[:8]}，建议检查并区分备注。'
+                )
+            elif conv_wxid and not str(ex_p.get('wechat_id') or '').strip() and not ex_p.get('auto_synced'):
+                stats['duplicate_name_warnings'].append(
+                    f'WorkBuddy 拉取到的「{wname}」与系统中手动创建的同名客户名称完全一致，已自动关联并合并跟进，如非同一人请修改名称区分。'
+                )
 
         # Incremental plan: index this customer's stored per-day follow-ups, then decide which days really changed.
         existing_by_day: dict[str, Record] = {}
@@ -2272,8 +2385,8 @@ def ingest_wechat_daily_to_followups(
         }
 
         tag_derived_source = (
-            infer_source_from_tags(conv_tag_list, cfg.get('source_tag_rules'))
-            if conv_tag_list
+            infer_source_from_tags(conv_tag_list, cfg.get('source_tag_rules'), conv_remark_val)
+            if (conv_tag_list or conv_remark_val)
             else (analysis.get('source_guess') or '微信私域')
         )
 
@@ -2287,8 +2400,10 @@ def ingest_wechat_daily_to_followups(
         else:
             merged_tags = list(dict.fromkeys([*(cp.get('wechat_tags') or []), *conv_tag_list]))
             cp['wechat_tags'] = merged_tags[:20]
-            if merged_tags and cp.get('source') in ('', None, '微信私域'):
-                cp['source'] = infer_source_from_tags(merged_tags, cfg.get('source_tag_rules'))
+            if conv_remark_val and not cp.get('wechat_remark'):
+                cp['wechat_remark'] = conv_remark_val[:80]
+            if (merged_tags or conv_remark_val) and cp.get('source') in ('', None, '微信私域'):
+                cp['source'] = infer_source_from_tags(merged_tags, cfg.get('source_tag_rules'), str(cp.get('wechat_remark') or ''))
             if conv.get('wechat_id') and not cp.get('wechat_id'):
                 cp['wechat_id'] = conv['wechat_id']
             if latest_day >= str(cp.get('last_contact_at') or ''):
@@ -2603,7 +2718,7 @@ def get_crm_dashboard_summary(db, user) -> dict[str, Any]:
     renewals.sort(key=lambda x: x['renewal_date'])
 
     pending_reviews = [r for r in reviews if (r.payload or {}).get('status') == 'pending']
-    high_intent_count = int(level_counts.get('A-高意向', 0))
+    high_intent_count = sum(int(cnt) for lvl, cnt in level_counts.items() if normalize_follow_grade(lvl) == 'A')
     return {
         'total_customers': len(customers),
         'due_followups_count': len(due_followups),
@@ -3114,3 +3229,697 @@ def record_wb_schedule_run(db, user, sched_id: str, data: dict[str, Any]) -> dic
             },
         )
     return {'ok': True, 'schedule': as_record(row)}
+
+
+# ---------------------------------------------------------------------------
+# Report Date Inference, Smart Local Files -> Customer KB Sync, & Customer Template Import
+# ---------------------------------------------------------------------------
+
+def infer_report_date_from_text_or_filename(
+    text: str,
+    filenames: list[str] | None = None,
+) -> str:
+    """Infer YYYY-MM-DD report date from extracted report text or filenames (clamped to <= today)."""
+    today = business_today()
+
+    def _valid_ymd(y: str, m: str, d: str) -> str | None:
+        try:
+            dt = date(int(y), int(m), int(d))
+        except ValueError:
+            return None
+        iso = dt.isoformat()
+        if '2000-01-01' <= iso <= today:
+            return iso
+        return None
+
+    hay = (text or '')[:6000]
+    if hay:
+        for pat in (
+            r'(?:体检日期|检查日期|报告日期|采样日期|就诊日期|出院日期|日期)[：:\s]*?(20\d{2})\s*[-年/.]\s*(\d{1,2})\s*[-月/.]\s*(\d{1,2})',
+            r'\b(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b',
+            r'(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日',
+        ):
+            for m in re.finditer(pat, hay):
+                cand = _valid_ymd(m.group(1), m.group(2), m.group(3))
+                if cand:
+                    return cand
+
+    for fn in filenames or []:
+        s = str(fn or '')
+        for m in re.finditer(r'(?<!\d)(20\d{2})[-_.]?(\d{2})[-_.]?(\d{2})(?!\d)', s):
+            cand = _valid_ymd(m.group(1), m.group(2), m.group(3))
+            if cand:
+                return cand
+        m_short = re.search(r'(?<!\d)(2\d)[-_.](\d{1,2})[-_.](\d{1,2})(?!\d)', s)
+        if m_short:
+            cand = _valid_ymd('20' + m_short.group(1), m_short.group(2), m_short.group(3))
+            if cand:
+                return cand
+    return today
+
+
+_GENERIC_CUSTOMER_TOKENS = frozenset({
+    '客户', '新客户', '老客户', '抖音', '小红书', '视频号', '公众号', '微信', '私域',
+    '保险', '咨询', '顾问', '成交', '转介绍', '缘故', '本人', '配偶', '母亲', '父亲',
+    '体检', '体检报告', '保单', '电子保单', '方案', '计划书', '资料', '图片', '附件',
+})
+
+
+def _customer_match_aliases(cust: Record) -> list[tuple[str, int]]:
+    """Build `(lowercase_token, weight)` aliases for smart-matching local files to a CRM customer."""
+    p = cust.payload or {}
+    raw_fields = [
+        (str(p.get('name') or '').strip(), 100),
+        (str(p.get('wechat_name') or '').strip(), 95),
+        (str(p.get('wechat_remark') or '').strip(), 90),
+    ]
+    aliases: dict[str, int] = {}
+    for val, base_w in raw_fields:
+        if not val:
+            continue
+        low = val.lower()
+        if len(low) >= 2 and low not in _GENERIC_CUSTOMER_TOKENS:
+            aliases[low] = max(aliases.get(low, 0), base_w + min(20, len(low) * 2))
+        clean_dir = sanitize_customer_dir_name(val).lower()
+        if len(clean_dir) >= 2 and clean_dir not in _GENERIC_CUSTOMER_TOKENS:
+            aliases[clean_dir] = max(aliases.get(clean_dir, 0), base_w + min(18, len(clean_dir) * 2))
+        # Strip leading/trailing bracket tags like `【成交】刘朝阳` or `张敏(抖音宝妈)` -> `刘朝阳` / `张敏`
+        stripped = re.sub(r'[\[【(（][^\]】)）]*[\]】)）]', ' ', val).strip()
+        for tok in re.split(r'[\s\-_/|·,，]+', stripped):
+            t_low = tok.strip().lower()
+            if len(t_low) >= 2 and t_low not in _GENERIC_CUSTOMER_TOKENS and not t_low.isdigit():
+                aliases[t_low] = max(aliases.get(t_low, 0), base_w - 10 + min(16, len(t_low) * 2))
+    phone = re.sub(r'\D+', '', str(p.get('phone') or ''))
+    if len(phone) >= 7:
+        aliases[phone] = 110
+    return sorted(aliases.items(), key=lambda kv: (-kv[1], -len(kv[0])))
+
+
+def _match_best_customer_for_text(
+    haystack: str,
+    customer_index: list[tuple[Record, list[tuple[str, int]]]],
+) -> Record | None:
+    hay_low = (haystack or '').lower()
+    if not hay_low.strip():
+        return None
+    best_row: Record | None = None
+    best_score = 0
+    tied = False
+    for row, aliases in customer_index:
+        row_best = 0
+        for tok, weight in aliases:
+            if tok and tok in hay_low:
+                row_best = max(row_best, weight)
+                break
+        if row_best > best_score:
+            best_score = row_best
+            best_row = row
+            tied = False
+        elif row_best > 0 and row_best == best_score and best_row is not None and best_row.id != row.id:
+            tied = True
+    if tied and best_score < 95:
+        return None
+    return best_row
+
+
+def smart_sync_local_files_to_customer_kb(
+    app,
+    db,
+    user,
+    *,
+    dir_path: str = '',
+    virtual_files: list[tuple[str, bytes]] | None = None,
+    customer_id: str = '',
+    dir_label: str = '',
+    audit_fn=None,
+) -> dict[str, Any]:
+    """Scan a user-selected local folder (or browser-selected directory files) and smart-match files into
+    each matched customer's `7-客户档案/<客户名>` Shared Knowledge Base folder (unpacking ZIPs & classifying attachments).
+    """
+    import base64
+
+    target_cust: Record | None = None
+    if customer_id:
+        target_cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
+
+    writable_customers = [r for r in visible_crm(db, user, 'crm_customer') if can_record(db, user, r, write=True)]
+    if not writable_customers:
+        raise HTTPException(422, '当前暂无客户档案，请先新建或导入客户后再同步本地文件')
+
+    customer_index = [(r, _customer_match_aliases(r)) for r in writable_customers]
+    allowed_sync_exts = ALLOWED_CRM_FILE_EXTS - {'.json'}
+    collected: list[tuple[str, bytes]] = []
+    skipped: list[dict[str, str]] = []
+
+    if virtual_files is not None:
+        for rel_raw, raw_b in virtual_files:
+            rel_norm = str(rel_raw or '').replace('\\', '/').lstrip('/')
+            if not rel_norm or not raw_b:
+                continue
+            p = PurePosixPath(rel_norm)
+            if any(seg.startswith('.') or seg == '__MACOSX' for seg in p.parts) or p.name.startswith('~$'):
+                continue
+            ext = p.suffix.lower()
+            if ext == '.json' or ext not in allowed_sync_exts:
+                skipped.append({'file': rel_norm, 'reason': f'不支持的格式 {ext or "无后缀"}'})
+                continue
+            if len(raw_b) > MAX_CRM_FILE_BYTES:
+                skipped.append({'file': rel_norm, 'reason': '超过 20MB 限制'})
+                continue
+            collected.append((rel_norm, raw_b))
+    else:
+        clean_dir = str(dir_path or '').strip()
+        if not clean_dir:
+            raise HTTPException(422, '请先选择本地文件所在文件夹位置')
+        root = Path(clean_dir).expanduser()
+        if not root.exists() or not root.is_dir():
+            raise HTTPException(422, f'本地目录不存在或无法访问：{root}')
+        dir_label = dir_label or str(root)
+        for fp in sorted(root.rglob('*')):
+            if not fp.is_file():
+                continue
+            rel_norm = fp.relative_to(root).as_posix()
+            p = PurePosixPath(rel_norm)
+            if any(seg.startswith('.') or seg in ('__MACOSX', 'decrypted', 'voice_wav', 'voice_days') for seg in p.parts):
+                continue
+            if p.name.startswith('~$') or p.name in ('文件分类归档清单.md', '转写统计.txt'):
+                continue
+            if p.suffix.lower() == '.md' and p.name.startswith('与') and '聊天记录' in p.name:
+                continue
+            ext = p.suffix.lower()
+            if ext == '.json' or ext not in allowed_sync_exts:
+                continue
+            try:
+                sz = fp.stat().st_size
+                if sz <= 0 or sz > MAX_CRM_FILE_BYTES:
+                    skipped.append({'file': rel_norm, 'reason': '空文件或超过 20MB'})
+                    continue
+                collected.append((rel_norm, fp.read_bytes()))
+            except OSError:
+                skipped.append({'file': rel_norm, 'reason': '读取失败'})
+            if len(collected) >= 120:
+                break
+
+        # Persist selected folder path for quick one-click re-sync next time
+        cfg_row = get_sync_config_row(db, user)
+        cfg_row.payload = {**(cfg_row.payload or {}), 'local_kb_sync_dir': str(root)}
+        cfg_row.updated_at = now()
+        if target_cust is not None:
+            target_cust.payload = {**(target_cust.payload or {}), 'local_files_dir': str(root)}
+            target_cust.updated_at = now()
+        db.flush()
+
+    if not collected:
+        return {
+            'ok': True,
+            'dir_path': dir_label or dir_path,
+            'scanned_files': 0,
+            'matched_files': 0,
+            'unmatched_count': 0,
+            'unmatched_files': [],
+            'skipped': skipped[:30],
+            'customers': [],
+            'message': '所选目录中未找到可同步的客户资料文件（支持 PDF/Word/Excel/PPT/CSV/MD/TXT/图片/ZIP，不支持 JSON）',
+        }
+
+    # Check if the selected folder itself matches a customer name (e.g. `.../刘朝阳资料/`)
+    folder_hint_cust = _match_best_customer_for_text(PurePosixPath((dir_label or dir_path).replace('\\', '/')).name, customer_index)
+
+    per_cust: dict[str, dict[str, Any]] = {}
+    unmatched_files: list[str] = []
+    matched_files = 0
+    total_unpacked = 0
+    total_policies = 0
+    total_medical = 0
+    total_proposals = 0
+
+    for rel_norm, raw_b in collected:
+        p = PurePosixPath(rel_norm)
+        fname = p.name
+        ext = p.suffix.lower()
+        path_match = _match_best_customer_for_text(rel_norm, customer_index)
+
+        chosen_cust: Record | None = None
+        pre_extracted_text = ''
+        if target_cust is not None:
+            # Inside a single customer's archive: if path explicitly names a DIFFERENT customer, skip so we never misfile!
+            target_hit = _match_best_customer_for_text(rel_norm, [(target_cust, _customer_match_aliases(target_cust))])
+            if target_hit is not None:
+                chosen_cust = target_cust
+            elif path_match is not None and path_match.id != target_cust.id:
+                continue
+            else:
+                chosen_cust = target_cust
+        else:
+            chosen_cust = path_match or folder_hint_cust
+            if chosen_cust is None and ext in EXTRACTABLE_FILE_EXTENSIONS:
+                ex_res = extract_attachment_text(
+                    app,
+                    db,
+                    filename=fname,
+                    raw_bytes=raw_b,
+                    enable_vision=True,
+                    max_chars=4000,
+                )
+                pre_extracted_text = str(ex_res.get('text') or '').strip()
+                if pre_extracted_text:
+                    chosen_cust = _match_best_customer_for_text(pre_extracted_text[:2500], customer_index)
+
+        if chosen_cust is None:
+            unmatched_files.append(rel_norm)
+            continue
+
+        is_img = ext in MEDIA_IMAGE_EXTENSIONS and 'files/' not in rel_norm
+        dtype = 'wechat_image' if is_img else 'wechat_file'
+        kb_doc, arch_dest, disp_stats = archive_and_dispatch_exchange_media(
+            app,
+            db,
+            user,
+            chosen_cust,
+            file_name=fname,
+            raw_bytes=raw_b,
+            doc_type=dtype,
+            sender_role='customer',
+            sender_label='本地同步',
+            sent_at=business_today(),
+            context_note=f'本地目录智能匹配同步（{rel_norm}）',
+            rel_path_hint=rel_norm,
+        )
+        matched_files += 1
+        unpacked_n = int(disp_stats.get('unpacked_files') or 0)
+        pol_n = int(disp_stats.get('policies_created') or 0)
+        med_n = int(disp_stats.get('medical_reports_created') or 0)
+        prop_n = int(disp_stats.get('proposals_created') or 0)
+        total_unpacked += unpacked_n
+        total_policies += pol_n
+        total_medical += med_n
+        total_proposals += prop_n
+
+        cp = chosen_cust.payload or {}
+        bucket = per_cust.setdefault(chosen_cust.id, {
+            'customer_id': chosen_cust.id,
+            'customer_name': str(cp.get('name') or cp.get('wechat_name') or ''),
+            'kb_category_path': str(cp.get('kb_category_path') or arch_dest.get('category_path') or ''),
+            'files_synced': 0,
+            'unpacked_files': 0,
+            'categories': {},
+        })
+        bucket['files_synced'] += 1
+        bucket['unpacked_files'] += unpacked_n
+        cat_lbl = str(arch_dest.get('file_category_label') or '往来资料')
+        bucket['categories'][cat_lbl] = bucket['categories'].get(cat_lbl, 0) + 1
+
+    db.flush()
+    if audit_fn and matched_files:
+        audit_fn(db, user, f'本地文件智能匹配同步至客户知识库（匹配 {matched_files} 份，归入 {len(per_cust)} 位客户）', customer_id or user.id)
+
+    cust_list = sorted(per_cust.values(), key=lambda x: -x['files_synced'])
+    msg = (
+        f'智能同步完成：扫描 {len(collected)} 份本地文件，成功匹配归档 {matched_files} 份至 {len(cust_list)} 位客户知识库'
+        + (f'（解压 {total_unpacked} 份子文件）' if total_unpacked else '')
+        + (f'；另有 {len(unmatched_files)} 份未识别到对应客户名。' if unmatched_files else '。')
+    )
+    return {
+        'ok': True,
+        'dir_path': dir_label or dir_path,
+        'scanned_files': len(collected),
+        'matched_files': matched_files,
+        'unpacked_files': total_unpacked,
+        'policies_created': total_policies,
+        'medical_reports_created': total_medical,
+        'proposals_created': total_proposals,
+        'unmatched_count': len(unmatched_files),
+        'unmatched_files': unmatched_files[:30],
+        'skipped': skipped[:20],
+        'customers': cust_list,
+        'message': msg,
+    }
+
+
+CUSTOMER_TEMPLATE_COLUMNS: list[tuple[str, str, int]] = [
+    ('客户名*', 'name', 18),
+    ('客户来源', 'source', 14),
+    ('客户属性', 'customer_type', 14),
+    ('跟进等级', 'follow_level', 12),
+    ('最近沟通', 'last_contact_at', 15),
+    ('下次跟进', 'next_follow_up_at', 15),
+    ('是否需要做方案', 'proposal_need', 16),
+    ('成交状态', 'deal_status', 14),
+    ('客户情况描述', 'summary', 38),
+    ('沟通备注', 'communication_notes', 36),
+    ('微信名称（选填）', 'wechat_name', 18),
+    ('微信备注（选填）', 'wechat_remark', 18),
+    ('微信标签（选填）', 'wechat_tags', 20),
+    ('手机号（选填）', 'phone', 16),
+    ('年预算（选填）', 'budget', 14),
+]
+
+_HEADER_ALIAS_TO_FIELD: dict[str, str] = {
+    '客户名': 'name',
+    '客户名*': 'name',
+    '客户姓名': 'name',
+    '姓名': 'name',
+    '客户来源': 'source',
+    '来源': 'source',
+    '客户属性': 'customer_type',
+    '属性': 'customer_type',
+    '跟进等级': 'follow_level',
+    '意向等级': 'follow_level',
+    '等级': 'follow_level',
+    '最近沟通': 'last_contact_at',
+    '最近沟通日期': 'last_contact_at',
+    '上次沟通': 'last_contact_at',
+    '下次跟进': 'next_follow_up_at',
+    '下次跟进日期': 'next_follow_up_at',
+    '是否需要做方案': 'proposal_need',
+    '方案需求': 'proposal_need',
+    '成交状态': 'deal_status',
+    '状态': 'deal_status',
+    '客户情况描述': 'summary',
+    '情况描述': 'summary',
+    '客户画像': 'summary',
+    '沟通备注': 'communication_notes',
+    '跟进备注': 'communication_notes',
+    '备注记录': 'communication_notes',
+    '微信名称': 'wechat_name',
+    '微信名称（选填）': 'wechat_name',
+    '微信名': 'wechat_name',
+    '微信昵称': 'wechat_name',
+    '微信备注': 'wechat_remark',
+    '微信备注（选填）': 'wechat_remark',
+    '微信标签': 'wechat_tags',
+    '微信标签（选填）': 'wechat_tags',
+    '标签': 'wechat_tags',
+    '手机号': 'phone',
+    '手机号（选填）': 'phone',
+    '电话': 'phone',
+    '年预算': 'budget',
+    '年预算（选填）': 'budget',
+    '预算': 'budget',
+}
+
+
+def build_customer_import_template_xlsx() -> bytes:
+    """Generate a styled `.xlsx` CRM Customer Import Template aligned with the revamped customer schema."""
+    import io
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.datavalidation import DataValidation
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = '客户资料导入'
+
+    total_cols = len(CUSTOMER_TEMPLATE_COLUMNS)
+    last_col_letter = get_column_letter(total_cols)
+    ws.merge_cells(f'A1:{last_col_letter}1')
+    banner = ws['A1']
+    banner.value = '客户关系管理 CRM — 客户资料批量导入模板（请从第 4 行起填写客户资料；第 3 行【示例】在导入时会自动跳过；日期格式 YYYY-MM-DD）'
+    banner.font = Font(name='Microsoft YaHei', size=11, bold=True, color='1E3A8A')
+    banner.fill = PatternFill('solid', fgColor='DBEAFE')
+    banner.alignment = Alignment(horizontal='left', vertical='center', indent=1)
+    ws.row_dimensions[1].height = 28
+
+    header_fill = PatternFill('solid', fgColor='1D4ED8')
+    req_header_fill = PatternFill('solid', fgColor='1E40AF')
+    header_font = Font(name='Microsoft YaHei', size=10, bold=True, color='FFFFFF')
+    thin_side = Side(style='thin', color='CBD5E1')
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    for col_idx, (label, _, width) in enumerate(CUSTOMER_TEMPLATE_COLUMNS, start=1):
+        cell = ws.cell(row=2, column=col_idx, value=label)
+        cell.font = header_font
+        cell.fill = req_header_fill if '*' in label else header_fill
+        cell.alignment = Alignment(horizontal='center', vertical='center')
+        cell.border = cell_border
+        ws.column_dimensions[get_column_letter(col_idx)].width = width
+    ws.row_dimensions[2].height = 24
+
+    today = business_today()
+    next_3d = (date.fromisoformat(today) + timedelta(days=3)).isoformat()
+    sample_values = [
+        '【示例】张女士',
+        '抖音',
+        '新客户',
+        'B',
+        today,
+        next_3d,
+        '需要做方案',
+        '未成交',
+        '34岁宝妈，一家三口，丈夫体检查出轻度脂肪肝，重点关注家庭百万医疗与重疾保障，预算约1.2万/年',
+        '已初步沟通健康告知情况，约定周五晚8点发送家庭保障初版方案',
+        '张女士-抖音',
+        '抖音张姐(一家三口)',
+        '抖音,保险咨询',
+        '13800000000',
+        '1.2万/年',
+    ]
+    sample_fill = PatternFill('solid', fgColor='F8FAFC')
+    sample_font = Font(name='Microsoft YaHei', size=9, italic=True, color='64748B')
+    for col_idx, val in enumerate(sample_values, start=1):
+        c = ws.cell(row=3, column=col_idx, value=val)
+        c.fill = sample_fill
+        c.font = sample_font
+        c.border = cell_border
+        c.alignment = Alignment(vertical='center', wrap_text=True)
+    ws.row_dimensions[3].height = 30
+    ws.freeze_panes = 'A4'
+
+    dropdown_specs = [
+        (2, CUSTOMER_SOURCES),
+        (3, CUSTOMER_TYPES),
+        (4, FOLLOW_GRADE_OPTIONS),
+        (7, PROPOSAL_NEEDS),
+        (8, ('未成交', '跟进中', '已出方案', '核保中', '已成交', '已流失')),
+    ]
+    for col_idx, options in dropdown_specs:
+        col_let = get_column_letter(col_idx)
+        dv = DataValidation(type='list', formula1=f'"{",".join(options)}"', allow_blank=True)
+        ws.add_data_validation(dv)
+        dv.add(f'{col_let}4:{col_let}500')
+
+    guide = wb.create_sheet('填写说明')
+    guide.column_dimensions['A'].width = 22
+    guide.column_dimensions['B'].width = 72
+    guide_rows = [
+        ('字段名称', '填写规则与可选值说明'),
+        ('客户名*', '必填。如：张女士、李先生。系统导入时会自动检测完全重名客户并给予明确提示。'),
+        ('客户来源', f'选填（默认 微信私域）。可选：{" / ".join(CUSTOMER_SOURCES)}'),
+        ('客户属性', f'选填（默认 新客户）。可选：{" / ".join(CUSTOMER_TYPES)}'),
+        ('跟进等级', '选填（默认 C）。可选：A / B / C / D'),
+        ('最近沟通 / 下次跟进', '选填，日期格式推荐 YYYY-MM-DD（如 2026-12-26），也兼容 Excel 日期单元格或 2026/12/26。'),
+        ('是否需要做方案', f'选填（默认 没聊到方案）。可选：{" / ".join(PROPOSAL_NEEDS)}'),
+        ('成交状态', '选填（默认 未成交）。可选：未成交 / 跟进中 / 已出方案 / 核保中 / 已成交 / 已流失'),
+        ('客户情况描述', '选填。记录家庭成员、健康情况、已有保障、预算与重点需求。'),
+        ('沟通备注', '选填。填写后会自动同步生成该客户的首条跟进沟通记录。'),
+        ('共享知识库联动', '每位导入成功的客户将自动在「7-客户档案/<客户名>」下创建独立知识库目录。'),
+    ]
+    for r_idx, (k_txt, v_txt) in enumerate(guide_rows, start=1):
+        ca = guide.cell(row=r_idx, column=1, value=k_txt)
+        cb = guide.cell(row=r_idx, column=2, value=v_txt)
+        ca.font = Font(name='Microsoft YaHei', size=10, bold=True)
+        cb.font = Font(name='Microsoft YaHei', size=10)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _normalize_excel_date_cell(val: Any) -> str:
+    from datetime import datetime as _dt
+
+    if val is None:
+        return ''
+    if isinstance(val, _dt):
+        return val.date().isoformat()
+    if isinstance(val, date):
+        return val.isoformat()
+    s = str(val).strip()
+    if not s:
+        return ''
+    m = re.match(r'^(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})', s)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+        except ValueError:
+            return ''
+    return s[:10] if re.fullmatch(r'20\d{2}-\d{2}-\d{2}.*', s) else ''
+
+
+def import_customers_from_template_bytes(
+    db,
+    user,
+    *,
+    filename: str,
+    raw_bytes: bytes,
+    duplicate_strategy: str = 'skip_warn',
+    audit_fn=None,
+) -> dict[str, Any]:
+    """Parse a filled `.xlsx` or `.csv` customer template, detect exact duplicate customer names, and create/update customers."""
+    import csv
+    import io
+
+    if not raw_bytes:
+        raise HTTPException(422, '导入文件不能为空')
+    ext = PurePosixPath((filename or '').replace('\\', '/')).suffix.lower()
+    raw_rows: list[list[Any]] = []
+    if ext == '.xlsx':
+        from openpyxl import load_workbook
+
+        try:
+            wb = load_workbook(io.BytesIO(raw_bytes), data_only=True)
+        except Exception as exc:
+            raise HTTPException(422, f'Excel 模板解析失败，请使用系统下载的 .xlsx 模板（{exc}）')
+        ws = wb['客户资料导入'] if '客户资料导入' in wb.sheetnames else wb.active
+        for row in ws.iter_rows(values_only=True):
+            raw_rows.append(list(row))
+    elif ext == '.csv':
+        decoded = ''
+        for enc in ('utf-8-sig', 'utf-8', 'gb18030'):
+            try:
+                decoded = raw_bytes.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if not decoded:
+            raise HTTPException(422, 'CSV 编码无法识别，请使用 UTF-8 或 Excel 导出的 CSV')
+        raw_rows = [list(r) for r in csv.reader(io.StringIO(decoded))]
+    else:
+        raise HTTPException(422, '仅支持导入 .xlsx 或 .csv 格式的客户资料模板')
+
+    if not raw_rows:
+        raise HTTPException(422, '模板内容为空')
+
+    header_row_idx = -1
+    col_to_field: dict[int, str] = {}
+    for idx, r in enumerate(raw_rows[:10]):
+        mapping: dict[int, str] = {}
+        for c_idx, cell_val in enumerate(r):
+            h = re.sub(r'\s+', '', str(cell_val or '')).replace('(', '（').replace(')', '）')
+            h_base = h.rstrip('*')
+            field = _HEADER_ALIAS_TO_FIELD.get(h) or _HEADER_ALIAS_TO_FIELD.get(h_base)
+            if field:
+                mapping[c_idx] = field
+        if 'name' in mapping.values():
+            header_row_idx = idx
+            col_to_field = mapping
+            break
+
+    if header_row_idx < 0:
+        raise HTTPException(422, '未识别到「客户名*」表头列，请下载并使用系统最新客户导入模板')
+
+    strategy = duplicate_strategy if duplicate_strategy in ('skip_warn', 'create_anyway', 'update_existing') else 'skip_warn'
+    created_items: list[dict[str, Any]] = []
+    updated_items: list[dict[str, Any]] = []
+    duplicates: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    seen_names_in_file: dict[str, int] = {}
+
+    for r_offset, r in enumerate(raw_rows[header_row_idx + 1:], start=header_row_idx + 2):
+        rec_data: dict[str, Any] = {}
+        for c_idx, field in col_to_field.items():
+            val = r[c_idx] if c_idx < len(r) else None
+            if field in ('last_contact_at', 'next_follow_up_at'):
+                rec_data[field] = _normalize_excel_date_cell(val)
+            else:
+                rec_data[field] = '' if val is None else str(val).strip()
+
+        if not any(str(v).strip() for v in rec_data.values()):
+            continue
+        cname = str(rec_data.get('name') or rec_data.get('wechat_name') or '').strip()
+        if not cname:
+            errors.append({'row': r_offset, 'reason': '缺少必填的「客户名」'})
+            continue
+        if cname.startswith('【示例') or cname.startswith('示例：') or cname.startswith('示例:'):
+            continue
+
+        wname = str(rec_data.get('wechat_name') or cname).strip()
+        existing_dups = find_duplicate_name_customers(db, user, cname, wname)
+        in_file_prev_row = seen_names_in_file.get(cname.lower())
+
+        if (existing_dups or in_file_prev_row) and strategy == 'skip_warn':
+            dup_reason = (
+                f'与模板第 {in_file_prev_row} 行客户名「{cname}」完全重复'
+                if in_file_prev_row and not existing_dups
+                else f'系统中已存在完全同名客户「{cname}」'
+            )
+            duplicates.append({
+                'row': r_offset,
+                'name': cname,
+                'existing_customer_id': existing_dups[0].id if existing_dups else '',
+                'reason': dup_reason,
+            })
+            continue
+
+        seen_names_in_file[cname.lower()] = r_offset
+        payload_in = {
+            'name': cname,
+            'wechat_name': wname,
+            'source': rec_data.get('source') or '微信私域',
+            'customer_type': rec_data.get('customer_type') or '新客户',
+            'follow_level': rec_data.get('follow_level') or 'C',
+            'last_contact_at': rec_data.get('last_contact_at') or business_today(),
+            'next_follow_up_at': rec_data.get('next_follow_up_at') or None,
+            'proposal_need': rec_data.get('proposal_need') or '没聊到方案',
+            'deal_status': rec_data.get('deal_status') or '未成交',
+            'summary': rec_data.get('summary') or '',
+            'communication_notes': rec_data.get('communication_notes') or '',
+            'wechat_remark': rec_data.get('wechat_remark') or '',
+            'wechat_tags': rec_data.get('wechat_tags') or '',
+            'phone': rec_data.get('phone') or '',
+            'budget': rec_data.get('budget') or '',
+            'source_channel': 'template_import',
+        }
+
+        if existing_dups and strategy == 'update_existing':
+            target = existing_dups[0]
+            update_customer(db, user, target, {k: v for k, v in payload_in.items() if v not in ('', None) and k != 'source_channel'})
+            if payload_in['communication_notes']:
+                create_followup(
+                    db,
+                    user,
+                    target,
+                    {
+                        'record_type': 'manual',
+                        'contact_date': payload_in['last_contact_at'] or business_today(),
+                        'summary': payload_in['communication_notes'],
+                        'next_follow_up_at': payload_in['next_follow_up_at'],
+                    },
+                )
+            updated_items.append({'id': target.id, 'name': cname, 'row': r_offset})
+        else:
+            row_created = create_customer(db, user, payload_in)
+            created_items.append({'id': row_created.id, 'name': cname, 'row': r_offset})
+
+    db.flush()
+    if audit_fn and (created_items or updated_items):
+        audit_fn(
+            db,
+            user,
+            f'模板批量导入CRM客户资料（新增 {len(created_items)} 位，更新 {len(updated_items)} 位，重名跳过 {len(duplicates)} 位）',
+            user.id,
+        )
+
+    dup_msg = ''
+    if duplicates:
+        sample_names = '、'.join(dict.fromkeys(d['name'] for d in duplicates[:6]))
+        dup_msg = f'检测到 {len(duplicates)} 条重名客户（{sample_names}），已跳过并提示核对；如需覆盖更新或强制新增可在导入弹窗中选择对应处理方式。'
+
+    return {
+        'ok': True,
+        'created_count': len(created_items),
+        'updated_count': len(updated_items),
+        'duplicate_count': len(duplicates),
+        'error_count': len(errors),
+        'created': created_items[:50],
+        'updated': updated_items[:50],
+        'duplicates': duplicates[:50],
+        'errors': errors[:30],
+        'duplicate_warning': dup_msg,
+        'message': (
+            f'导入完成：成功新增 {len(created_items)} 位客户'
+            + (f'，更新 {len(updated_items)} 位同名客户' if updated_items else '')
+            + (f'；{dup_msg}' if dup_msg else '')
+        ),
+    }

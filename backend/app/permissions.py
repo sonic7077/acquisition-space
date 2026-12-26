@@ -97,6 +97,7 @@ _SHARED_ROUTES = {
     '/api/leads/{key}/topic-keywords': ('materials', 'drafts'),
     '/api/knowledge/images': ('knowledge', 'assets'),
     '/api/knowledge/images/{image_id}/file': ('knowledge', 'assets'),
+    '/api/knowledge/export-zip': ('knowledge', 'crm-customers'),
     '/api/writing/skills-meta': ('materials', 'drafts', 'writers', 'assets'),
     '/api/writing/classify-route': ('materials', 'drafts', 'writers', 'assets'),
     '/api/writing/preferences/status': ('writers', 'drafts', 'materials'),
@@ -110,9 +111,16 @@ _SHARED_ROUTES = {
     '/api/writing/style-packs/custom/{pack_id}': ('writers',),
     '/api/crm/meta': ('crm-overview', 'crm-customers', 'crm-wechat-sync', 'crm-resources'),
     '/api/crm/files/{file_id}': ('crm-customers', 'knowledge', 'crm-resources'),
+    '/api/crm/wechat-sync/config': ('crm-wechat-sync', 'crm-customers', 'knowledge'),
+    '/api/crm/wechat-sync/local-host/status': ('crm-wechat-sync', 'crm-customers', 'knowledge'),
+    '/api/crm/wechat-sync/local-host/pick-dir': ('crm-wechat-sync', 'crm-customers', 'knowledge'),
+    '/api/crm/wechat-sync/local-host/pick-directory': ('crm-wechat-sync', 'crm-customers', 'knowledge'),
+    '/api/crm/wechat-sync/local-host/open-dir': ('crm-wechat-sync', 'crm-customers', 'knowledge'),
     '/api/crm/wechat-sync/sync-daily': ('crm-wechat-sync', 'crm-customers'),
     '/api/crm/wechat-sync/sync-progress/{job_id}': ('crm-wechat-sync', 'crm-customers'),
     '/api/crm/customers/purge-untagged': ('crm-customers', 'crm-wechat-sync'),
+    '/api/crm/customers/sync-local-files': ('crm-customers', 'knowledge', 'crm-wechat-sync'),
+    '/api/crm/customers/sync-local-files-upload': ('crm-customers', 'knowledge', 'crm-wechat-sync'),
 }
 
 

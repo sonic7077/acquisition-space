@@ -10580,3 +10580,95 @@ button.career-stage-pill:hover {
   accent-color: #2563eb;
   cursor: pointer;
 }
+
+/* CRM Full-Width Customer Directory + 360 Detail Popup Modal & Screenshot 4 Form */
+.crm-full-directory-card {
+  display: grid;
+  gap: 14px;
+}
+.crm-directory-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.crm-directory-filters {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.8fr) repeat(4, minmax(120px, 1fr));
+  gap: 10px;
+  align-items: center;
+}
+@media (max-width: 1024px) {
+  .crm-directory-filters {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+@media (max-width: 600px) {
+  .crm-directory-filters {
+    grid-template-columns: 1fr;
+  }
+}
+.crm-local-sync-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: #f8fbff;
+  border: 1px solid #dbeafe;
+}
+.crm-customer-name-link {
+  background: none;
+  border: 0;
+  box-shadow: none;
+  padding: 0;
+  min-height: 0;
+  height: auto;
+  color: #1d4ed8;
+  font-size: 14.5px;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.crm-customer-name-link:hover {
+  color: #1e40af;
+  text-decoration: underline;
+  background: none;
+  transform: none;
+  box-shadow: none;
+}
+.modal.crm-customer-detail-modal {
+  width: min(1240px, 95vw);
+  max-width: 1240px;
+  max-height: 92vh;
+}
+.modal.crm-entry-modal {
+  width: min(680px, 94vw);
+  max-width: 680px;
+  border-radius: 16px;
+}
+.crm-entry-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 18px;
+}
+@media (max-width: 640px) {
+  .crm-entry-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}
+.crm-dup-warning-banner {
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  font-size: 13px;
+  line-height: 1.65;
+}

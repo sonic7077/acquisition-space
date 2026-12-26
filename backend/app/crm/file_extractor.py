@@ -141,15 +141,15 @@ def _clean_ocr_text(raw: str) -> str:
 
 
 def _is_ocr_text_usable(text: str) -> bool:
-    """Decide whether local Tesseract output is already clean & rich enough without calling Vision LLM."""
+    """Decide whether local Tesseract output is already clean & complete enough without calling Vision LLM."""
     if not text:
         return False
     cjk, alnum, ratio = _meaningful_char_stats(text)
-    if cjk >= 16 and ratio >= 0.52:
+    if cjk >= 28 and ratio >= 0.58:
         return True
-    if cjk >= 8 and (cjk + alnum) >= 24 and ratio >= 0.58:
+    if cjk >= 14 and (cjk + alnum) >= 40 and ratio >= 0.62:
         return True
-    if alnum >= 30 and ratio >= 0.65:
+    if alnum >= 45 and ratio >= 0.68:
         return True
     return False
 
@@ -181,64 +181,169 @@ def _probe_tesseract() -> tuple[str | None, str]:
     return _TESSERACT_BIN_CACHE, lang
 
 
-def _prepare_image_bytes(raw_bytes: bytes, *, max_edge: int = 2000, min_width_upscale: int = 0, out_format: str = 'PNG') -> bytes | None:
-    """Validate and normalize an image with Pillow (RGB on white bg, optional upscale/downscale)."""
+def _open_normalized_rgb_image(raw_bytes: bytes):
+    """Open an image, honor EXIF camera orientation, and flatten alpha onto white RGB."""
+    from PIL import Image, ImageOps
+
+    with Image.open(io.BytesIO(raw_bytes)) as im:
+        im.load()
+        if getattr(im, 'is_animated', False):
+            try:
+                im.seek(0)
+            except Exception:
+                pass
+        try:
+            oriented = ImageOps.exif_transpose(im)
+        except Exception:
+            oriented = im
+        if oriented.mode in ('RGBA', 'LA') or (oriented.mode == 'P' and 'transparency' in oriented.info):
+            bg = Image.new('RGB', oriented.size, (255, 255, 255))
+            rgba = oriented.convert('RGBA')
+            bg.paste(rgba, mask=rgba.split()[3])
+            return bg
+        if oriented.mode != 'RGB':
+            return oriented.convert('RGB')
+        return oriented.copy()
+
+
+def _encode_pil_image(
+    work,
+    *,
+    max_edge: int = 2048,
+    min_width_upscale: int = 0,
+    autocontrast: bool = False,
+    out_format: str = 'PNG',
+    jpeg_quality: int = 90,
+) -> bytes | None:
+    from PIL import Image, ImageOps
+
+    w, h = work.size
+    if w <= 0 or h <= 0:
+        return None
+    img = work
+    if min_width_upscale and w < min_width_upscale and max(w, h) < max_edge:
+        scale = min(2.0, min_width_upscale / float(w))
+        img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+    elif max(w, h) > max_edge:
+        scale = max_edge / float(max(w, h))
+        img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+    if autocontrast:
+        try:
+            img = ImageOps.autocontrast(img, cutoff=1)
+        except Exception:
+            pass
+    buf = io.BytesIO()
+    if out_format == 'JPEG':
+        img.save(buf, format='JPEG', quality=jpeg_quality, optimize=True)
+    else:
+        img.save(buf, format='PNG')
+    return buf.getvalue()
+
+
+def _prepare_image_bytes(
+    raw_bytes: bytes,
+    *,
+    max_edge: int = 2048,
+    min_width_upscale: int = 0,
+    autocontrast: bool = False,
+    out_format: str = 'PNG',
+) -> bytes | None:
+    """Validate and normalize an image with Pillow (EXIF transpose, RGB on white bg, optional upscale/downscale)."""
     try:
-        from PIL import Image
-        with Image.open(io.BytesIO(raw_bytes)) as im:
-            im.load()
-            if getattr(im, 'is_animated', False):
-                try:
-                    im.seek(0)
-                except Exception:
-                    pass
-            if im.mode in ('RGBA', 'LA') or (im.mode == 'P' and 'transparency' in im.info):
-                bg = Image.new('RGB', im.size, (255, 255, 255))
-                rgba = im.convert('RGBA')
-                bg.paste(rgba, mask=rgba.split()[3])
-                work = bg
-            elif im.mode != 'RGB':
-                work = im.convert('RGB')
-            else:
-                work = im.copy()
-            w, h = work.size
-            if w <= 0 or h <= 0:
-                return None
-            if min_width_upscale and w < min_width_upscale and max(w, h) < max_edge:
-                scale = min(2.0, min_width_upscale / float(w))
-                work = work.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
-            elif max(w, h) > max_edge:
-                scale = max_edge / float(max(w, h))
-                work = work.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
-            buf = io.BytesIO()
-            if out_format == 'JPEG':
-                work.save(buf, format='JPEG', quality=82, optimize=True)
-            else:
-                work.save(buf, format='PNG')
-            return buf.getvalue()
+        work = _open_normalized_rgb_image(raw_bytes)
+        return _encode_pil_image(
+            work,
+            max_edge=max_edge,
+            min_width_upscale=min_width_upscale,
+            autocontrast=autocontrast,
+            out_format=out_format,
+        )
     except Exception:
         return None
 
 
-def _ocr_image_tesseract(raw_bytes: bytes) -> str:
+def _slice_image_tiles(raw_bytes: bytes, *, max_tiles: int = 8) -> list[Any]:
+    """Split tall WeChat long-screenshots (or ultra-wide strips) into readable overlapping tiles so text is never crushed."""
+    try:
+        work = _open_normalized_rgb_image(raw_bytes)
+    except Exception:
+        return []
+    w, h = work.size
+    if w <= 0 or h <= 0:
+        return []
+    # Vertical long-screenshot (e.g. 1080 x 8000 WeChat medical report stitch)
+    if h > w * 2.2 and h > 2200:
+        tile_h = max(1600, min(2400, int(w * 1.85)))
+        overlap = min(180, tile_h // 10)
+        step = max(400, tile_h - overlap)
+        tiles = []
+        y = 0
+        while y < h and len(tiles) < max_tiles:
+            y_end = min(h, y + tile_h)
+            if h - y_end < overlap * 2 and len(tiles) + 1 < max_tiles:
+                y_end = h
+            tiles.append(work.crop((0, y, w, y_end)))
+            if y_end >= h:
+                break
+            y += step
+        return tiles
+    # Horizontal panoramic strip
+    if w > h * 2.4 and w > 2400:
+        tile_w = max(1600, min(2400, int(h * 1.85)))
+        overlap = min(180, tile_w // 10)
+        step = max(400, tile_w - overlap)
+        tiles = []
+        x = 0
+        while x < w and len(tiles) < max_tiles:
+            x_end = min(w, x + tile_w)
+            if w - x_end < overlap * 2 and len(tiles) + 1 < max_tiles:
+                x_end = w
+            tiles.append(work.crop((x, 0, x_end, h)))
+            if x_end >= w:
+                break
+            x += step
+        return tiles
+    return [work]
+
+
+def _ocr_pil_tile_tesseract(tile) -> str:
     bin_path, lang = _probe_tesseract()
     if not bin_path:
         return ''
-    png_bytes = _prepare_image_bytes(raw_bytes, max_edge=2200, min_width_upscale=640, out_format='PNG')
+    png_bytes = _encode_pil_image(tile, max_edge=2400, min_width_upscale=760, autocontrast=True, out_format='PNG')
     if not png_bytes:
         return ''
-    try:
-        proc = subprocess.run(
-            [bin_path, 'stdin', 'stdout', '-l', lang, '--psm', '6'],
-            input=png_bytes,
-            capture_output=True,
-            timeout=15,
-        )
-        if proc.returncode != 0:
-            return ''
-        return _clean_ocr_text(proc.stdout.decode('utf-8', errors='replace'))
-    except Exception:
+    best = ''
+    best_score = 0
+    for psm in ('6', '3'):
+        try:
+            proc = subprocess.run(
+                [bin_path, 'stdin', 'stdout', '-l', lang, '--psm', psm],
+                input=png_bytes,
+                capture_output=True,
+                timeout=18,
+            )
+            if proc.returncode != 0:
+                continue
+            cleaned = _clean_ocr_text(proc.stdout.decode('utf-8', errors='replace'))
+            cjk, alnum, ratio = _meaningful_char_stats(cleaned)
+            score = cjk * 2 + alnum
+            if score > best_score and (ratio >= 0.35 or cjk >= 4):
+                best = cleaned
+                best_score = score
+            if _is_ocr_text_usable(cleaned):
+                return cleaned
+        except Exception:
+            continue
+    return best
+
+
+def _ocr_image_tesseract(raw_bytes: bytes) -> str:
+    tiles = _slice_image_tiles(raw_bytes, max_tiles=8)
+    if not tiles:
         return ''
+    parts = [t for t in (_ocr_pil_tile_tesseract(tile) for tile in tiles) if t]
+    return '\n'.join(parts).strip()
 
 
 def extract_image_text(
@@ -248,48 +353,77 @@ def extract_image_text(
     raw_bytes: bytes,
     filename: str = 'image.png',
     enable_vision: bool = True,
-    max_chars: int = 6000,
+    max_chars: int = 12000,
 ) -> dict[str, Any]:
-    """Recognize text & visual facts from an image via local Tesseract OCR with Vision LLM fallback."""
-    ocr_text = _ocr_image_tesseract(raw_bytes)
-    if _is_ocr_text_usable(ocr_text):
+    """Recognize text & visual facts from an image (including rotated photos & tall WeChat screenshots) via OCR + Vision LLM."""
+    tiles = _slice_image_tiles(raw_bytes, max_tiles=6)
+    if not tiles:
+        return {
+            'text': '',
+            'method': 'ocr_low_confidence',
+            'inner_files': [],
+            'pages_ocr': 0,
+        }
+
+    ocr_parts: list[str] = []
+    for tile in tiles:
+        t_txt = _ocr_pil_tile_tesseract(tile)
+        if t_txt:
+            ocr_parts.append(t_txt)
+    ocr_text = '\n'.join(ocr_parts).strip()
+
+    if len(tiles) == 1 and _is_ocr_text_usable(ocr_text):
         return {
             'text': ocr_text[:max_chars],
             'method': 'tesseract',
             'inner_files': [],
             'pages_ocr': 1,
         }
+    if len(tiles) > 1 and all(_is_ocr_text_usable(p) for p in ocr_parts) and len(ocr_parts) == len(tiles):
+        return {
+            'text': ocr_text[:max_chars],
+            'method': 'tesseract',
+            'inner_files': [],
+            'pages_ocr': len(tiles),
+        }
 
-    vision_text = ''
+    vision_parts: list[str] = []
     if enable_vision and app is not None and db is not None:
         from .ai_pipeline import call_crm_vision_llm
-        jpeg_bytes = _prepare_image_bytes(raw_bytes, max_edge=1280, out_format='JPEG')
-        if jpeg_bytes:
-            vision_text = (call_crm_vision_llm(
+
+        for idx, tile in enumerate(tiles, start=1):
+            jpeg_bytes = _encode_pil_image(tile, max_edge=2048, min_width_upscale=720, out_format='JPEG', jpeg_quality=90)
+            if not jpeg_bytes:
+                continue
+            tile_name = filename if len(tiles) == 1 else f'{filename}（分段{idx}/{len(tiles)}）'
+            v_txt = (call_crm_vision_llm(
                 app,
                 db,
                 image_bytes=jpeg_bytes,
                 mime_type='image/jpeg',
-                filename=filename,
+                filename=tile_name,
             ) or '').strip()
+            if v_txt:
+                vision_parts.append(v_txt)
 
+    vision_text = '\n\n'.join(vision_parts).strip()
     if vision_text:
         method = 'tesseract+vision_llm' if ocr_text else 'vision_llm'
         return {
             'text': vision_text[:max_chars],
             'method': method,
             'inner_files': [],
-            'pages_ocr': 1,
+            'pages_ocr': len(vision_parts),
         }
 
-    # If Vision LLM is unavailable, keep Tesseract output only if it has some plausible words
+    # If Vision LLM is unavailable, keep Tesseract output when it captured plausible words/numbers
     cjk, alnum, ratio = _meaningful_char_stats(ocr_text)
-    if ocr_text and (cjk >= 6 or alnum >= 12) and ratio >= 0.48:
+    if ocr_text and (cjk >= 4 or alnum >= 8) and ratio >= 0.36:
         return {
             'text': ocr_text[:max_chars],
             'method': 'tesseract',
             'inner_files': [],
-            'pages_ocr': 1,
+            'pages_ocr': max(1, len(ocr_parts)),
         }
     return {
         'text': '',
@@ -302,11 +436,42 @@ def extract_image_text(
 def _clean_pdf_text(raw: str) -> str:
     if not raw:
         return ''
-    cleaned = raw.replace('\ufffd', '')
+    # Strip unmapped CID font placeholders (\ufffd, \uffff, Private Use Area \ue000-\uf8ff) and control chars
+    cleaned = re.sub(r'[\ufffd\ufffe\uffff\ue000-\uf8ff\x00-\x08\x0b\x0c\x0e-\x1f]+', ' ', raw)
     cleaned = re.sub(r'[·.。…_\-—]{8,}', ' ', cleaned)
     cleaned = re.sub(r'[ \t]{2,}', ' ', cleaned)
     lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
     return '\n'.join(lines).strip()
+
+
+def _rasterize_pdf_pages_pdftoppm(raw_bytes: bytes, max_pages: int) -> list[tuple[int, bytes]]:
+    """Render first `max_pages` of a scanned/custom-font PDF to PNG bytes via `pdftoppm` when installed."""
+    pdftoppm_bin = shutil.which('pdftoppm')
+    if not pdftoppm_bin:
+        for cand in ('/opt/homebrew/bin/pdftoppm', '/usr/local/bin/pdftoppm', '/usr/bin/pdftoppm'):
+            if Path(cand).is_file():
+                pdftoppm_bin = cand
+                break
+    if not pdftoppm_bin:
+        return []
+    out: list[tuple[int, bytes]] = []
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            pdf_p = Path(td) / 'input.pdf'
+            pdf_p.write_bytes(raw_bytes)
+            prefix = Path(td) / 'page'
+            subprocess.run(
+                [pdftoppm_bin, '-png', '-r', '180', '-f', '1', '-l', str(max_pages), str(pdf_p), str(prefix)],
+                capture_output=True,
+                timeout=35,
+            )
+            for idx, png_p in enumerate(sorted(Path(td).glob('page-*.png'))[:max_pages], start=1):
+                data = png_p.read_bytes()
+                if data:
+                    out.append((idx, data))
+    except Exception:
+        return []
+    return out
 
 
 def _extract_pdf_text(
@@ -324,9 +489,14 @@ def _extract_pdf_text(
     if len(reader.pages) > 500:
         raise ValueError('PDF页数超过500页')
     page_texts: list[str] = []
+    raw_garbled_count = 0
+    raw_nonspace_count = 0
     acc_len = 0
     for p in reader.pages:
-        t = _clean_pdf_text(p.extract_text() or '')
+        raw_page = p.extract_text() or ''
+        raw_nonspace_count += len(re.sub(r'\s+', '', raw_page))
+        raw_garbled_count += len(re.findall(r'[\ufffd\ufffe\uffff\ue000-\uf8ff]', raw_page))
+        t = _clean_pdf_text(raw_page)
         if t:
             page_texts.append(t)
             acc_len += len(t)
@@ -334,7 +504,8 @@ def _extract_pdf_text(
                 break
     combined = '\n\n'.join(page_texts).strip()
     cjk, alnum, _ = _meaningful_char_stats(combined)
-    if (cjk + alnum) >= 40:
+    garbled_ratio = raw_garbled_count / float(max(1, raw_nonspace_count))
+    if (cjk + alnum) >= 40 and garbled_ratio < 0.22:
         return {
             'text': combined[:max_chars],
             'method': 'pdf_text',
@@ -342,41 +513,61 @@ def _extract_pdf_text(
             'pages_ocr': 0,
         }
 
-    # Scanned / image-only PDF fallback: inspect embedded page images via pypdf `page.images`
+    # Scanned / image-only / custom-font garbled PDF fallback:
+    # 1) Try full-page rasterization via `pdftoppm` (works even for vector-glyph / CCITT / tiled PDFs)
+    # 2) Fall back to inspecting embedded `page.images` via pypdf
     ocr_sections: list[str] = []
-    if combined:
+    if combined and garbled_ratio < 0.5:
         ocr_sections.append(combined)
     images_processed = 0
     used_vision = False
-    for page_idx, page in enumerate(reader.pages[:MAX_PDF_OCR_PAGES], start=1):
-        if images_processed >= MAX_PDF_OCR_IMAGES:
-            break
-        try:
-            page_imgs = list(page.images)
-        except Exception:
-            continue
-        page_ocr_bits: list[str] = []
-        for img_obj in page_imgs:
-            if images_processed >= MAX_PDF_OCR_IMAGES:
-                break
-            data = getattr(img_obj, 'data', None)
-            if not isinstance(data, (bytes, bytearray)) or len(data) < 2048:
-                continue
+
+    raster_pages = _rasterize_pdf_pages_pdftoppm(raw_bytes, MAX_PDF_OCR_PAGES)
+    if raster_pages:
+        for page_idx, png_data in raster_pages:
             images_processed += 1
             res = extract_image_text(
                 app,
                 db,
-                raw_bytes=bytes(data),
-                filename=f'{filename}#p{page_idx}_{getattr(img_obj, "name", "img")}',
+                raw_bytes=png_data,
+                filename=f'{filename}#第{page_idx}页.png',
                 enable_vision=enable_vision,
-                max_chars=max(1500, max_chars // 2),
+                max_chars=max(2000, max_chars // 2),
             )
             if res.get('method') in ('vision_llm', 'tesseract+vision_llm'):
                 used_vision = True
             if res.get('text'):
-                page_ocr_bits.append(res['text'])
-        if page_ocr_bits:
-            ocr_sections.append(f'### 第 {page_idx} 页（扫描件识别）\n' + '\n'.join(page_ocr_bits))
+                ocr_sections.append(f'### 第 {page_idx} 页（页面图像识别）\n{res["text"]}')
+    else:
+        for page_idx, page in enumerate(reader.pages[:MAX_PDF_OCR_PAGES], start=1):
+            if images_processed >= MAX_PDF_OCR_IMAGES:
+                break
+            try:
+                page_imgs = list(page.images)
+            except Exception:
+                continue
+            page_ocr_bits: list[str] = []
+            for img_obj in page_imgs:
+                if images_processed >= MAX_PDF_OCR_IMAGES:
+                    break
+                data = getattr(img_obj, 'data', None)
+                if not isinstance(data, (bytes, bytearray)) or len(data) < 2048:
+                    continue
+                images_processed += 1
+                res = extract_image_text(
+                    app,
+                    db,
+                    raw_bytes=bytes(data),
+                    filename=f'{filename}#p{page_idx}_{getattr(img_obj, "name", "img")}',
+                    enable_vision=enable_vision,
+                    max_chars=max(2000, max_chars // 2),
+                )
+                if res.get('method') in ('vision_llm', 'tesseract+vision_llm'):
+                    used_vision = True
+                if res.get('text'):
+                    page_ocr_bits.append(res['text'])
+            if page_ocr_bits:
+                ocr_sections.append(f'### 第 {page_idx} 页（扫描件识别）\n' + '\n'.join(page_ocr_bits))
 
     final_txt = '\n\n'.join(ocr_sections).strip()
     if final_txt and images_processed > 0:
@@ -774,7 +965,7 @@ def extract_attachment_text(
                 raw_bytes=raw_bytes,
                 filename=filename,
                 enable_vision=enable_vision,
-                max_chars=min(max_chars, 6000),
+                max_chars=min(max_chars, 12000),
             )
         if ext in TEXT_EXTENSIONS:
             txt = _decode_text_bytes(raw_bytes)

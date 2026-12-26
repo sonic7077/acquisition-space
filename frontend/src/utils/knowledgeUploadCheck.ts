@@ -10,12 +10,13 @@
  */
 
 export const KB_MAX_FILE_BYTES = 50 * 1024 * 1024;
-export const KB_MAX_BATCH_FILES = 10;
+export const KB_MAX_BATCH_FILES = 50;
 
-export const KB_DOC_EXTENSIONS = new Set([".md", ".txt", ".csv", ".json", ".pdf", ".docx"]);
+export const KB_DOC_EXTENSIONS = new Set([".md", ".txt", ".csv", ".pdf", ".docx"]);
 export const KB_IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]);
+export const KB_ARCHIVE_EXTENSIONS = new Set([".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2"]);
 export const KB_ALLOWED_EXTENSIONS = new Set([...KB_DOC_EXTENSIONS, ...KB_IMAGE_EXTENSIONS]);
-export const KB_INPUT_ACCEPT = ".md,.txt,.pdf,.docx,.csv,.json,.png,.jpg,.jpeg,.webp,.gif,.bmp,.zip";
+export const KB_INPUT_ACCEPT = ".md,.txt,.pdf,.docx,.csv,.png,.jpg,.jpeg,.webp,.gif,.bmp";
 
 const OS_JUNK_NAMES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
 
@@ -108,193 +109,7 @@ function validateFileBytes(path: string, ext: string, bytes: Uint8Array): string
   if (!text.trim()) {
     return `${path}：文本内容为空`;
   }
-  if (ext === ".json") {
-    try {
-      JSON.parse(text.replace(/^\uFEFF/, ""));
-    } catch {
-      return `${path}：JSON 格式无效`;
-    }
-  }
   return null;
-}
-
-async function inflateRaw(compressed: Uint8Array, expectedLimit: number): Promise<Uint8Array> {
-  if (typeof DecompressionStream === "undefined") {
-    throw new Error("NO_DECOMPRESSION_STREAM");
-  }
-  const ds = new DecompressionStream("deflate-raw");
-  const writer = ds.writable.getWriter();
-  const copy = new Uint8Array(compressed.byteLength);
-  copy.set(compressed);
-  const writePromise = writer.write(copy).then(() => writer.close());
-  const reader = ds.readable.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > expectedLimit) {
-          await reader.cancel().catch(() => {});
-          throw new Error("SIZE_EXCEEDED");
-        }
-        chunks.push(value);
-      }
-    }
-    await writePromise;
-  } finally {
-    reader.releaseLock();
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
-}
-
-function findEocdOffset(data: Uint8Array): number {
-  const minPos = Math.max(0, data.length - 65557);
-  for (let i = data.length - 22; i >= minPos; i--) {
-    if (
-      data[i] === 0x50 &&
-      data[i + 1] === 0x4b &&
-      data[i + 2] === 0x05 &&
-      data[i + 3] === 0x06
-    ) {
-      return i;
-    }
-  }
-  return -1;
-}
-
-async function inspectZipArchive(
-  zipName: string,
-  zipFile: File,
-  currentTotalCount: number,
-): Promise<{ count: number; violations: string[] }> {
-  const violations: string[] = [];
-  const buf = await zipFile.arrayBuffer();
-  const data = new Uint8Array(buf);
-  const view = new DataView(buf);
-  const eocdOffset = findEocdOffset(data);
-  if (eocdOffset < 0) {
-    return { count: 0, violations: [`${zipName}：ZIP 压缩包无效或已损坏`] };
-  }
-
-  const totalEntries = view.getUint16(eocdOffset + 10, true);
-  const cdSize = view.getUint32(eocdOffset + 12, true);
-  const cdOffset = view.getUint32(eocdOffset + 16, true);
-  if (cdOffset + cdSize > data.length) {
-    return { count: 0, violations: [`${zipName}：ZIP 压缩包目录结构异常`] };
-  }
-
-  const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
-  let pos = cdOffset;
-  let validMemberCount = 0;
-
-  for (let i = 0; i < totalEntries; i++) {
-    if (pos + 46 > data.length || view.getUint32(pos, true) !== 0x02014b50) {
-      violations.push(`${zipName}：ZIP 文件目录项损坏`);
-      break;
-    }
-    const generalFlags = view.getUint16(pos + 8, true);
-    const method = view.getUint16(pos + 10, true);
-    const compressedSize = view.getUint32(pos + 20, true);
-    const uncompressedSize = view.getUint32(pos + 24, true);
-    const nameLen = view.getUint16(pos + 28, true);
-    const extraLen = view.getUint16(pos + 30, true);
-    const commentLen = view.getUint16(pos + 32, true);
-    const externalAttr = view.getUint32(pos + 38, true);
-    const localHeaderOffset = view.getUint32(pos + 42, true);
-
-    const nameBytes = data.subarray(pos + 46, pos + 46 + nameLen);
-    const entryPath = utf8Decoder.decode(nameBytes);
-    pos += 46 + nameLen + extraLen + commentLen;
-
-    if (entryPath.endsWith("/")) continue;
-    if (isUnsafePath(entryPath)) {
-      violations.push(`${zipName} -> ${entryPath}：包含非法路径穿越`);
-      continue;
-    }
-    if (isOsMetadata(entryPath)) continue;
-
-    validMemberCount += 1;
-    // Unix symlink mode check (0o120000)
-    if (((externalAttr >>> 16) & 0o170000) === 0o120000) {
-      violations.push(`${entryPath}：禁止包含符号链接`);
-      continue;
-    }
-    if ((generalFlags & 0x01) !== 0) {
-      violations.push(`${entryPath}：不支持加密 ZIP 压缩包`);
-      continue;
-    }
-    const ext = extOf(entryPath);
-    if (!KB_ALLOWED_EXTENSIONS.has(ext)) {
-      violations.push(`${entryPath}：不支持的文件格式（禁止导入非规范文件）`);
-      continue;
-    }
-    if (uncompressedSize === 0) {
-      violations.push(`${entryPath}：文件内容为空`);
-      continue;
-    }
-    if (uncompressedSize > KB_MAX_FILE_BYTES) {
-      violations.push(`${entryPath}：解压后超过单文件 50MB 上限`);
-      continue;
-    }
-    if (currentTotalCount + validMemberCount > KB_MAX_BATCH_FILES) {
-      violations.push(`压缩包解压后总文件数超过单批 ${KB_MAX_BATCH_FILES} 个上限`);
-      break;
-    }
-
-    // Decompress entry and validate file bytes before uploading into system
-    if (localHeaderOffset + 30 > data.length || view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
-      violations.push(`${entryPath}：压缩包内容头损坏`);
-      continue;
-    }
-    const lNameLen = view.getUint16(localHeaderOffset + 26, true);
-    const lExtraLen = view.getUint16(localHeaderOffset + 28, true);
-    const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
-    const dataEnd = dataStart + compressedSize;
-    if (dataEnd > data.length) {
-      violations.push(`${entryPath}：压缩数据不完整`);
-      continue;
-    }
-    const compressedSlice = data.subarray(dataStart, dataEnd);
-    let extracted: Uint8Array | null = null;
-    if (method === 0) {
-      extracted = compressedSlice;
-    } else if (method === 8) {
-      try {
-        extracted = await inflateRaw(compressedSlice, KB_MAX_FILE_BYTES);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "";
-        if (msg === "SIZE_EXCEEDED") {
-          violations.push(`${entryPath}：解压后超过单文件 50MB 上限`);
-          continue;
-        }
-        if (msg !== "NO_DECOMPRESSION_STREAM") {
-          violations.push(`${entryPath}：ZIP 解压失败，文件可能已损坏`);
-          continue;
-        }
-      }
-    } else {
-      violations.push(`${entryPath}：不支持的 ZIP 压缩方式`);
-      continue;
-    }
-    if (extracted) {
-      const contentErr = validateFileBytes(entryPath, ext, extracted);
-      if (contentErr) violations.push(contentErr);
-    }
-  }
-
-  if (validMemberCount === 0 && violations.length === 0) {
-    violations.push(`${zipName}：ZIP 压缩包内没有可导入的文件`);
-  }
-  return { count: validMemberCount, violations };
 }
 
 export type KnowledgePrecheckResult =
@@ -324,15 +139,13 @@ export async function validateKnowledgeUploadsBeforeSend(files: File[]): Promise
     }
 
     const ext = extOf(relPath);
-    if (ext === ".zip") {
-      const zipRes = await inspectZipArchive(relPath, file, totalValidFiles);
-      totalValidFiles += zipRes.count;
-      violations.push(...zipRes.violations);
+    if (KB_ARCHIVE_EXTENSIONS.has(ext)) {
+      violations.push(`${relPath}：不支持压缩包上传，请解压后直接上传文件或文件夹`);
       continue;
     }
 
     if (!KB_ALLOWED_EXTENSIONS.has(ext)) {
-      violations.push(`${relPath}：不支持的文件格式（仅支持 MD/TXT/PDF/DOCX/CSV/JSON 及 PNG/JPG/JPEG/WebP/GIF/BMP 图片）`);
+      violations.push(`${relPath}：不支持的文件格式（仅支持 MD/TXT/PDF/DOCX/CSV 及 PNG/JPG/JPEG/WebP/GIF/BMP 图片，不支持 JSON 与压缩包）`);
       continue;
     }
     totalValidFiles += 1;

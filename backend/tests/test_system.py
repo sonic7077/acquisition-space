@@ -242,17 +242,24 @@ def test_persistence_across_app_restart(env):
     assert restarted.get('/api/records/needs').json()[0]['title'] == '客户问价格'
 
 
-def test_valid_zip_retains_nested_paths_and_deduplicates(env):
+def test_folder_batch_retains_nested_paths_deduplicates_and_rejects_zip(env):
     app, admin, users, ip, team = env
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, 'w') as z:
         z.writestr('原知识库/产品/咨询服务.md', '咨询包含每周沟通。')
-        z.writestr('原知识库/案例/实例.txt', '客户经过咨询后明确了选择范围。')
-    batch = upload(admin, ip['id'], '知识库.zip', buf.getvalue()).json()
+    zip_res = upload(admin, ip['id'], '知识库.zip', buf.getvalue())
+    assert zip_res.status_code == 422
+    assert '不支持压缩包上传' in zip_res.json()['detail']
+
+    files_batch = [
+        ('files', ('原知识库/产品/咨询服务.md', '咨询包含每周沟通。'.encode(), 'text/markdown')),
+        ('files', ('原知识库/案例/实例.txt', '客户经过咨询后明确了选择范围。'.encode(), 'text/plain')),
+    ]
+    batch = admin.post('/api/knowledge/preview', data={'category_id': 'product-medical-standard'}, files=files_batch).json()
     assert len(batch['items']) == 2
     assert batch['items'][0]['path'] == '原知识库/产品/咨询服务.md'
     assert admin.post('/api/knowledge/confirm', json={'batch_id': batch['id']}).status_code == 200
-    second = upload(admin, ip['id'], '知识库.zip', buf.getvalue()).json()
+    second = admin.post('/api/knowledge/preview', data={'category_id': 'product-medical-standard'}, files=files_batch).json()
     assert all(d['duplicate'] for d in second['items'])
     admin.post('/api/knowledge/confirm', json={'batch_id': second['id']})
     assert len(admin.get('/api/knowledge').json()) == 2
@@ -1107,13 +1114,13 @@ def test_builtin_auxiliary_skills_can_analyze_drafts(env, monkeypatch):
     assert len(admin.get('/api/default-writers').json()) == 8
 
 
-def test_knowledge_upload_images_limits_and_atomic_zip_validation(env, monkeypatch):
+def test_knowledge_upload_images_limits_and_no_json_or_zip_policy(env, monkeypatch):
     from backend.app import knowledge as kb_mod
     from backend.app import main as main_mod
 
     app, admin, users, ip, _ = env
     assert kb_mod.MAX_FILE == 50 * 1024 * 1024
-    assert kb_mod.MAX_FILES == 10
+    assert kb_mod.MAX_FILES == 50
 
     kb_files_dir = app.state.data_dir / 'knowledge-files'
     png_bytes = _make_test_image_bytes('PNG', (64, 48))
@@ -1167,66 +1174,54 @@ def test_knowledge_upload_images_limits_and_atomic_zip_validation(env, monkeypat
     assert '禁止整批导入' in corrupt.json()['detail']
     assert list(kb_files_dir.glob('*')) == []
 
-    # 3. Direct batch exceeding 10 files must reject whole batch
-    eleven_files = [
+    # 3. Batch upload of 15 valid files succeeds (batch upload supported up to 50 files); > 50 rejects whole batch
+    fifteen_files = [
         ('files', (f'doc_{i}.md', f'第{i}份医疗险说明。'.encode(), 'text/markdown'))
-        for i in range(11)
+        for i in range(15)
     ]
-    too_many = admin.post('/api/knowledge/preview', data={'category_id': 'product-medical-standard'}, files=eleven_files)
+    ok_batch = admin.post('/api/knowledge/preview', data={'category_id': 'product-medical-standard'}, files=fifteen_files)
+    assert ok_batch.status_code == 200, ok_batch.text
+    assert len(ok_batch.json()['items']) == 15
+
+    too_many_files = [
+        ('files', (f'doc_{i}.md', f'第{i}份医疗险说明。'.encode(), 'text/markdown'))
+        for i in range(51)
+    ]
+    too_many = admin.post('/api/knowledge/preview', data={'category_id': 'product-medical-standard'}, files=too_many_files)
     assert too_many.status_code == 422, too_many.text
-    assert '10' in too_many.json()['detail']
+    assert '50' in too_many.json()['detail']
 
-    # 4. ZIP containing 11 files must reject whole batch
-    zip_11_buf = io.BytesIO()
-    with zipfile.ZipFile(zip_11_buf, 'w', zipfile.ZIP_DEFLATED) as zf:
-        for i in range(11):
-            zf.writestr(f'batch/doc_{i}.md', f'内容 {i}')
-    zip_too_many = admin.post(
-        '/api/knowledge/preview',
-        data={'category_id': 'product-medical-standard'},
-        files=[('files', ('eleven.zip', zip_11_buf.getvalue(), 'application/zip'))],
-    )
-    assert zip_too_many.status_code == 422, zip_too_many.text
-    assert '10' in zip_too_many.json()['detail']
-
-    # 5. ZIP with 1 invalid file alongside valid .md and .png -> forbid ENTIRE batch (0 files written)
-    bad_zips = [
-        ('unsupported.zip', [('ok.md', b'valid text'), ('ok.png', png_bytes), ('evil.sh', b'echo hi')]),
-        ('bad_img.zip', [('ok.md', b'valid text'), ('ok.png', png_bytes), ('broken.png', b'corrupt')]),
-        ('nested.zip', [('ok.md', b'valid text'), ('inner.zip', zip_11_buf.getvalue())]),
-        ('empty_txt.zip', [('ok.md', b'valid text'), ('blank.txt', b'   \n')]),
-    ]
-    for zname, members in bad_zips:
-        zbuf = io.BytesIO()
-        with zipfile.ZipFile(zbuf, 'w', zipfile.ZIP_DEFLATED) as zf:
-            for mname, mdata in members:
-                zf.writestr(mname, mdata)
-        res = admin.post(
-            '/api/knowledge/preview',
-            data={'category_id': 'product-medical-standard'},
-            files=[('files', (zname, zbuf.getvalue(), 'application/zip'))],
-        )
-        assert res.status_code == 422, (zname, res.text)
-        assert '禁止整批导入' in res.json()['detail']
-        assert list(kb_files_dir.glob('*')) == []
-
-    # 6. ZIP with valid .md + valid .png + macOS OS metadata -> imports 2 valid items, skips OS metadata cleanly
-    good_zip_buf = io.BytesIO()
-    with zipfile.ZipFile(good_zip_buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+    # 4. Archive uploads (.zip / .rar / .7z) and .json uploads are explicitly rejected in Knowledge Base
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, 'w', zipfile.ZIP_DEFLATED) as zf:
         zf.writestr('资料包/产品条款.md', '癌症复发险理赔说明。')
-        zf.writestr('资料包/保障表.png', png_bytes)
-        zf.writestr('__MACOSX/资料包/._产品条款.md', b'\x00\x05\x16\x07junk')
-        zf.writestr('资料包/.DS_Store', b'junk')
-    good_zip = admin.post(
+    zip_rejected = admin.post(
         '/api/knowledge/preview',
         data={'category_id': 'product-medical-standard'},
-        files=[('files', ('valid_bundle.zip', good_zip_buf.getvalue(), 'application/zip'))],
+        files=[('files', ('bundle.zip', zip_buf.getvalue(), 'application/zip'))],
     )
-    assert good_zip.status_code == 200, good_zip.text
-    assert len(good_zip.json()['items']) == 2
-    assert len(good_zip.json()['ignored']) == 2
+    assert zip_rejected.status_code == 422, zip_rejected.text
+    assert '不支持压缩包上传' in zip_rejected.json()['detail']
 
-    # 7. Single-file size limit enforcement (direct & inside ZIP)
+    json_rejected = admin.post(
+        '/api/knowledge/preview',
+        data={'category_id': 'product-medical-standard'},
+        files=[('files', ('data.json', '{"a": 1}'.encode(), 'application/json'))],
+    )
+    assert json_rejected.status_code == 422, json_rejected.text
+    assert '禁止整批导入' in json_rejected.json()['detail']
+
+    # 5. Knowledge Base folder tree + files ZIP download (`/api/knowledge/export-zip`)
+    conf_batch = admin.post('/api/knowledge/confirm', json={'batch_id': ok_batch.json()['id']})
+    assert conf_batch.status_code == 200
+    export_res = admin.get('/api/knowledge/export-zip?category_id=product-medical-standard')
+    assert export_res.status_code == 200, export_res.text
+    with zipfile.ZipFile(io.BytesIO(export_res.content)) as zf:
+        exported_names = zf.namelist()
+        assert any(name.endswith('doc_0.md') for name in exported_names)
+        assert any(name.endswith('doc_14.md') for name in exported_names)
+
+    # 6. Single-file size limit enforcement
     monkeypatch.setattr(kb_mod, 'MAX_FILE', 1024)
     monkeypatch.setattr(main_mod, 'MAX_FILE', 1024)
     oversize_direct = admin.post(
@@ -1235,14 +1230,3 @@ def test_knowledge_upload_images_limits_and_atomic_zip_validation(env, monkeypat
         files=[('files', ('big.md', ('超长内容' * 400).encode(), 'text/markdown'))],
     )
     assert oversize_direct.status_code == 422, oversize_direct.text
-    oversize_zip_buf = io.BytesIO()
-    with zipfile.ZipFile(oversize_zip_buf, 'w', zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr('small.md', '正常内容。')
-        zf.writestr('huge.md', '超长内容' * 400)
-    oversize_zip = admin.post(
-        '/api/knowledge/preview',
-        data={'category_id': 'product-medical-standard'},
-        files=[('files', ('mixed.zip', oversize_zip_buf.getvalue(), 'application/zip'))],
-    )
-    assert oversize_zip.status_code == 422, oversize_zip.text
-    assert '禁止整批导入' in oversize_zip.json()['detail']

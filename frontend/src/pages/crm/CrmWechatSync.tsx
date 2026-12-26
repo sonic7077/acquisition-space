@@ -113,7 +113,7 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   return false;
 }
 
-const DECRYPT_SKILL_VERSION = "1.2.3";
+const DECRYPT_SKILL_VERSION = "1.2.4";
 
 function parseSemver(version: string): number[] {
   const cleaned = String(version || "").trim().replace(/^v/i, "");
@@ -163,8 +163,8 @@ function buildWorkbuddyExportPrompt(opts: {
 
   const scopeDesc =
     cleanTags.length > 0
-      ? `微信通讯录标签包含关键字「${cleanTags.join("、")}」的个人联系人`
-      : "微信通讯录中打有任意客户标签的个人联系人";
+      ? `微信通讯录「标签 + 备注」中模糊匹配包含关键字「${cleanTags.join("、")}」的个人联系人`
+      : "微信通讯录中打有客户标签或填写了客户备注的个人联系人";
   const tagQueryArg = cleanTags.length > 0 ? `--tags "${cleanTags.join(",")}"` : "--all-tagged";
 
   const bUrl = (opts.bootstrapUrl || "").trim();
@@ -175,20 +175,20 @@ function buildWorkbuddyExportPrompt(opts: {
     : "";
   const precheckLine = autoBootstrapCmd
     ? `0. 【缺失或旧版技能自动安装/升级】先检查本机 ~/.workbuddy/skills/wechat-4x-decrypt/scripts/prepare_files.py 是否存在且包含 \`SKILL_VERSION = "${DECRYPT_SKILL_VERSION}"\`：若不存在或版本较旧，请先调用 MCP 工具 crm_install_wechat_decrypt_skill（传 force=true），或直接执行一次 \`${autoBootstrapCmd}\` 自动下载安装/升级至 v${DECRYPT_SKILL_VERSION} 并补齐依赖后再继续；若已是 v${DECRYPT_SKILL_VERSION} 则直接跳过本步。\n`
-    : `0. 【缺失或旧版技能自动安装/升级】若本机尚未安装最新版 wechat-4x-decrypt v${DECRYPT_SKILL_VERSION}（含按标签包含关键字筛选 scripts/query_contacts_by_tag.py 与十类文件自动归档 scripts/prepare_files.py），请先调用 MCP 工具 crm_install_wechat_decrypt_skill（force=true）自动拉取并升级该技能后再继续。\n`;
+    : `0. 【缺失或旧版技能自动安装/升级】若本机尚未安装最新版 wechat-4x-decrypt v${DECRYPT_SKILL_VERSION}（含按标签+备注模糊匹配 scripts/query_contacts_by_tag.py 与十类文件自动归档 scripts/prepare_files.py），请先调用 MCP 工具 crm_install_wechat_decrypt_skill（force=true）自动拉取并升级该技能后再继续。\n`;
 
   return (
-    `请使用 wechat-4x-decrypt 技能（v${DECRYPT_SKILL_VERSION}），在微信保持登录的状态下，严格只根据「微信通讯录标签包含关键字」导出 ${timeDesc} 内 ${scopeDesc} 的微信聊天记录、图片与分类往来文件：\n` +
+    `请使用 wechat-4x-decrypt 技能（v${DECRYPT_SKILL_VERSION}），在微信保持登录的状态下，从「微信通讯录标签 + 备注」中模糊匹配并导出 ${timeDesc} 内 ${scopeDesc} 的微信聊天记录、图片与分类往来文件：\n` +
     precheckLine +
     `1. 【每次重新解密，获取当日最新消息】每次执行都必须重新「提取密钥 + 解密」生成最新的 decrypted 快照，不要复用上一次的 decrypted 目录（旧快照里没有之后的新消息，包括当天消息）；若 export_chat.py 提示「[WARN] 解密快照生成于…」须先重新解密再导出；\n` +
-    `2. 【仅按微信通讯录标签包含关键字筛选个人客户，严禁按聊天关键词或导出群聊】解密数据库后，必须运行 \`python scripts/query_contacts_by_tag.py --decrypted-dir decrypted ${tagQueryArg} --json\` 从 contact.db（contact_label 表 + contact.extra_buffer 标签关联）筛出微信标签名包含上述任一关键字的个人联系人 wxid 与标签列表（例如选「抖音」自动命中「抖音」「抖音客户」「抖音高意向」等标签，请直接导出脚本返回的全部命中个人联系人，不要再按标签全名做二次精确过滤）；严禁使用 query_messages.py --keywords 搜索聊天内容关键词，严禁按备注名或昵称匹配，严禁导出任何微信群聊（*@chatroom）或未打对应标签的联系人；若无命中个人联系人则直接结束汇报，绝不退回关键词搜索；\n` +
-    `3. 【三大媒体完整处理：语音转写 + 图片解密 + 其他往来文件十类分类提取】对每位命中标签的个人联系人（不得传 --flat 或 --no-files），依次执行：\n` +
+    `2. 【从微信通讯录『标签 + 备注』模糊匹配筛选个人客户，严禁按聊天关键词或导出群聊】解密数据库后，必须运行 \`python scripts/query_contacts_by_tag.py --decrypted-dir decrypted ${tagQueryArg} --json\` 从 contact.db（contact_label 标签 + contact.remark 备注）模糊匹配包含上述任一关键字的个人联系人 wxid、标签与备注（同时自动检测完全重名联系人并返回 \`export_folder_name\`）；严禁使用 query_messages.py --keywords 搜索聊天正文关键词，严禁导出任何微信群聊（*@chatroom）；若无命中个人联系人则直接结束汇报；\n` +
+    `3. 【三大媒体完整处理：语音转写 + 图片解密 + 其他往来文件十类分类提取】对每位命中的个人联系人（不得传 --flat 或 --no-files），依次执行：\n` +
     `   - 语音转文字：若含语音消息，运行 \`prepare_voices.py\` 并调用 \`AudioTranscribe\` 按天转写回填；\n` +
-    `   - 图片解密配对：运行 \`prepare_images.py --decrypted-dir decrypted --session <该联系人wxid> --out-dir "${outDir}/<客户显示名>"\` 解密 .dat(V2) 图片到 \`"${outDir}/<客户显示名>/images/"\`（供 CRM 自动 OCR 识别）；\n` +
-    `   - 往来文件分类下载整理：运行 \`prepare_files.py --decrypted-dir decrypted --session <该联系人wxid> ${sinceArg} --out-dir "${outDir}/<客户显示名>"\`，自动提取微信已缓存的 PDF/Word/Excel/PPT/ZIP/音视频/分享链接，并按十类（体检与医疗、保单与核保理赔、方案与计划书、身份与资质证件、合同与财务票据、表格与数据、演示与讲义、文档与资料、音视频与媒体、压缩包与附件）归类存至 \`"${outDir}/<客户显示名>/files/<分类目录>/"\` 及生成 \`文件分类归档清单.md\`；\n` +
-    `4. 每位命中标签的个人客户单独存放在目录 "${outDir}" 下的同名子文件夹中（调用 export_chat.py 时传 \`--decrypted-dir decrypted --session <该联系人wxid> ${sinceArg} --out-dir "${outDir}/<客户显示名>" --name "<客户显示名>" --tags "<该客户实际命中的微信标签>"\`）；\n` +
-    `5. 【增量保存，不覆盖历史】export_chat.py / prepare_files.py 默认把本次导出的新消息与该客户目录里以前导出的聊天记录和往来文件去重合并（只追加新增内容），严禁删除或清空客户目录、严禁传 --overwrite，确保以前获取的内容不会被覆盖；\n` +
-    `6. 导出完成后简要汇报本次按微信标签关键字命中的个人客户名称、实际微信标签、消息条数、各类文件归档数量（如存在微信本地尚未点开下载的原件文件也请一并列出提醒）。`
+    `   - 图片解密配对：运行 \`prepare_images.py --decrypted-dir decrypted --session <该联系人wxid> --out-dir "${outDir}/<export_folder_name>"\` 解密 .dat(V2) 图片到 \`"${outDir}/<export_folder_name>/images/"\`（供 CRM 自动 OCR 识别）；\n` +
+    `   - 往来文件分类下载整理：运行 \`prepare_files.py --decrypted-dir decrypted --session <该联系人wxid> ${sinceArg} --out-dir "${outDir}/<export_folder_name>"\`，自动提取微信已缓存的 PDF/Word/Excel/PPT/ZIP/音视频/分享链接，并按十类归类存至 \`"${outDir}/<export_folder_name>/files/<分类目录>/"\` 及生成 \`文件分类归档清单.md\`；\n` +
+    `4. 每位命中的个人客户单独存放在目录 "${outDir}" 下的子文件夹中（调用 export_chat.py 时传 \`--decrypted-dir decrypted --session <该联系人wxid> ${sinceArg} --out-dir "${outDir}/<export_folder_name>" --name "<客户显示名>" --tags "<该客户微信标签>" --remark "<该客户微信备注>"\`）；\n` +
+    `5. 【增量保存，不覆盖历史】export_chat.py / prepare_files.py 默认把本次导出的新消息与该客户目录里以前导出的聊天记录和往来文件去重合并（只追加新增内容），严禁删除或清空客户目录、严禁传 --overwrite；\n` +
+    `6. 导出完成后简要汇报本次按微信「标签 + 备注」模糊匹配命中的个人客户名称、重名联系人提示（如有）、微信标签与备注、消息条数及各类文件归档数量。`
   );
 }
 
@@ -628,8 +628,10 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         setCfg((cur) => ({ ...(cur || {}), last_sync_local_at: res.sync_started_at }));
       }
       if ((res?.customers_synced || 0) > 0) {
+        const dupWarns = Array.isArray(res?.duplicate_name_warnings) ? res.duplicate_name_warnings : [];
+        const dupHint = dupWarns.length > 0 ? ` ⚠️ 重名提示：${dupWarns[0]}` : "";
         c.notify(
-          `同步完成（${res.sync_started_at || ""}）：已增量分析 ${res.customers_synced} 位有新聊天的客户，并按天导入客户跟进（新增 ${res.days_created || 0} 天 / 追加更新 ${res.days_updated || 0} 天${Number(res.customers_unchanged || 0) > 0 ? ` / ${res.customers_unchanged} 位无新内容已跳过` : ""}）！`,
+          `同步完成（${res.sync_started_at || ""}）：已增量分析 ${res.customers_synced} 位有新聊天的客户，并按天导入客户跟进（新增 ${res.days_created || 0} 天 / 追加更新 ${res.days_updated || 0} 天${Number(res.customers_unchanged || 0) > 0 ? ` / ${res.customers_unchanged} 位无新内容已跳过` : ""}）！${dupHint}`,
         );
         loadAll();
       } else {
@@ -776,7 +778,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
       {/* STEP 1: One-Click Install wechat-4x-decrypt Skill into WorkBuddy */}
       <Card
         title={`第 1 步：一键安装 / 升级微信 4.x 导出技能到本机 WorkBuddy（v${DECRYPT_SKILL_VERSION}）`}
-        subtitle={`自动将跨平台 wechat-4x-decrypt v${DECRYPT_SKILL_VERSION} 技能（按微信标签包含关键字筛选 + 语音自动转文字 + 图片解密内嵌 + 其他往来文件十类智能分类归档）部署到 WorkBuddy`}
+        subtitle={`自动将跨平台 wechat-4x-decrypt v${DECRYPT_SKILL_VERSION} 技能（从微信标签 + 备注模糊匹配个人客户 + 重名检测 + 语音自动转文字 + 图片解密内嵌 + 往来文件十类智能归档）部署到 WorkBuddy`}
         action={
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button onClick={() => void detectBridgeAndStatus()}>
@@ -855,7 +857,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
               {installingSkill
                 ? "正在安装技能到 WorkBuddy…"
                 : decryptNeedsUpdate
-                  ? `立即升级到 v${decryptTargetVersion}（标签包含关键字筛选）`
+                  ? `立即升级到 v${decryptTargetVersion}（标签 + 备注模糊匹配）`
                   : decryptInstalled
                     ? `重新安装 / 更新 wechat-4x-decrypt (v${decryptTargetVersion})`
                     : "一键安装微信导出 Skill 到 WorkBuddy"}
@@ -902,8 +904,8 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
 
       {/* STEP 2: Pick Folder + Time + WeChat Contact Tags -> Copy into WorkBuddy Scheduled Task */}
       <Card
-        title="第 2 步：设定导出目录与微信标签关键字 → 复制添加到 WorkBuddy 定时任务"
-        subtitle="选好保存文件夹、时间范围以及微信通讯录标签关键字，系统自动生成一段指令，粘贴进 WorkBuddy「定时任务」即可每天只按微信标签包含关键字识别并导出个人客户"
+        title="第 2 步：设定导出目录与匹配关键字 → 复制添加到 WorkBuddy 定时任务"
+        subtitle="选好保存文件夹、时间范围以及关键字，系统自动从微信通讯录「标签 + 备注」中模糊匹配个人客户并生成定时指令（遇到完全重名自动区分提示）"
       >
         <div className="wb-commander-grid">
           <div className="wb-cmd-block">
@@ -933,7 +935,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
 
           <div className="wb-cmd-block">
             <div className="wb-cmd-step-title">
-              <span className="wb-step-num">2</span> 指定每次导出的时间范围与微信标签关键字（按微信通讯录标签包含关键字识别个人客户）
+              <span className="wb-step-num">2</span> 指定每次导出的时间范围与匹配关键字（从微信通讯录「标签 + 备注」模糊匹配个人客户）
             </div>
             <div className="wb-date-row" style={{ marginBottom: 10 }}>
               <div className="wb-date-quick">
@@ -983,7 +985,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
 
             <div className="wb-tag-selector">
               <div className="crm-row-sub">
-                点选或输入<strong>微信通讯录标签关键字</strong>（可多选；只要客户的<strong>微信标签名包含所选关键字</strong>即命中，如选「抖音」自动命中「抖音」「抖音客户」「抖音高意向」；仍严格只查微信标签，不匹配备注或聊天内容关键词，不导群聊；留空则识别所有打了微信标签的个人客户）：
+                点选或输入<strong>标签 / 备注关键字</strong>（可多选；只要客户的<strong>微信通讯录标签或通讯录备注中模糊包含所选关键字</strong>即命中，如选「抖音」自动命中标签「抖音客户」或备注「张女士-抖音重疾」；严禁搜聊天正文或导出群聊；留空则匹配所有打有微信标签或填写了备注的个人客户）：
               </div>
               <div className="wb-tag-pills">
                 {Array.from(new Set([...QUICK_TAGS, ...selectedTags])).map((tag) => {

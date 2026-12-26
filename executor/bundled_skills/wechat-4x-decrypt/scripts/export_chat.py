@@ -270,7 +270,7 @@ main{max-width:820px;margin:0 auto;padding:16px 16px 60px}
 """
 
 
-def write_outputs(msgs, out_dir, name, session, trans_days=0, img_stats=None, wechat_tags=None, file_stats=None, file_by_cat=None):
+def write_outputs(msgs, out_dir, name, session, trans_days=0, img_stats=None, wechat_tags=None, wechat_remark="", file_stats=None, file_by_cat=None):
     me = sum(1 for m in msgs if m["side"] == "me")
     them = sum(1 for m in msgs if m["side"] == "them")
     stem = "与" + re.sub(r'[\\/:*?"<>|]', "_", name) + "聊天记录"
@@ -292,9 +292,12 @@ def write_outputs(msgs, out_dir, name, session, trans_days=0, img_stats=None, we
         )
     tags_clean = [str(t).strip() for t in (wechat_tags or []) if str(t).strip()]
     tag_line = f"> 微信标签：{', '.join(tags_clean)}" if tags_clean else ""
+    remark_clean = str(wechat_remark or "").strip()
+    remark_line = f"> 微信备注：{remark_clean}" if remark_clean else ""
     lines += [line for line in [
         f"> 会话：{name}（{session}）",
         tag_line,
+        remark_line,
         f"> 时间范围：{span}",
         f"> 消息条数：{len(msgs)}",
         f"> 语音转写：{trans_days} 天素材已回填" if trans_days else "",
@@ -470,6 +473,7 @@ def main():
     ap.add_argument("--since", default="", help="起始日期 YYYY-MM-DD")
     ap.add_argument("--until", default="", help="结束日期 YYYY-MM-DD")
     ap.add_argument("--tags", default="", help="联系人微信通讯录标签（逗号分隔；留空自动从 contact.db 解析）")
+    ap.add_argument("--remark", default="", help="联系人微信通讯录备注（留空自动从 contact.db 解析）")
     ap.add_argument("--no-files", action="store_true", help="跳过往来文件自动提取与分类归档")
     ap.add_argument("--overwrite", action="store_true",
                     help="覆盖模式：只保留本次导出的消息（默认增量合并，保留以前导出的聊天记录）")
@@ -628,13 +632,18 @@ def main():
                  "no_local_cache": img_total - img_done} if img_total else None
     explicit_tags = [t.strip() for t in re.split(r"[,，、;；]+", args.tags or "") if t.strip()]
     auto_tags = []
+    auto_remark = ""
     try:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        from query_contacts_by_tag import get_tags_for_session
-        auto_tags = get_tags_for_session(args.decrypted_dir, args.session)
+        from query_contacts_by_tag import get_contact_meta_for_session
+        c_meta = get_contact_meta_for_session(args.decrypted_dir, args.session)
+        auto_tags = list(c_meta.get("tags") or [])
+        auto_remark = str(c_meta.get("remark") or "").strip()
     except Exception:
         auto_tags = []
+        auto_remark = ""
     merged_tags = list(dict.fromkeys([*auto_tags, *explicit_tags]))
+    final_remark = str(args.remark or auto_remark or "").strip()
     new_count = len(msgs)
     prev_count = 0
     if not args.overwrite:
@@ -651,6 +660,7 @@ def main():
         trans_days,
         img_stats,
         wechat_tags=merged_tags,
+        wechat_remark=final_remark,
         file_stats=file_stats,
         file_by_cat=file_by_cat,
     )

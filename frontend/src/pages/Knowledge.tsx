@@ -1,9 +1,9 @@
 import { Pagination, usePagination, PaginatedList } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useState, useRef, useEffect } from "react";
-import { Search, Upload, FolderOpen, FolderInput, Download } from "lucide-react";
-import { api, post, patch, type Row } from "../api";
-import { Badge, Empty, Card, Modal, Field, Notice } from "../components/ui";
+import { Search, Upload, FolderOpen, FolderInput, Download, RefreshCw } from "lucide-react";
+import { api, post, patch, pickLocalDirectoryForKbSync, syncLocalCustomerFilesToKb, type Row } from "../api";
+import { Badge, Empty, Card, Modal, Field, Notice, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import { type Ctx, useRowsState, verifiedKnowledge } from "../context";
 import KnowledgeDirectories, { CategoryCombobox, type KnowledgeCategory, type CategoryInfo } from "./KnowledgeDirectories";
@@ -31,9 +31,13 @@ export default function Knowledge(
     [moveModal, setMoveModal] = useState<{ ids: string[]; label: string; currentPath?: string; targetId: string } | null>(null),
     [selectedDocIds, setSelectedDocIds] = useState<string[]>([]),
     [customerFileCat, setCustomerFileCat] = useState<string>("all"),
-    [dirBusy, setDirBusy] = useState(false);
+    [dirBusy, setDirBusy] = useState(false),
+    [localSyncDir, setLocalSyncDir] = useState<string>(""),
+    [localBrowserFiles, setLocalBrowserFiles] = useState<File[]>([]),
+    [syncingLocalKb, setSyncingLocalKb] = useState<boolean>(false);
   const normal = useRef<HTMLInputElement>(null),
-    directory = useRef<HTMLInputElement>(null);
+    directory = useRef<HTMLInputElement>(null),
+    localSyncDirInput = useRef<HTMLInputElement>(null);
   function loadCategories() {
     return api<Row>('/knowledge/categories')
       .then((d) => {
@@ -56,7 +60,56 @@ export default function Knowledge(
   useEffect(() => {
     void loadCategories();
     void loadKbImages();
+    api<Row>("/crm/wechat-sync/config")
+      .then((cfg) => {
+        if (cfg?.local_kb_sync_dir) setLocalSyncDir(String(cfg.local_kb_sync_dir));
+      })
+      .catch(() => {});
   }, [c.version]);
+
+  async function handlePickLocalSyncDir() {
+    try {
+      const res = await pickLocalDirectoryForKbSync({
+        prompt: "请选择需要智能匹配到客户知识库的本地文件夹",
+        initial_dir: localSyncDir,
+      });
+      if (res.fallback_browser) {
+        localSyncDirInput.current?.click();
+        return;
+      }
+      if (!res.cancelled && res.path) {
+        setLocalSyncDir(res.path);
+        setLocalBrowserFiles([]);
+        c.notify(`已选择本地文件夹：${res.path}，点击「智能同步到客户知识库」即可自动归入对应客户目录`);
+      }
+    } catch (e) {
+      c.notify(getError(e));
+    }
+  }
+
+  async function handleRunLocalKbSmartSync(filesOverride?: File[]) {
+    const bFiles = filesOverride ?? localBrowserFiles;
+    if (!localSyncDir.trim() && bFiles.length === 0) {
+      c.notify("请先点击「选择本地文件位置」指定客户资料文件夹");
+      return;
+    }
+    setSyncingLocalKb(true);
+    try {
+      const res = await c.run(() =>
+        syncLocalCustomerFilesToKb({
+          dir_path: localSyncDir.trim(),
+          browser_files: bFiles.length > 0 ? bFiles : null,
+          dir_label: localSyncDir.trim() || "本地所选目录",
+        }),
+      );
+      if (res) {
+        c.notify(res.message || "本地文件智能匹配同步完成");
+        void loadCategories();
+      }
+    } finally {
+      setSyncingLocalKb(false);
+    }
+  }
   useEffect(() => {
     if (c.initialCategoryId && categories.length) {
       const target = categories.find((x) => x.id === c.initialCategoryId);
@@ -314,13 +367,60 @@ export default function Knowledge(
       <>
       {isCustomerDirectorySelected && (
         <div className="kb-crm-shared-banner">
-          <div>
+          <div style={{ flex: "1 1 360px" }}>
             <strong>7-客户档案 · 用户与客户往来文件及图片共享目录（CRM 联动）</strong>
             <p>
               专门沉淀您与每位微信客户之间互发的文件（PDF / Word / Excel 等）、聊天图片、体检报告、保单及方案附件；日常微信文字沟通纪要独立保存在 CRM「跟进与沟通纪要」，不再重复入库。该目录默认启用隐私隔离，不会被公域获客 AI 写手自动引用。
             </p>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 10 }}>
+              <input
+                value={localSyncDir}
+                onChange={(e) => {
+                  setLocalSyncDir(e.target.value);
+                  setLocalBrowserFiles([]);
+                }}
+                placeholder="选择或输入客户本地资料文件夹路径，按客户名智能匹配拉取…"
+                style={{ flex: "1 1 240px", maxWidth: 420 }}
+              />
+              <button type="button" onClick={() => void handlePickLocalSyncDir()} disabled={syncingLocalKb}>
+                <FolderOpen size={14} /> 选择本地文件位置
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => void handleRunLocalKbSmartSync()}
+                disabled={syncingLocalKb || (!localSyncDir.trim() && localBrowserFiles.length === 0)}
+                data-testid="kb-smart-sync-local-btn"
+              >
+                <RefreshCw size={14} /> {syncingLocalKb ? "智能匹配同步中…" : "同步本地文件到客户知识库"}
+              </button>
+              <input
+                hidden
+                multiple
+                ref={localSyncDirInput}
+                type="file"
+                {...({ webkitdirectory: "", directory: "" } as any)}
+                onChange={(e) => {
+                  const arr = e.target.files ? Array.from(e.target.files) : [];
+                  if (arr.length > 0) {
+                    const firstRel = String((arr[0] as any).webkitRelativePath || arr[0].name);
+                    const folderName = firstRel.includes("/") ? firstRel.split("/")[0] : "本地所选文件夹";
+                    setLocalSyncDir(`${folderName}（已选 ${arr.length} 个文件）`);
+                    setLocalBrowserFiles(arr);
+                  }
+                  e.target.value = "";
+                }}
+              />
+            </div>
           </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-start" }}>
+            <a
+              className="crm-btn-link"
+              href={`/api/knowledge/export-zip?category_id=${encodeURIComponent(selected || "customers")}`}
+              download
+            >
+              <Download size={14} /> 打包下载目录及文件 (.zip)
+            </a>
             {c.can("crm-customers") && (
               <button className="primary" onClick={() => c.go("crm-customers")}>
                 进入 CRM 客户档案
@@ -346,9 +446,9 @@ export default function Knowledge(
             <div>
               <h3>让写手读懂你的业务积累</h3>
               <p>
-                支持 Markdown、TXT、PDF、Word、CSV、JSON 及图片（PNG、JPG、JPEG、WebP、GIF、BMP）。
+                支持 Markdown、TXT、PDF、Word、CSV 及图片（PNG、JPG、JPEG、WebP、GIF、BMP），支持多选批量上传，不支持压缩包上传。
                 <br />
-                单文件控制在 50MB 以内，每次批量上传不超过 10 个文件；上传 ZIP 压缩包时会在传入系统前优先解压遍历校验全部文件，任一文件不符合规范则整批禁止导入。
+                单文件控制在 50MB 以内，每次批量上传最多 50 个文件；可直接多选文件批量上传，或点击「上传知识库目录」上传整个文件夹。
               </p>
             </div>
           </div>
@@ -412,14 +512,26 @@ export default function Knowledge(
         title="知识资产"
         subtitle={`${selectedPath || '全部资料'} · 当前筛选 ${shown.length} 条`}
         action={
-          <div className="search-box">
-            <Search size={16} />
-            <input
-              aria-label="搜索知识"
-              placeholder="搜索标题或目录"
-              value={q}
-              onChange={(e) => setQ(e.target.value)}
-            />
+          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+            <a
+              className="crm-btn-link"
+              href={`/api/knowledge/export-zip?category_id=${encodeURIComponent(selected || "all")}`}
+              download
+              data-testid="kb-export-zip-btn"
+              title="按当前知识库目录树层级结构打包下载文件夹及原文件"
+            >
+              <Download size={15} />{" "}
+              {selected === "all" ? "打包下载全部目录及文件 (.zip)" : `打包下载「${selectedInfo?.name || "当前目录"}」(.zip)`}
+            </a>
+            <div className="search-box">
+              <Search size={16} />
+              <input
+                aria-label="搜索知识"
+                placeholder="搜索标题或目录"
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+              />
+            </div>
           </div>
         }
       >

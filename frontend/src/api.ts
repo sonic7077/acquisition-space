@@ -849,3 +849,69 @@ export async function uploadWechatDailyFilesWithProgress(
   const startRes = await api<Row>("/crm/wechat-sync/import-daily-files", { method: "POST", body: fd });
   return waitForWechatDailySyncJob(startRes, onProgress);
 }
+
+export async function pickLocalDirectoryForKbSync(opts?: {
+  prompt?: string;
+  initial_dir?: string;
+  save_to_config?: boolean;
+  config_key?: string;
+}): Promise<{ cancelled: boolean; path: string; fallback_browser?: boolean }> {
+  const prompt = opts?.prompt || "请选择客户本地资料所在文件夹";
+  const initialDir = opts?.initial_dir || "";
+  const isLoopback =
+    typeof window !== "undefined" &&
+    ["127.0.0.1", "localhost", "::1"].includes(window.location.hostname.toLowerCase());
+  const probe = isLoopback ? null : await probeLocalAgentHealth(false).catch(() => null);
+  if (!isLoopback && probe?.reachable && probe.paired && probe.supports_workbuddy_bridge) {
+    try {
+      const res = await callLocalAgent<Row>("/local/pick-directory", {
+        prompt,
+        initial_dir: initialDir,
+      });
+      return {
+        cancelled: Boolean(res?.cancelled),
+        path: String(res?.path || "").trim(),
+      };
+    } catch {
+      return { cancelled: true, path: "", fallback_browser: true };
+    }
+  }
+  if (isLoopback) {
+    const res = await post("/crm/wechat-sync/local-host/pick-directory", {
+      prompt,
+      initial_dir: initialDir,
+      save_to_config: opts?.save_to_config ?? true,
+      config_key: opts?.config_key || "local_kb_sync_dir",
+    });
+    return {
+      cancelled: Boolean(res?.cancelled),
+      path: String(res?.path || "").trim(),
+    };
+  }
+  return { cancelled: true, path: "", fallback_browser: true };
+}
+
+export async function syncLocalCustomerFilesToKb(opts: {
+  dir_path?: string;
+  customer_id?: string;
+  browser_files?: FileList | File[] | null;
+  dir_label?: string;
+}): Promise<Row> {
+  const filesArr = opts.browser_files ? Array.from(opts.browser_files) : [];
+  if (filesArr.length > 0) {
+    const fd = new FormData();
+    for (const f of filesArr) {
+      const rel = (f as any).webkitRelativePath || f.name;
+      fd.append("files", f);
+      fd.append("rel_paths", String(rel || f.name));
+    }
+    if (opts.customer_id) fd.append("customer_id", opts.customer_id);
+    if (opts.dir_label) fd.append("dir_label", opts.dir_label);
+    return api<Row>("/crm/customers/sync-local-files-upload", { method: "POST", body: fd });
+  }
+  return post("/crm/customers/sync-local-files", {
+    dir_path: String(opts.dir_path || "").trim(),
+    customer_id: String(opts.customer_id || "").trim(),
+    dir_label: String(opts.dir_label || opts.dir_path || "").trim(),
+  });
+}
