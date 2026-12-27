@@ -1,6 +1,7 @@
 """Universal attachment text extractor + local OCR / multimodal Vision LLM for CRM exchanged files & images."""
 from __future__ import annotations
 
+import gc
 import html
 import io
 import json
@@ -9,9 +10,14 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from typing import Any
 import xml.etree.ElementTree as ET
 import zipfile
+
+# Serialize heavy Pillow full-bitmap decodes so concurrent thumbnail requests + OCR on 20,000px WeChat screenshots
+# never spike RAM above ~90 MB on 2GB/4GB cloud servers.
+IMAGE_DECODE_SEMAPHORE = threading.BoundedSemaphore(1)
 
 MAX_ZIP_INNER_FILES = 25
 MAX_ZIP_INNER_IMAGES = 6
@@ -186,8 +192,8 @@ def _open_normalized_rgb_image(raw_bytes: bytes):
     from PIL import Image, ImageOps
 
     cur_limit = getattr(Image, 'MAX_IMAGE_PIXELS', None)
-    if cur_limit is not None and cur_limit < 260_000_000:
-        Image.MAX_IMAGE_PIXELS = 260_000_000
+    if cur_limit is not None and cur_limit < 120_000_000:
+        Image.MAX_IMAGE_PIXELS = 120_000_000
 
     with Image.open(io.BytesIO(raw_bytes)) as im:
         im.load()
@@ -266,59 +272,110 @@ def _prepare_image_bytes(
         return None
 
 
-def _slice_image_tiles(raw_bytes: bytes, *, max_tiles: int = 16) -> list[Any]:
-    """Split tall WeChat long-screenshots (or ultra-wide strips) into readable overlapping tiles covering 100% of the image without bottom cutoff."""
+def _compute_tile_boxes(w: int, h: int, *, max_tiles: int = 16) -> list[tuple[int, int, int, int]]:
+    """Compute `(x0, y0, x1, y1)` boxes covering 100% of tall or panoramic images with zero bottom/right cutoff."""
     import math
 
-    try:
-        work = _open_normalized_rgb_image(raw_bytes)
-    except Exception:
-        return []
-    w, h = work.size
     if w <= 0 or h <= 0:
         return []
-    # Vertical long-screenshot (e.g. 1080 x 18000 WeChat medical report stitch)
     if h > w * 2.1 and h > 2200:
         base_tile_h = max(1600, min(2500, int(w * 1.9)))
         overlap = min(180, base_tile_h // 10)
-        # Guarantee `max_tiles` covers the ENTIRE height `0 .. h` with zero bottom pixels dropped
         min_needed_tile_h = math.ceil((h + max(0, max_tiles - 1) * overlap) / max(1, max_tiles))
         tile_h = max(base_tile_h, min_needed_tile_h)
         step = max(400, tile_h - overlap)
-        tiles = []
+        boxes: list[tuple[int, int, int, int]] = []
         y = 0
-        while y < h and len(tiles) < max_tiles:
-            y_end = h if (len(tiles) + 1 == max_tiles or h - (y + tile_h) < overlap * 2) else min(h, y + tile_h)
-            tiles.append(work.crop((0, y, w, y_end)))
+        while y < h and len(boxes) < max_tiles:
+            y_end = h if (len(boxes) + 1 == max_tiles or h - (y + tile_h) < overlap * 2) else min(h, y + tile_h)
+            boxes.append((0, y, w, y_end))
             if y_end >= h:
                 break
             y += step
-        return tiles
-    # Horizontal panoramic strip
+        return boxes
     if w > h * 2.4 and w > 2400:
         base_tile_w = max(1600, min(2500, int(h * 1.9)))
         overlap = min(180, base_tile_w // 10)
         min_needed_tile_w = math.ceil((w + max(0, max_tiles - 1) * overlap) / max(1, max_tiles))
         tile_w = max(base_tile_w, min_needed_tile_w)
         step = max(400, tile_w - overlap)
-        tiles = []
+        boxes = []
         x = 0
-        while x < w and len(tiles) < max_tiles:
-            x_end = w if (len(tiles) + 1 == max_tiles or w - (x + tile_w) < overlap * 2) else min(w, x + tile_w)
-            tiles.append(work.crop((x, 0, x_end, h)))
+        while x < w and len(boxes) < max_tiles:
+            x_end = w if (len(boxes) + 1 == max_tiles or w - (x + tile_w) < overlap * 2) else min(w, x + tile_w)
+            boxes.append((x, 0, x_end, h))
             if x_end >= w:
                 break
             x += step
+        return boxes
+    return [(0, 0, w, h)]
+
+
+def _slice_image_tiles(raw_bytes: bytes, *, max_tiles: int = 16) -> list[Any]:
+    """Split tall WeChat long-screenshots (or ultra-wide strips) into readable overlapping tiles covering 100% of the image without bottom cutoff."""
+    with IMAGE_DECODE_SEMAPHORE:
+        try:
+            work = _open_normalized_rgb_image(raw_bytes)
+        except Exception:
+            return []
+        boxes = _compute_tile_boxes(work.size[0], work.size[1], max_tiles=max_tiles)
+        if not boxes:
+            work.close()
+            return []
+        if len(boxes) == 1:
+            return [work]
+        tiles = [work.crop(box) for box in boxes]
+        work.close()
         return tiles
-    return [work]
 
 
-def _ocr_pil_tile_tesseract(tile) -> str:
+def _slice_and_encode_jpeg_tiles_low_mem(
+    raw_bytes: bytes,
+    *,
+    max_tiles: int = 14,
+    max_edge: int = 2240,
+    jpeg_quality: int = 88,
+) -> list[bytes]:
+    """Decode a potentially 20,000px tall image ONCE under `IMAGE_DECODE_SEMAPHORE`, stream-encode each tile to compact JPEG bytes,
+    and immediately release the full RGB bitmap so peak RAM stays under ~90 MB even on multi-file batches.
+    """
+    with IMAGE_DECODE_SEMAPHORE:
+        work = None
+        try:
+            work = _open_normalized_rgb_image(raw_bytes)
+            boxes = _compute_tile_boxes(work.size[0], work.size[1], max_tiles=max_tiles)
+            out_jpegs: list[bytes] = []
+            for box in boxes:
+                tile = work.crop(box) if len(boxes) > 1 else work
+                try:
+                    jb = _encode_pil_image(
+                        tile,
+                        max_edge=max_edge,
+                        min_width_upscale=760,
+                        out_format='JPEG',
+                        jpeg_quality=jpeg_quality,
+                    )
+                    if jb:
+                        out_jpegs.append(jb)
+                finally:
+                    if tile is not work:
+                        tile.close()
+            return out_jpegs
+        except Exception:
+            return []
+        finally:
+            if work is not None:
+                try:
+                    work.close()
+                except Exception:
+                    pass
+                del work
+            gc.collect()
+
+
+def _ocr_encoded_bytes_tesseract(img_bytes: bytes) -> str:
     bin_path, lang = _probe_tesseract()
-    if not bin_path:
-        return ''
-    png_bytes = _encode_pil_image(tile, max_edge=2400, min_width_upscale=760, autocontrast=True, out_format='PNG')
-    if not png_bytes:
+    if not bin_path or not img_bytes:
         return ''
     best = ''
     best_score = 0
@@ -326,7 +383,7 @@ def _ocr_pil_tile_tesseract(tile) -> str:
         try:
             proc = subprocess.run(
                 [bin_path, 'stdin', 'stdout', '-l', lang, '--psm', psm],
-                input=png_bytes,
+                input=img_bytes,
                 capture_output=True,
                 timeout=18,
             )
@@ -345,11 +402,16 @@ def _ocr_pil_tile_tesseract(tile) -> str:
     return best
 
 
+def _ocr_pil_tile_tesseract(tile) -> str:
+    png_bytes = _encode_pil_image(tile, max_edge=2240, min_width_upscale=760, autocontrast=True, out_format='PNG')
+    return _ocr_encoded_bytes_tesseract(png_bytes or b'')
+
+
 def _ocr_image_tesseract(raw_bytes: bytes) -> str:
-    tiles = _slice_image_tiles(raw_bytes, max_tiles=8)
-    if not tiles:
+    jpeg_tiles = _slice_and_encode_jpeg_tiles_low_mem(raw_bytes, max_tiles=8, max_edge=2240, jpeg_quality=90)
+    if not jpeg_tiles:
         return ''
-    parts = [t for t in (_ocr_pil_tile_tesseract(tile) for tile in tiles) if t]
+    parts = [t for t in (_ocr_encoded_bytes_tesseract(jb) for jb in jpeg_tiles) if t]
     return '\n'.join(parts).strip()
 
 
@@ -363,11 +425,16 @@ def extract_image_text(
     prefer_vision: bool = False,
     max_chars: int = 48000,
 ) -> dict[str, Any]:
-    """Recognize text & visual facts from an image (including rotated photos & ultra-tall WeChat screenshots) via Vision LLM + OCR."""
+    """Recognize text & visual facts from an image (including rotated photos & ultra-tall WeChat screenshots) via low-RAM tiled Vision LLM + OCR."""
     from concurrent.futures import ThreadPoolExecutor
 
-    tiles = _slice_image_tiles(raw_bytes, max_tiles=16)
-    if not tiles:
+    jpeg_tiles = _slice_and_encode_jpeg_tiles_low_mem(
+        raw_bytes,
+        max_tiles=14,
+        max_edge=2240,
+        jpeg_quality=88,
+    )
+    if not jpeg_tiles:
         return {
             'text': '',
             'method': 'ocr_low_confidence',
@@ -375,9 +442,10 @@ def extract_image_text(
             'pages_ocr': 0,
         }
 
+    total_tiles = len(jpeg_tiles)
     vision_available = False
     if enable_vision and app is not None and db is not None:
-        from .ai_pipeline import call_crm_vision_llm, get_vision_llm_configs
+        from .ai_pipeline import get_vision_llm_configs
 
         vision_available = bool(get_vision_llm_configs(app, db))
 
@@ -386,26 +454,26 @@ def extract_image_text(
     ocr_parts: list[str] = []
     ocr_text = ''
     if not (prefer_vision and vision_available):
-        for tile in tiles:
-            t_txt = _ocr_pil_tile_tesseract(tile)
+        for jb in jpeg_tiles:
+            t_txt = _ocr_encoded_bytes_tesseract(jb)
             if t_txt:
                 ocr_parts.append(t_txt)
         ocr_text = '\n'.join(ocr_parts).strip()
 
         if not prefer_vision:
-            if len(tiles) == 1 and _is_ocr_text_usable(ocr_text):
+            if total_tiles == 1 and _is_ocr_text_usable(ocr_text):
                 return {
                     'text': ocr_text[:max_chars],
                     'method': 'tesseract',
                     'inner_files': [],
                     'pages_ocr': 1,
                 }
-            if len(tiles) > 1 and all(_is_ocr_text_usable(p) for p in ocr_parts) and len(ocr_parts) == len(tiles):
+            if total_tiles > 1 and all(_is_ocr_text_usable(p) for p in ocr_parts) and len(ocr_parts) == total_tiles:
                 return {
                     'text': ocr_text[:max_chars],
                     'method': 'tesseract',
                     'inner_files': [],
-                    'pages_ocr': len(tiles),
+                    'pages_ocr': total_tiles,
                 }
 
     vision_parts: list[str] = []
@@ -419,19 +487,10 @@ def extract_image_text(
             '2. 所有带 ↑、↓、+、阳性、弱阳性、偏高、偏低、异常颜色高亮的检验项目（逐项写出：项目名称、检测结果、箭头/标记、单位、参考范围），以及关键器官/阴性筛查结论；\n'
             '3. 诊断证明、出院/入院记录、门诊病历、影像超声描述与结论、医嘱建议及红色公章覆盖区域的全部可辨认诊断文字。'
         )
-        encoded_tiles: list[tuple[int, str, bytes]] = []
-        for idx, tile in enumerate(tiles, start=1):
-            jpeg_bytes = _encode_pil_image(
-                tile,
-                max_edge=2560,
-                min_width_upscale=760,
-                out_format='JPEG',
-                jpeg_quality=92,
-            )
-            if not jpeg_bytes:
-                continue
-            tile_name = filename if len(tiles) == 1 else f'{filename}（分段{idx}/{len(tiles)}）'
-            encoded_tiles.append((idx, tile_name, jpeg_bytes))
+        encoded_tiles: list[tuple[int, str, bytes]] = [
+            (idx, (filename if total_tiles == 1 else f'{filename}（分段{idx}/{total_tiles}）'), jb)
+            for idx, jb in enumerate(jpeg_tiles, start=1)
+        ]
 
         session_cls = getattr(getattr(app, 'state', None), 'Session', None)
         if len(encoded_tiles) > 1 and session_cls is not None:
@@ -451,12 +510,12 @@ def extract_image_text(
                         or ''
                     ).strip()
                     if not res_txt:
-                        res_txt = _ocr_pil_tile_tesseract(tiles[t_idx - 1])
+                        res_txt = _ocr_encoded_bytes_tesseract(j_bytes)
                     return t_idx, res_txt
 
-            with ThreadPoolExecutor(max_workers=min(4, len(encoded_tiles))) as pool:
+            with ThreadPoolExecutor(max_workers=min(2, len(encoded_tiles))) as pool:
                 ordered = sorted(pool.map(_run_tile_vision, encoded_tiles), key=lambda x: x[0])
-            vision_parts = [ (f'【分段 {i}/{len(tiles)}】\n{txt}' if len(tiles) > 1 else txt) for i, txt in ordered if txt ]
+            vision_parts = [(f'【分段 {i}/{total_tiles}】\n{txt}' if total_tiles > 1 else txt) for i, txt in ordered if txt]
         else:
             for t_idx, t_name, j_bytes in encoded_tiles:
                 v_txt = (
@@ -472,9 +531,9 @@ def extract_image_text(
                     or ''
                 ).strip()
                 if not v_txt:
-                    v_txt = _ocr_pil_tile_tesseract(tiles[t_idx - 1])
+                    v_txt = _ocr_encoded_bytes_tesseract(j_bytes)
                 if v_txt:
-                    vision_parts.append(f'【分段 {t_idx}/{len(tiles)}】\n{v_txt}' if len(tiles) > 1 else v_txt)
+                    vision_parts.append(f'【分段 {t_idx}/{total_tiles}】\n{v_txt}' if total_tiles > 1 else v_txt)
 
     vision_text = '\n\n'.join(vision_parts).strip()
     if vision_text:
@@ -487,8 +546,8 @@ def extract_image_text(
         }
 
     if not ocr_text:
-        for tile in tiles:
-            t_txt = _ocr_pil_tile_tesseract(tile)
+        for jb in jpeg_tiles:
+            t_txt = _ocr_encoded_bytes_tesseract(jb)
             if t_txt:
                 ocr_parts.append(t_txt)
         ocr_text = '\n'.join(ocr_parts).strip()

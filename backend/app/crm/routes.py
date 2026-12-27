@@ -1,6 +1,7 @@
 """FastAPI routes for the parallel CRM system (`/api/crm/*`)."""
 from __future__ import annotations
 
+import gc
 import io
 import os
 from pathlib import Path, PurePosixPath
@@ -40,7 +41,7 @@ from .auto_import import (
     run_auto_import_in_background,
     server_can_read_dir,
 )
-from .file_extractor import _open_normalized_rgb_image, extract_attachment_text
+from .file_extractor import IMAGE_DECODE_SEMAPHORE, _open_normalized_rgb_image, extract_attachment_text
 from .service import (
     CUSTOMER_SOURCES,
     CUSTOMER_TYPES,
@@ -363,15 +364,19 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             if needs_file_ocr:
                 raw_b = _read_crm_file_raw_bytes(db, fp)
                 if raw_b:
-                    ex_res = extract_attachment_text(
-                        app,
-                        db,
-                        filename=fname,
-                        raw_bytes=raw_b,
-                        enable_vision=True,
-                        prefer_vision=True,
-                        max_chars=48000,
-                    )
+                    try:
+                        ex_res = extract_attachment_text(
+                            app,
+                            db,
+                            filename=fname,
+                            raw_bytes=raw_b,
+                            enable_vision=True,
+                            prefer_vision=True,
+                            max_chars=48000,
+                        )
+                    finally:
+                        del raw_b
+                        gc.collect()
                     new_txt = str(ex_res.get('text') or '').strip()
                     ex_method = str(ex_res.get('method') or '').strip()
                     if new_txt:
@@ -1074,16 +1079,8 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             )
             with deep_med_lock:
                 is_running_deep = primary_r.id in deep_med_jobs
-            if (
-                needs_deep
-                and not is_running_deep
-                and cust_writable
-                and (has_llm_cfg or has_vision_cfg)
-                and not in_pytest_env
-            ):
-                _spawn_bg_deep_medical_reanalysis(primary_r.id, user.id)
-                is_running_deep = True
-
+            # IMPORTANT: Do NOT auto-spawn heavy multi-image Vision OCR inside `GET /api/crm/customers/{id}`
+            # on low-RAM cloud servers; let the user trigger 1-click full reanalysis explicitly via UI button.
             rep_dict['total_source_files_count'] = tot_cnt
             rep_dict['analyzed_files_count'] = tot_cnt if not needs_deep else cov_cnt
             rep_dict['needs_deep_reanalysis'] = needs_deep
@@ -2147,53 +2144,79 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                         media_type='image/jpeg',
                         headers={'Cache-Control': 'private, max-age=86400'},
                     )
-                raw_img_bytes = _read_crm_file_raw_bytes(db, p)
-                if raw_img_bytes:
-                    img = _open_normalized_rgb_image(raw_img_bytes)
-                    if img is not None:
-                        w, h = img.size
-                        if thumb:
-                            crop_h = min(h, max(w, int(w * 1.15))) if h > int(w * 1.35) else h
-                            work_img = img.crop((0, 0, w, crop_h)) if crop_h < h else img
-                            max_edge = 560
-                            if max(work_img.size) > max_edge:
-                                scale = max_edge / float(max(work_img.size))
-                                work_img = work_img.resize(
-                                    (max(1, int(work_img.size[0] * scale)), max(1, int(work_img.size[1] * scale))),
-                                    _PILImage.Resampling.LANCZOS,
-                                )
-                            buf = io.BytesIO()
-                            work_img.save(buf, format='JPEG', quality=85, optimize=True)
-                            jpg_bytes = buf.getvalue()
-                            try:
-                                cache_dir.mkdir(parents=True, exist_ok=True)
-                                cache_p.write_bytes(jpg_bytes)
-                            except OSError:
-                                pass
-                            return Response(
-                                content=jpg_bytes,
-                                media_type='image/jpeg',
-                                headers={'Cache-Control': 'private, max-age=86400'},
-                            )
-                        if preview and max(w, h) > 15500:
-                            scale = 15500.0 / float(max(w, h))
-                            work_img = img.resize(
-                                (max(1, int(w * scale)), max(1, int(h * scale))),
-                                _PILImage.Resampling.LANCZOS,
-                            )
-                            buf = io.BytesIO()
-                            work_img.save(buf, format='JPEG', quality=90, optimize=True)
-                            jpg_bytes = buf.getvalue()
-                            try:
-                                cache_dir.mkdir(parents=True, exist_ok=True)
-                                cache_p.write_bytes(jpg_bytes)
-                            except OSError:
-                                pass
-                            return Response(
-                                content=jpg_bytes,
-                                media_type='image/jpeg',
-                                headers={'Cache-Control': 'private, max-age=86400'},
-                            )
+                with IMAGE_DECODE_SEMAPHORE:
+                    if cache_p.is_file():
+                        return FileResponse(
+                            cache_p,
+                            media_type='image/jpeg',
+                            headers={'Cache-Control': 'private, max-age=86400'},
+                        )
+                    raw_img_bytes = _read_crm_file_raw_bytes(db, p)
+                    if raw_img_bytes:
+                        img = None
+                        work_img = None
+                        try:
+                            img = _open_normalized_rgb_image(raw_img_bytes)
+                            del raw_img_bytes
+                            if img is not None:
+                                w, h = img.size
+                                if thumb:
+                                    crop_h = min(h, max(w, int(w * 1.15))) if h > int(w * 1.35) else h
+                                    work_img = img.crop((0, 0, w, crop_h)) if crop_h < h else img
+                                    max_edge = 560
+                                    if max(work_img.size) > max_edge:
+                                        scale = max_edge / float(max(work_img.size))
+                                        resized = work_img.resize(
+                                            (max(1, int(work_img.size[0] * scale)), max(1, int(work_img.size[1] * scale))),
+                                            _PILImage.Resampling.LANCZOS,
+                                        )
+                                        if work_img is not img:
+                                            work_img.close()
+                                        work_img = resized
+                                    buf = io.BytesIO()
+                                    work_img.save(buf, format='JPEG', quality=85, optimize=True)
+                                    jpg_bytes = buf.getvalue()
+                                    try:
+                                        cache_dir.mkdir(parents=True, exist_ok=True)
+                                        cache_p.write_bytes(jpg_bytes)
+                                    except OSError:
+                                        pass
+                                    return Response(
+                                        content=jpg_bytes,
+                                        media_type='image/jpeg',
+                                        headers={'Cache-Control': 'private, max-age=86400'},
+                                    )
+                                if preview and max(w, h) > 15500:
+                                    scale = 15500.0 / float(max(w, h))
+                                    work_img = img.resize(
+                                        (max(1, int(w * scale)), max(1, int(h * scale))),
+                                        _PILImage.Resampling.LANCZOS,
+                                    )
+                                    buf = io.BytesIO()
+                                    work_img.save(buf, format='JPEG', quality=88, optimize=True)
+                                    jpg_bytes = buf.getvalue()
+                                    try:
+                                        cache_dir.mkdir(parents=True, exist_ok=True)
+                                        cache_p.write_bytes(jpg_bytes)
+                                    except OSError:
+                                        pass
+                                    return Response(
+                                        content=jpg_bytes,
+                                        media_type='image/jpeg',
+                                        headers={'Cache-Control': 'private, max-age=86400'},
+                                    )
+                        finally:
+                            if work_img is not None and work_img is not img:
+                                try:
+                                    work_img.close()
+                                except Exception:
+                                    pass
+                            if img is not None:
+                                try:
+                                    img.close()
+                                except Exception:
+                                    pass
+                            gc.collect()
             except Exception:
                 pass
 
