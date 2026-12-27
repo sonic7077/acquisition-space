@@ -47,6 +47,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   publish: "发布",
   dm: "私信",
   account_login: "账号登录",
+  customer_correction: "客户纠错",
 };
 
 export default function NotificationBell({

@@ -295,6 +295,11 @@ def create_app(data_dir=None):
         detach_writer_templates(db)
         backfill_owner_manual_knowledge(db)
         detach_ip_teams(db)
+        from .integrations.author_profile import sanitize_masked_xhs_authors
+        from .integrations.collection import refresh_baselines
+        cleaned_xhs_ips = sanitize_masked_xhs_authors(db)
+        for cleaned_ip in cleaned_xhs_ips:
+            refresh_baselines(app, cleaned_ip, db=db)
         db.commit()
 
     login_ip_lock = Lock()
@@ -526,11 +531,13 @@ def create_app(data_dir=None):
         elif user.role == 'leader' and user.team_id:
             scope = sorted(db.scalars(select(User.id).where(User.team_id == user.team_id, User.role == 'member')))
         revision = hashlib.sha256('|'.join(scope).encode()).hexdigest()
+        from .customer_corrections import user_onboarding_seen
         return {
             **public_user(user),
             'features': user_features(db, user),
             'data_revision': revision,
             'career': career_growth.get_user_career_summary(db, user),
+            'onboarding_seen': user_onboarding_seen(db, user),
         }
 
     def _cookie_secure(request: Request) -> bool:
@@ -1492,10 +1499,36 @@ def create_app(data_dir=None):
             'updated_at': now(),
         }
         if save_to_draft and draft is not None:
+            prev_layout = dict((draft.payload or {}).get('wechat_layout') or {})
             p = dict(draft.payload or {})
             p['wechat_layout'] = layout_cfg
             draft.payload = p
             draft.updated_at = now()
+            from .customer_corrections import record_customer_correction
+            wx_changes = []
+            if prev_layout.get('theme_id') and prev_layout.get('theme_id') != layout_cfg['theme_id']:
+                wx_changes.append({'field': '排版主题', 'before': str(prev_layout.get('theme_name') or prev_layout.get('theme_id')), 'after': str(layout_cfg['theme_name'])})
+            elif not prev_layout:
+                wx_changes.append({'field': '应用排版主题', 'before': '默认正文', 'after': f"{layout_cfg['theme_name']}（{article_type}）", 'force': True})
+            if layout_cfg.get('custom_primary') and layout_cfg.get('custom_primary') != prev_layout.get('custom_primary'):
+                wx_changes.append({'field': '自定义品牌主色', 'before': str(prev_layout.get('custom_primary') or '主题默认'), 'after': str(layout_cfg['custom_primary'])})
+            if len(clean_blocks) != len(prev_layout.get('blocks') or []):
+                wx_changes.append({'field': '结构化内容模块', 'before': f"{len(prev_layout.get('blocks') or [])} 个模块", 'after': f'{len(clean_blocks)} 个模块'})
+            if wx_changes:
+                record_customer_correction(
+                    db,
+                    user,
+                    module='wechat_layout',
+                    skill_id='wechat_layout',
+                    skill_name='公众号智能排版 Skill',
+                    target_id=draft.id,
+                    target_title=str(p.get('title') or '未命名公众号稿件'),
+                    target_page='assets',
+                    action_label='保存公众号自定义排版方案',
+                    summary=f"应用公众号排版主题「{layout_cfg['theme_name']}」（模块 {len(clean_blocks)} 个）",
+                    changes=wx_changes,
+                    ip_id=draft.ip_id,
+                )
             audit(db, user, '保存公众号文章排版方案', f"{draft.id}:{layout_cfg['theme_id']}:{article_type}")
             db.commit()
 
@@ -1650,9 +1683,26 @@ def create_app(data_dir=None):
             raise HTTPException(422, '公众号标题不能超过 30 字')
         draft = row_for(db, user, draft_id, 'drafts', write=True)
         p = dict(draft.payload or {})
+        old_title = str(p.get('title') or '')
         p['title'] = new_title
         draft.payload = p
         draft.updated_at = now()
+        if old_title != new_title:
+            from .customer_corrections import record_customer_correction
+            record_customer_correction(
+                db,
+                user,
+                module='wechat_layout',
+                skill_id='wechat_layout',
+                skill_name='公众号智能排版 Skill',
+                target_id=draft.id,
+                target_title=new_title,
+                target_page='assets',
+                action_label='替换公众号文章标题',
+                summary=f'将公众号标题由「{old_title[:24]}」改为「{new_title[:24]}」',
+                changes=[{'field': '公众号标题', 'before': old_title, 'after': new_title}],
+                ip_id=draft.ip_id,
+            )
         audit(db, user, '优化公众号文章标题', f'{draft.id}:{new_title}')
         db.commit()
         return {'ok': True, 'draft_id': draft.id, 'title': new_title}
@@ -2711,6 +2761,7 @@ def create_app(data_dir=None):
             # FormData and textarea submissions may use different newline styles.
             if patch['body'].splitlines() != cleaned.splitlines():
                 positions = None
+        prev_payload = dict(row.payload or {})
         row.payload = {**row.payload, **patch, 'history': history, 'version': row.payload['version'] + 1, 'approved_version': None, 'status': 'pending'}
         if row.ip_id:
             for asset in db.scalars(select(Record).where(Record.kind == 'assets')):
@@ -2723,6 +2774,40 @@ def create_app(data_dir=None):
                         else min(old_position, paragraph_count(row.payload['body'])))
             asset.payload = {**asset.payload, 'draft_version': row.payload['version'], 'after_paragraph': position}
         row.updated_at = now()
+        from .customer_corrections import draft_skill_identity, is_skill_generated_draft, record_customer_correction
+        if is_skill_generated_draft(prev_payload):
+            field_labels = (
+                ('title', '稿件标题'),
+                ('cover', '封面文案'),
+                ('body', '稿件正文'),
+                ('publish_copy', '发布简述'),
+            )
+            diff_items = []
+            changed_names = []
+            for f_key, f_label in field_labels:
+                if f_key in patch and str(patch.get(f_key) or '').strip() != str(prev_payload.get(f_key) or '').strip():
+                    diff_items.append({
+                        'field': f_label,
+                        'before': str(prev_payload.get(f_key) or ''),
+                        'after': str(patch.get(f_key) or ''),
+                    })
+                    changed_names.append(f_label)
+            if diff_items:
+                sk_id, sk_name = draft_skill_identity(row.payload)
+                record_customer_correction(
+                    db,
+                    user,
+                    module='draft_edit',
+                    skill_id=sk_id,
+                    skill_name=sk_name,
+                    target_id=key,
+                    target_title=str(row.payload.get('title') or prev_payload.get('title') or '未命名稿件'),
+                    target_page='assets' if row.payload.get('publish_derivative') else 'drafts',
+                    action_label=f"手动修改{'/'.join(changed_names)}",
+                    summary=f"基于「{sk_name}」生成稿修改了{'、'.join(changed_names)}",
+                    changes=diff_items,
+                    ip_id=row.ip_id,
+                )
         invalidate_schedules(db, {key})
         audit(db, user, '修改稿件并撤销旧批准', key)
         return draft_review(db, user, row, setting_data(db).get('rules', {}), include_images=True)
@@ -3814,7 +3899,11 @@ def create_app(data_dir=None):
                 'media_or_publish_count': media_or_publish_count,
             },
             'career': career_growth.get_user_career_summary(db, user),
+            'onboarding_seen': customer_corrections_mod.user_onboarding_seen(db, user),
         }
+
+    from . import customer_corrections as customer_corrections_mod
+    customer_corrections_mod.register(app, get_db, current, audit)
 
     from .integrations.routes import register
     register(app, get_db, current, audit)

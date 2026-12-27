@@ -989,6 +989,33 @@ def register(app, get_db, current, audit):
             payload={**cov_payload, 'media_type': media_type},
         )
         db.add(job)
+        default_cov_title = str(draft.payload.get('cover') or '').strip() or generic_title or str(draft.payload.get('title') or '').strip()
+        if (data.cover_title.strip() and data.cover_title.strip() != default_cov_title) or existing is not None:
+            from .customer_corrections import record_customer_correction
+            cov_changes = []
+            if data.cover_title.strip() and data.cover_title.strip() != default_cov_title:
+                cov_changes.append({'field': '封面主标题', 'before': default_cov_title, 'after': cover_title})
+            if existing is not None and not cov_changes:
+                cov_changes.append({
+                    'field': '重新生成封面比例',
+                    'before': '、'.join((existing.payload or {}).get('ratios') or []),
+                    'after': '、'.join(ratios),
+                    'force': True,
+                })
+            record_customer_correction(
+                db,
+                user,
+                module='ai_cover',
+                skill_id='ai_cover',
+                skill_name='AI 封面生成 Skill',
+                target_id=draft_id,
+                target_title=str(draft.payload.get('title') or '未命名稿件'),
+                target_page='assets',
+                action_label='调整封面标题并重新生成' if existing else '自定义 AI 封面标题',
+                summary=f'调整 AI 封面参数（标题：「{cover_title[:36]}」，比例：{"/".join(ratios)}）',
+                changes=cov_changes,
+                ip_id=draft.ip_id,
+            )
         db.commit()
         actor_name = user.name or user.username
         if getattr(app.state, 'ai_cover_sync', False):
@@ -1341,6 +1368,41 @@ def register(app, get_db, current, audit):
             },
         )
         db.add(job)
+        default_card_cov = str(draft.payload.get('cover') or title).strip()
+        if (data.cover_title.strip() and data.cover_title.strip() != default_card_cov) or existing is not None:
+            from .customer_corrections import record_customer_correction
+            sc_changes = []
+            if data.cover_title.strip() and data.cover_title.strip() != default_card_cov:
+                sc_changes.append({'field': '卡片封面标题', 'before': default_card_cov, 'after': cover_title})
+            if existing is not None:
+                ep = existing.payload or {}
+                if ep.get('style') != data.style or ep.get('palette') != palette:
+                    sc_changes.append({
+                        'field': '版式与配色',
+                        'before': f"{ep.get('style')}/{ep.get('palette')}",
+                        'after': f'{data.style}/{palette}',
+                    })
+                elif not sc_changes:
+                    sc_changes.append({
+                        'field': '重新排版卡片',
+                        'before': f"{ep.get('page_count', 5)} 张",
+                        'after': f'{data.page_count} 张 · {data.style}/{palette}',
+                        'force': True,
+                    })
+            record_customer_correction(
+                db,
+                user,
+                module='social_card',
+                skill_id='social_card',
+                skill_name='一键排版卡片 Skill',
+                target_id=draft_id,
+                target_title=title,
+                target_page='assets',
+                action_label='调整排版卡片样式/标题',
+                summary=f'改造排版卡片（版式：{data.style}，配色：{palette}，封面：「{cover_title[:32]}」）',
+                changes=sc_changes,
+                ip_id=draft.ip_id,
+            )
         db.commit()
 
         actor_name = user.name or user.username

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, CheckCircle2, Compass, Sparkles, X } from 'lucide-react';
+import { post } from '../api';
 
 export interface TourStep {
   id: string;
@@ -26,8 +27,8 @@ const TOUR_STEPS: TourStep[] = [
     page: 'writers',
     selector: '[data-tour="boss-industry-row"]',
     title: '填写所属行业并点击「确认」',
-    body: '输入你所在的行业（如「保险」「宠物」「财税咨询」）并点击右侧「确认」，系统将按行业生成下方参考示例；Lv.0 破土萌芽还会同步填好 2 项核心问题。',
-    hint: '未点击「确认」前下方参考示例为空，确认后立即自动生成。',
+    body: '输入你所在的行业（如「保险」「宠物」「财税咨询」）并点击右侧「确认」，下方《老板说明书》12 项问题的问号提示将自动按行业加载专属参考示例。',
+    hint: '未点击「确认」前问号参考示例为空，确认后立即按行业匹配生成。',
     preferredPlacement: 'bottom',
   },
   {
@@ -35,7 +36,7 @@ const TOUR_STEPS: TourStep[] = [
     page: 'writers',
     selector: '[data-tour="boss-generate-btn"], [data-tour="boss-card-actions"]',
     title: '生成专属《老板说明书》',
-    body: '核对或微调当前阶段问题后点击「生成老板说明书」，将自动同步至共享知识库并赋能写手；完成后右上角将切换为「编辑档案」和「注销档案」。',
+    body: '完善《老板说明书》核心必填问题后点击「生成老板说明书」，将自动同步至共享知识库并赋能写手；完成后右上角将切换为「编辑档案」和「注销档案」。',
     preferredPlacement: 'top',
   },
   {
@@ -43,32 +44,24 @@ const TOUR_STEPS: TourStep[] = [
     page: 'materials',
     selector: '[data-tour="topics-search-area"]',
     title: '去选题库搜小号高赞爆款',
-    body: '输入 1–5 个业务关键词即可跨平台采集素材；系统默认已勾选「优先筛选小号高赞爆款」，并支持「按人设校准搜索词」与一键「调用写手」。',
+    body: '默认已勾选全部平台与「优先筛选小号高赞爆款」，输入关键词或点「按关键词联想校准」即可直接填充精准搜索词，入库后一键「调用写手」。',
     preferredPlacement: 'bottom',
   },
   {
     id: 'review-drafts',
     page: 'drafts',
     selector: '[data-tour="nav-drafts"]',
-    title: '审稿体检与适配改写',
-    body: '写手生成的通用母稿会流转到「审稿」，支持合规体检、复刻口播及公众号/贴图/朋友圈改写；核对事实无误后点「确认通过」自动流转下一步。',
+    title: '审稿列表点击弹窗审核',
+    body: '写手生成的通用母稿流转到「审稿」整页列表，点击任一稿件即可弹窗完成合规体检、适配改写与事实审核，通过后自动流转下一步。',
     preferredPlacement: 'right',
   },
   {
     id: 'media-assets',
     page: 'assets',
     selector: '[data-tour="nav-assets"]',
-    title: '待发布任务生成视频与配音',
-    body: '过审稿件自动进入「待发布任务」，可一键衍生多平台子稿，生成像素风（默认 9:16）或数字人视频与封面，并自选 MiniMax / 禅境个人音色试听。',
+    title: '待发布任务分类一键生成媒体',
+    body: '过审稿件进入「待发布任务」，支持在弹窗顶部快捷勾选衍生多平台子稿，审核完成后点击对应分类生成按钮即可弹窗制作短视频、公众号排版、图文卡片与封面。',
     preferredPlacement: 'right',
-  },
-  {
-    id: 'career-growth',
-    page: 'dashboard',
-    selector: '[data-tour="dashboard-career-growth"], [data-tour="nav-dashboard"]',
-    title: '持续实战，解锁高阶人设',
-    body: '随着你持续过审稿件、手改打磨与生成发布，成长值达标后可点击「内容成长分析」由系统引领从 Lv.0 破土萌芽逐步升级至 Lv.4 独当一面！',
-    preferredPlacement: 'bottom',
   },
 ];
 
@@ -76,28 +69,8 @@ export function tourStorageKey(userId: string) {
   return `acq_onboarding_tour_v1_${userId}`;
 }
 
-export function tourAutoOnDashboardKey(userId: string) {
-  return `acq_onboarding_tour_auto_dashboard_v1_${userId}`;
-}
-
-export function isTourAutoOnDashboard(userId: string): boolean {
-  try {
-    const val = window.localStorage.getItem(tourAutoOnDashboardKey(userId));
-    return val === null ? true : val !== '0';
-  } catch {
-    return true;
-  }
-}
-
-export function setTourAutoOnDashboard(userId: string, enabled: boolean) {
-  try {
-    window.localStorage.setItem(tourAutoOnDashboardKey(userId), enabled ? '1' : '0');
-  } catch {
-    // ignore storage errors
-  }
-}
-
-export function isTourCompleted(userId: string): boolean {
+export function isTourCompleted(userId: string, serverSeen?: boolean): boolean {
+  if (serverSeen) return true;
   try {
     return window.localStorage.getItem(tourStorageKey(userId)) === 'done';
   } catch {
@@ -111,6 +84,7 @@ export function markTourCompleted(userId: string) {
   } catch {
     // ignore storage errors
   }
+  void post('/auth/onboarding-seen', {}).catch(() => {});
 }
 
 interface RectBox {

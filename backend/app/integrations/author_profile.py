@@ -149,6 +149,21 @@ def parse_douyin_profile(
     return fields
 
 
+def _is_masked_xhs_bucket(raw_val: Any) -> bool:
+    """Return True when XHS guest web response returns coarse privacy buckets like '10+', '100+', '1000+'.
+
+    Xiaohongshu `web_v3/fetch_user_info` masks follower counts < 10,000 into coarse strings such as `'10+'`,
+    which MUST NOT be stored as an exact follower count of `10` (doing so misleads users with `粉丝 10`
+    and inflates like/follower ratios by 100x). Strings with `万`/`w`/`亿` (e.g. `'1万+'`) remain valid >=10k floors.
+    """
+    if not isinstance(raw_val, str):
+        return False
+    s = raw_val.strip().lower()
+    if not s.endswith('+'):
+        return False
+    return not any(unit in s for unit in ('万', 'w', '亿'))
+
+
 def parse_xhs_profile(data: dict[str, Any], *, fallback_url: str = '', fallback_user_id: str = '') -> dict[str, Any] | None:
     """Parse Xiaohongshu app_v2/get_user_info or web_v3/fetch_user_info responses."""
     if not isinstance(data, dict):
@@ -191,24 +206,37 @@ def parse_xhs_profile(data: dict[str, Any], *, fallback_url: str = '', fallback_
         return None
 
     fans: int | None = None
+    masked_hint = ''
     for env in (raw, *envelopes):
         for key in ('fans', 'follower_count', 'fans_count', 'followers'):
-            if env.get(key) is not None and not isinstance(env.get(key), (dict, list)):
-                val = platforms.num(env.get(key))
+            cand = env.get(key)
+            if cand is not None and not isinstance(cand, (dict, list)):
+                if _is_masked_xhs_bucket(cand):
+                    masked_hint = masked_hint or str(cand).strip()
+                    continue
+                val = platforms.num(cand)
                 if val is not None and (fans is None or (fans == 0 and val > 0)):
                     fans = val
         interact = env.get('interact_info')
         if isinstance(interact, dict):
             for key in ('fans', 'follower_count', 'fans_count'):
-                if interact.get(key) is not None:
-                    val = platforms.num(interact.get(key))
+                cand = interact.get(key)
+                if cand is not None:
+                    if _is_masked_xhs_bucket(cand):
+                        masked_hint = masked_hint or str(cand).strip()
+                        continue
+                    val = platforms.num(cand)
                     if val is not None and (fans is None or (fans == 0 and val > 0)):
                         fans = val
         interactions = env.get('interactions')
         if isinstance(interactions, list):
             for item in interactions:
                 if isinstance(item, dict) and str(item.get('type') or '').lower() in ('fans', 'followers', 'fan'):
-                    val = platforms.num(item.get('count') if item.get('count') is not None else item.get('value'))
+                    cand = item.get('count') if item.get('count') is not None else item.get('value')
+                    if _is_masked_xhs_bucket(cand):
+                        masked_hint = masked_hint or str(cand).strip()
+                        continue
+                    val = platforms.num(cand)
                     if val is not None and (fans is None or (fans == 0 and val > 0)):
                         fans = val
 
@@ -221,6 +249,8 @@ def parse_xhs_profile(data: dict[str, Any], *, fallback_url: str = '', fallback_
         'avatar': avatar,
         'source': f'https://www.xiaohongshu.com/user/profile/{user_id}' if user_id else fallback_url,
     }
+    if fans is None and masked_hint:
+        out['followers_unavailable_reason'] = f'小红书网页端仅公开粉丝区间（{masked_hint}），未公开精确粉丝数'
     return out
 
 
@@ -322,6 +352,8 @@ def fetch_author_profile(
                 if not parsed:
                     raise IntegrationError('小红书用户信息返回格式无效')
                 fields: dict[str, Any] = {'followers': parsed.get('followers')}
+                if parsed.get('followers_unavailable_reason'):
+                    fields['followers_unavailable_reason'] = parsed['followers_unavailable_reason']
                 if parsed.get('title') and parsed['title'] != '未命名小红书博主':
                     fields['title'] = parsed['title']
                 for field in ('avatar', 'body', 'source'):
@@ -349,6 +381,29 @@ def fetch_author_profile(
         return parse_wx_profile(data)
 
     raise IntegrationError(f'暂不支持自动刷新「{plat or "未知平台"}」博主的粉丝数')
+
+
+def sanitize_masked_xhs_authors(db) -> set[str | None]:
+    """Clean historical XHS authors where web_v3 masked '10+' was erroneously saved as exact `followers=10`."""
+    touched_ips: set[str | None] = set()
+    rows = db.scalars(select(Record).where(Record.kind == 'authors')).all()
+    for r in rows:
+        if not live_record(r, 'authors'):
+            continue
+        p = r.payload or {}
+        if p.get('platform') != '小红书' or p.get('source_type') != 'tikhub':
+            continue
+        if p.get('followers') == 10 and not p.get('manual_followers'):
+            r.payload = {
+                **p,
+                'followers': None,
+                'followers_unavailable_reason': p.get('followers_unavailable_reason') or '小红书网页端未公开精确粉丝数',
+            }
+            r.updated_at = now()
+            touched_ips.add(r.ip_id)
+    if touched_ips:
+        db.flush()
+    return touched_ips
 
 
 def author_needs_followers(payload: dict[str, Any]) -> bool:

@@ -16,6 +16,7 @@ import {
 import { api, patch, post, type Row } from "../api";
 import { Badge, Card, Empty, Field, Notice, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
+import ImageLightbox from "../components/ImageLightbox";
 import type { Ctx } from "../context";
 import type { CategoryInfo } from "./KnowledgeDirectories";
 
@@ -600,30 +601,24 @@ export default function KnowledgeImageLibrary({
         )}
       </Card>
 
-      {zoomItem && (
-        <div className="social-lightbox" role="dialog" aria-modal="true" aria-label="图库大图预览" onClick={() => setZoomItem(null)}>
-          <div className="social-lightbox-inner" onClick={(e) => e.stopPropagation()}>
-            <div className="social-lightbox-head">
-              <strong>
-                <ImageIcon size={15} style={{ verticalAlign: "-2px", marginRight: 6 }} />
-                {zoomItem.title}
-              </strong>
-              <button type="button" className="icon-button" aria-label="关闭大图预览" onClick={() => setZoomItem(null)}>
-                <X size={18} />
-              </button>
-            </div>
-            <img src={zoomItem.file_url} alt={zoomItem.title} />
-            <div className="muted" style={{ fontSize: 12, marginTop: 8, display: "flex", gap: 12, flexWrap: "wrap" }}>
-              <span>归档：{zoomItem.category_path}</span>
-              <span>媒体：{zoomItem.media_channel_label}</span>
-              <span>结构：{zoomItem.structure_type}</span>
-              {zoomItem.width > 0 && <span>尺寸：{zoomItem.width}×{zoomItem.height}（{zoomItem.ratio}）</span>}
-              {zoomItem.search_query && <span>检索词：{zoomItem.search_query}</span>}
-              {zoomItem.license && <span>来源说明：{zoomItem.license}</span>}
-            </div>
-          </div>
-        </div>
-      )}
+      <ImageLightbox
+        image={
+          zoomItem
+            ? {
+                src: zoomItem.file_url,
+                alt: zoomItem.title,
+                subtitle: [
+                  zoomItem.category_path,
+                  zoomItem.media_channel_label,
+                  zoomItem.width > 0 ? `${zoomItem.width}×${zoomItem.height}（${zoomItem.ratio}）` : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · "),
+              }
+            : null
+        }
+        onClose={() => setZoomItem(null)}
+      />
     </div>
   );
 }

@@ -352,4 +352,30 @@ def register(app,get_db,current,audit):
             job_payload['credits_op_id'] = hold.op_id
         job=Record(kind='jobs',ip_id=ctx['ip_id'],owner_id=user.id,payload=job_payload)
         db.add(job);db.flush();audit(db,user,'提交写手改编',job.id)
+        custom_inst = (data.instructions or '').strip()
+        if custom_inst or data.primary_style or (data.koubo_route and data.koubo_route != 'auto'):
+            from .customer_corrections import draft_skill_identity, record_customer_correction, resolve_skill_label
+            orig_skill_id, orig_skill_name = draft_skill_identity(row.payload)
+            target_skill_name = resolve_skill_label(data.skill)
+            rewrite_changes = []
+            if custom_inst:
+                rewrite_changes.append({'field': '定制改编要求', 'before': '（默认 Skill 规则）', 'after': custom_inst, 'force': True})
+            if data.skill and data.skill != orig_skill_id:
+                rewrite_changes.append({'field': '目标文体', 'before': orig_skill_name, 'after': target_skill_name})
+            if data.primary_style:
+                rewrite_changes.append({'field': '指定风格策略', 'before': '默认自动匹配', 'after': str(data.primary_style)})
+            record_customer_correction(
+                db,
+                user,
+                module='draft_rewrite',
+                skill_id=data.skill or orig_skill_id,
+                skill_name=target_skill_name,
+                target_id=row.id,
+                target_title=str((row.payload or {}).get('title') or '未命名稿件'),
+                target_page='drafts',
+                action_label='提交定制改编要求',
+                summary=f'基于「{orig_skill_name}」稿件发起「{target_skill_name}」定制改编' + (f'：{custom_inst[:60]}' if custom_inst else ''),
+                changes=rewrite_changes,
+                ip_id=row.ip_id,
+            )
         return _job_for_rewrite_dialog(job, user)

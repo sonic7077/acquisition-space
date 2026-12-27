@@ -450,15 +450,17 @@ def register(app,get_db,current,audit):
     @app.get('/api/writers/reference')
     def reference(industry: str = '', career_stage: str = '', user=Depends(current), db=Depends(get_db)):
         user_career = get_user_career_summary(db, user)
-        stage_key = normalize_career_stage(career_stage) or (user_career['stage'] if user_career.get('chosen') else None)
-        q_list = stage_questions(QUESTIONS, stage_key)
+        # Only scope to a partial career stage when explicitly requested by query param;
+        # default view always exposes the full 12-question Boss Manual with industry-specific `?` hints.
+        stage_key = normalize_career_stage(career_stage) if career_stage else None
+        q_list = stage_questions(QUESTIONS, stage_key) if stage_key else list(QUESTIONS)
         clean_ind = (industry or '').strip()
         guide_bundle = build_question_guides(clean_ind, questions=q_list, app=app)
-        guides = apply_stage_guides(guide_bundle['guides'], stage_key, industry=clean_ind)
+        guides = apply_stage_guides(guide_bundle['guides'], stage_key, industry=clean_ind) if stage_key else guide_bundle['guides']
         if not clean_ind:
             guides = blank_guides_without_industry(guides)
         vis_indices = list(stage_visible_indices(stage_key)) if stage_key else list(range(len(QUESTIONS)))
-        req_indices = list(stage_required_indices(stage_key, REQUIRED_ANSWER_INDICES))
+        req_indices = list(stage_required_indices(stage_key, REQUIRED_ANSWER_INDICES)) if stage_key else list(REQUIRED_ANSWER_INDICES)
         opt_indices = list(stage_optional_indices(stage_key, len(QUESTIONS))) if stage_key else list(OPTIONAL_ANSWER_INDICES)
         stage_defaults = {**DEFAULT_ANSWERS, **(CAREER_STAGES[stage_key].get('default_answers') or {})} if stage_key else DEFAULT_ANSWERS
         return {
@@ -469,7 +471,7 @@ def register(app,get_db,current,audit):
             'optional_indices': opt_indices,
             'new_indices': list(CAREER_STAGES[stage_key].get('new_indices', [])) if stage_key else [],
             'recommended_optional_indices': list(CAREER_STAGES[stage_key].get('recommended_optional_indices', [])) if stage_key else [],
-            'career_stage': stage_key or user_career['stage'],
+            'career_stage': stage_key,
             'career_stages': public_stage_list(),
             'user_career': user_career,
             'default_word_limit': DEFAULT_WORD_LIMIT,
@@ -566,6 +568,7 @@ def register(app,get_db,current,audit):
             fields['approved_by'] = user.id
 
         if data.writer_id:
+            fields['career_stage'] = req_stage
             fields.update(compiled_fields(db, db.get(User, row.owner_id) or user, row.id, {**row.payload, **fields}))
             change(row, fields)
         else:
@@ -642,7 +645,7 @@ def register(app,get_db,current,audit):
                 if cur_stage and stage_index(clean_stage) > stage_index(cur_stage):
                     raise HTTPException(403, '职业阶段将随系统内容沉淀自动进阶解锁，暂不支持手动跨级切换')
             patch['career_stage'] = clean_stage
-        effective_stage = patch.get('career_stage') or (row.payload or {}).get('career_stage')
+        effective_stage = patch.get('career_stage') if 'career_stage' in patch else None
         if 'answers' in patch:
             validated_ans, validated_limit = validate_answers(patch['answers'], career_stage=effective_stage)
             if user.role != 'admin' and effective_stage and validated_ans:

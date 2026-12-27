@@ -36,10 +36,24 @@ export function manualAuthorDisplay(r: Row, currentUserName?: string): string {
 
 const XHS_UID_RE = /^[a-fA-F0-9]{24}$/;
 
-export function formatDuration(seconds: any): string {
-  if (seconds == null || seconds === '') return '时长未知';
-  const raw = Number(seconds);
-  if (!Number.isFinite(raw) || raw <= 0) return '时长未知';
+export function isImageNoteMaterial(r?: Row | null): boolean {
+  if (!r) return false;
+  const ct = String(r.content_type || '').trim().toLowerCase();
+  if (['normal', 'note', 'image', 'album', 'article', '图文'].includes(ct)) return true;
+  if (ct === 'video') return false;
+  const plat = String(r.platform || '').trim();
+  const hasVideoUrls = Array.isArray(r.media_urls) && r.media_urls.length > 0;
+  if ((plat === '小红书' || plat === '公众号') && !hasVideoUrls && (!r.duration || Number(r.duration) <= 0)) {
+    return true;
+  }
+  return false;
+}
+
+export function formatDuration(seconds: any, material?: Row | null): string {
+  const raw = seconds == null || seconds === '' ? NaN : Number(seconds);
+  if (!Number.isFinite(raw) || raw <= 0) {
+    return isImageNoteMaterial(material) ? '图文笔记' : '时长未知';
+  }
   const total = Math.round(raw);
   if (total < 60) return `时长 ${total}秒`;
   const hours = Math.floor(total / 3600);
@@ -51,10 +65,33 @@ export function formatDuration(seconds: any): string {
   return secs > 0 ? `时长 ${mins}分${secs}秒` : `时长 ${mins}分`;
 }
 
+export function platformBadgeClass(platName: string): string {
+  const p = String(platName || '').trim();
+  if (p.includes('抖音')) return 'platform-badge is-douyin';
+  if (p.includes('小红书')) return 'platform-badge is-xhs';
+  if (p.includes('视频号')) return 'platform-badge is-channels';
+  if (p.includes('公众号')) return 'platform-badge is-wechat';
+  return 'platform-badge is-default';
+}
+
+export function resolveMaterialCoverSrc(r: Row): string {
+  const proxyUrl = `/api/materials/${encodeURIComponent(String(r.id || ''))}/cover`;
+  const raw = String(r.cover || '').trim();
+  if (!raw) return r.id ? proxyUrl : '';
+  const lower = raw.toLowerCase();
+  if (lower.includes('format/heif') || lower.endsWith('.heic') || lower.endsWith('.heif') || lower.startsWith('http://')) {
+    return r.id ? proxyUrl : raw;
+  }
+  return raw;
+}
+
 export function authorMissingFollowers(a: Row | undefined, fallbackPlatform?: string): boolean {
   if (!a || a.followers == null) return true;
   const plat = String(a.platform || fallbackPlatform || '');
-  return (plat === '抖音' || plat === '小红书' || plat === '视频号') && Number(a.followers) === 0;
+  const fans = Number(a.followers);
+  if ((plat === '抖音' || plat === '小红书' || plat === '视频号') && fans === 0) return true;
+  if (plat === '小红书' && a.source_type === 'tikhub' && fans === 10 && !a.manual_followers) return true;
+  return false;
 }
 
 export function canRefreshAuthorProfile(a: Row | undefined): boolean {

@@ -5,6 +5,7 @@ import { Search, Upload, FolderOpen, FolderInput, Download, RefreshCw } from "lu
 import { api, post, patch, pickLocalDirectoryForKbSync, syncLocalCustomerFilesToKb, type Row } from "../api";
 import { Badge, Empty, Card, Modal, Field, Notice, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
+import ImageLightbox, { type LightboxImage } from "../components/ImageLightbox";
 import { type Ctx, useRowsState, verifiedKnowledge } from "../context";
 import KnowledgeDirectories, { CategoryCombobox, type KnowledgeCategory, type CategoryInfo } from "./KnowledgeDirectories";
 import KnowledgeImageLibrary from "./KnowledgeImageLibrary";
@@ -34,7 +35,8 @@ export default function Knowledge(
     [dirBusy, setDirBusy] = useState(false),
     [localSyncDir, setLocalSyncDir] = useState<string>(""),
     [localBrowserFiles, setLocalBrowserFiles] = useState<File[]>([]),
-    [syncingLocalKb, setSyncingLocalKb] = useState<boolean>(false);
+    [syncingLocalKb, setSyncingLocalKb] = useState<boolean>(false),
+    [zoomImg, setZoomImg] = useState<LightboxImage | null>(null);
   const normal = useRef<HTMLInputElement>(null),
     directory = useRef<HTMLInputElement>(null),
     localSyncDirInput = useRef<HTMLInputElement>(null);
@@ -812,7 +814,9 @@ export default function Knowledge(
                     <img
                       src={r.preview_url}
                       alt={r.file_name || r.title}
-                      style={{ maxWidth: "100%", maxHeight: 160, borderRadius: 4, objectFit: "contain" }}
+                      title="点击放大查看图片"
+                      style={{ maxWidth: "100%", maxHeight: 160, borderRadius: 4, objectFit: "contain", cursor: "zoom-in" }}
+                      onClick={() => setZoomImg({ src: r.preview_url, alt: r.file_name || r.title })}
                     />
                   </div>
                 )}
@@ -850,15 +854,20 @@ export default function Knowledge(
             <div style={{ marginBottom: 12, display: "grid", gap: 8 }}>
               {doc.media_kind === "image" && (
                 <div style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 10, padding: 10, textAlign: "center" }}>
-                  <img
-                    src={
-                      doc.crm_file_id
-                        ? `/api/crm/files/${encodeURIComponent(doc.crm_file_id)}?inline=1`
-                        : `/api/knowledge/${encodeURIComponent(doc.id)}/file?inline=1`
-                    }
-                    alt={doc.file_name || doc.title}
-                    style={{ maxWidth: "100%", maxHeight: "55vh", borderRadius: 6, objectFit: "contain" }}
-                  />
+                  {(() => {
+                    const docImgSrc = doc.crm_file_id
+                      ? `/api/crm/files/${encodeURIComponent(doc.crm_file_id)}?inline=1`
+                      : `/api/knowledge/${encodeURIComponent(doc.id)}/file?inline=1`;
+                    return (
+                      <img
+                        src={docImgSrc}
+                        alt={doc.file_name || doc.title}
+                        title="点击放大查看原图"
+                        style={{ maxWidth: "100%", maxHeight: "55vh", borderRadius: 6, objectFit: "contain", cursor: "zoom-in" }}
+                        onClick={() => setZoomImg({ src: docImgSrc, alt: doc.file_name || doc.title, subtitle: doc.category_path })}
+                      />
+                    );
+                  })()}
                 </div>
               )}
               <div>
@@ -1135,6 +1144,7 @@ export default function Knowledge(
           </form>
         </Modal>
       )}
+      <ImageLightbox image={zoomImg} onClose={() => setZoomImg(null)} />
     </>
   );
 }

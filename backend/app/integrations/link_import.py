@@ -446,13 +446,12 @@ def _parse_xhs_note(data: dict[str, Any], fallback_url: str) -> tuple[dict[str, 
             'source_type': 'tikhub',
             'collected_at': now(),
         }
-    images = note.get('images_list') or note.get('image_list') or []
-    cover_obj = note.get('cover') if isinstance(note.get('cover'), dict) else (images[0] if images and isinstance(images[0], dict) else {})
+    cover_url = platforms.extract_xhs_cover(note)
     title = platforms.text(note.get('display_title') or note.get('title') or note.get('desc'))
     body = platforms.text(note.get('desc') or title)
     video_obj = note.get('video') if isinstance(note.get('video'), dict) else {}
-    duration = note.get('duration') or video_obj.get('duration') or (video_obj.get('capa') or {}).get('duration')
-    content_type = str(note.get('type') or ('video' if video_obj else 'normal'))
+    duration = platforms.extract_xhs_duration(note)
+    content_type = str(note.get('type') or ('video' if (video_obj or duration) else 'normal'))
     mat = {
         'platform': '小红书',
         'platform_id': key or hashlib.sha256(fallback_url.encode()).hexdigest()[:16],
@@ -460,8 +459,8 @@ def _parse_xhs_note(data: dict[str, Any], fallback_url: str) -> tuple[dict[str, 
         'body': body,
         'author': author_nick,
         'source': f'https://www.xiaohongshu.com/explore/{key}' if key else fallback_url,
-        'duration': platforms.num(duration),
-        'cover': cover_obj.get('url_default') or cover_obj.get('url') or cover_obj.get('url_size_large') or '',
+        'duration': duration,
+        'cover': cover_url,
         'published_at': platforms.timestamp(note.get('time') or note.get('create_time')),
         'likes': platforms.num(stats.get('liked_count', stats.get('likes'))),
         'comments_count': platforms.num(stats.get('comment_count', stats.get('comments_count'))),

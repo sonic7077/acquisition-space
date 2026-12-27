@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import html
 import math
 import re
+from typing import Any
 from zoneinfo import ZoneInfo
 from . import tikhub
 from .common import IntegrationError
@@ -1047,6 +1048,91 @@ def search(request, platform, keyword, opts, page, state):
     return listing(data, 'items'), bool(data.get('continue_flag')), {'cursor': data.get('cursor')}
 
 
+def upgrade_xhs_cover_url(raw_url: Any) -> str:
+    url = str(raw_url or '').strip()
+    if not url:
+        return ''
+    if url.startswith('//'):
+        url = 'https:' + url
+    elif url.startswith('http://') and any(
+        host in url.lower() for host in ('xhscdn.com', 'xiaohongshu.com', 'rednotecdn.com')
+    ):
+        url = 'https://' + url[len('http://'):]
+    # Unsigned CDN imageView2 parameters can safely request webp instead of browser-unsupported heif
+    if 'format/heif' in url and 'sign=' not in url:
+        url = url.replace('format/heif', 'format/webp')
+    return url
+
+
+def extract_xhs_cover(note: dict) -> str:
+    if not isinstance(note, dict):
+        return ''
+    candidates: list[str] = []
+    sources: list[dict] = []
+    cov = note.get('cover')
+    if isinstance(cov, dict) and cov:
+        sources.append(cov)
+    elif isinstance(cov, str) and cov.strip():
+        candidates.append(cov.strip())
+    for list_key in ('images_list', 'image_list'):
+        imgs = note.get(list_key)
+        if isinstance(imgs, list):
+            for img in imgs[:2]:
+                if isinstance(img, dict) and img:
+                    sources.append(img)
+                elif isinstance(img, str) and img.strip():
+                    candidates.append(img.strip())
+    video_obj = note.get('video') if isinstance(note.get('video'), dict) else {}
+    v_cov = video_obj.get('cover') or (note.get('video_info_v2') or {}).get('cover') if isinstance(note.get('video_info_v2'), dict) else None
+    if isinstance(v_cov, dict) and v_cov:
+        sources.append(v_cov)
+
+    for src in sources:
+        info_list = src.get('info_list')
+        if isinstance(info_list, list):
+            for info in info_list:
+                if isinstance(info, dict) and info.get('url'):
+                    candidates.append(str(info['url']))
+        for k in ('url_default', 'url_pre', 'url_size_large', 'url', 'original', 'thumb_url'):
+            if src.get(k):
+                candidates.append(str(src[k]))
+
+    cleaned = [u for raw_u in candidates if (u := upgrade_xhs_cover_url(raw_u))]
+    if not cleaned:
+        return ''
+    # Prefer browser-native formats (webp/jpg/png) over signed format/heif URLs whenever available
+    for u in cleaned:
+        if 'format/heif' not in u.lower() and not u.lower().endswith(('.heic', '.heif')):
+            return u
+    return cleaned[0]
+
+
+def extract_xhs_duration(note: dict) -> int | None:
+    if not isinstance(note, dict):
+        return None
+    video = note.get('video') if isinstance(note.get('video'), dict) else {}
+    v2 = note.get('video_info_v2') if isinstance(note.get('video_info_v2'), dict) else {}
+    v_info = note.get('video_info') if isinstance(note.get('video_info'), dict) else {}
+    raw_candidates = [
+        note.get('duration'),
+        video.get('duration'),
+        (video.get('capa') or {}).get('duration') if isinstance(video.get('capa'), dict) else None,
+        (((video.get('media') or {}).get('video') or {}).get('capa') or {}).get('duration')
+        if isinstance(video.get('media'), dict) else None,
+        (((v2.get('media') or {}).get('video') or {}).get('capa') or {}).get('duration')
+        if isinstance(v2.get('media'), dict) else None,
+        v_info.get('duration'),
+    ]
+    for cand in raw_candidates:
+        val = num(cand)
+        if val is not None and val > 0:
+            # XHS stream metadata occasionally reports milliseconds (e.g. 64200 for 64.2s)
+            if val >= 10000:
+                return max(1, round(val / 1000))
+            return val
+    return None
+
+
 def normalize(request, platform, raw):
     if platform == 'douyin':
         if isinstance(raw, dict) and raw.get('_v3_item'):
@@ -1107,12 +1193,14 @@ def normalize(request, platform, raw):
         if not key or raw.get('model_type','note') not in ('note','note_card'):return None,None
         user=note.get('user') or note.get('user_info') or {};stats=note.get('interact_info') or note
         author_id=str(user.get('user_id') or user.get('userid') or user.get('id') or '')
-        cover=note.get('cover') or {};images=note.get('images_list') or []
-        if not cover and images:cover=images[0]
-        if not isinstance(cover,dict):cover={}
-        a={'platform':'小红书','platform_id':author_id,'title':user.get('nickname') or user.get('nick_name') or '未知作者','body':'','followers':num(user.get('fans')),'avatar':user.get('avatar') or user.get('image') or user.get('images') or '', 'source':f'https://www.xiaohongshu.com/user/profile/{author_id}' if author_id else '', 'source_type':'tikhub'}
+        raw_fans = user.get('fans')
+        is_masked_fans = isinstance(raw_fans, str) and raw_fans.strip().endswith('+') and not any(
+            u in raw_fans.lower() for u in ('万', 'w', '亿')
+        )
+        a={'platform':'小红书','platform_id':author_id,'title':user.get('nickname') or user.get('nick_name') or '未知作者','body':'','followers':None if is_masked_fans else num(raw_fans),'avatar':user.get('avatar') or user.get('image') or user.get('images') or '', 'source':f'https://www.xiaohongshu.com/user/profile/{author_id}' if author_id else '', 'source_type':'tikhub'}
         title=text(note.get('display_title') or note.get('title') or note.get('desc'))
-        duration=note.get('duration') or (note.get('video') or {}).get('duration')
+        duration=extract_xhs_duration(note)
+        cover_url=extract_xhs_cover(note)
         pub_ts = _xhs_published_at(note)
         share_val = stats.get('share_count') if stats.get('share_count') is not None else stats.get('shared_count')
         from .transcript_network import xhs_video_urls
@@ -1121,7 +1209,10 @@ def normalize(request, platform, raw):
             u for raw_u in xhs_video_urls(note)
             if (u := media_url(raw_u, '小红书', allow_http_upgrade=True))
         ))[:3]
-        m={'platform':'小红书','platform_id':key,'title':title or '无标题笔记','body':text(note.get('desc') or title),'author':a['title'],'source':f'https://www.xiaohongshu.com/explore/{key}','duration':num(duration),'cover':cover.get('url_default') or cover.get('url') or '', 'published_at':pub_ts,'likes':num(stats.get('liked_count',stats.get('likes'))),'comments_count':num(stats.get('comment_count',stats.get('comments_count'))),'collects':num(stats.get('collected_count')),'shares':num(share_val),'plays':None,'source_type':'tikhub','content_type':note.get('type','note'),'unavailable':False}
+        raw_type = str(note.get('type') or '').strip().lower()
+        is_video_note = raw_type == 'video' or bool(xhs_urls) or (duration is not None and duration > 0)
+        content_type = 'video' if is_video_note else (raw_type or 'normal')
+        m={'platform':'小红书','platform_id':key,'title':title or '无标题笔记','body':text(note.get('desc') or title),'author':a['title'],'source':f'https://www.xiaohongshu.com/explore/{key}','duration':duration,'cover':cover_url, 'published_at':pub_ts,'likes':num(stats.get('liked_count',stats.get('likes'))),'comments_count':num(stats.get('comment_count',stats.get('comments_count'))),'collects':num(stats.get('collected_count')),'shares':num(share_val),'plays':None,'source_type':'tikhub','content_type':content_type,'unavailable':False}
         if xhs_urls:
             m['media_urls'] = xhs_urls
         return m,a

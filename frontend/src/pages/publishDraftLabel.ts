@@ -14,6 +14,26 @@ export function formatName(skill: string | null | undefined) {
     (skill && FORMAT_NAMES[skill as Format]) || "未指定写手";
 }
 
+export function formatCategoryShortName(skill: string | null | undefined): string {
+  switch (skill) {
+    case "original-video-writer":
+    case "viral-rewrite-writer":
+      return "短视频";
+    case "gzh-writer":
+      return "公众号";
+    case "tietu-writer":
+      return "图文贴";
+    case "moments-writer":
+      return "朋友圈";
+    default:
+      return "媒体";
+  }
+}
+
+export function formatGenerateButtonLabel(skill: string | null | undefined): string {
+  return `${formatCategoryShortName(skill)}生成`;
+}
+
 export function publishDraftLabel(draft: Row) {
   const title = draft.title?.trim() || "未命名稿件";
   const writer = draft.publish_derivative ? formatName(draft.skill) :

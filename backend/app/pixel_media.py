@@ -1112,6 +1112,41 @@ def register(app, get_db, current, audit):
         row = Record(id=key, kind=KIND, owner_id=draft.owner_id, ip_id=draft.ip_id, payload=payload)
         db.add(row)
         db.flush()
+        if prompt or replace_job_id:
+            from .customer_corrections import record_customer_correction, resolve_skill_label
+            prev_p = dict(existing.payload or {}) if (replace_job_id and existing) else {}
+            v_changes = []
+            if prompt:
+                v_changes.append({'field': '画面要求提示词', 'before': str(prev_p.get('prompt') or '（默认画面编排）'), 'after': prompt, 'force': True})
+            if replace_job_id and prev_p:
+                if prev_p.get('scheme') != scheme or prev_p.get('variant') != variant:
+                    v_changes.append({
+                        'field': '视频动画方案',
+                        'before': f"{prev_p.get('scheme')}/{prev_p.get('variant')}",
+                        'after': f'{scheme}/{variant}',
+                    })
+                if prev_p.get('voice') != voice:
+                    v_changes.append({'field': '配音方案', 'before': str(prev_p.get('voice') or ''), 'after': str(voice)})
+                if not v_changes:
+                    v_changes.append({'field': '重新生成视频', 'before': f'旧任务 {replace_job_id[:8]}', 'after': f'{scheme}/{variant} · {effective_aspect}', 'force': True})
+            record_customer_correction(
+                db,
+                user,
+                module='video_media',
+                skill_id=scheme,
+                skill_name=resolve_skill_label(scheme),
+                target_id=draft_id,
+                target_title=str((draft.payload or {}).get('title') or '未命名短视频'),
+                target_page='assets',
+                action_label='重新生成并调整视频参数' if replace_job_id else '自定义画面要求生成视频',
+                summary=(
+                    f'重新改造了「{resolve_skill_label(scheme)}」视频参数'
+                    if replace_job_id
+                    else f'在「{resolve_skill_label(scheme)}」中添加了自定义画面要求：{prompt[:60]}'
+                ),
+                changes=v_changes,
+                ip_id=draft.ip_id,
+            )
         audit(db, user, '重新生成视频' if replace_job_id else '提交视频生成', draft_id)
         return job_view(row, db=db)
 

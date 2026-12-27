@@ -62,7 +62,7 @@ export default function MaterialWriterDialog({
   initialTopicTitle?: string;
 }) {
   const isAdmin = c.me.role === 'admin';
-  const kouboLocked = Boolean(c.me.career?.chosen && Number(c.me.career?.level || 0) < 2);
+  const kouboLocked = false;
   const isMaterial = sourceKind === 'materials';
   const isManual = isMaterial && isManualMaterial(material);
   const extract = sourceKind === 'materials' && material.transcript_supported === true;
@@ -74,11 +74,8 @@ export default function MaterialWriterDialog({
   const [attempt, setAttempt] = useState(0);
   const [feishuBusy, setFeishuBusy] = useState(false);
   const [feishuError, setFeishuError] = useState('');
-  const [proofreading, setProofreading] = useState(false);
-  const [proofreadNote, setProofreadNote] = useState('');
   const referenceEdited = useRef(false);
   const receivedTranscript = useRef(false);
-  const autoProofreadTriggered = useRef(false);
   const jobPanel = useRef<HTMLDivElement>(null);
   const directionPanel = useRef<HTMLDivElement>(null);
 
@@ -176,81 +173,6 @@ export default function MaterialWriterDialog({
     return () => { controller.abort(); window.clearTimeout(timer); };
   }, [extract, transcriptPath, attempt]);
 
-  // Automatically proofread legacy cached transcripts that were saved before AI typo-checking was enabled
-  useEffect(() => {
-    if (
-      !extract
-      || autoProofreadTriggered.current
-      || transcript.status !== 'completed'
-      || !transcript.text
-      || transcript.proofread
-      || !transcript.model_proofread_available
-    ) {
-      return;
-    }
-    autoProofreadTriggered.current = true;
-    const controller = new AbortController();
-    setProofreading(true);
-    setProofreadNote('正在通过 AI 模型校验纠正原始口播同音错别字…');
-    api<{ ok?: boolean; proofread?: boolean; changed?: boolean; text?: string }>(
-      `${transcriptPath}/proofread`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ manual: false, persist: true }),
-        signal: controller.signal,
-      },
-    )
-      .then((res) => {
-        if (controller.signal.aborted || !res?.ok || !res.text) return;
-        setTranscript((prev) => ({
-          ...prev,
-          text: res.text,
-          proofread: true,
-          proofread_changed: Boolean(res.changed),
-        }));
-        if (!referenceEdited.current) {
-          setReference(res.text);
-          setContext(null);
-          setRequestId(crypto.randomUUID());
-        }
-        setProofreadNote(res.changed ? '✓ AI 已自动校验并修正原始口播同音错别字' : '✓ AI 已校验原始口播文案，未发现明显错别字');
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setProofreadNote('');
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setProofreading(false);
-      });
-    return () => controller.abort();
-  }, [extract, transcriptPath, transcript.status, transcript.text, transcript.proofread, transcript.model_proofread_available]);
-
-  async function runManualProofread() {
-    const currentText = reference.trim();
-    if (!currentText || proofreading) return;
-    setProofreading(true);
-    setProofreadNote('正在通过 AI 模型校验纠正口播错别字…');
-    try {
-      const endpoint = isMaterial && extract ? `${transcriptPath}/proofread` : '/transcripts/proofread';
-      const payload = isMaterial && extract
-        ? { text: currentText, manual: true, persist: !referenceEdited.current }
-        : { text: currentText, title: String(material.title || '') };
-      const res = await c.run(() => post(endpoint, payload));
-      if (res?.text) {
-        setReference(String(res.text));
-        if (isMaterial && extract && !referenceEdited.current) {
-          setTranscript((prev) => ({ ...prev, text: String(res.text), proofread: true, proofread_changed: Boolean(res.changed) }));
-        }
-        invalidate();
-        const msg = res.changed ? '✓ AI 已修正口播同音错别字与标点，请对照核实' : '✓ AI 校验完成，未发现明显口播错别字';
-        setProofreadNote(msg);
-        c.notify(msg);
-      } else {
-        setProofreadNote('');
-      }
-    } finally {
-      setProofreading(false);
-    }
-  }
   async function retryFeishu() {
     setFeishuBusy(true);
     setFeishuError('');
@@ -480,8 +402,7 @@ export default function MaterialWriterDialog({
       {showTranscriptLoader && <CartoonLoading compact text={transcript.stage || '正在后台提取逐字稿，请稍等…'} />}
       {transcript.text && (
         <p>
-          视频语音已转写{transcript.cached ? ' · 已复用转写结果' : ''}
-          {transcript.proofread ? ' · 已通过 AI 错别字校验' : ''}。可查看或直接对照原视频微调。
+          视频语音已转写{transcript.cached ? ' · 已复用转写结果' : ''}。可查看或直接对照原视频微调。
         </p>
       )}
       {transcriptError && <>
@@ -520,22 +441,12 @@ export default function MaterialWriterDialog({
           referenceEdited.current=true;
           setReference(e.target.value);
           setConfirmed(false);
-          setProofreadNote('');
           invalidate();
         }}
         placeholder={transcriptPending?'正在自动提取原始口播逐字稿，也可手工粘贴原视频口播全文。':'展示原视频语音转写的原始口播文案，也可手工粘贴或修改。'}
       />
     </Field>
     <div className="button-row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-      {!job && reference.trim().length >= 8 && (
-        <button
-          type="button"
-          disabled={busy || proofreading}
-          onClick={() => void runManualProofread()}
-        >
-          {proofreading ? 'AI 校验纠错中…' : 'AI 校验纠错'}
-        </button>
-      )}
       {isMaterial && !extract && !reference.trim() && material.body && !job && (
         <button type="button" disabled={busy} onClick={()=>{referenceEdited.current=true;setReference(String(material.body));setConfirmed(false);invalidate()}}>
           填入原作品文案
@@ -545,11 +456,6 @@ export default function MaterialWriterDialog({
         <button type="button" disabled={busy} onClick={()=>{referenceEdited.current=false;setReference(transcript.text || '');setConfirmed(false);invalidate()}}>
           填入自动转写结果
         </button>
-      )}
-      {proofreadNote && (
-        <span className="muted" role="status" style={{ fontSize: 12 }}>
-          {proofreadNote}
-        </span>
       )}
     </div>
     {!isMaterial && <>

@@ -1,15 +1,16 @@
 import { Pagination, usePagination, PaginatedList } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { Search, Plus, Sparkles, ArrowDownToLine, Trash2, ArrowUpRight, FileText } from "lucide-react";
+import { Search, Plus, Sparkles, ArrowDownToLine, Trash2, ArrowUpRight, FileText, Eye } from "lucide-react";
 import { api, post, patch, type Row } from "../api";
 import { Badge, Empty, Card, Modal, Field, Notice, fmt, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
-import { type Ctx, useRows, useRowsState, verifiedKnowledge } from "../context";
+import FormatCategoryIcon from "../components/FormatCategoryIcon";
+import { type Ctx, useRows, useRowsState } from "../context";
 import RewriteDialog from "./RewriteDialog";
 import { LiveReviewChecks, ReviewChecks, type CleanedFields, type ReviewCheck } from "./ReviewChecks";
 import RuleWarningConfirmModal, { collectDraftRuleWarnings, type UnifiedWarningItem } from "../components/RuleWarningConfirmModal";
-import { materialJumpTarget, sourcePlatform } from "./materialHelpers";
+import { materialJumpTarget, platformBadgeClass, sourcePlatform } from "./materialHelpers";
 
 const PUBLISH_COPY_LIMIT = 500;
 
@@ -18,6 +19,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     skills = useRows("/skills", c.version),
     [selected, setSelected] = useState(c.initialDraftId || ""),
     [q, setQ] = useState(""),
+    [statusFilter, setStatusFilter] = useState<string>("all"),
     [edit, setEdit] = useState<Row | null>(null),
     [saving, setSaving] = useState(false),
     [saveError, setSaveError] = useState(""),
@@ -26,8 +28,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     [rewrite, setRewrite] = useState<Row | null>(null),
     [detailDraft, setDetailDraft] = useState<Row | null>(null),
     [detailLoading, setDetailLoading] = useState(false),
-    detailCacheRef = useRef<Map<string, Row>>(new Map()),
-    knowledge = useRows(c.can("knowledge") && Boolean(edit) ? "/knowledge" : "", c.version);
+    detailCacheRef = useRef<Map<string, Row>>(new Map());
 
   const sensitiveRefreshTriggered = useRef(false);
   useEffect(() => {
@@ -35,21 +36,39 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     sensitiveRefreshTriggered.current = true;
     void post("/drafts/sensitive-words/refresh?force=false&background=true", {}).catch(() => {});
   }, [rows.length]);
+
   useEffect(() => {
     if (c.initialDraftId) setSelected(c.initialDraftId);
   }, [c.initialDraftId]);
-  const filteredDrafts = rows.filter(draft => draft.title?.includes(q));
-  const draftPage = usePagination(filteredDrafts, q);
+
+  const filteredDrafts = useMemo(() => {
+    const kw = q.trim().toLowerCase();
+    return rows.filter((draft) => {
+      if (statusFilter !== "all" && draft.status !== statusFilter) return false;
+      if (!kw) return true;
+      const sName = skills.find((s) => s.id === draft.skill)?.name || "";
+      return (
+        String(draft.title || "").toLowerCase().includes(kw) ||
+        String(draft.cover || "").toLowerCase().includes(kw) ||
+        sName.toLowerCase().includes(kw)
+      );
+    });
+  }, [rows, q, statusFilter, skills]);
+
+  const draftPage = usePagination(filteredDrafts, `${q}:${statusFilter}`);
   const deepLink = useRef<string | undefined>(undefined);
   useEffect(() => {
     const id = c.initialDraftId;
-    const index = filteredDrafts.findIndex(draft => draft.id === id);
+    const index = filteredDrafts.findIndex((draft) => draft.id === id);
     if (id && deepLink.current !== id && index >= 0) {
       deepLink.current = id;
       draftPage.goTo(Math.floor(index / draftPage.pageSize) + 1);
     }
   }, [c.initialDraftId, filteredDrafts, draftPage]);
-  const selectedSummary = rows.find((d) => d.id === selected) || rows[0];
+
+  // Only open the detail modal when `selected` explicitly points to an existing draft ID
+  const selectedSummary = selected ? rows.find((d) => d.id === selected) || null : null;
+
   useEffect(() => {
     if (!selectedSummary?.id) {
       setDetailDraft(null);
@@ -114,12 +133,12 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     }
     return null;
   }, [current, c]);
+
   const demand = current?.demand_snapshot;
   const demandHighlights: string[] = Array.isArray(current?.demand_highlights) ? current.demand_highlights : [];
-  const isAnalysisOnly = (current?.checks as ReviewCheck[] | undefined)?.some(check => check.id === "analysis" && !check.passed);
-  const skillName = skills.find(skill => skill.id === current?.skill)?.name;
+  const isAnalysisOnly = (current?.checks as ReviewCheck[] | undefined)?.some((check) => check.id === "analysis" && !check.passed);
+  const skillName = skills.find((skill) => skill.id === current?.skill)?.name;
   const editBaseline = useRef<Row | null>(null);
-  const availableKnowledge = verifiedKnowledge(knowledge);
   const publishCopyLength = Array.from(edit?.publish_copy ?? "").length;
   const publishCopyTooLong = publishCopyLength > PUBLISH_COPY_LIMIT;
   const [hlBusy, setHlBusy] = useState(false);
@@ -177,9 +196,10 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
       );
       if (ok) {
         setApproveWarnings(null);
+        setSelected("");
         if (ok.final_draft_loop?.distill_ready) {
           c.notify(
-            `当前风格「${ok.final_draft_loop.style_key}」未蒸馏定稿已满 ${ok.final_draft_loop.undistilled_count} 篇，可前往「规则管理 → 文风进化中心」一键蒸馏个人偏好`,
+            `当前风格「${ok.final_draft_loop.style_key}」未蒸馏定稿已满 ${ok.final_draft_loop.undistilled_count} 篇，可前往「规则管理 → 写手进化中心」一键蒸馏个人偏好`,
           );
         }
         try {
@@ -221,37 +241,25 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     void submitApprove(draft, false);
   }
 
-  function hasSource(draft: Row, id: string) {
-    return draft.source_ids?.includes(id) || draft.sources?.some((source: Row) => source.id === id);
-  }
-
   async function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (saving || publishCopyTooLong) return;
     const form = new FormData(e.currentTarget);
-    const sourceIds = form.getAll("source_ids");
-    form.delete("source_ids");
     const fields = Object.fromEntries(form);
     const baseline = editBaseline.current;
-    const sourcesChanged = !baseline || availableKnowledge.some((k) =>
-      Boolean(hasSource(baseline, k.id)) !== sourceIds.includes(k.id),
-    );
     if (baseline) {
       if (fields.reference === (baseline.reference ?? "")) delete fields.reference;
       if (fields.publish_copy === (baseline.publish_copy ?? "")) delete fields.publish_copy;
     }
-    const data = {
-      ...fields,
-      ...(sourcesChanged ? { source_ids: sourceIds } : {}),
-    };
     setSaving(true);
     setSaveError("");
     try {
       await c.run(async () => {
         try {
           const draft = edit?.id
-            ? await patch("/drafts/" + edit.id, { ...data, version: edit.version })
-            : await post("/drafts", data);
+            ? await patch("/drafts/" + edit.id, { ...fields, version: edit.version })
+            : await post("/drafts", fields);
+          detailCacheRef.current.clear();
           setSelected(draft.id);
           setEdit(null);
         } catch (error) {
@@ -263,71 +271,201 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
       setSaving(false);
     }
   }
+
+  const pendingCount = rows.filter((d) => d.status === "pending").length;
+  const approvedCount = rows.filter((d) => d.status === "approved").length;
+
   return (
     <>
       <div className="section-actions">
         <Notice>
-          所有批准都绑定当前版本。修改后自动撤销旧批准，并重新检查关联排期。
+          所有批准都绑定当前版本。点击下方列表中的任意稿件即可弹出完整审核详情页；修改后自动撤销旧批准。
         </Notice>
-        <button
-          className="primary"
-          onClick={() => openEditor(null)}
-        >
+        <button className="primary" onClick={() => openEditor(null)}>
           <Plus size={16} />
           导入 / 新建稿件
         </button>
       </div>
+
       {draftsLoading && !rows.length ? (
         <Card>
           <CartoonLoading text="正在加载稿件列表，请稍等…" />
         </Card>
       ) : (
-      <div className="review-layout">
-        <Card title={`稿件 · ${rows.length}`} className="draft-list">
-          <div className="search-box">
-            <Search size={15} />
-            <input
-              placeholder="搜索标题"
-              value={q}
-              onChange={(e) => setQ(e.target.value)}
-            />
+        <Card
+          title={`审稿列表 · ${filteredDrafts.length}${filteredDrafts.length !== rows.length ? ` / 共 ${rows.length}` : ""}`}
+          subtitle="点击任意稿件即可弹出审核详情（正文审阅、规则体检、编辑文案、适配改写与批准通过）"
+        >
+          <div className="drafts-full-toolbar">
+            <div className="tabs" role="tablist" aria-label="稿件状态筛选">
+              {[
+                ["all", `全部 (${rows.length})`],
+                ["pending", `待审核 (${pendingCount})`],
+                ["approved", `已批准 (${approvedCount})`],
+              ].map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  role="tab"
+                  aria-selected={statusFilter === key}
+                  className={statusFilter === key ? "active" : ""}
+                  onClick={() => setStatusFilter(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="search-box" style={{ minWidth: 240 }}>
+              <Search size={15} />
+              <input
+                aria-label="搜索稿件标题"
+                placeholder="搜索稿件标题、封面字或文体"
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+              />
+            </div>
           </div>
-          {draftPage.items.map((d) => (
-              <button
-                className={
-                  "draft-item " + (current?.id === d.id ? "selected" : "")
-                }
-                key={d.id}
-                onClick={() => setSelected(d.id)}
-              >
-                <strong>{d.title || "未命名稿件"}</strong>
-                <small>
-                  {fmt(d.updated_at || d.created_at)}
-                </small>
-                <Badge value={d.status} />
-              </button>
-            ))}
-          <Pagination label="稿件" state={draftPage} />
-          {!rows.length && (
-            <Empty title="还没有稿件" body="新建稿件，或从选题库调用写手生成待审稿。" />
+
+          {filteredDrafts.length > 0 ? (
+            <>
+              <div className="table-scroll">
+                <table className="drafts-full-table">
+                  <thead>
+                    <tr>
+                      <th>稿件标题</th>
+                      <th>写手文体</th>
+                      <th>来源素材</th>
+                      <th>状态</th>
+                      <th>更新时间</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {draftPage.items.map((d) => {
+                      const dSkillName =
+                        skills.find((s) => s.id === d.skill)?.name ||
+                        (d.is_generic_draft ? "通用母稿" : "未指定");
+                      const origMat = d.origin_material as Row | undefined;
+                      const origPlat = origMat ? sourcePlatform(origMat) : "";
+                      const wordCount = d.body_length ?? d.body?.length;
+                      return (
+                        <tr
+                          key={d.id}
+                          className={`draft-table-row${selected === d.id ? " is-selected" : ""}`}
+                          onClick={() => setSelected(d.id)}
+                        >
+                          <td>
+                            <button
+                              type="button"
+                              className="draft-row-title-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelected(d.id);
+                              }}
+                            >
+                              <FormatCategoryIcon skill={d.skill} />
+                              <span className="draft-row-title-text">{d.title || "未命名稿件"}</span>
+                            </button>
+                            <div className="draft-row-sub">
+                              {d.is_generic_draft && <span className="badge">通用母稿</span>}
+                              {wordCount != null && <small className="muted">正文 {wordCount} 字</small>}
+                              {d.cover && <small className="muted">· 封面字：{d.cover}</small>}
+                            </div>
+                          </td>
+                          <td>
+                            <span className="draft-skill-tag">{dSkillName}</span>
+                          </td>
+                          <td>
+                            {origMat?.title ? (
+                              <div className="draft-origin-cell">
+                                {origPlat && origPlat !== "其他" && (
+                                  <span className={platformBadgeClass(origPlat)}>{origPlat}</span>
+                                )}
+                                <span className="draft-origin-cell-title" title={origMat.title}>
+                                  {origMat.title}
+                                </span>
+                              </div>
+                            ) : (
+                              <small className="muted">人工新建 / 无对标素材</small>
+                            )}
+                          </td>
+                          <td>
+                            <Badge value={d.status} />
+                          </td>
+                          <td>
+                            <small className="muted">{fmt(d.updated_at || d.created_at)}</small>
+                          </td>
+                          <td onClick={(e) => e.stopPropagation()}>
+                            <div className="button-row">
+                              <button
+                                type="button"
+                                className="text-button"
+                                onClick={() => setSelected(d.id)}
+                              >
+                                <Eye size={13} />
+                                查看审核
+                              </button>
+                              {!d.read_only && (
+                                <button
+                                  type="button"
+                                  className="text-button"
+                                  onClick={() => setRewrite(d)}
+                                >
+                                  适配改写
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <Pagination label="稿件" state={draftPage} />
+            </>
+          ) : (
+            <Empty
+              title={rows.length ? "当前筛选条件下没有匹配的稿件" : "还没有稿件"}
+              body={rows.length ? "尝试清空搜索词或切换状态筛选。" : "新建稿件，或从选题库调用写手生成待审稿。"}
+            />
           )}
         </Card>
-        <Card>
+      )}
+
+      {selectedSummary && (
+        <Modal
+          className="modal-wide draft-review-modal"
+          title={current?.title || selectedSummary.title || "审稿详情"}
+          onClose={() => {
+            if (!approving) setSelected("");
+          }}
+        >
           {current ? (
             <>
               <div className="draft-heading">
                 <div>
-                  <h2>{current.title}</h2>
-                  <p>
+                  <p style={{ margin: 0 }}>
                     {current.is_generic_draft && "通用改编稿 · "}正文{current.body?.length || 0}字
-                    {skillName && <> · <strong className="draft-skill">写手类型：{skillName}</strong></>}
+                    {skillName && (
+                      <>
+                        {" "}
+                        · <strong className="draft-skill">写手类型：{skillName}</strong>
+                      </>
+                    )}
                   </p>
                 </div>
                 <div className="button-row">
                   {!current.read_only && c.me.role !== "member" && (
                     <>
-                      <DeleteRecordButton key={current.id} run={c.run} url={`/drafts/${current.id}`} label="稿件" name={current.title}
-                        onDeleted={() => setSelected("")} />
+                      <DeleteRecordButton
+                        key={current.id}
+                        run={c.run}
+                        url={`/drafts/${current.id}`}
+                        label="稿件"
+                        name={current.title}
+                        onDeleted={() => setSelected("")}
+                      />
                       <button
                         className="primary"
                         disabled={approving || isAnalysisOnly}
@@ -350,10 +488,15 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                       type="button"
                       className="draft-origin-link"
                       title={`${originMaterialInfo.title}（点击跳转至「${originMaterialInfo.targetLabel}」对应位置）`}
-                      onClick={() => c.go(originMaterialInfo.targetPage, originMaterialInfo.id)}
+                      onClick={() => {
+                        setSelected("");
+                        c.go(originMaterialInfo.targetPage, originMaterialInfo.id);
+                      }}
                     >
                       {originMaterialInfo.platform && originMaterialInfo.platform !== "其他" && (
-                        <span className="badge">{originMaterialInfo.platform}</span>
+                        <span className={platformBadgeClass(originMaterialInfo.platform)}>
+                          {originMaterialInfo.platform}
+                        </span>
                       )}
                       <span className="draft-origin-title">{originMaterialInfo.title}</span>
                       <span className="draft-origin-jump">
@@ -364,7 +507,9 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                   ) : (
                     <span className="draft-origin-static" title={originMaterialInfo.title}>
                       {originMaterialInfo.platform && originMaterialInfo.platform !== "其他" && (
-                        <span className="badge">{originMaterialInfo.platform}</span>
+                        <span className={platformBadgeClass(originMaterialInfo.platform)}>
+                          {originMaterialInfo.platform}
+                        </span>
                       )}
                       <span className="draft-origin-title">{originMaterialInfo.title}</span>
                       <small className="muted draft-origin-note">（原素材已移除或暂无访问权限）</small>
@@ -377,8 +522,14 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 <span>封面字：{current.cover || "未设置"}</span>
                 {current.read_only && <span className="badge">共享 · 只读</span>}
                 <div className="draft-meta-actions">
-                  {!current.read_only && <button className="text-button" type="button" onClick={() => openEditor(current)}>编辑文案</button>}
-                  <button className="text-button" type="button" onClick={() => setRewrite(current)}>适配改写</button>
+                  {!current.read_only && (
+                    <button className="text-button" type="button" onClick={() => openEditor(current)}>
+                      编辑文案
+                    </button>
+                  )}
+                  <button className="text-button" type="button" onClick={() => setRewrite(current)}>
+                    适配改写
+                  </button>
                 </div>
               </div>
               {demandHighlights.length > 0 && (
@@ -506,29 +657,38 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               )}
               {demand && (
                 <details className="draft-output-details">
-                  <summary>{demand.source_kind === 'leads' ? '来源线索' : `关联需求：${demand.title}`} · 提交时快照</summary>
-                  {demand.evidence_restricted ? <p className="muted">来源评论当前无访问权限。</p> : (
+                  <summary>{demand.source_kind === "leads" ? "来源线索" : `关联需求：${demand.title}`} · 提交时快照</summary>
+                  {demand.evidence_restricted ? (
+                    <p className="muted">来源评论当前无访问权限。</p>
+                  ) : (
                     <>
-                      {demand.source_kind !== 'leads' && (
+                      {demand.source_kind !== "leads" && (
                         <>
-                          <p>有效需求 {demand.count ?? '手工登记'} · 对应资料 {demand.doc_name || '未指定'} · 产品 {demand.product || '未指定'}</p>
+                          <p>
+                            有效需求 {demand.count ?? "手工登记"} · 对应资料 {demand.doc_name || "未指定"} · 产品{" "}
+                            {demand.product || "未指定"}
+                          </p>
                           {demand.body && <p>{demand.body}</p>}
                         </>
                       )}
                       <PaginatedList<Row> items={demand.quotes ?? []} label="需求原话" resetKey={current.id} compact>
-                        {quotes => quotes.map(quote => (
-                        <blockquote key={quote.id}>
-                          <p>{quote.body}</p>
-                          <small>{quote.content_type} · {quote.intent} · {quote.work_title || '来源作品未记录'}</small>
-                        </blockquote>
-                      ))}
+                        {(quotes) =>
+                          quotes.map((quote) => (
+                            <blockquote key={quote.id}>
+                              <p>{quote.body}</p>
+                              <small>
+                                {quote.content_type} · {quote.intent} · {quote.work_title || "来源作品未记录"}
+                              </small>
+                            </blockquote>
+                          ))
+                        }
                       </PaginatedList>
                     </>
                   )}
                 </details>
               )}
               {current.knowledge_change_reason && <Notice>{current.knowledge_change_reason}</Notice>}
-              {current.source_evidence_restricted&&<Notice>部分来源素材或评论当前无访问权限，原始证据快照已隐藏。</Notice>}
+              {current.source_evidence_restricted && <Notice>部分来源素材或评论当前无访问权限，原始证据快照已隐藏。</Notice>}
               <article className="script-body">
                 {current.body || "稿件尚无正文，请编辑或在写手管理中生成内容。"}
               </article>
@@ -542,58 +702,63 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                   <p style={{ whiteSpace: "pre-wrap" }}>{current.reference}</p>
                 </details>
               )}
-              {current.return_reason && (
-                <p className="error-text">退回原因：{current.return_reason}</p>
-              )}
+              {current.return_reason && <p className="error-text">退回原因：{current.return_reason}</p>}
               <ReviewChecks
                 checks={current.checks}
                 deliveryPack={current.delivery_pack}
-                onCleanFormat={!current.read_only ? fields => openEditor(current, fields) : undefined}
-                draftData={!current.read_only ? {
-                  draft_id: current.id,
-                  version: current.version,
-                  skill: current.skill || "original-video-writer",
-                  title: current.title ?? "",
-                  body: current.body ?? "",
-                  reference: current.reference_restricted ? undefined : current.reference,
-                  cover: current.cover ?? "",
-                  publish_copy: current.publish_copy ?? "",
-                } : undefined}
-                onApplyAiSuggestion={!current.read_only ? fields => {
-                  openEditor(current, fields);
-                  c.notify("已将 AI 修改建议填入编辑区，请核对后点击「保存新版本」");
-                } : undefined}
+                onCleanFormat={!current.read_only ? (fields) => openEditor(current, fields) : undefined}
+                draftData={
+                  !current.read_only
+                    ? {
+                        draft_id: current.id,
+                        version: current.version,
+                        skill: current.skill || "original-video-writer",
+                        title: current.title ?? "",
+                        body: current.body ?? "",
+                        reference: current.reference_restricted ? undefined : current.reference,
+                        cover: current.cover ?? "",
+                        publish_copy: current.publish_copy ?? "",
+                      }
+                    : undefined
+                }
+                onApplyAiSuggestion={
+                  !current.read_only
+                    ? (fields) => {
+                        openEditor(current, fields);
+                        c.notify("已将 AI 修改建议填入编辑区，请核对后点击「保存新版本」");
+                      }
+                    : undefined
+                }
               />
               <div className="draft-history">
                 <h3>历史版本 · {current.history?.length || 0}</h3>
                 <PaginatedList<Row> items={current.history ?? []} label="稿件历史版本" resetKey={current.id} compact>
-                  {history => history.map(h => (
-                  <details key={h.version}>
-                    <summary>
-                      第 {h.version} 版 · {h.title}
-                    </summary>
-                    <p>{h.body}</p>
-                    {h.publish_copy && <p>简述：{h.publish_copy}</p>}
-                  </details>
-                ))}
+                  {(history) =>
+                    history.map((h) => (
+                      <details key={h.version}>
+                        <summary>
+                          第 {h.version} 版 · {h.title}
+                        </summary>
+                        <p>{h.body}</p>
+                        {h.publish_copy && <p>简述：{h.publish_copy}</p>}
+                      </details>
+                    ))
+                  }
                 </PaginatedList>
               </div>
             </>
-          ) : selectedSummary && detailLoading ? (
+          ) : detailLoading ? (
             <CartoonLoading compact text="正在读取稿件详情与合规体检…" />
-          ) : (
-            <Empty
-              title="选择一条稿件开始审核"
-              body="正文、事实、来源重合度与批准集中处理。"
-            />
-          )}
-        </Card>
-      </div>
+          ) : null}
+        </Modal>
       )}
+
       {edit && (
         <Modal
           title={edit.id ? "编辑稿件" : "新建稿件"}
-          onClose={() => { if (!saving) setEdit(null); }}
+          onClose={() => {
+            if (!saving) setEdit(null);
+          }}
         >
           <form onSubmit={save}>
             <div className="form-grid">
@@ -602,7 +767,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                   name="skill"
                   aria-label="文体"
                   value={edit.skill || "original-video-writer"}
-                  onChange={e=>setEdit({...edit,skill:e.target.value})}
+                  onChange={(e) => setEdit({ ...edit, skill: e.target.value })}
                 >
                   {skills.map((s) => (
                     <option key={s.id} value={s.id}>
@@ -613,11 +778,20 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               </Field>
             </div>
             <Field label="标题">
-              <input name="title" required maxLength={2000} value={edit.title ?? ""}
-                onChange={event => setEdit({ ...edit, title: event.target.value })} />
+              <input
+                name="title"
+                required
+                maxLength={2000}
+                value={edit.title ?? ""}
+                onChange={(event) => setEdit({ ...edit, title: event.target.value })}
+              />
             </Field>
             <Field label="封面字">
-              <input name="cover" value={edit.cover ?? ""} onChange={event => setEdit({ ...edit, cover: event.target.value })} />
+              <input
+                name="cover"
+                value={edit.cover ?? ""}
+                onChange={(event) => setEdit({ ...edit, cover: event.target.value })}
+              />
             </Field>
             {Array.isArray(edit.demand_highlights) && edit.demand_highlights.length > 0 && (
               <div
@@ -661,7 +835,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 required
                 maxLength={20000}
                 value={edit.body ?? ""}
-                onChange={event => setEdit({ ...edit, body: event.target.value })}
+                onChange={(event) => setEdit({ ...edit, body: event.target.value })}
               />
             </Field>
             <Field label="简述">
@@ -673,85 +847,52 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 rows={3}
                 placeholder="概括稿件重点，可在末尾添加 #话题"
                 value={edit.publish_copy ?? ""}
-                onChange={event => setEdit({ ...edit, publish_copy: event.target.value })}
+                onChange={(event) => setEdit({ ...edit, publish_copy: event.target.value })}
               />
             </Field>
             <p id="publish-copy-length" className={publishCopyTooLong ? "error-text" : "muted"}>
               视频发布说明 · {publishCopyLength}/{PUBLISH_COPY_LIMIT} 字
             </p>
-            {!edit.reference_restricted && <Field label="原始口播文案（对标逐字稿）">
-              <textarea
-                name="reference"
-                aria-label="对标逐字稿"
-                rows={4}
-                maxLength={20000}
-                placeholder="选填：用户自行安排；如需做对标重合度参考可填写原作品逐字稿"
-                value={edit.reference ?? ""}
-                onChange={event => setEdit({ ...edit, reference: event.target.value })}
-              />
-              {Boolean(String(edit.reference ?? "").trim().length >= 8) && (
-                <div className="button-row" style={{ marginTop: 6 }}>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void c.run(async () => {
-                        const res = await post("/transcripts/proofread", {
-                          text: String(edit.reference ?? ""),
-                          title: String(edit.title ?? ""),
-                        });
-                        if (res?.text) {
-                          setEdit((prev) => (prev ? { ...prev, reference: String(res.text) } : prev));
-                        }
-                        return res;
-                      }, "已完成原始口播逐字稿 AI 错别字校验")
-                    }
-                  >
-                    AI 校验纠错
-                  </button>
-                </div>
-              )}
-            </Field>}
-            <fieldset className="field">
-              <legend>引用的共享知识（用于变更追踪）</legend>
-              {availableKnowledge
-                .map((k) => (
-                  <label className="check-row" key={k.id}>
-                    <input
-                      type="checkbox"
-                      name="source_ids"
-                      value={k.id}
-                      defaultChecked={hasSource(edit, k.id)}
-                    />
-                    {k.title}
-                  </label>
-                ))}
-              <span className="muted">
-                模型稿自动保留来源。人工稿请明确登记引用，便于资料变更时复核。
-              </span>
-            </fieldset>
+            {!edit.reference_restricted && (
+              <Field label="原始口播文案（对标逐字稿）">
+                <textarea
+                  name="reference"
+                  aria-label="对标逐字稿"
+                  rows={4}
+                  maxLength={20000}
+                  placeholder="选填：用户自行安排；如需做对标重合度参考可填写原作品逐字稿"
+                  value={edit.reference ?? ""}
+                  onChange={(event) => setEdit({ ...edit, reference: event.target.value })}
+                />
+              </Field>
+            )}
             <LiveReviewChecks
-              onCleanFormat={fields => setEdit(cleanedDraft(edit, fields))}
-              onApplyAiSuggestion={fields => {
+              onCleanFormat={(fields) => setEdit(cleanedDraft(edit, fields))}
+              onApplyAiSuggestion={(fields) => {
                 setEdit(cleanedDraft(edit, fields));
                 c.notify("已将 AI 修改建议应用到当前稿件，核对后请点击「保存新版本」");
               }}
               data={{
-              draft_id: edit.id,
-              version: edit.version,
-              skill: edit.skill || "original-video-writer",
-              title: edit.title ?? "",
-              body: edit.body ?? "",
-              reference: edit.reference_restricted ? undefined : edit.reference,
-              cover: edit.cover ?? "",
-              publish_copy: edit.publish_copy ?? "",
-            }} />
+                draft_id: edit.id,
+                version: edit.version,
+                skill: edit.skill || "original-video-writer",
+                title: edit.title ?? "",
+                body: edit.body ?? "",
+                reference: edit.reference_restricted ? undefined : edit.reference,
+                cover: edit.cover ?? "",
+                publish_copy: edit.publish_copy ?? "",
+              }}
+            />
             {saveError && <p className="error-text" role="alert">保存失败：{saveError}</p>}
             <div className="modal-actions">
-              <button className="primary" disabled={saving || publishCopyTooLong}>{saving ? "正在保存…" : "保存新版本"}</button>
+              <button className="primary" disabled={saving || publishCopyTooLong}>
+                {saving ? "正在保存…" : "保存新版本"}
+              </button>
             </div>
           </form>
         </Modal>
       )}
+
       {approveWarnings && current && (
         <RuleWarningConfirmModal
           warnings={approveWarnings}
@@ -764,7 +905,18 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
           onClose={() => setApproveWarnings(null)}
         />
       )}
-      {rewrite&&<RewriteDialog c={c} draft={rewrite} onClose={()=>setRewrite(null)} onCandidate={id=>{setSelected(id);setRewrite(null)}}/>}
+
+      {rewrite && (
+        <RewriteDialog
+          c={c}
+          draft={rewrite}
+          onClose={() => setRewrite(null)}
+          onCandidate={(id) => {
+            setSelected(id);
+            setRewrite(null);
+          }}
+        />
+      )}
     </>
   );
 }

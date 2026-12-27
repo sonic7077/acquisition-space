@@ -737,6 +737,40 @@ def collect_notifications(db, app, user, limit: int = 40) -> list[dict]:
         except Exception:
             pass
 
+    # 8. Customer corrections on default-skill outputs (strictly admin-only notifications)
+    if user.role == 'admin':
+        try:
+            from .customer_corrections import KIND as CORR_KIND, notification_id_for_correction
+            corr_rows = db.scalars(
+                select(Record)
+                .where(Record.kind == CORR_KIND)
+                .order_by(Record.updated_at.desc())
+                .limit(25)
+            ).all()
+            for r in corr_rows:
+                if not live_record(r, CORR_KIND):
+                    continue
+                cp = r.payload if isinstance(r.payload, dict) else {}
+                actor = str(cp.get('user_name') or cp.get('username') or '客户')
+                mod_label = str(cp.get('module_label') or '内容')
+                sk_name = str(cp.get('skill_name') or '默认 Skill')
+                t_title = str(cp.get('target_title') or '未命名内容')
+                summary_txt = str(cp.get('summary') or cp.get('action_label') or '进行了手动改造')
+                items.append({
+                    'id': notification_id_for_correction(r),
+                    'correction_id': r.id,
+                    'category': 'customer_correction',
+                    'level': 'info',
+                    'title': f'客户纠错：{actor} 改造了{mod_label}',
+                    'message': f'【{sk_name}】《{t_title}》— {summary_txt}',
+                    'created_at': cp.get('updated_at') or r.updated_at or r.created_at,
+                    'page': 'ops-corrections',
+                    'target_id': r.id,
+                    'admin_read_by': cp.get('admin_read_by') or [],
+                })
+        except Exception:
+            pass
+
     items.sort(key=lambda item: str(item.get('created_at') or ''), reverse=True)
     return items[:limit]
 
@@ -762,10 +796,16 @@ def register(app, get_db, current):
         unread = 0
         for item in raw_items:
             ts = str(item.get('created_at') or '')
-            is_read = item['id'] in read_ids or (bool(read_all_before) and bool(ts) and ts <= read_all_before)
+            admin_read_by = item.get('admin_read_by') if isinstance(item.get('admin_read_by'), list) else []
+            is_read = (
+                user.id in admin_read_by
+                or item['id'] in read_ids
+                or (bool(read_all_before) and bool(ts) and ts <= read_all_before)
+            )
             if not is_read:
                 unread += 1
-            result.append({**item, 'read': is_read})
+            clean_item = {k: v for k, v in item.items() if k != 'admin_read_by'}
+            result.append({**clean_item, 'read': is_read})
         pending_mat_count = 0
         if has_feature(db, user, 'materials'):
             for _mid, m_ip, m_owner in db.execute(
@@ -799,11 +839,21 @@ def register(app, get_db, current):
             'comment_count': int(comment_summary['count']),
             'updated_at': max(str(dm_summary['updated_at']), str(comment_summary['updated_at'])),
         }
+        unread_corr_count = 0
+        if user.role == 'admin':
+            try:
+                from .customer_corrections import unread_corrections_count
+                unread_corr_count = unread_corrections_count(
+                    db, user, read_ids=read_ids, read_all_before=read_all_before
+                )
+            except Exception:
+                unread_corr_count = 0
         return {
             'unread_count': unread,
             'items': result,
             'pending_publish': pending_publish_summary(db, app, user),
             'pending_materials': {'count': pending_mat_count},
+            'unread_corrections': {'count': unread_corr_count},
             'unread_dm': dm_summary,
             'unread_comments': comment_summary,
             'unread_interactions': interactions_summary,
@@ -838,5 +888,29 @@ def register(app, get_db, current):
         else:
             row.payload = payload
             row.updated_at = now()
+        if data.all and user.role == 'admin':
+            from .customer_corrections import KIND as CORR_KIND
+            for r in db.scalars(select(Record).where(Record.kind == CORR_KIND)):
+                if live_record(r, CORR_KIND):
+                    cp = dict(r.payload or {})
+                    rby = list(cp.get('admin_read_by') or [])
+                    if user.id not in rby:
+                        rby.append(user.id)
+                        r.payload = {**cp, 'admin_read_by': rby}
+        if data.ids and user.role == 'admin':
+            from .customer_corrections import KIND as CORR_KIND
+            corr_ids = {
+                nid.split(':', 2)[1]
+                for nid in data.ids
+                if isinstance(nid, str) and nid.startswith('customer-correction:') and len(nid.split(':', 2)) >= 2
+            }
+            for cid in corr_ids:
+                crow = db.get(Record, cid)
+                if crow and live_record(crow, CORR_KIND):
+                    cp = dict(crow.payload or {})
+                    rby = list(cp.get('admin_read_by') or [])
+                    if user.id not in rby:
+                        rby.append(user.id)
+                        crow.payload = {**cp, 'admin_read_by': rby}
         db.flush()
         return {'ok': True}

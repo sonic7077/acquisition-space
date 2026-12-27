@@ -3,6 +3,7 @@ import { ExternalLink, FileText, Loader2, MessageSquareText, RefreshCw, Search }
 import { patch, post, type Row } from '../api';
 import { Badge, Card, Empty, fmt } from '../components/ui';
 import CartoonLoading from '../components/CartoonLoading';
+import ImageLightbox, { type LightboxImage } from '../components/ImageLightbox';
 import { Pagination, usePagination } from '../components/Pagination';
 import { type Ctx, useRows, useRowsState } from '../context';
 import MaterialLeadsModal from './MaterialLeadsModal';
@@ -21,7 +22,9 @@ import {
   formatDuration,
   isManualMaterial,
   manualAuthorDisplay,
+  platformBadgeClass,
   resolveDraftMaterialId,
+  resolveMaterialCoverSrc,
   scrollMaterialRowIntoView,
   sourcePlatform,
   transcriptLabel,
@@ -45,6 +48,7 @@ export default function PendingMaterials(
   const [genSource, setGenSource] = useState('all');
   const [genSort, setGenSort] = useState('latest_draft');
   const [expandedDraftMatIds, setExpandedDraftMatIds] = useState<Record<string, boolean>>({});
+  const [zoomCover, setZoomCover] = useState<LightboxImage | null>(null);
   const [writing, setWriting] = useState<{ material: Row; topicLead?: Row | null; topicTitle?: string } | null>(null);
   const [leadsMaterial, setLeadsMaterial] = useState<Row | null>(null);
   const [rowActionBusy, setRowActionBusy] = useState<{ id: string; action: string; label: string } | null>(null);
@@ -290,6 +294,9 @@ export default function PendingMaterials(
     const visibleDrafts = showAllDrafts ? matDrafts : matDrafts.slice(0, 3);
     const rowClasses = [isRowBusy ? 'is-row-busy' : '', isHighlighted ? 'is-jump-highlight' : ''].filter(Boolean).join(' ') || undefined;
 
+    const coverSrc = resolveMaterialCoverSrc(r);
+    const proxyCoverSrc = `/api/materials/${encodeURIComponent(String(r.id))}/cover`;
+
     return (
       <tr
         key={`${section}-${r.id}`}
@@ -299,15 +306,31 @@ export default function PendingMaterials(
       >
         <td>
           <div className="topic-material">
-            <div className="topic-cover">
-              {r.cover ? (
+            <div
+              className="topic-cover is-zoomable"
+              role="button"
+              tabIndex={0}
+              title="点击放大查看作品封面"
+              aria-label={`放大查看 ${r.title || '作品'} 封面`}
+              onClick={() => coverSrc && setZoomCover({ src: coverSrc, alt: r.title || '作品封面', subtitle: `${platName} · ${a?.title || r.author || ''}` })}
+              onKeyDown={(e) => {
+                if ((e.key === 'Enter' || e.key === ' ') && coverSrc) {
+                  e.preventDefault();
+                  setZoomCover({ src: coverSrc, alt: r.title || '作品封面', subtitle: `${platName} · ${a?.title || r.author || ''}` });
+                }
+              }}
+            >
+              {coverSrc ? (
                 <img
-                  src={r.cover}
+                  src={coverSrc}
                   loading="lazy"
                   referrerPolicy="no-referrer"
                   alt="作品封面"
                   onError={(e) => {
-                    e.currentTarget.style.display = 'none';
+                    if (!e.currentTarget.dataset.proxied && r.id) {
+                      e.currentTarget.dataset.proxied = '1';
+                      e.currentTarget.src = proxyCoverSrc;
+                    }
                   }}
                 />
               ) : (
@@ -317,7 +340,7 @@ export default function PendingMaterials(
             <div>
               <strong className="table-title">{r.title}</strong>
               <small>
-                <span className="badge">{platName}</span>{' '}
+                <span className={platformBadgeClass(platName)}>{platName}</span>{' '}
                 {isManual ? (
                   <span>{manualAuthorDisplay(r, c.me.name || c.me.username)}</span>
                 ) : (
@@ -349,7 +372,7 @@ export default function PendingMaterials(
                         </button>
                       </>
                     )}{' '}
-                    · <span title={r.duration != null && Number(r.duration) > 0 ? `原视频时长约 ${Math.round(Number(r.duration))} 秒` : '暂无视频时长信息'}>{formatDuration(r.duration)}</span>
+                    · <span title={r.duration != null && Number(r.duration) > 0 ? `原视频时长约 ${Math.round(Number(r.duration))} 秒` : '图文笔记或暂无视频时长信息'}>{formatDuration(r.duration, r)}</span>
                   </>
                 )}
               </small>
@@ -454,7 +477,7 @@ export default function PendingMaterials(
               赞 {count(r.likes)} · 评 {count(r.comments_count)}
             </strong>
             <small>
-              藏 {count(r.collects)} · 转 {count(r.shares)} · 播 {count(r.plays)}
+              藏 {count(r.collects)} · 转 {count(r.shares)}
             </small>
             {isManual ? (
               <div className="topic-comment-sub">
@@ -495,17 +518,6 @@ export default function PendingMaterials(
               ) : (
                 <small className="muted">{viral.noHitText}</small>
               )}
-            </div>
-            <div className="viral-metrics-inline">
-              <span>
-                倍数 <strong>{d.multiplier != null ? `${d.multiplier.toFixed(1)}倍` : '待补样本'}</strong>
-              </span>
-              <span>
-                评赞比 <strong>{d.comment_ratio != null ? `${(d.comment_ratio * 100).toFixed(1)}%` : '—'}</strong>
-              </span>
-              <span>
-                爆款分 <strong>{d.reference_score != null ? Number(d.reference_score).toFixed(2) : '—'}</strong>
-              </span>
             </div>
           </div>
         </td>
@@ -797,6 +809,8 @@ export default function PendingMaterials(
           }}
         />
       )}
+
+      <ImageLightbox image={zoomCover} onClose={() => setZoomCover(null)} />
     </>
   );
 }

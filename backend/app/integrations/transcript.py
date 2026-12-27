@@ -1606,13 +1606,6 @@ def execute_transcript(app, key, prepared, audit):
                     progress,
                 )
         raw_asr_text = text
-        progress(96, 'AI 模型校验纠正口播错别字')
-        text, proofread_ok, proofread_changed = polish_asr_transcript_with_meta(
-            app,
-            raw_asr_text,
-            title=material_title,
-            description=material_desc,
-        )
         with app.state.Session() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             user, _, _ = authorized_material(db, user_id, material_id, key)
@@ -1620,11 +1613,11 @@ def execute_transcript(app, key, prepared, audit):
             if not row or row.payload.get('token') != token:
                 raise HTTPException(409, '转写任务已变更，请重新提取')
             row.payload = {'material_id': material_id, 'status': 'completed', 'progress': 100,
-                           'stage': '逐字稿已保存（已完成 AI 错别字校验）' if proofread_ok else '逐字稿已保存',
-                           'text': text,
+                           'stage': '逐字稿已保存',
+                           'text': raw_asr_text,
                            'raw_asr_text': raw_asr_text,
-                           'proofread': proofread_ok,
-                           'proofread_changed': proofread_changed,
+                           'proofread': False,
+                           'proofread_changed': False,
                            'feishu': {'status': 'pending', 'message': '等待写入飞书作品表'}}
             row.updated_at = now()
             audit(db, user, '提取素材逐字稿', material_id)

@@ -3,6 +3,7 @@ import { Check, RefreshCw, Sparkles } from "lucide-react";
 import { api, post, type Row } from "../api";
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
+import ImageLightbox, { type LightboxImage } from "../components/ImageLightbox";
 import type { Ctx } from "../context";
 
 export type CoverRatio = "portrait" | "landscape" | "wechat_banner" | "square" | "wide";
@@ -120,6 +121,7 @@ export default function AiCoverPanel({
   const [busy, setBusy] = useState(false);
   const [attaching, setAttaching] = useState(false);
   const [error, setError] = useState("");
+  const [zoomCover, setZoomCover] = useState<LightboxImage | null>(null);
 
   useEffect(() => {
     setCoverTitle(String(draft.cover || draft.title || ""));
@@ -325,9 +327,22 @@ export default function AiCoverPanel({
             {previews.map((item: Row) => {
               const checked = availableSelected.includes(item.ratio as CoverRatio);
               return (
-                <label key={item.ratio} className={`ai-thumb-card ai-cover-pick${checked ? " is-selected" : ""}`}>
-                  <img src={item.preview_url} alt={item.label} loading="lazy" />
-                  <span className="ai-cover-pick-meta">
+                <div key={item.ratio} className={`ai-thumb-card ai-cover-pick${checked ? " is-selected" : ""}`}>
+                  <img
+                    src={item.preview_url}
+                    alt={item.label}
+                    loading="lazy"
+                    title="点击放大查看封面大图"
+                    style={{ cursor: "zoom-in" }}
+                    onClick={() =>
+                      setZoomCover({
+                        src: item.preview_url,
+                        alt: item.label || "AI 生成封面",
+                        subtitle: item.dimensions?.join("×") || "",
+                      })
+                    }
+                  />
+                  <label className="ai-cover-pick-meta" style={{ cursor: "pointer" }}>
                     <input
                       type="checkbox"
                       checked={checked}
@@ -338,8 +353,8 @@ export default function AiCoverPanel({
                       <strong>{item.label}</strong>
                       <small>{item.dimensions?.join("×")}</small>
                     </span>
-                  </span>
-                </label>
+                  </label>
+                </div>
               );
             })}
           </div>
@@ -369,6 +384,7 @@ export default function AiCoverPanel({
           </div>
         </div>
       )}
+      <ImageLightbox image={zoomCover} onClose={() => setZoomCover(null)} />
     </section>
   );
 }

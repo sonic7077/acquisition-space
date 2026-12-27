@@ -1,5 +1,6 @@
 import { Fragment, useState, type FormEvent } from "react";
 import { post, type Row } from "../api";
+import ImageLightbox, { type LightboxImage } from "../components/ImageLightbox";
 import { Field, getError, safeHttpUrl } from "../components/ui";
 
 type CommonsImage = {
@@ -30,29 +31,43 @@ export function IllustratedBody({ draft, onRemove, busy }: {
   onRemove?: (image: PlacedImage) => Promise<unknown>;
   busy?: boolean;
 }) {
+  const [zoomImg, setZoomImg] = useState<LightboxImage | null>(null);
   const images: PlacedImage[] = draft.review_images || [];
   if (!images.length) return <article className="script-body pending-script">{draft.body}</article>;
 
   function renderImages(position: number) {
-    return images.filter(image => image.after_paragraph === position).map(image => (
-      <figure key={image.id} className="review-placed-image">
-        <img src={`/api/drafts/${draft.id}/images/${image.id}`} alt={image.title} loading="lazy" />
-        <figcaption>
-          <ImageCredit image={image} />
-          {onRemove && <button type="button" disabled={busy} aria-label={`移除 ${image.title}`}
-            onClick={() => onRemove(image)}>移除图片</button>}
-        </figcaption>
-      </figure>
-    ));
+    return images.filter(image => image.after_paragraph === position).map(image => {
+      const imgUrl = `/api/drafts/${draft.id}/images/${image.id}`;
+      return (
+        <figure key={image.id} className="review-placed-image">
+          <img
+            src={imgUrl}
+            alt={image.title}
+            loading="lazy"
+            title="点击放大查看图片"
+            style={{ cursor: "zoom-in" }}
+            onClick={() => setZoomImg({ src: imgUrl, alt: image.title, subtitle: image.creator || "" })}
+          />
+          <figcaption>
+            <ImageCredit image={image} />
+            {onRemove && <button type="button" disabled={busy} aria-label={`移除 ${image.title}`}
+              onClick={() => onRemove(image)}>移除图片</button>}
+          </figcaption>
+        </figure>
+      );
+    });
   }
 
-  return <article className="script-body pending-script review-illustrated-body">
-    {renderImages(0)}
-    {paragraphs(draft.body).map((text, index) => <Fragment key={index}>
-      <p>{text}</p>
-      {renderImages(index + 1)}
-    </Fragment>)}
-  </article>;
+  return <>
+    <article className="script-body pending-script review-illustrated-body">
+      {renderImages(0)}
+      {paragraphs(draft.body).map((text, index) => <Fragment key={index}>
+        <p>{text}</p>
+        {renderImages(index + 1)}
+      </Fragment>)}
+    </article>
+    <ImageLightbox image={zoomImg} onClose={() => setZoomImg(null)} />
+  </>;
 }
 
 export function ReviewImagePicker({ draft, busy, onInsert }: {
@@ -69,6 +84,7 @@ export function ReviewImagePicker({ draft, busy, onInsert }: {
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState("");
   const [inserted, setInserted] = useState("");
+  const [zoomImg, setZoomImg] = useState<LightboxImage | null>(null);
   const parts = paragraphs(draft.body);
   const placed: PlacedImage[] = draft.review_images || [];
   const selectedPlaced = placed.some(image => image.page_id === selected?.page_id);
@@ -115,7 +131,14 @@ export function ReviewImagePicker({ draft, busy, onInsert }: {
     </div>}
     {selected && <div className="review-image-selection">
       <figure>
-        <img src={selected.preview_url} alt={selected.title} referrerPolicy="no-referrer" />
+        <img
+          src={selected.preview_url}
+          alt={selected.title}
+          referrerPolicy="no-referrer"
+          title="点击放大查看图片"
+          style={{ cursor: "zoom-in" }}
+          onClick={() => setZoomImg({ src: selected.preview_url, alt: selected.title, subtitle: selected.creator })}
+        />
         <figcaption><strong>{selected.title}</strong><ImageCredit image={selected} /></figcaption>
       </figure>
       <div className="review-image-placement">
@@ -136,5 +159,6 @@ export function ReviewImagePicker({ draft, busy, onInsert }: {
       {limitReached && <p className="muted">已插入 9 张图片。移除一张后可继续添加。</p>}
     </div>}
     {inserted && <p role="status">{inserted}</p>}
+    <ImageLightbox image={zoomImg} onClose={() => setZoomImg(null)} />
   </section>;
 }

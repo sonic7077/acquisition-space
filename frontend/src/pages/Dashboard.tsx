@@ -19,19 +19,10 @@ import {
 import { api, saveText, type Row } from "../api";
 import { Badge, Empty, Card, Notice, fmt, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
-import {
-  CAREER_STAGE_LIST,
-  CareerGrowthModal,
-  CareerStageBadge,
-  CareerStageIcon,
-  getCareerStageMeta,
-} from "../components/CareerStageKit";
-import { isTourAutoOnDashboard, setTourAutoOnDashboard } from "../components/OnboardingTour";
 import { type Ctx, useRows } from "../context";
 
 export default function Dashboard(c: Ctx) {
   const [data, setData] = useState<Row | null>(null);
-  const [growthOpen, setGrowthOpen] = useState(false);
   const [guideCollapsed, setGuideCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem("acq_dashboard_guide_collapsed") === "1";
@@ -39,21 +30,6 @@ export default function Dashboard(c: Ctx) {
       return false;
     }
   });
-  const [autoTourOnDashboard, setAutoTourOnDashboard] = useState<boolean>(() =>
-    isTourAutoOnDashboard(String(c.me.id || "")),
-  );
-  useEffect(() => {
-    setAutoTourOnDashboard(isTourAutoOnDashboard(String(c.me.id || "")));
-  }, [c.me.id]);
-  const toggleAutoTour = (checked: boolean) => {
-    setAutoTourOnDashboard(checked);
-    setTourAutoOnDashboard(String(c.me.id || ""), checked);
-    c.notify(
-      checked
-        ? "已开启：每次进入或刷新工作台将自动弹出新手引导"
-        : "已关闭：进入或刷新工作台不再自动弹出新手引导",
-    );
-  };
   useEffect(() => {
     api("/dashboard")
       .then(setData)
@@ -67,8 +43,6 @@ export default function Dashboard(c: Ctx) {
   const stats = data || {};
   const crm = stats.crm || {};
   const ob = stats.onboarding || {};
-  const career = stats.career || c.me.career || null;
-  const careerMeta = getCareerStageMeta(career?.stage);
   const toggleGuide = () => {
     setGuideCollapsed((prev) => {
       const next = !prev;
@@ -84,7 +58,7 @@ export default function Dashboard(c: Ctx) {
     {
       num: 1,
       title: "建立你的专业人设",
-      desc: "去「规则管理」填写姓名与所属行业并确认，按当前阶段（如 Lv.0 破土萌芽仅需 2 项核心）生成《老板说明书》。",
+      desc: "去「规则管理」填写老板名称与所属行业并确认，完善《老板说明书》12 项内容（每题问号提供行业专属参考）。",
       done: Boolean(ob.has_boss_manual),
       statusText: ob.has_boss_manual ? "已建立老板说明书" : "建议第 1 步完成",
       cta: ob.has_boss_manual ? "查看 / 管理档案" : "去建老板说明书",
@@ -149,17 +123,6 @@ export default function Dashboard(c: Ctx) {
             </strong>
           </div>
           <div className="onboarding-guide-controls">
-            <label
-              className="onboarding-auto-tour-toggle"
-              title="勾选后，每次进入或刷新工作台页面（#dashboard）都会重新弹出全流程操作引导"
-            >
-              <input
-                type="checkbox"
-                checked={autoTourOnDashboard}
-                onChange={(e) => toggleAutoTour(e.target.checked)}
-              />
-              <span>每次进入/刷新工作台开启新手引导</span>
-            </label>
             <button
               type="button"
               className="text-button"
@@ -210,87 +173,6 @@ export default function Dashboard(c: Ctx) {
           </div>
         )}
       </section>
-
-      {/* Career Stage & Content-Driven Growth Progression Banner */}
-      {career && (
-        <section
-          className={`career-growth-banner tone-${careerMeta.badgeTone}${career.can_upgrade ? " is-upgradable" : ""}`}
-          data-testid="dashboard-career-growth"
-        >
-          <div className="career-growth-main">
-            <div className="career-growth-title-row">
-              <CareerStageBadge stage={career.stage} canUpgrade={Boolean(career.can_upgrade)} />
-              <strong>{careerMeta.personaMode}</strong>
-              {career.can_upgrade ? (
-                <span className="career-upgrade-callout">
-                  <Sparkles size={13} /> 已具备升级至「{career.recommended_label}」的实战沉淀
-                </span>
-              ) : career.next_label ? (
-                <span className="muted">
-                  成长值 {career.growth_score ?? 0} 分 · 距离「{career.next_label}」进度 {career.progress_percent ?? 0}%
-                </span>
-              ) : (
-                <span className="muted">成长值 {career.growth_score ?? 0} 分 · 已达最高资历阶段</span>
-              )}
-            </div>
-            <div className="career-stage-ladder" aria-label="职业资历进阶路径">
-              {CAREER_STAGE_LIST.map((stage) => {
-                const isCur = stage.id === careerMeta.id;
-                const isPassed = stage.level < careerMeta.level;
-                return (
-                  <div
-                    key={stage.id}
-                    className={`career-ladder-step tone-${stage.badgeTone}${isCur ? " is-current" : isPassed ? " is-passed" : " is-upcoming"}`}
-                    title={`${stage.label} · ${stage.personaMode}：${stage.summary}`}
-                  >
-                    <span className="career-ladder-icon">
-                      <CareerStageIcon stage={stage.id} size={13} />
-                    </span>
-                    <span className="career-ladder-lv">Lv.{stage.level}</span>
-                    <strong>{stage.label}</strong>
-                  </div>
-                );
-              })}
-            </div>
-            <div className="career-growth-progress-row">
-              <progress className="career-progress-bar" max={100} value={career.progress_percent ?? 0} />
-              <div className="career-growth-mini-stats">
-                <span>过审稿件 <strong>{career.metrics?.drafts_approved ?? 0}</strong></span>
-                <span>手改打磨 <strong>{career.metrics?.manual_edits_count ?? 0}</strong></span>
-                <span>媒体/发布 <strong>{career.metrics?.published_or_assets_count ?? 0}</strong></span>
-                {Array.isArray(career.top_topics) && career.top_topics.length > 0 && (
-                  <span className="career-mini-topics">
-                    深耕：{career.top_topics.slice(0, 3).join(" / ")}
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-          <div className="career-growth-actions">
-            <button
-              type="button"
-              className={career.can_upgrade ? "primary" : ""}
-              onClick={() => setGrowthOpen(true)}
-            >
-              <Sparkles size={14} /> {career.can_upgrade ? "立即分析并升级人设" : "内容成长分析"}
-            </button>
-            {c.can("writers") && (
-              <button type="button" onClick={() => c.go("writers")}>
-                调整老板人设 <ArrowRight size={14} />
-              </button>
-            )}
-          </div>
-        </section>
-      )}
-
-      <CareerGrowthModal
-        c={c}
-        open={growthOpen}
-        onClose={() => setGrowthOpen(false)}
-        onApplied={() => {
-          api("/dashboard").then(setData).catch(() => {});
-        }}
-      />
 
       {/* Parallel Systems Entry Cards */}
       <div className="parallel-systems-section">

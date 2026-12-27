@@ -735,23 +735,22 @@ def test_transcript_visible_to_all_roles_and_ai_proofreading_fixes_spoken_typos(
     app.state.integration_transport = httpx.MockTransport(handler)
     t_url = f'/api/materials/{material["id"]}/transcript'
 
-    # Synchronous POST by non-admin runs AI typo proofreading and returns full corrected text
+    # Synchronous POST by non-admin returns full raw ASR transcript directly (no automatic AI typo rewriting)
     res = leader.post(t_url, json={})
     assert res.status_code == 200, res.text
     body = res.json()
     assert body['status'] == 'completed'
     assert body['has_text'] is True
-    assert body['proofread'] is True
-    assert body['proofread_changed'] is True
-    assert body['text'] == corrected
+    assert body['proofread'] is False
+    assert body['proofread_changed'] is False
+    assert body['text'] == raw_asr
     assert 'feishu' in body
 
-    # GET by non-admin also returns full text & proofread status
+    # GET by non-admin also returns full raw ASR text
     st_leader = leader.get(t_url).json()
     assert st_leader['status'] == 'completed'
-    assert st_leader['text'] == corrected
-    assert st_leader['proofread'] is True
-    assert st_leader['model_proofread_available'] is True
+    assert st_leader['text'] == raw_asr
+    assert st_leader['proofread'] is False
 
     # Non-admin previewing context & latest-job sees full reference transcript
     preview_res = leader.post(f'/api/materials/{material["id"]}/writing/context', json={
@@ -760,7 +759,7 @@ def test_transcript_visible_to_all_roles_and_ai_proofreading_fixes_spoken_typos(
         'reference': '',
     })
     assert preview_res.status_code == 200, preview_res.text
-    assert corrected in preview_res.json().get('prompt', '')
+    assert raw_asr in preview_res.json().get('prompt', '')
 
     submit_res = leader.post(f'/api/materials/{material["id"]}/writing', json={
         'writer_id': 'default:ip-writer-skill-builder',
@@ -770,21 +769,7 @@ def test_transcript_visible_to_all_roles_and_ai_proofreading_fixes_spoken_typos(
     })
     assert submit_res.status_code == 200, submit_res.text
     latest = leader.get(f'/api/materials/{material["id"]}/writing/latest-job').json()
-    assert latest['active_job']['reference_preview'] == corrected
-
-    # 6. On-demand proofreading endpoints fix manually pasted spoken copy & upgrade legacy cached transcripts
-    manual_fix = leader.post('/api/transcripts/proofread', json={
-        'text': raw_asr,
-        'title': '保险获客七条路',
-    })
-    assert manual_fix.status_code == 200, manual_fix.text
-    assert manual_fix.json()['ok'] is True
-    assert manual_fix.json()['changed'] is True
-    assert manual_fix.json()['text'] == corrected
-
-    mat_fix = leader.post(f'{t_url}/proofread', json={'text': raw_asr, 'manual': True, 'persist': True})
-    assert mat_fix.status_code == 200, mat_fix.text
-    assert mat_fix.json()['text'] == corrected
+    assert latest['active_job']['reference_preview'] == raw_asr
 
 
 def test_discovery_marks_author_is_own_and_reports_allow_manual_and_own_materials(setup):

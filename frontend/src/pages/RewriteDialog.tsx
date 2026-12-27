@@ -170,15 +170,13 @@ export default function RewriteDialog({
   const [recentJob, setRecentJob] = useState<Row | null>(null);
   const [checkingJob, setCheckingJob] = useState(false);
   const [pollError, setPollError] = useState('');
-  const [proofreading, setProofreading] = useState(false);
-  const [proofreadNote, setProofreadNote] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const jobPanel = useRef<HTMLDivElement>(null);
 
   const chosen = writers.find((w) => w.id === writerId);
   const skill = chosen?.is_system ? chosen.skill : personalSkill;
   const fallbackId = (personal.find((w) => w.is_default) || personal[0] || defaults.find((w) => w.skill === initialSkill) || defaults[0])?.id;
-  const kouboLocked = Boolean(c.me.career?.chosen && Number(c.me.career?.level || 0) < 2);
+  const kouboLocked = false;
 
   useEffect(() => {
     if (skill === 'viral-rewrite-writer') {
@@ -262,32 +260,6 @@ export default function RewriteDialog({
   }, [jobId, generating]);
 
   const valid = !!chosen && (skill !== 'viral-rewrite-writer' || (!!reference.trim() && confirmed));
-
-  async function runTranscriptProofread() {
-    const currentText = reference.trim();
-    if (!currentText || proofreading) return;
-    setProofreading(true);
-    setProofreadNote('正在通过 AI 模型校验纠正原始口播错别字…');
-    try {
-      const res = await c.run(() =>
-        post('/transcripts/proofread', {
-          text: currentText,
-          title: String(draft.title || ''),
-        }),
-      );
-      if (res?.text) {
-        setReference(String(res.text));
-        invalidate();
-        const msg = res.changed ? '✓ AI 已修正口播同音错别字与标点，请核对' : '✓ AI 校验完成，未发现明显口播错别字';
-        setProofreadNote(msg);
-        c.notify(msg);
-      } else {
-        setProofreadNote('');
-      }
-    } finally {
-      setProofreading(false);
-    }
-  }
 
   async function submit(generate: boolean) {
     if (!chosen) return;
@@ -389,26 +361,10 @@ export default function RewriteDialog({
           maxLength={20000}
           disabled={!!job}
           value={reference}
-          onChange={(e) => { setReference(e.target.value); setProofreadNote(''); if (skill !== 'viral-rewrite-writer') setConfirmed(false); invalidate(); }}
+          onChange={(e) => { setReference(e.target.value); if (skill !== 'viral-rewrite-writer') setConfirmed(false); invalidate(); }}
           placeholder="粘贴或核对原始口播全文；视频标题、描述不能代替逐字稿。"
         />
       </Field>
-      {!job && reference.trim().length >= 8 && (
-        <div className="button-row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <button
-            type="button"
-            disabled={busy || proofreading}
-            onClick={() => void runTranscriptProofread()}
-          >
-            {proofreading ? 'AI 校验纠错中…' : 'AI 校验纠错'}
-          </button>
-          {proofreadNote && (
-            <span className="muted" role="status" style={{ fontSize: 12 }}>
-              {proofreadNote}
-            </span>
-          )}
-        </div>
-      )}
       <label className="check-row">
         <input
           aria-label="我确认这是已核对的逐字稿"

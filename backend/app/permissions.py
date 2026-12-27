@@ -94,6 +94,7 @@ _SHARED_ROUTES = {
     '/api/leads/evaluation-rules/preview': ('materials', 'writers'),
     '/api/leads/ai-review': ('materials', 'writers'),
     '/api/materials/{key}/leads': ('materials', 'drafts'),
+    '/api/materials/{key}/cover': ('materials', 'drafts', 'assets'),
     '/api/leads/{key}/topic-keywords': ('materials', 'drafts'),
     '/api/knowledge/images': ('knowledge', 'assets'),
     '/api/knowledge/images/{image_id}/file': ('knowledge', 'assets'),
@@ -133,7 +134,7 @@ def role_permissions(db):
 
 def user_features(db, user):
     if user.role == 'admin':
-        return list(FEATURES) + ['users', 'settings']
+        return list(FEATURES) + ['users', 'settings', 'ops-corrections']
     return role_permissions(db).get(user.role, [])
 
 

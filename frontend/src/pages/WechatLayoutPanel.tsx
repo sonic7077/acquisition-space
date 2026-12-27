@@ -25,6 +25,7 @@ import {
 import { api, post, type Row } from "../api";
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
+import ImageLightbox, { type LightboxImage } from "../components/ImageLightbox";
 import type { Ctx } from "../context";
 
 type MofangTheme = {
@@ -355,6 +356,7 @@ export default function WechatLayoutPanel({
   const [saving, setSaving] = useState<boolean>(false);
   const [error, setError] = useState<string>("");
   const [notice, setNotice] = useState<string>("");
+  const [zoomImg, setZoomImg] = useState<LightboxImage | null>(null);
 
   useEffect(() => {
     setDisplayTitle(String(draft.title || ""));
@@ -985,7 +987,14 @@ export default function WechatLayoutPanel({
               <div className="wx-newspic-grid">
                 {insertOptions.images.slice(0, 20).map((img, i) => (
                   <div key={img.id} className="wx-newspic-card">
-                    <img src={img.preview_url} alt={img.filename} loading="lazy" />
+                    <img
+                      src={img.preview_url}
+                      alt={img.filename}
+                      loading="lazy"
+                      title="点击放大查看图片"
+                      style={{ cursor: "zoom-in" }}
+                      onClick={() => setZoomImg({ src: img.preview_url, alt: img.filename })}
+                    />
                     <span className={`wx-newspic-badge ${i === 0 ? "is-cover" : ""}`}>
                       {i === 0 ? "首图 · 封面" : `#${i + 1}`}
                     </span>
@@ -1647,6 +1656,7 @@ export default function WechatLayoutPanel({
           </div>
         </>
       )}
+      <ImageLightbox image={zoomImg} onClose={() => setZoomImg(null)} />
     </div>
   );
 }

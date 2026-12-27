@@ -29,6 +29,7 @@ import {
   Rocket,
   Compass,
   Sparkles,
+  ClipboardPen,
 } from "lucide-react";
 import { api, post, type Row } from "./api";
 
@@ -48,8 +49,11 @@ import {
 import AgentDeployModal from "./components/AgentDeployModal";
 import NodeCommandsModal from "./components/NodeCommandsModal";
 import { useLocalNodeStatus } from "./components/LocalNodeDeployBanner";
-import { CareerStageBadge, getCareerStageMeta } from "./components/CareerStageKit";
-import OnboardingTour, { isTourAutoOnDashboard, isTourCompleted } from "./components/OnboardingTour";
+import OnboardingTour, { isTourCompleted } from "./components/OnboardingTour";
+import {
+  useGlobalDatePickerAutoOpen,
+  useGlobalInputDraftCache,
+} from "./utils/globalFormEnhancements";
 import {
   isDifferentServerOrigin,
   notifyExecutorNodesUpdated,
@@ -83,6 +87,7 @@ import OpsTasks from "./pages/ops/OpsTasks";
 import OpsPosts from "./pages/ops/OpsPosts";
 import OpsInteractions from "./pages/ops/OpsInteractions";
 import OpsMonitors from "./pages/ops/OpsMonitors";
+import OpsCorrections from "./pages/ops/OpsCorrections";
 import CrmOverview from "./pages/crm/CrmOverview";
 import CrmCustomers from "./pages/crm/CrmCustomers";
 import CrmWechatSync from "./pages/crm/CrmWechatSync";
@@ -100,9 +105,9 @@ const ACQUISITION_GROUPS = [
       ["workshop-create", "内容创作（试用）", Sparkles],
       ["materials", "选题库", Lightbulb],
       ["pending-materials", "待处理素材", ListTodo],
-      ["authors", "对标博主", Users],
       ["drafts", "审稿", FileCheck],
       ["assets", "待发布任务", Clapperboard],
+      ["authors", "对标博主", Users],
     ],
   },
   {
@@ -115,6 +120,7 @@ const ACQUISITION_GROUPS = [
       ["ops-posts", "作品与数据", Video],
       ["ops-interactions", "评论与私信", MessagesSquare],
       ["ops-monitors", "监控与告警", Activity],
+      ["ops-corrections", "客户纠错", ClipboardPen],
     ],
   },
   {
@@ -193,6 +199,7 @@ const ACQUISITION_ONLY_PAGE_IDS = new Set([
   "ops-posts",
   "ops-interactions",
   "ops-monitors",
+  "ops-corrections",
   "reports",
   "writers",
   "help",
@@ -249,6 +256,7 @@ export default function App() {
     [publishDraftId, setPublishDraftId] = useState<string>(),
     [selectedSettingsTab, setSelectedSettingsTab] = useState<string>(),
     [selectedInteractionAccountId, setSelectedInteractionAccountId] = useState<string>(),
+    [selectedCorrectionId, setSelectedCorrectionId] = useState<string>(),
     [version, setVersion] = useState(0),
     [error, setError] = useState(""),
     [toast, setToast] = useState(""),
@@ -265,6 +273,7 @@ export default function App() {
     [notifUnread, setNotifUnread] = useState(0),
     [pendingPublishCount, setPendingPublishCount] = useState(0),
     [pendingMaterialsCount, setPendingMaterialsCount] = useState(0),
+    [unreadCorrectionsCount, setUnreadCorrectionsCount] = useState(0),
     [unreadDmCount, setUnreadDmCount] = useState(0),
     [accountHealth, setAccountHealth] = useState<AccountHealthSummary>(EMPTY_ACCOUNT_HEALTH),
     [unreadCommentCount, setUnreadCommentCount] = useState(0),
@@ -296,6 +305,8 @@ export default function App() {
     return parts.length ? `评论与私信（${parts.join(" · ")}）` : "评论与私信";
   })();
   const sessionId = me?.id;
+  useGlobalDatePickerAutoOpen();
+  useGlobalInputDraftCache(sessionId ? String(sessionId) : "", page);
   const refresh = () => setVersion((v) => v + 1);
   const notify = (s: string) => {
     setToast(s);
@@ -400,6 +411,7 @@ export default function App() {
       setNotifUnread(0);
       setPendingPublishCount(0);
       setPendingMaterialsCount(0);
+      setUnreadCorrectionsCount(0);
       setUnreadDmCount(0);
       setAccountHealth(EMPTY_ACCOUNT_HEALTH);
       setTranscriptQueue({ active_count: 0, running_count: 0, queued_count: 0, syncing_count: 0, items: [] });
@@ -434,6 +446,7 @@ export default function App() {
           setNotifUnread(Number(res.unread_count || 0));
           setPendingPublishCount(Number(res.pending_publish?.count || 0));
           setPendingMaterialsCount(Number(res.pending_materials?.count || 0));
+          setUnreadCorrectionsCount(Number(res.unread_corrections?.count || 0));
           if (res.unread_interactions && typeof res.unread_interactions === "object") {
             setUnreadDmCount(Number(res.unread_interactions.dm_count || 0));
             setUnreadCommentCount(Number(res.unread_interactions.comment_count || 0));
@@ -562,9 +575,6 @@ export default function App() {
     clearRowsCache();
     setVersion((v) => v + 1);
     setNotifPulse((n) => n + 1);
-    if (me?.id && page === "dashboard" && !tourOpenRef.current && isTourAutoOnDashboard(String(me.id))) {
-      window.setTimeout(() => setTourOpen(true), 240);
-    }
     try {
       const checkNewBuild = (async () => {
         try {
@@ -639,6 +649,7 @@ export default function App() {
     setPublishDraftId(next === "ops-tasks/new" ? selectedId : undefined);
     setSelectedSettingsTab(next === "settings" ? selectedId : undefined);
     setSelectedInteractionAccountId(next === "ops-interactions" ? selectedId : undefined);
+    setSelectedCorrectionId(next === "ops-corrections" ? selectedId : undefined);
     setReportMaterialId(next === "reports" ? selectedId : undefined);
     setSelectedMaterialId(next === "materials" || next === "pending-materials" ? selectedId : undefined);
     setSelectedKnowledgeDirId(next === "knowledge" ? selectedId : undefined);
@@ -692,30 +703,13 @@ export default function App() {
       return;
     }
     const uid = String(me.id);
-    const isInitialEntry = tourInitUserRef.current !== uid;
-    const prevPage = prevPageRef.current;
-    prevPageRef.current = page;
-
-    if (isInitialEntry) {
-      tourInitUserRef.current = uid;
-      const shouldOpenOnInit =
-        (page === "dashboard" && isTourAutoOnDashboard(uid)) || !isTourCompleted(uid);
-      if (!shouldOpenOnInit) return;
-      const timer = window.setTimeout(() => setTourOpen(true), 420);
-      return () => window.clearTimeout(timer);
-    }
-
-    if (
-      prevPage !== null &&
-      prevPage !== "dashboard" &&
-      page === "dashboard" &&
-      !tourOpenRef.current &&
-      isTourAutoOnDashboard(uid)
-    ) {
-      const timer = window.setTimeout(() => setTourOpen(true), 260);
-      return () => window.clearTimeout(timer);
-    }
-  }, [me?.id, page]);
+    if (tourInitUserRef.current === uid) return;
+    tourInitUserRef.current = uid;
+    // Item 13: Only auto-open the onboarding tour on the customer's very first use of the system
+    if (isTourCompleted(uid, Boolean(me.onboarding_seen))) return;
+    const timer = window.setTimeout(() => setTourOpen(true), 420);
+    return () => window.clearTimeout(timer);
+  }, [me?.id, me?.onboarding_seen]);
 
   if (!ready)
     return (
@@ -726,14 +720,11 @@ export default function App() {
   if (!me)
     return (
       <Login
-        onLogin={(u, pickedStage) => {
+        onLogin={(u) => {
           const rawHash = location.hash.slice(1).split("?")[0];
           const requested = rawHash ? currentPage() : "";
           const canKeepRequested = Boolean(requested && canUseFeature(u, requested));
-          if (pickedStage && canUseFeature(u, "writers") && (!rawHash || rawHash === "dashboard")) {
-            location.hash = "writers";
-            setPage("writers");
-          } else if (u.role !== "admin" && (!rawHash || rawHash === "dashboard" || !canKeepRequested)) {
+          if (u.role !== "admin" && (!rawHash || rawHash === "dashboard" || !canKeepRequested)) {
             const landing = canUseFeature(u, "help")
               ? "help"
               : (ALL.find(([id]) => canUseFeature(u, id as string))?.[0] as string | undefined);
@@ -749,12 +740,6 @@ export default function App() {
             }
           }
           setMe(u);
-          if (pickedStage) {
-            const meta = getCareerStageMeta(pickedStage);
-            notify(`已按「${meta.label}」匹配${meta.personaMode}，可立即查看或生成专属老板说明书`);
-          } else if (u?.career_auto_assessed?.reason) {
-            notify(String(u.career_auto_assessed.reason));
-          }
         }}
       />
     );
@@ -797,32 +782,6 @@ export default function App() {
             <span>{activeSystem === "crm" ? "私域沉淀 · 智能跟进" : "内容驱动 · 持续获客"}</span>
           </div>
         </a>
-        {canAnyCrm && (
-          <div className="system-switcher" role="tablist" aria-label="平行系统切换">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeSystem === "acquisition"}
-              className={activeSystem === "acquisition" ? "active" : ""}
-              onClick={() => switchSystem("acquisition")}
-              title="切换至获客系统"
-            >
-              <Rocket size={13} />
-              <span>获客系统</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeSystem === "crm"}
-              className={activeSystem === "crm" ? "active crm" : ""}
-              onClick={() => switchSystem("crm")}
-              title="切换至客户关系管理系统（CRM）"
-            >
-              <Briefcase size={13} />
-              <span>客户 CRM</span>
-            </button>
-          </div>
-        )}
         <div className="workspace-label">
           {activeSystem === "crm" ? "共享知识库 · 平行系统" : "团队工作空间"} <span>LOCAL</span>
         </div>
@@ -871,6 +830,15 @@ export default function App() {
                         aria-hidden="true"
                       >
                         {pendingPublishCount > 99 ? "99+" : pendingPublishCount}
+                      </span>
+                    )}
+                    {id === "ops-corrections" && unreadCorrectionsCount > 0 && (
+                      <span
+                        className="nav-alert-badge"
+                        data-testid="ops-corrections-badge"
+                        aria-hidden="true"
+                      >
+                        {unreadCorrectionsCount > 99 ? "99+" : unreadCorrectionsCount}
                       </span>
                     )}
                     {id === "ops-accounts" && expiredAccountsCount > 0 && (
@@ -1180,14 +1148,6 @@ export default function App() {
               <RefreshCw size={17} className={refreshing ? "spin" : undefined} />
             </button>
             <span className="header-divider" />
-            {me.career?.stage && (
-              <CareerStageBadge
-                stage={me.career.stage}
-                canUpgrade={Boolean(me.career.can_upgrade)}
-                compact
-                onClick={can("writers") ? () => go("writers") : undefined}
-              />
-            )}
             <div className="avatar">{me.name.slice(0, 1)}</div>
             <div className="user-summary">
               {me.name}
@@ -1236,6 +1196,7 @@ export default function App() {
                     "crm-customers": "维护客户 360° 档案、按天微信沟通与想法意图洞察、家庭成员、体检报告 AI 总结、保单与智能推荐方案。",
                     "crm-wechat-sync": "按微信通讯录标签精准导出客户聊天记录，AI 分析客户想法与意图并按天导入客户档案与知识库「7-客户档案」。",
                     "crm-resources": "从共享知识库收藏高频发客资料，一键复制发送给客户。",
+                    "ops-corrections": "追踪客户对默认文案、短视频、排版及封面 Skill 生成结果的手动修改与参数改造，助力默认 Skill 持续优化。",
                   } as Row
                 )[page] || "每一步有记录，让团队协作更清晰。"}
               </p>
@@ -1371,6 +1332,13 @@ export default function App() {
             />
           ) : page === "ops-monitors" ? (
             <OpsMonitors {...ctx} />
+          ) : page === "ops-corrections" ? (
+            <OpsCorrections
+              {...ctx}
+              initialCorrectionId={selectedCorrectionId}
+              onConsumeInitialCorrection={() => setSelectedCorrectionId(undefined)}
+              onReadChange={() => setNotifPulse((n) => n + 1)}
+            />
           ) : page === "reports" ? (
             <Reports key={reportMaterialId || "reports"} {...ctx} materialId={reportMaterialId} />
           ) : (

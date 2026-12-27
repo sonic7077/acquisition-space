@@ -10,6 +10,7 @@ import {
 import { api, post, patch, type Row } from '../api';
 import { Card, Field, Notice, Badge, Empty, Modal, fmt } from '../components/ui';
 import CartoonLoading from '../components/CartoonLoading';
+import ImageLightbox, { type LightboxImage } from '../components/ImageLightbox';
 import { type Ctx, useRows, useRowsState } from '../context';
 import {
   PLATFORMS,
@@ -25,6 +26,8 @@ import {
   formatDuration,
   isManualMaterial,
   manualAuthorDisplay,
+  platformBadgeClass,
+  resolveMaterialCoverSrc,
   scrollMaterialRowIntoView,
   sourcePlatform,
   transcriptLabel,
@@ -32,28 +35,30 @@ import {
   transcriptSyncTime,
 } from './materialHelpers';
 
-const DEFAULT_PLATFORMS = ['douyin'];
+const DEFAULT_PLATFORMS = ['douyin', 'xiaohongshu', 'wechat_channels'];
 const DEFAULT_PUBLISH_TIME = '180';
 const PUBLISH_TIME_PRESETS = [
   { value: '0', label: '时间不限' },
-  { value: '1', label: '最近一天' },
-  { value: '7', label: '最近一周' },
   { value: '30', label: '最近一个月' },
+  { value: '90', label: '最近三个月' },
   { value: '180', label: '最近半年' },
 ] as const;
-const NATIVE_PUBLISH_TIMES = new Set(['0', '1', '7', '180']);
+const NATIVE_PUBLISH_TIMES = new Set(['0', '180']);
 function publishTimeLabel(value: string) {
   const preset = PUBLISH_TIME_PRESETS.find((item) => item.value === value);
   return preset ? preset.label : `最近 ${value} 天`;
 }
 function publishTimeHelp(value: string, douyinMode: string) {
   if (value === '180' && douyinMode === 'low_fan_v3') {
-    return '抖音「官方低粉爆款直搜」接口原生仅支持 3/7/30 天或不限，选「最近半年」时按不限时间拉取后自动精准筛选最近 180 天内发布的作品。';
+    return '抖音「官方低粉爆款直搜」接口原生仅支持近 30 天或不限，选「最近半年」时按不限时间拉取后自动精准筛选最近 180 天内发布的作品。';
   }
   if (value === '30') {
     return douyinMode === 'low_fan_v3'
       ? '抖音「官方低粉爆款」原生支持近 30 天筛选；其他平台按最近半年拉取后自动精准截断近 30 天。'
-      : '平台按最近半年拉取后，自动精准筛选最近 30 天内发布的作品（常青爆款建议选「最近半年」或「时间不限」）。';
+      : '平台按最近半年拉取后，自动精准筛选最近 30 天内发布的作品（常青爆款建议选「最近三个月」或「最近半年」）。';
+  }
+  if (value === '90') {
+    return '平台按最近半年拉取后，自动精准筛选最近 90 天（三个月）内发布的作品。';
   }
   if (!NATIVE_PUBLISH_TIMES.has(value)) return `已自定义最近 ${value} 天：平台按最接近时间范围拉取后，自动精准筛选最近 ${value} 天内发布的作品。`;
   return '';
@@ -147,7 +152,9 @@ export default function Topics(
     [personaExcludeText, setPersonaExcludeText] = useState(''),
     [personaExcludeTouched, setPersonaExcludeTouched] = useState(false),
     [calibratingPersona, setCalibratingPersona] = useState(false),
-    [calibrationResult, setCalibrationResult] = useState<Row | null>(null);
+    [editingExcludeModal, setEditingExcludeModal] = useState(false),
+    [excludeDraft, setExcludeDraft] = useState(''),
+    [zoomCover, setZoomCover] = useState<LightboxImage | null>(null);
 
   async function runRowAction(
     id: string,
@@ -289,38 +296,38 @@ export default function Topics(
   }, [c.version]);
 
   async function handleCalibrateWithPersona() {
-    const trimmed = keywords.trim();
-    if (!trimmed) {
-      c.notify('请先输入一个想搜索的关键词，再点击按人设校准');
+    const seed = keywords.trim() || String(personaCtx?.industry || '').trim();
+    if (!seed) {
+      c.notify('请先输入一个想搜索的关键词，再点击按关键词联想校准');
       keywordInputRef.current?.focus();
       return;
     }
     setCalibratingPersona(true);
     try {
-      const res = await post('/collection/persona-calibrate', { keywords: trimmed });
-      setCalibrationResult(res);
+      const res = await post('/collection/persona-calibrate', { keywords: seed });
+      const sug: string[] = Array.isArray(res?.suggested_keywords)
+        ? res.suggested_keywords.map((s: any) => String(s || '').trim()).filter(Boolean)
+        : [];
+      const exc: string[] = Array.isArray(res?.exclude_terms)
+        ? res.exclude_terms.map((s: any) => String(s || '').trim()).filter(Boolean)
+        : [];
+      if (sug.length) {
+        setKeywords(sug.join('，'));
+      }
+      if (exc.length && !personaExcludeTouched) {
+        setPersonaExcludeText(exc.join('，'));
+      }
+      c.notify(
+        sug.length
+          ? `已按关键词联想校准并直接填充 ${sug.length} 个推荐搜索词`
+          : '已完成关键词联想校准',
+      );
+      keywordInputRef.current?.focus();
     } catch (err) {
-      c.notify(err instanceof Error ? err.message : '人设校准失败，请稍后重试');
+      c.notify(err instanceof Error ? err.message : '关键词联想校准失败，请稍后重试');
     } finally {
       setCalibratingPersona(false);
     }
-  }
-
-  function applyCalibrationResult() {
-    if (!calibrationResult) return;
-    const sug: string[] = Array.isArray(calibrationResult.suggested_keywords)
-      ? calibrationResult.suggested_keywords.filter(Boolean)
-      : [];
-    const exc: string[] = Array.isArray(calibrationResult.exclude_terms)
-      ? calibrationResult.exclude_terms.filter(Boolean)
-      : [];
-    if (sug.length) setKeywords(sug.join('，'));
-    if (exc.length) {
-      setPersonaExcludeText(exc.join('，'));
-      setPersonaExcludeTouched(true);
-    }
-    setCalibrationResult(null);
-    c.notify('已采纳人设校准后的精准搜索词与排除词');
   }
 
   // Self-heal quickly if initial /collection/status hit a brief deploy restart (502/503/504)
@@ -906,12 +913,12 @@ export default function Topics(
           <div
             style={{
               margin: '10px 0 12px',
-              padding: '12px 14px',
+              padding: '10px 14px',
               borderRadius: 10,
               background: '#f8fafc',
               border: '1px solid #e2e8f0',
               display: 'grid',
-              gap: 10,
+              gap: 8,
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
@@ -926,10 +933,10 @@ export default function Topics(
                   className="persona-calibrate-btn"
                   disabled={calibratingPersona}
                   onClick={handleCalibrateWithPersona}
-                  title="先根据你的老板说明书/老板档案判断业务边界，给出精准搜索词与非目标排除词"
+                  title="结合当前输入词与老板档案联想推荐词，并直接填充到搜索关键词输入框"
                 >
                   {calibratingPersona ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
-                  {calibratingPersona ? '人设分析中…' : '按人设校准搜索词'}
+                  {calibratingPersona ? '联想校准中…' : '按关键词联想校准'}
                 </button>
               </div>
             </div>
@@ -940,61 +947,21 @@ export default function Topics(
               </p>
             )}
 
-            {calibrationResult && (
-              <div
-                style={{
-                  padding: '10px 12px',
-                  borderRadius: 8,
-                  background: '#eff6ff',
-                  border: '1px solid #bfdbfe',
-                  display: 'grid',
-                  gap: 8,
-                  fontSize: 12,
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', fontSize: 12 }}>
+              <span className="muted" style={{ minWidth: 0, flex: '1 1 260px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                非目标词：{personaExcludeText.trim() ? personaExcludeText.trim() : '暂未设置非目标过滤词'}
+              </span>
+              <button
+                type="button"
+                className="text-button"
+                style={{ fontSize: 12, fontWeight: 600, flexShrink: 0 }}
+                onClick={() => {
+                  setExcludeDraft(personaExcludeText);
+                  setEditingExcludeModal(true);
                 }}
               >
-                <div style={{ color: '#1e3a8a', fontWeight: 500 }}>
-                  人设校准建议（{calibrationResult.mode === 'ai' ? 'AI 语义分析' : '行业规则引擎'}）：{calibrationResult.rationale}
-                </div>
-                {Array.isArray(calibrationResult.suggested_keywords) && calibrationResult.suggested_keywords.length > 0 && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span className="muted">推荐精准词：</span>
-                    {calibrationResult.suggested_keywords.map((kw: string) => (
-                      <span key={kw} className="badge good" style={{ cursor: 'pointer' }} onClick={() => setKeywords(kw)} title="点击仅采用此词">
-                        {kw}
-                      </span>
-                    ))}
-                  </div>
-                )}
-                {Array.isArray(calibrationResult.exclude_terms) && calibrationResult.exclude_terms.length > 0 && (
-                  <div className="muted">
-                    建议排除词：{calibrationResult.exclude_terms.join('、')}
-                  </div>
-                )}
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <button type="button" className="primary" onClick={applyCalibrationResult}>
-                    一键采纳精准词与排除词
-                  </button>
-                  <button type="button" className="text-button" onClick={() => setCalibrationResult(null)}>
-                    暂不使用
-                  </button>
-                </div>
-              </div>
-            )}
-
-            <div className="field" style={{ margin: 0 }}>
-              <label htmlFor="topic-persona-excludes" style={{ fontSize: 12 }}>
-                排除非目标词（逗号分隔，命中即在入库前自动过滤，可自由增删）
-              </label>
-              <input
-                id="topic-persona-excludes"
-                type="text"
-                value={personaExcludeText}
-                onChange={(e) => {
-                  setPersonaExcludeText(e.target.value);
-                  setPersonaExcludeTouched(true);
-                }}
-                placeholder="例如：城乡居民养老保险，农保缴费，社保开户，政务服务中心"
-              />
+                修改
+              </button>
             </div>
           </div>
 
@@ -1305,12 +1272,32 @@ export default function Topics(
             : '';
         const isHighlighted = highlightedRow?.id === r.id && highlightedRow?.section === 'active';
         const rowClass = [isRowBusy ? 'is-row-busy' : '', isHighlighted ? 'is-jump-highlight' : ''].filter(Boolean).join(' ') || undefined;
+        const coverSrc = resolveMaterialCoverSrc(r);
+        const proxyCoverSrc = `/api/materials/${encodeURIComponent(String(r.id))}/cover`;
         return <tr key={r.id} data-material-section="active" data-material-id={r.id} className={rowClass}>
-          <td><div className="topic-material"><div className="topic-cover">{r.cover ? <img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className="badge">{platName}</span> {isManual ? (
+          <td><div className="topic-material"><div
+            className="topic-cover is-zoomable"
+            role="button"
+            tabIndex={0}
+            title="点击放大查看作品封面"
+            aria-label={`放大查看 ${r.title || '作品'} 封面`}
+            onClick={() => coverSrc && setZoomCover({ src: coverSrc, alt: r.title || '作品封面', subtitle: `${platName} · ${a?.title || r.author || ''}` })}
+            onKeyDown={(e) => {
+              if ((e.key === 'Enter' || e.key === ' ') && coverSrc) {
+                e.preventDefault();
+                setZoomCover({ src: coverSrc, alt: r.title || '作品封面', subtitle: `${platName} · ${a?.title || r.author || ''}` });
+              }
+            }}
+          >{coverSrc ? <img src={coverSrc} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={(e) => {
+            if (!e.currentTarget.dataset.proxied && r.id) {
+              e.currentTarget.dataset.proxied = '1';
+              e.currentTarget.src = proxyCoverSrc;
+            }
+          }} /> : <span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className={platformBadgeClass(platName)}>{platName}</span> {isManual ? (
             <span>{manualAuthorDisplay(r, c.me.name || c.me.username)}</span>
           ) : (
             <>
-              <button className="text-button" onClick={() => c.go('authors')}>{a?.title || r.author || '未记录作者'}</button> · <span title={followersHint}>粉丝 {followersDisplay}</span>{canRefreshFans && a && <> <button type="button" className="text-button" style={{ fontSize: 11, padding: '0 2px' }} disabled={Boolean(rowActionBusy)} title="立即获取该博主实时粉丝数（消耗 1 次当日采集配额）" onClick={() => void handleRefreshAuthorFollowers(r.id, a)}>{isRowBusy && rowActionBusy?.action === 'refresh-author' ? '刷新中…' : '刷新'}</button></>} · <span title={r.duration != null && Number(r.duration) > 0 ? `原视频时长约 ${Math.round(Number(r.duration))} 秒` : '暂无视频时长信息'}>{formatDuration(r.duration)}</span>
+              <button className="text-button" onClick={() => c.go('authors')}>{a?.title || r.author || '未记录作者'}</button> · <span title={followersHint}>粉丝 {followersDisplay}</span>{canRefreshFans && a && <> <button type="button" className="text-button" style={{ fontSize: 11, padding: '0 2px' }} disabled={Boolean(rowActionBusy)} title="立即获取该博主实时粉丝数（消耗 1 次当日采集配额）" onClick={() => void handleRefreshAuthorFollowers(r.id, a)}>{isRowBusy && rowActionBusy?.action === 'refresh-author' ? '刷新中…' : '刷新'}</button></>} · <span title={r.duration != null && Number(r.duration) > 0 ? `原视频时长约 ${Math.round(Number(r.duration))} 秒` : '图文笔记或暂无视频时长信息'}>{formatDuration(r.duration, r)}</span>
             </>
           )}</small><small>
             来源词：{sourceKeyword ? <mark className="topic-source-keyword">{sourceKeyword}</mark> : (r.legacy_source ? '保险行业历史存档' : '手工录入')}
@@ -1332,7 +1319,7 @@ export default function Topics(
           <td>
             <div className="topic-metrics">
               <strong>赞 {count(r.likes)} · 评 {count(r.comments_count)}</strong>
-              <small>藏 {count(r.collects)} · 转 {count(r.shares)} · 播 {count(r.plays)}</small>
+              <small>藏 {count(r.collects)} · 转 {count(r.shares)}</small>
               {isManual ? (
                 <div className="topic-comment-sub">
                   <small className="muted">本人手工录入素材</small>
@@ -1389,17 +1376,6 @@ export default function Topics(
                   </div>
                 )) : <small className="muted">{viral.noHitText}</small>}
               </div>
-              <div className="viral-metrics-inline">
-                <span>倍数 <strong>{d.multiplier != null ? `${d.multiplier.toFixed(1)}倍` : '待补样本'}</strong></span>
-                <span>评赞比 <strong>{d.comment_ratio != null ? `${(d.comment_ratio * 100).toFixed(1)}%` : '—'}</strong></span>
-                <span>爆款分 <strong>{d.reference_score != null ? Number(d.reference_score).toFixed(2) : '—'}</strong></span>
-              </div>
-              <details className="viral-detail">
-                <summary>指标明细</summary>
-                <small>同博主有效样本 {r.author_sample_count || 0} 条 · 中位赞 {count(r.author_sample_median_likes)} · 分母 {count(d.denominator)}</small>
-                <small>点赞档位：{d.like_level || '未知'} · 评赞比档位：{d.comment_ratio_level || '未知'}</small>
-                <small>{d.likes_delta != null ? `本轮涨赞 ${d.likes_delta} · 观测间隔 ${Math.round(d.observation_seconds / 60)} 分钟` : '需至少两轮采集快照才可计算涨赞'}</small>
-              </details>
             </div>
           </td>
           <td>
@@ -1547,12 +1523,31 @@ export default function Topics(
                       <td>
                         <div className="topic-material">
                           <div className="topic-cover">
-                            {r.cover ? <img src={r.cover} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <span>素材</span>}
+                            {(() => {
+                              const exCover = resolveMaterialCoverSrc(r);
+                              const exProxy = `/api/materials/${encodeURIComponent(String(r.id))}/cover`;
+                              return exCover ? (
+                                <img
+                                  src={exCover}
+                                  loading="lazy"
+                                  referrerPolicy="no-referrer"
+                                  alt="作品封面"
+                                  style={{ cursor: 'zoom-in' }}
+                                  onClick={() => setZoomCover({ src: exCover, alt: r.title || '作品封面', subtitle: sourcePlatform(r) })}
+                                  onError={(e) => {
+                                    if (!e.currentTarget.dataset.proxied && r.id) {
+                                      e.currentTarget.dataset.proxied = '1';
+                                      e.currentTarget.src = exProxy;
+                                    }
+                                  }}
+                                />
+                              ) : <span>素材</span>;
+                            })()}
                           </div>
                           <div>
                             <strong className="table-title">{r.title}</strong>
                             <small>
-                              <span className="badge">{sourcePlatform(r)}</span> {isManualMaterial(r) ? manualAuthorDisplay(r, c.me.name || c.me.username) : (a?.title || r.author || '未记录作者')}
+                              <span className={platformBadgeClass(sourcePlatform(r))}>{sourcePlatform(r)}</span> {isManualMaterial(r) ? manualAuthorDisplay(r, c.me.name || c.me.username) : (a?.title || r.author || '未记录作者')}
                               {sourceKeyword ? <> · 来源词：<mark className="topic-source-keyword">{sourceKeyword}</mark></> : null}
                             </small>
                             <div className="button-row">
@@ -1804,5 +1799,46 @@ export default function Topics(
         </form>
       </details>
     </Modal>}
+
+    {editingExcludeModal && (
+      <Modal title="修改非目标排除词" onClose={() => setEditingExcludeModal(false)}>
+        <p className="muted" style={{ marginTop: 0, lineHeight: 1.6 }}>
+          多个非目标词请用中文或英文逗号分隔，搜索命中非目标词的作品会在入库前自动过滤。
+        </p>
+        <Field label="当前非目标词">
+          <textarea
+            rows={4}
+            value={excludeDraft}
+            onChange={(e) => setExcludeDraft(e.target.value)}
+            placeholder="例如：城乡居民养老保险，农保缴费，社保开户，政务服务中心"
+          />
+        </Field>
+        <div className="modal-actions">
+          {Array.isArray(personaCtx?.default_exclude_terms) && personaCtx.default_exclude_terms.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setExcludeDraft(personaCtx.default_exclude_terms.join('，'))}
+            >
+              恢复默认推荐词
+            </button>
+          )}
+          <button type="button" onClick={() => setEditingExcludeModal(false)}>取消</button>
+          <button
+            type="button"
+            className="primary"
+            onClick={() => {
+              setPersonaExcludeText(excludeDraft.trim());
+              setPersonaExcludeTouched(true);
+              setEditingExcludeModal(false);
+              c.notify('非目标词已更新');
+            }}
+          >
+            保存非目标词
+          </button>
+        </div>
+      </Modal>
+    )}
+
+    <ImageLightbox image={zoomCover} onClose={() => setZoomCover(null)} />
   </>;
 }

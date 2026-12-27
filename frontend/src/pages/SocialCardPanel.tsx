@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { Check, LayoutTemplate, Sparkles, X, ZoomIn } from "lucide-react";
+import { Check, LayoutTemplate, Sparkles } from "lucide-react";
 import { api, post, type Row } from "../api";
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
+import ImageLightbox from "../components/ImageLightbox";
 import type { Ctx } from "../context";
 
 type PresetStyle = { id: "editorial" | "grid"; name: string; description: string };
@@ -492,39 +493,37 @@ export default function SocialCardPanel({
                     className="web-pick-img-wrap social-card-img-wrap"
                     role="button"
                     tabIndex={0}
-                    aria-pressed={picked}
-                    aria-label={`${picked ? "取消勾选" : "勾选"}${item.label}`}
-                    onClick={() => !attaching && toggleFile(item.filename)}
+                    title="点击放大查看高清大图"
+                    aria-label={`放大预览 ${item.label}`}
+                    style={{ cursor: "zoom-in" }}
+                    onClick={() => setZoomItem(item)}
                     onKeyDown={(e) => {
-                      if ((e.key === "Enter" || e.key === " ") && !attaching) {
+                      if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
-                        toggleFile(item.filename);
+                        setZoomItem(item);
                       }
                     }}
                   >
                     <img src={item.preview_url} alt={item.label} loading="lazy" />
                     {picked && <span className="web-pick-badge">已选</span>}
                     {attached && !picked && <span className="web-pick-badge is-attached">已关联</span>}
-                    <button
-                      type="button"
-                      className="social-zoom-btn"
-                      aria-label={`放大预览 ${item.label}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setZoomItem(item);
-                      }}
-                    >
-                      <ZoomIn size={13} />
-                    </button>
                   </div>
-                  <div className="web-pick-meta">
-                    <strong title={item.label}>{item.label}</strong>
+                  <label className="web-pick-meta social-card-select-row">
+                    <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={picked}
+                        disabled={attaching}
+                        onChange={() => toggleFile(item.filename)}
+                      />
+                      <strong title={item.label}>{item.label}</strong>
+                    </span>
                     <small className="muted">
                       {roleText} · {item.ratio}
                       {item.dimensions?.length ? ` · ${item.dimensions.join("×")}` : ""}
                       {attached ? " · 已关联" : ""}
                     </small>
-                  </div>
+                  </label>
                 </div>
               );
             })}
@@ -532,29 +531,18 @@ export default function SocialCardPanel({
         </div>
       )}
 
-      {zoomItem && (
-        <div
-          className="social-lightbox"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`大图预览：${zoomItem.label}`}
-          onClick={() => setZoomItem(null)}
-        >
-          <div className="social-lightbox-inner" onClick={(e) => e.stopPropagation()}>
-            <div className="social-lightbox-head">
-              <strong>{zoomItem.label}</strong>
-              <small className="muted">
-                {zoomItem.ratio}
-                {zoomItem.dimensions?.length ? ` · ${zoomItem.dimensions.join("×")}` : ""}
-              </small>
-              <button type="button" className="icon-button" aria-label="关闭大图预览" onClick={() => setZoomItem(null)}>
-                <X size={18} />
-              </button>
-            </div>
-            <img src={zoomItem.preview_url} alt={zoomItem.label} />
-          </div>
-        </div>
-      )}
+      <ImageLightbox
+        image={
+          zoomItem
+            ? {
+                src: zoomItem.preview_url,
+                alt: zoomItem.label,
+                subtitle: `${zoomItem.ratio}${zoomItem.dimensions?.length ? ` · ${zoomItem.dimensions.join("×")}` : ""}`,
+              }
+            : null
+        }
+        onClose={() => setZoomItem(null)}
+      />
     </section>
   );
 }

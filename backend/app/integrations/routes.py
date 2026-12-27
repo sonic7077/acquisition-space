@@ -517,6 +517,121 @@ def register(app, get_db, current, audit):
         audit(db, user, '批量补全对标博主粉丝数', f"updated={result['updated']}/attempted={result['attempted']}")
         return result
 
+    @app.get('/api/materials/{key}/cover')
+    def material_cover_proxy(key: str, user=Depends(current), db=Depends(get_db)):
+        import shutil
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        import httpx
+        from fastapi.responses import Response
+        from ..customer_corrections import build_svg_cover_placeholder
+        from .common import client as http_client
+        from .platforms import upgrade_xhs_cover_url
+
+        row = db.get(Record, key)
+        if not row or row.kind != 'materials' or (row.payload or {}).get('deleted_at'):
+            raise HTTPException(404, '素材不存在')
+        require_record(db, user, row)
+        p = row.payload or {}
+        platform = str(p.get('platform') or '')
+        title = str(p.get('title') or p.get('body') or '精选笔记')
+        raw_cover = upgrade_xhs_cover_url(p.get('cover') or '')
+
+        def svg_fallback() -> Response:
+            svg = build_svg_cover_placeholder(platform, title)
+            return Response(
+                content=svg.encode('utf-8'),
+                media_type='image/svg+xml; charset=utf-8',
+                headers={'Cache-Control': 'public, max-age=1800'},
+            )
+
+        if not raw_cover or not raw_cover.startswith(('https://', 'http://')):
+            return svg_fallback()
+
+        referer_map = {
+            '小红书': 'https://www.xiaohongshu.com/',
+            '抖音': 'https://www.douyin.com/',
+            '视频号': 'https://channels.weixin.qq.com/',
+        }
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            'Accept': 'image/webp,image/apng,image/jpeg,image/png,image/*,*/*;q=0.8',
+        }
+        if platform in referer_map:
+            headers['Referer'] = referer_map[platform]
+
+        db.commit()
+        urls_to_try = [raw_cover]
+        if 'format/heif' in raw_cover:
+            urls_to_try.insert(0, raw_cover.replace('format/heif', 'format/webp'))
+
+        img_bytes = b''
+        ctype = ''
+        with http_client(app, timeout=10) as h:
+            for candidate_url in dict.fromkeys(urls_to_try):
+                try:
+                    resp = h.get(candidate_url, headers=headers, follow_redirects=True)
+                except httpx.HTTPError:
+                    continue
+                if resp.status_code == 200 and resp.content and len(resp.content) <= 12 * 1024 * 1024:
+                    rc_type = (resp.headers.get('content-type') or '').split(';')[0].strip().lower()
+                    if rc_type.startswith('image/') or resp.content[:12]:
+                        img_bytes = resp.content
+                        ctype = rc_type or 'image/jpeg'
+                        if 'heif' not in ctype and 'heic' not in ctype and b'ftypheic' not in img_bytes[:32] and b'ftypmif1' not in img_bytes[:32]:
+                            break
+
+        if not img_bytes:
+            return svg_fallback()
+
+        is_heif = (
+            'heif' in ctype
+            or 'heic' in ctype
+            or b'ftypheic' in img_bytes[:32]
+            or b'ftypheix' in img_bytes[:32]
+            or b'ftypmif1' in img_bytes[:32]
+        )
+        if is_heif:
+            converted = b''
+            with tempfile.TemporaryDirectory(prefix='xhs-cov-') as td:
+                src_p = Path(td) / 'in.heic'
+                dst_p = Path(td) / 'out.jpg'
+                src_p.write_bytes(img_bytes)
+                sips_bin = shutil.which('sips')
+                ffmpeg_bin = shutil.which('ffmpeg')
+                if sips_bin:
+                    subprocess.run(
+                        [sips_bin, '-s', 'format', 'jpeg', str(src_p), '--out', str(dst_p)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=6,
+                        check=False,
+                    )
+                if (not dst_p.is_file() or dst_p.stat().st_size == 0) and ffmpeg_bin:
+                    subprocess.run(
+                        [ffmpeg_bin, '-y', '-i', str(src_p), '-frames:v', '1', str(dst_p)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=6,
+                        check=False,
+                    )
+                if dst_p.is_file() and dst_p.stat().st_size > 0:
+                    converted = dst_p.read_bytes()
+            if not converted:
+                return svg_fallback()
+            return Response(
+                content=converted,
+                media_type='image/jpeg',
+                headers={'Cache-Control': 'public, max-age=86400'},
+            )
+
+        return Response(
+            content=img_bytes,
+            media_type=ctype if ctype.startswith('image/') else 'image/jpeg',
+            headers={'Cache-Control': 'public, max-age=86400'},
+        )
+
     @app.post('/api/materials/import-link')
     def import_material_link(data: MaterialLinkImportInput, user=Depends(current), db=Depends(get_db)):
         from .link_import import import_material_by_link
