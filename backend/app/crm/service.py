@@ -993,6 +993,7 @@ def cache_crm_file_extraction(
     text: str,
     method: str,
     inner_files: list[str] | None = None,
+    ocr_engine_version: str = '',
 ) -> None:
     """Persist OCR / file text extraction onto the `crm_file` record to avoid redundant re-extraction."""
     if not file_id:
@@ -1001,8 +1002,10 @@ def cache_crm_file_extraction(
     if not live_record(row, 'crm_file'):
         return
     p = dict(row.payload or {})
-    p['extracted_text'] = (text or '')[:12000]
+    p['extracted_text'] = (text or '')[:48000]
     p['extract_method'] = str(method or '')
+    if ocr_engine_version:
+        p['ocr_engine_version'] = ocr_engine_version
     if inner_files:
         p['inner_files'] = list(inner_files)[:50]
     row.payload = p
@@ -1074,19 +1077,23 @@ def archive_customer_exchange_media(
     cached_text = str((file_meta or {}).get('extracted_text') or '').strip()
     cached_inners = list((file_meta or {}).get('inner_files') or [])
     if cached_method and (cached_text or cached_inners):
-        extracted_excerpt = cached_text[:12000]
+        extracted_excerpt = cached_text[:36000]
         extract_method = cached_method
         inner_files = cached_inners
     elif raw_bytes and ext in EXTRACTABLE_FILE_EXTENSIONS:
+        is_med_hint = category_hint == 'medical' or 'medical' in doc_type or any(
+            k in safe_fname.lower() for k in ('体检', '病历', '化验', '检验', '超声', '病理', '住院', '出院', '门诊')
+        )
         ex_res = extract_attachment_text(
             app,
             db,
             filename=safe_fname,
             raw_bytes=raw_bytes,
             enable_vision=True,
-            max_chars=12000,
+            prefer_vision=is_med_hint,
+            max_chars=36000 if is_med_hint else 16000,
         )
-        extracted_excerpt = str(ex_res.get('text') or '').strip()[:12000]
+        extracted_excerpt = str(ex_res.get('text') or '').strip()[:36000]
         extract_method = str(ex_res.get('method') or '').strip()
         inner_files = list(ex_res.get('inner_files') or [])
         if file_meta and file_meta.get('file_id') and extract_method and (extracted_excerpt or inner_files):
@@ -1096,6 +1103,7 @@ def archive_customer_exchange_media(
                 text=extracted_excerpt,
                 method=extract_method,
                 inner_files=inner_files,
+                ocr_engine_version='vision_full_v2' if (is_med_hint and 'vision' in extract_method) else '',
             )
 
     cat_key, cat_label = classify_customer_exchange_file(

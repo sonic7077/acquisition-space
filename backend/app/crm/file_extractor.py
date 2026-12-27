@@ -182,8 +182,12 @@ def _probe_tesseract() -> tuple[str | None, str]:
 
 
 def _open_normalized_rgb_image(raw_bytes: bytes):
-    """Open an image, honor EXIF camera orientation, and flatten alpha onto white RGB."""
+    """Open an image (including ultra-tall WeChat stitched long-screenshots), honor EXIF orientation, and flatten alpha onto white RGB."""
     from PIL import Image, ImageOps
+
+    cur_limit = getattr(Image, 'MAX_IMAGE_PIXELS', None)
+    if cur_limit is not None and cur_limit < 260_000_000:
+        Image.MAX_IMAGE_PIXELS = 260_000_000
 
     with Image.open(io.BytesIO(raw_bytes)) as im:
         im.load()
@@ -262,8 +266,10 @@ def _prepare_image_bytes(
         return None
 
 
-def _slice_image_tiles(raw_bytes: bytes, *, max_tiles: int = 8) -> list[Any]:
-    """Split tall WeChat long-screenshots (or ultra-wide strips) into readable overlapping tiles so text is never crushed."""
+def _slice_image_tiles(raw_bytes: bytes, *, max_tiles: int = 16) -> list[Any]:
+    """Split tall WeChat long-screenshots (or ultra-wide strips) into readable overlapping tiles covering 100% of the image without bottom cutoff."""
+    import math
+
     try:
         work = _open_normalized_rgb_image(raw_bytes)
     except Exception:
@@ -271,17 +277,18 @@ def _slice_image_tiles(raw_bytes: bytes, *, max_tiles: int = 8) -> list[Any]:
     w, h = work.size
     if w <= 0 or h <= 0:
         return []
-    # Vertical long-screenshot (e.g. 1080 x 8000 WeChat medical report stitch)
-    if h > w * 2.2 and h > 2200:
-        tile_h = max(1600, min(2400, int(w * 1.85)))
-        overlap = min(180, tile_h // 10)
+    # Vertical long-screenshot (e.g. 1080 x 18000 WeChat medical report stitch)
+    if h > w * 2.1 and h > 2200:
+        base_tile_h = max(1600, min(2500, int(w * 1.9)))
+        overlap = min(180, base_tile_h // 10)
+        # Guarantee `max_tiles` covers the ENTIRE height `0 .. h` with zero bottom pixels dropped
+        min_needed_tile_h = math.ceil((h + max(0, max_tiles - 1) * overlap) / max(1, max_tiles))
+        tile_h = max(base_tile_h, min_needed_tile_h)
         step = max(400, tile_h - overlap)
         tiles = []
         y = 0
         while y < h and len(tiles) < max_tiles:
-            y_end = min(h, y + tile_h)
-            if h - y_end < overlap * 2 and len(tiles) + 1 < max_tiles:
-                y_end = h
+            y_end = h if (len(tiles) + 1 == max_tiles or h - (y + tile_h) < overlap * 2) else min(h, y + tile_h)
             tiles.append(work.crop((0, y, w, y_end)))
             if y_end >= h:
                 break
@@ -289,15 +296,15 @@ def _slice_image_tiles(raw_bytes: bytes, *, max_tiles: int = 8) -> list[Any]:
         return tiles
     # Horizontal panoramic strip
     if w > h * 2.4 and w > 2400:
-        tile_w = max(1600, min(2400, int(h * 1.85)))
-        overlap = min(180, tile_w // 10)
+        base_tile_w = max(1600, min(2500, int(h * 1.9)))
+        overlap = min(180, base_tile_w // 10)
+        min_needed_tile_w = math.ceil((w + max(0, max_tiles - 1) * overlap) / max(1, max_tiles))
+        tile_w = max(base_tile_w, min_needed_tile_w)
         step = max(400, tile_w - overlap)
         tiles = []
         x = 0
         while x < w and len(tiles) < max_tiles:
-            x_end = min(w, x + tile_w)
-            if w - x_end < overlap * 2 and len(tiles) + 1 < max_tiles:
-                x_end = w
+            x_end = w if (len(tiles) + 1 == max_tiles or w - (x + tile_w) < overlap * 2) else min(w, x + tile_w)
             tiles.append(work.crop((x, 0, x_end, h)))
             if x_end >= w:
                 break
@@ -353,10 +360,13 @@ def extract_image_text(
     raw_bytes: bytes,
     filename: str = 'image.png',
     enable_vision: bool = True,
-    max_chars: int = 12000,
+    prefer_vision: bool = False,
+    max_chars: int = 48000,
 ) -> dict[str, Any]:
-    """Recognize text & visual facts from an image (including rotated photos & tall WeChat screenshots) via OCR + Vision LLM."""
-    tiles = _slice_image_tiles(raw_bytes, max_tiles=6)
+    """Recognize text & visual facts from an image (including rotated photos & ultra-tall WeChat screenshots) via Vision LLM + OCR."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    tiles = _slice_image_tiles(raw_bytes, max_tiles=16)
     if not tiles:
         return {
             'text': '',
@@ -365,56 +375,123 @@ def extract_image_text(
             'pages_ocr': 0,
         }
 
-    ocr_parts: list[str] = []
-    for tile in tiles:
-        t_txt = _ocr_pil_tile_tesseract(tile)
-        if t_txt:
-            ocr_parts.append(t_txt)
-    ocr_text = '\n'.join(ocr_parts).strip()
+    vision_available = False
+    if enable_vision and app is not None and db is not None:
+        from .ai_pipeline import call_crm_vision_llm, get_vision_llm_configs
 
-    if len(tiles) == 1 and _is_ocr_text_usable(ocr_text):
-        return {
-            'text': ocr_text[:max_chars],
-            'method': 'tesseract',
-            'inner_files': [],
-            'pages_ocr': 1,
-        }
-    if len(tiles) > 1 and all(_is_ocr_text_usable(p) for p in ocr_parts) and len(ocr_parts) == len(tiles):
-        return {
-            'text': ocr_text[:max_chars],
-            'method': 'tesseract',
-            'inner_files': [],
-            'pages_ocr': len(tiles),
-        }
+        vision_available = bool(get_vision_llm_configs(app, db))
+
+    # For medical reports / clinical long-screenshots (`prefer_vision=True`), NEVER short-circuit to Tesseract
+    # because Tesseract loses colored abnormal arrows (↑/↓), scrambles multi-column lab tables, and garbles red stamps.
+    ocr_parts: list[str] = []
+    ocr_text = ''
+    if not (prefer_vision and vision_available):
+        for tile in tiles:
+            t_txt = _ocr_pil_tile_tesseract(tile)
+            if t_txt:
+                ocr_parts.append(t_txt)
+        ocr_text = '\n'.join(ocr_parts).strip()
+
+        if not prefer_vision:
+            if len(tiles) == 1 and _is_ocr_text_usable(ocr_text):
+                return {
+                    'text': ocr_text[:max_chars],
+                    'method': 'tesseract',
+                    'inner_files': [],
+                    'pages_ocr': 1,
+                }
+            if len(tiles) > 1 and all(_is_ocr_text_usable(p) for p in ocr_parts) and len(ocr_parts) == len(tiles):
+                return {
+                    'text': ocr_text[:max_chars],
+                    'method': 'tesseract',
+                    'inner_files': [],
+                    'pages_ocr': len(tiles),
+                }
 
     vision_parts: list[str] = []
-    if enable_vision and app is not None and db is not None:
+    if vision_available:
         from .ai_pipeline import call_crm_vision_llm
 
+        med_prompt_tpl = (
+            '请逐行完整识别医疗/体检图片「{tname}」中的所有文字、表格数据与印章旁结论，切勿遗漏任何一项异常！\n'
+            '必须完整保留：\n'
+            '1. 医院/申请科室（如家庭病床科/门诊/住院）、报告日期时间、检查/检验单类别；\n'
+            '2. 所有带 ↑、↓、+、阳性、弱阳性、偏高、偏低、异常颜色高亮的检验项目（逐项写出：项目名称、检测结果、箭头/标记、单位、参考范围），以及关键器官/阴性筛查结论；\n'
+            '3. 诊断证明、出院/入院记录、门诊病历、影像超声描述与结论、医嘱建议及红色公章覆盖区域的全部可辨认诊断文字。'
+        )
+        encoded_tiles: list[tuple[int, str, bytes]] = []
         for idx, tile in enumerate(tiles, start=1):
-            jpeg_bytes = _encode_pil_image(tile, max_edge=2048, min_width_upscale=720, out_format='JPEG', jpeg_quality=90)
+            jpeg_bytes = _encode_pil_image(
+                tile,
+                max_edge=2560,
+                min_width_upscale=760,
+                out_format='JPEG',
+                jpeg_quality=92,
+            )
             if not jpeg_bytes:
                 continue
             tile_name = filename if len(tiles) == 1 else f'{filename}（分段{idx}/{len(tiles)}）'
-            v_txt = (call_crm_vision_llm(
-                app,
-                db,
-                image_bytes=jpeg_bytes,
-                mime_type='image/jpeg',
-                filename=tile_name,
-            ) or '').strip()
-            if v_txt:
-                vision_parts.append(v_txt)
+            encoded_tiles.append((idx, tile_name, jpeg_bytes))
+
+        session_cls = getattr(getattr(app, 'state', None), 'Session', None)
+        if len(encoded_tiles) > 1 and session_cls is not None:
+            def _run_tile_vision(item: tuple[int, str, bytes]) -> tuple[int, str]:
+                t_idx, t_name, j_bytes = item
+                with session_cls() as tile_db:
+                    res_txt = (
+                        call_crm_vision_llm(
+                            app,
+                            tile_db,
+                            image_bytes=j_bytes,
+                            mime_type='image/jpeg',
+                            filename=t_name,
+                            prompt=med_prompt_tpl.format(tname=t_name) if prefer_vision else '',
+                            max_tokens=3200,
+                        )
+                        or ''
+                    ).strip()
+                    if not res_txt:
+                        res_txt = _ocr_pil_tile_tesseract(tiles[t_idx - 1])
+                    return t_idx, res_txt
+
+            with ThreadPoolExecutor(max_workers=min(4, len(encoded_tiles))) as pool:
+                ordered = sorted(pool.map(_run_tile_vision, encoded_tiles), key=lambda x: x[0])
+            vision_parts = [ (f'【分段 {i}/{len(tiles)}】\n{txt}' if len(tiles) > 1 else txt) for i, txt in ordered if txt ]
+        else:
+            for t_idx, t_name, j_bytes in encoded_tiles:
+                v_txt = (
+                    call_crm_vision_llm(
+                        app,
+                        db,
+                        image_bytes=j_bytes,
+                        mime_type='image/jpeg',
+                        filename=t_name,
+                        prompt=med_prompt_tpl.format(tname=t_name) if prefer_vision else '',
+                        max_tokens=3200,
+                    )
+                    or ''
+                ).strip()
+                if not v_txt:
+                    v_txt = _ocr_pil_tile_tesseract(tiles[t_idx - 1])
+                if v_txt:
+                    vision_parts.append(f'【分段 {t_idx}/{len(tiles)}】\n{v_txt}' if len(tiles) > 1 else v_txt)
 
     vision_text = '\n\n'.join(vision_parts).strip()
     if vision_text:
-        method = 'tesseract+vision_llm' if ocr_text else 'vision_llm'
+        method = 'vision_llm' if prefer_vision or not ocr_text else 'tesseract+vision_llm'
         return {
             'text': vision_text[:max_chars],
             'method': method,
             'inner_files': [],
             'pages_ocr': len(vision_parts),
         }
+
+    if not ocr_text:
+        for tile in tiles:
+            t_txt = _ocr_pil_tile_tesseract(tile)
+            if t_txt:
+                ocr_parts.append(t_txt)
+        ocr_text = '\n'.join(ocr_parts).strip()
 
     # If Vision LLM is unavailable, keep Tesseract output when it captured plausible words/numbers
     cjk, alnum, ratio = _meaningful_char_stats(ocr_text)
@@ -950,7 +1027,8 @@ def extract_attachment_text(
     filename: str,
     raw_bytes: bytes,
     enable_vision: bool = True,
-    max_chars: int = 12000,
+    prefer_vision: bool = False,
+    max_chars: int = 24000,
     _depth: int = 0,
 ) -> dict[str, Any]:
     """Extract readable text from any supported CRM attachment (docs, spreadsheets, decks, ZIPs, scanned PDFs, images)."""
@@ -965,7 +1043,8 @@ def extract_attachment_text(
                 raw_bytes=raw_bytes,
                 filename=filename,
                 enable_vision=enable_vision,
-                max_chars=min(max_chars, 12000),
+                prefer_vision=prefer_vision,
+                max_chars=min(max_chars, 48000),
             )
         if ext in TEXT_EXTENSIONS:
             txt = _decode_text_bytes(raw_bytes)

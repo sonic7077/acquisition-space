@@ -33,7 +33,7 @@ from .file_extractor import (
 MAX_DISPATCH_ZIP_FILES = 40
 MAX_DISPATCH_ZIP_TOTAL_BYTES = 60 * 1024 * 1024
 MAX_DISPATCH_ZIP_SINGLE_BYTES = 20 * 1024 * 1024
-MAX_DISPATCH_ZIP_OCR_IMAGES = 20
+MAX_DISPATCH_ZIP_OCR_IMAGES = 35
 
 _STRONG_BUSINESS_CATEGORIES = frozenset({'medical', 'policy', 'proposal', 'identity_cert', 'contract_finance'})
 
@@ -737,12 +737,21 @@ def upsert_auto_medical_report_record(
         member_name=resolved_member,
         relation=resolved_relation,
         report_date=eff_date,
-        report_text=tagged_new,
+        report_text=full_raw,
         previous_summary=prev_summary,
         source_files=merged_fnames or src_file_list,
         source_file_entries=merged_src_files,
-        history_entries=member_hist[:6],
+        history_entries=member_hist[:8],
     )
+
+    analyzed_fids = [
+        str(sf.get('file_id') or '').strip()
+        for sf in merged_src_files
+        if isinstance(sf, dict) and str(sf.get('file_id') or '').strip()
+    ]
+    for fid_extra in merged_fids:
+        if fid_extra and fid_extra not in analyzed_fids:
+            analyzed_fids.append(fid_extra)
 
     std_headline = str((ai_res.get('timeline_data') or {}).get('headline') or title)[:120]
     if same_member_rows:
@@ -757,12 +766,15 @@ def upsert_auto_medical_report_record(
             'relation': resolved_relation[:20],
             'report_date': max(str(old_p.get('report_date') or ''), eff_date),
             'title': std_headline,
-            'raw_text': full_raw[:40000],
+            'raw_text': full_raw[:180000],
             'file_id': file_id or old_p.get('file_id'),
             'file_name': (file_name or str(old_p.get('file_name') or ''))[:120],
             'file_ids': merged_fids,
             'file_names': merged_fnames,
             'source_files': merged_src_files[:50],
+            'analyzed_file_ids': analyzed_fids,
+            'analyzed_files_count': len(analyzed_fids),
+            'total_source_files_count': max(len(merged_src_files), len(analyzed_fids)),
             'timeline_data': ai_res.get('timeline_data'),
             'ai_summary': ai_res['ai_summary'],
             'abnormal_items': ai_res['abnormal_items'],
@@ -791,12 +803,15 @@ def upsert_auto_medical_report_record(
                 'relation': resolved_relation[:20],
                 'report_date': eff_date,
                 'title': std_headline,
-                'raw_text': full_raw[:40000],
+                'raw_text': full_raw[:180000],
                 'file_id': file_id,
                 'file_name': file_name[:120],
                 'file_ids': merged_fids,
                 'file_names': merged_fnames,
                 'source_files': merged_src_files[:50],
+                'analyzed_file_ids': analyzed_fids,
+                'analyzed_files_count': len(analyzed_fids),
+                'total_source_files_count': max(len(merged_src_files), len(analyzed_fids)),
                 'timeline_data': ai_res.get('timeline_data'),
                 'ai_summary': ai_res['ai_summary'],
                 'abnormal_items': ai_res['abnormal_items'],
@@ -1102,8 +1117,16 @@ def unpack_and_dispatch_zip_archive(
             if not is_img_entry or ocr_images_budget > 0:
                 if is_img_entry:
                     ocr_images_budget -= 1
-                use_vision = (not is_img_entry) or (len(entries) <= 6) or (not has_local_ocr and vision_fallback_budget > 0)
-                if is_img_entry and use_vision and not has_local_ocr:
+                med_hint_hay = f'{zip_name} {inner_path} {context_note}'.lower()
+                is_med_entry = bool(
+                    parent_category == 'medical'
+                    or any(
+                        kw in med_hint_hay
+                        for kw in ('体检', '病历', '医院', '化验', '检验', '报告', '检查', '门诊', '住院', '病理', '超声', 'b超', 'ct', 'mri')
+                    )
+                )
+                use_vision = (not is_img_entry) or is_med_entry or (len(entries) <= 15) or (not has_local_ocr and vision_fallback_budget > 0)
+                if is_img_entry and use_vision and not has_local_ocr and not is_med_entry:
                     vision_fallback_budget -= 1
                 ex_res = extract_attachment_text(
                     app,
@@ -1111,18 +1134,24 @@ def unpack_and_dispatch_zip_archive(
                     filename=inner_fname,
                     raw_bytes=inner_bytes,
                     enable_vision=use_vision,
-                    max_chars=12000,
+                    prefer_vision=bool(is_img_entry and is_med_entry),
+                    max_chars=36000 if is_med_entry else 16000,
                 )
                 inner_text = str(ex_res.get('text') or '').strip()
                 extract_method = str(ex_res.get('method') or '').strip()
                 if extract_method:
-                    cache_extract_fn(
-                        db,
-                        inner_meta['file_id'],
-                        text=inner_text,
-                        method=extract_method,
-                        inner_files=list(ex_res.get('inner_files') or []),
-                    )
+                    cache_kwargs: dict[str, Any] = {
+                        'text': inner_text,
+                        'method': extract_method,
+                        'inner_files': list(ex_res.get('inner_files') or []),
+                    }
+                    if is_med_entry and 'vision_llm' in extract_method:
+                        cache_kwargs['ocr_engine_version'] = 'vision_full_v2'
+                    try:
+                        cache_extract_fn(db, inner_meta['file_id'], **cache_kwargs)
+                    except TypeError:
+                        cache_kwargs.pop('ocr_engine_version', None)
+                        cache_extract_fn(db, inner_meta['file_id'], **cache_kwargs)
                     inner_meta['extracted_text'] = inner_text
                     inner_meta['extract_method'] = extract_method
 
@@ -1198,17 +1227,17 @@ def unpack_and_dispatch_zip_archive(
         default_member = str(cp.get('name') or '本人') if rel_hint == '本人' else mem_hint
         sections: list[str] = [f'来源压缩包：{zip_name}（共解压 {len(items)} 份体检/医疗资料）']
         detected_dates: list[str] = []
-        for it in items:
+        for idx_it, it in enumerate(items, start=1):
             dt = _normalize_date_str(it['file_name']) or _normalize_date_str(it['text'][:300])
             if dt:
                 detected_dates.append(dt)
             snippet = (it['text'] or '').strip()
             if snippet:
-                sections.append(f"### {it['inner_path']}\n{snippet[:1500]}")
+                sections.append(f"### 第 {idx_it}/{len(items)} 份原件：{it['inner_path']}\n{snippet[:36000]}")
             else:
-                sections.append(f"### {it['inner_path']}\n（图片/附件已归档，文字较少）")
+                sections.append(f"### 第 {idx_it}/{len(items)} 份原件：{it['inner_path']}\n（图片/附件已归档，文字较少）")
         newest_date = max(detected_dates) if detected_dates else (_normalize_date_str(sent_at) or business_today())
-        combined_med_text = '\n\n'.join(sections)[:35000]
+        combined_med_text = '\n\n'.join(sections)[:180000]
         med_title = f'{default_member}体检与医疗记录（解压自 {zip_stem} · {len(items)} 份）'
         attached_files = [
             {

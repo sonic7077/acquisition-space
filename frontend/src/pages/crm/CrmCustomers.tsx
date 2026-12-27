@@ -917,6 +917,7 @@ export default function CrmCustomers(
     reextractVision?: boolean;
   } | null>(null);
   const [medWritingModeIds, setMedWritingModeIds] = useState<Record<string, boolean>>({});
+  const [reanalyzingMedId, setReanalyzingMedId] = useState<string>("");
 
   // Policy modal (Batch upload supported)
   const [policyModal, setPolicyModal] = useState<Row | null>(null);
@@ -958,21 +959,26 @@ export default function CrmCustomers(
       .finally(() => setLoading(false));
   }
 
-  function loadDetail(id: string) {
+  function loadDetail(id: string, opts?: { silent?: boolean }) {
     if (!id) {
       setDetail(null);
       return;
     }
-    setDetailLoading(true);
+    const silent = Boolean(opts?.silent);
+    if (!silent) setDetailLoading(true);
     api<Row>(`/crm/customers/${encodeURIComponent(id)}`)
       .then((d) => {
         setDetail(d);
       })
       .catch((e) => {
-        setDetail(null);
-        c.notify(getError(e));
+        if (!silent) {
+          setDetail(null);
+          c.notify(getError(e));
+        }
       })
-      .finally(() => setDetailLoading(false));
+      .finally(() => {
+        if (!silent) setDetailLoading(false);
+      });
   }
 
   useEffect(() => {
@@ -1017,6 +1023,15 @@ export default function CrmCustomers(
   const customer: Row | null = detail?.customer || null;
   const followups: Row[] = detail?.followups || [];
   const reports: Row[] = detail?.medical_reports || [];
+  const hasBgReanalyzingMed = reports.some((r) => Boolean(r.deep_reanalyzing));
+
+  useEffect(() => {
+    if (!selectedId || !hasBgReanalyzingMed) return;
+    const timer = window.setInterval(() => {
+      loadDetail(selectedId, { silent: true });
+    }, 3500);
+    return () => window.clearInterval(timer);
+  }, [selectedId, hasBgReanalyzingMed]);
   const policies: Row[] = detail?.policies || [];
   const proposals: Row[] = detail?.proposals || [];
   const kbDocs: Row[] = detail?.kb_docs || [];
@@ -1353,10 +1368,29 @@ export default function CrmCustomers(
           append_text: refreshMedModal.appendText,
           reextract_vision: Boolean(refreshMedModal.reextractVision),
         }),
-      "已按最新 PDF 结构刷新体检异常问题时间线总结并更新知识库",
+      "已全量重读归档体检原件并按标准 PDF 结构刷新异常问题时间线总结",
     );
     setRefreshMedModal(null);
-    loadDetail(customer.id);
+    loadDetail(customer.id, { silent: true });
+  }
+
+  async function runFullDeepReanalysis(rep: Row, totalFiles: number) {
+    if (!customer || reanalyzingMedId) return;
+    setReanalyzingMedId(String(rep.id));
+    try {
+      await c.run(
+        () =>
+          post(`/crm/medical-reports/${encodeURIComponent(rep.id)}/refresh-summary`, {
+            append_text: "",
+            reextract_vision: true,
+          }),
+        `已对全部 ${Math.max(1, totalFiles)} 份体检与病历原件完成高清视觉全量识别与时间线总结更新`,
+      );
+      loadList();
+      loadDetail(customer.id, { silent: true });
+    } finally {
+      setReanalyzingMedId("");
+    }
   }
 
   async function submitPolicy() {
@@ -2787,6 +2821,16 @@ export default function CrmCustomers(
                     const view = buildMedicalTimelineView(rep, custDisplayName, memberItemDocs);
                     const isRawMdMode = Boolean(medWritingModeIds[rep.id]);
                     const dateRangeDisp = view.dateRange.replace(/\s*~\s*/g, " 至 ");
+                    const totalSrcCount = Math.max(
+                      Number(rep.total_source_files_count || 0),
+                      memberItemDocs.length,
+                      Array.isArray(rep.source_files) ? rep.source_files.length : 0,
+                    );
+                    const isThisReanalyzing = Boolean(rep.deep_reanalyzing) || reanalyzingMedId === String(rep.id);
+                    const needsDeep = Boolean(rep.needs_deep_reanalysis) && !isThisReanalyzing;
+                    const analyzedSrcCount = needsDeep
+                      ? Math.min(totalSrcCount, Number(rep.analyzed_files_count || 0))
+                      : totalSrcCount;
                     return (
                       <article
                         className="crm-med-doc-sheet"
@@ -2799,6 +2843,20 @@ export default function CrmCustomers(
                               <FileText size={12} /> {view.personLabel}
                             </span>
                             <span>资料范围：{dateRangeDisp}</span>
+                            {totalSrcCount > 0 && (
+                              <span
+                                className={`crm-med-coverage-pill ${
+                                  isThisReanalyzing ? "is-running" : needsDeep ? "is-partial" : "is-complete"
+                                }`}
+                                data-testid={`crm-med-coverage-${rep.id}`}
+                              >
+                                {isThisReanalyzing
+                                  ? `正在全量识别 ${totalSrcCount} 份原件…`
+                                  : needsDeep
+                                    ? `已关联 ${totalSrcCount} 份原件（待全量深读）`
+                                    : `已全量解读 ${analyzedSrcCount}/${totalSrcCount} 份原件`}
+                              </span>
+                            )}
                             {Number(rep.updated_count || 1) > 1 && (
                               <span>· 已累计合并 {rep.updated_count} 次上传/复查</span>
                             )}
@@ -2845,14 +2903,26 @@ export default function CrmCustomers(
 
                             {!customer.read_only && (
                               <>
+                                {totalSrcCount > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void runFullDeepReanalysis(rep, totalSrcCount)}
+                                    disabled={isThisReanalyzing}
+                                    data-testid={`crm-med-full-reanalyze-${rep.id}`}
+                                    title="对全部已归档原件（含超长拼接截图全分段）重新执行视觉大模型识别并全量归并总结"
+                                  >
+                                    <Sparkles size={12} />{" "}
+                                    {isThisReanalyzing ? "全量重读中…" : `全量重读原件 (${totalSrcCount}份)`}
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    setRefreshMedModal({ id: rep.id, appendText: "", reextractVision: false })
+                                    setRefreshMedModal({ id: rep.id, appendText: "", reextractVision: true })
                                   }
                                   title="追加最新复查记录或重新结构化分析"
                                 >
-                                  <RefreshCw size={12} /> 追加复查 / 重新分析
+                                  <RefreshCw size={12} /> 追加复查
                                 </button>
                                 <button
                                   type="button"
@@ -2872,6 +2942,35 @@ export default function CrmCustomers(
                             )}
                           </div>
                         </div>
+
+                        {isThisReanalyzing && (
+                          <div className="crm-med-reanalyze-banner is-running" role="status">
+                            <RefreshCw size={14} className="crm-spin-icon" />
+                            <span>
+                              正在对全部 <strong>{totalSrcCount || "已归档"}</strong>{" "}
+                              份体检与病历原件（含超长拼接截图顶部至底部完整分段）执行高清视觉识别与逐份核对归并解读，完成后将自动刷新当前总结…
+                            </span>
+                          </div>
+                        )}
+
+                        {!isThisReanalyzing && needsDeep && !customer.read_only && (
+                          <div className="crm-med-reanalyze-banner is-warning" role="alert">
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 280px" }}>
+                              <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+                              <span>
+                                检测到该成员共有 <strong>{totalSrcCount}</strong>{" "}
+                                份体检与病历原件，早期历史摘要尚未完成新版全分段视觉深度重读。
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="primary"
+                              onClick={() => void runFullDeepReanalysis(rep, totalSrcCount)}
+                            >
+                              <Sparkles size={13} /> 立即全量解读全部 {totalSrcCount} 份原件
+                            </button>
+                          </div>
+                        )}
 
                         {isRawMdMode ? (
                           <pre className="crm-med-raw-pre">{view.copyMarkdown}</pre>
@@ -3100,10 +3199,16 @@ export default function CrmCustomers(
                                 title="点击查看大图与 OCR 识别文字"
                               >
                                 <img
-                                  src={`/api/crm/files/${encodeURIComponent(img.crm_file_id)}?inline=1`}
+                                  src={`/api/crm/files/${encodeURIComponent(img.crm_file_id)}?inline=1&thumb=1`}
                                   alt={img.file_name || img.title}
                                   loading="lazy"
-                                  style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+                                  style={{
+                                    width: "100%",
+                                    height: "100%",
+                                    objectFit: "cover",
+                                    objectPosition: "top center",
+                                    display: "block",
+                                  }}
                                 />
                               </button>
                             ) : null}
@@ -3955,7 +4060,7 @@ export default function CrmCustomers(
                                       title="点击查看大图与 OCR 识别文字"
                                     >
                                       <img
-                                        src={`/api/crm/files/${encodeURIComponent(matchedImgDoc.crm_file_id)}?inline=1`}
+                                        src={`/api/crm/files/${encodeURIComponent(matchedImgDoc.crm_file_id)}?inline=1&thumb=1`}
                                         alt={msg.imageFileName}
                                         loading="lazy"
                                       />
@@ -4068,12 +4173,14 @@ export default function CrmCustomers(
                   borderRadius: 10,
                   padding: 10,
                   textAlign: "center",
+                  maxHeight: "66vh",
+                  overflowY: "auto",
                 }}
               >
                 <img
-                  src={`/api/crm/files/${encodeURIComponent(kbPreview.crm_file_id)}?inline=1`}
+                  src={`/api/crm/files/${encodeURIComponent(kbPreview.crm_file_id)}?inline=1&preview=1`}
                   alt={kbPreview.file_name || kbPreview.title}
-                  style={{ maxWidth: "100%", maxHeight: "62vh", borderRadius: 6, objectFit: "contain" }}
+                  style={{ maxWidth: "100%", height: "auto", borderRadius: 6 }}
                 />
               </div>
             )}

@@ -2665,5 +2665,142 @@ def test_single_customer_kb_export_zip_isolated_from_system_and_other_customers(
         assert p_body['proposal_need'] == '已出方案'
 
 
+def test_medical_7_long_screenshots_full_tiling_no_truncation_and_thumb(tmp_path):
+    """Verify all 6 root-cause fixes for 7-file / >16,384px ultra-tall medical long-screenshots:
+    1) `_slice_image_tiles` covers 100% of vertical pixels (`0 .. 21000`) with zero bottom cutoff;
+    2) `_fit_multi_file_medical_text` across 7 long files (>30,000 chars) preserves findings from all 7 files;
+    3) Legacy `crm_medical_report` rows (missing `analysis_version=='pdf_full_v3'` or missing `source_files`)
+       expose `needs_deep_reanalysis=True`, recover all 7 files across `file_ids` + `kb_docs`, re-extract via
+       `crm-files` on `refresh-summary`, and capture abnormalities from all 7 files;
+    4) `GET /api/crm/files/{fid}?inline=1&thumb=1` & `&preview=1` on a `1080 x 21000` image serve browser-safe JPEGs.
+    """
+    import io
+    from PIL import Image
+
+    from backend.app.crm.ai_pipeline import _fit_multi_file_medical_text
+    from backend.app.crm.file_extractor import _slice_image_tiles
+    from backend.app.db import Record
+
+    # 1) 1080 x 21000 ultra-tall WeChat stitched screenshot must be 100% covered from y=0 to y=21000
+    tall_img = Image.new('RGB', (1080, 21000), color=(255, 255, 255))
+    # Paint non-white pixels near bottom so bottom isn't empty
+    tall_img.putpixel((540, 20990), (20, 20, 20))
+    tall_buf = io.BytesIO()
+    tall_img.save(tall_buf, format='PNG')
+    tiles = _slice_image_tiles(tall_buf.getvalue(), max_tiles=16)
+    assert 2 <= len(tiles) <= 16
+    total_tiled_span = sum(t.size[1] for t in tiles)
+    assert total_tiled_span >= 21000
+    # Verify bottom-most pixel (20990) is inside the last tile!
+    last_tile = tiles[-1]
+    assert last_tile.getpixel((540, last_tile.size[1] - 10)) == (20, 20, 20)
+
+    # 2) Multi-file budget allocator across 7 large files (>32,000 chars) must keep findings from all 7 files
+    seven_blocks = []
+    unique_markers = [
+        '第1份_诊断证明书_家庭病床科_高血压冠心病',
+        '第2份_尿常规_尿白细胞阳性_2+',
+        '第3份_生化_空腹葡萄糖_6.3_↑',
+        '第4份_肝功蛋白_白蛋白_35.0_↓',
+        '第5份_肾功_肌酐_138_↑',
+        '第6份_电解质_血钾_3.1_↓',
+        '第7份_凝血_D-二聚体_1.85_↑',
+    ]
+    for idx, marker in enumerate(unique_markers, start=1):
+        filler = '\n'.join([f'常规检验项目_{idx}_{row} 正常结果 参考区间 1.0-5.0' for row in range(180)])
+        seven_blocks.append(f'--- 检查记录（2026-03-06｜第 {idx}/7 份原件：微信图片_{48 + idx}.jpg）---\n{filler}\n异常重点：{marker}')
+    raw_35k = '\n\n'.join(seven_blocks)
+    assert len(raw_35k) > 30000
+    fitted = _fit_multi_file_medical_text(raw_35k, max_total_chars=24000)
+    for marker in unique_markers:
+        assert marker in fitted, f'Missing marker from 7-file batch: {marker}'
+
+    # 3) End-to-end API verification: 7 medical files for `母亲`, including a 1080 x 20000 tall PNG
+    app = create_app(tmp_path / 'data')
+    with TestClient(app) as admin:
+        _login(admin)
+        cust = admin.post('/api/crm/customers', json={'name': '李女士', 'source': '抖音'}).json()
+        mem_resp = admin.post(
+            f"/api/crm/customers/{cust['id']}/family-members",
+            json={'name': '母亲', 'relation': '母亲'},
+        )
+        assert mem_resp.status_code == 200, mem_resp.text
+        mother_id = mem_resp.json()['member']['id']
+
+        buf = io.BytesIO()
+        ultra_tall = Image.new('RGB', (900, 19500), color=(248, 250, 252))
+        ultra_tall.save(buf, format='PNG')
+        ultra_tall_bytes = buf.getvalue()
+
+        seven_uploads = [
+            ('files', ('微信图片_20261226194241_41_4323.txt', '2026-03-06 家庭病床科 临床诊断：冠心病、2型糖尿病'.encode('utf-8'), 'text/plain')),
+            ('files', ('微信图片_20261226202539_49_4323.txt', '2026-03-06 尿常规：尿蛋白 阳性(+)，尿潜血 1+'.encode('utf-8'), 'text/plain')),
+            ('files', ('微信图片_20261226202542_50_4323.txt', '2026-03-06 家庭病床科 生化：葡萄糖(空腹) 6.3 mmol/L ↑'.encode('utf-8'), 'text/plain')),
+            ('files', ('微信图片_20261226202543_51_4323.txt', '2026-03-06 肝功血清蛋白：白蛋白 35.0 g/L ↓'.encode('utf-8'), 'text/plain')),
+            ('files', ('微信图片_20261226202544_52_4323.txt', '2026-03-06 肾功能：肌酐 132 umol/L ↑'.encode('utf-8'), 'text/plain')),
+            ('files', ('微信图片_20261226202545_53_4323.png', ultra_tall_bytes, 'image/png')),
+            ('files', ('微信图片_20261226202546_54_4323.txt', '2026-03-06 血常规：血红蛋白 96 g/L ↓（贫血）'.encode('utf-8'), 'text/plain')),
+        ]
+        up_res = admin.post(
+            f"/api/crm/customers/{cust['id']}/medical-reports",
+            data={'member_id': mother_id, 'member_name': '母亲', 'relation': '母亲'},
+            files=seven_uploads,
+        )
+        assert up_res.status_code == 200, up_res.text
+        rep_created = up_res.json()
+        rep_id = rep_created['id']
+        assert rep_created['analyzed_files_count'] == 7
+        assert rep_created['analysis_version'] == 'pdf_full_v3'
+
+        # Find the ultra-tall PNG file_id and test `?inline=1&thumb=1` and `?inline=1&preview=1`
+        tall_sf = next(sf for sf in rep_created['source_files'] if sf['file_name'].endswith('_53_4323.png'))
+        tall_fid = tall_sf['file_id']
+
+        thumb_res = admin.get(f'/api/crm/files/{tall_fid}?inline=1&thumb=1')
+        assert thumb_res.status_code == 200
+        assert thumb_res.headers['content-type'] == 'image/jpeg'
+        thumb_decoded = Image.open(io.BytesIO(thumb_res.content))
+        assert max(thumb_decoded.size) <= 560
+
+        prev_res = admin.get(f'/api/crm/files/{tall_fid}?inline=1&preview=1')
+        assert prev_res.status_code == 200
+        assert prev_res.headers['content-type'] == 'image/jpeg'
+        prev_decoded = Image.open(io.BytesIO(prev_res.content))
+        assert max(prev_decoded.size) <= 15500
+
+        # Simulate a legacy incomplete report on 82.157.63.101 (no `source_files`, truncated `raw_text`, old version)
+        with app.state.Session() as s:
+            r_db = s.get(Record, rep_id)
+            old_p = dict(r_db.payload or {})
+            old_p.pop('source_files', None)
+            old_p.pop('analysis_version', None)
+            old_p.pop('analyzed_file_ids', None)
+            old_p['raw_text'] = '2026-03-06 葡萄糖 6.3 ↑'
+            r_db.payload = old_p
+            s.commit()
+
+        det_legacy = admin.get(f"/api/crm/customers/{cust['id']}").json()
+        med_legacy = det_legacy['medical_reports'][0]
+        assert med_legacy['total_source_files_count'] == 7
+        assert med_legacy['needs_deep_reanalysis'] is True
+        assert len(med_legacy['source_files']) == 7
+
+        # Trigger full deep reanalysis via `/refresh-summary` and verify all 7 files are re-read & summarized
+        ref_res = admin.post(
+            f'/api/crm/medical-reports/{rep_id}/refresh-summary',
+            json={'append_text': '', 'reextract_vision': True},
+        )
+        assert ref_res.status_code == 200, ref_res.text
+        ref_body = ref_res.json()
+        assert ref_body['analysis_version'] == 'pdf_full_v3'
+        assert ref_body['analyzed_files_count'] == 7
+        assert ref_body['total_source_files_count'] == 7
+        assert ref_body['needs_deep_reanalysis'] is False
+        summary_md = ref_body['ai_summary']
+        for expected_kw in ('临床诊断', '尿常规', '血糖', '白蛋白', '肾功能', '血常规'):
+            assert expected_kw in summary_md, f'Expected {expected_kw} in full 7-file summary: {summary_md}'
+
+
+
 
 

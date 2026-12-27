@@ -1,6 +1,8 @@
 """FastAPI routes for the parallel CRM system (`/api/crm/*`)."""
 from __future__ import annotations
 
+import io
+import os
 from pathlib import Path, PurePosixPath
 import re
 import threading
@@ -19,7 +21,10 @@ from .ai_pipeline import (
     DEFAULT_SOURCE_TAG_RULES,
     DEFAULT_SUMMARY_SKILL_PROMPT,
     EXCHANGE_FILE_CATEGORIES,
+    MEDIA_IMAGE_EXTENSIONS,
     generate_product_recommendation,
+    get_llm_config,
+    get_vision_llm_configs,
     is_same_family_member_report,
     normalize_conversation_item,
     parse_virtual_export_files,
@@ -35,7 +40,7 @@ from .auto_import import (
     run_auto_import_in_background,
     server_can_read_dir,
 )
-from .file_extractor import extract_attachment_text
+from .file_extractor import _open_normalized_rgb_image, extract_attachment_text
 from .service import (
     CUSTOMER_SOURCES,
     CUSTOMER_TYPES,
@@ -102,6 +107,464 @@ def register_crm(app, get_db, current, audit, authenticated_user):
     sync_jobs_lock = threading.Lock()
     sync_jobs: dict[str, dict[str, Any]] = {}
     app.state.crm_sync_jobs = sync_jobs
+    deep_med_lock = threading.Lock()
+    deep_med_jobs: set[str] = set()
+    app.state.crm_deep_med_jobs = deep_med_jobs
+
+    def _read_crm_file_raw_bytes(db, fp: dict[str, Any]) -> bytes | None:
+        """Read raw bytes of a `crm_file` record across local `crm-files` (or legacy `crm_files`) and OSS."""
+        dname = str(fp.get('disk_name') or '').strip()
+        if not dname or '/' in dname or '\\' in dname:
+            return None
+        primary_path = Path(app.state.data_dir) / 'crm-files' / dname
+        legacy_path = Path(app.state.data_dir) / 'crm_files' / dname
+        storage = getattr(app.state, 'storage', None)
+        if storage is not None:
+            try:
+                return storage.read_record_bytes(fp, primary_path, db=db)
+            except Exception:
+                if legacy_path.is_file():
+                    return legacy_path.read_bytes()
+                return None
+        if primary_path.is_file():
+            return primary_path.read_bytes()
+        if legacy_path.is_file():
+            return legacy_path.read_bytes()
+        return None
+
+    def _member_match_tokens(m_name: str, m_rel: str) -> list[str]:
+        combo = f'{m_name} {m_rel}'.strip()
+        tokens: list[str] = [m_name.strip()]
+        if m_rel and m_rel not in ('本人', '父母', '家人', '其他'):
+            tokens.append(m_rel.strip())
+        if any(k in combo for k in ('妈', '母', '婆婆', '岳母')):
+            tokens.extend(['母亲', '妈妈'])
+        if any(k in combo for k in ('爸', '父', '公公', '岳父')):
+            tokens.extend(['父亲', '爸爸'])
+        if m_rel == '配偶' or any(k in combo for k in ('配偶', '老公', '老婆', '丈夫', '妻子', '爱人')):
+            tokens.extend(['配偶', '老公', '老婆', '丈夫', '妻子'])
+        out: list[str] = []
+        for t in tokens:
+            tl = t.strip().lower()
+            if len(tl) >= 2 and tl not in out:
+                out.append(tl)
+        return out
+
+    def _collect_member_medical_source_entries(
+        db,
+        user,
+        cust: Record,
+        rep_payload: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Gather ALL original medical files belonging to this family member across `source_files`, `file_ids`, and KB docs."""
+        cp = cust.payload or {}
+        kb_cat_id = cp.get('kb_category_id')
+        rep_member = str(rep_payload.get('member_name') or cp.get('name') or '本人').strip()
+        rep_rel = str(rep_payload.get('relation') or '本人').strip()
+        all_members = list(cp.get('family_members') or [])
+
+        by_fid: dict[str, dict[str, Any]] = {}
+        ordered_fids: list[str] = []
+        seen_shas: set[str] = set()
+
+        def _register_entry(fid_raw: Any, fname_raw: Any = '', kb_id_raw: Any = '', mkind_raw: Any = '') -> None:
+            fid = str(fid_raw or '').strip()
+            if not fid:
+                return
+            frow = db.get(Record, fid)
+            if not live_record(frow, 'crm_file'):
+                return
+            fp = frow.payload or {}
+            fname = str(fname_raw or fp.get('file_name') or '').strip()
+            ext_low = str(fp.get('ext') or PurePosixPath(fname).suffix).lower()
+            if ext_low == '.zip' or fname.lower().endswith('.zip'):
+                return
+            sha = str(fp.get('sha256') or '').strip()
+            if fid in by_fid:
+                if kb_id_raw and not by_fid[fid].get('kb_doc_id'):
+                    by_fid[fid]['kb_doc_id'] = str(kb_id_raw)
+                if fname and not by_fid[fid].get('file_name'):
+                    by_fid[fid]['file_name'] = fname
+                return
+            if sha and sha in seen_shas:
+                return
+            if sha:
+                seen_shas.add(sha)
+            mkind = str(mkind_raw or ('image' if ext_low in MEDIA_IMAGE_EXTENSIONS else 'file'))
+            by_fid[fid] = {
+                'file_id': fid,
+                'file_name': fname or f'体检原件_{len(ordered_fids) + 1}{ext_low}',
+                'kb_doc_id': str(kb_id_raw or ''),
+                'media_kind': mkind,
+            }
+            ordered_fids.append(fid)
+
+        for sf in (rep_payload.get('source_files') or []):
+            if isinstance(sf, dict):
+                _register_entry(
+                    sf.get('file_id'),
+                    sf.get('file_name') or sf.get('inner_path'),
+                    sf.get('kb_doc_id'),
+                    sf.get('media_kind'),
+                )
+
+        raw_fids = list(rep_payload.get('file_ids') or [])
+        if rep_payload.get('file_id') and rep_payload['file_id'] not in raw_fids:
+            raw_fids.insert(0, rep_payload['file_id'])
+        raw_fnames = list(rep_payload.get('file_names') or [])
+        for idx, fid in enumerate(raw_fids):
+            fn_hint = raw_fnames[idx] if idx < len(raw_fnames) else ''
+            _register_entry(fid, fn_hint, '', '')
+
+        is_primary_self = (
+            rep_rel == '本人'
+            and not any(k in f'{rep_member} {rep_rel}' for k in ('妈', '母', '爸', '父', '配偶', '老公', '老婆', '儿子', '女儿'))
+        )
+        target_tokens = _member_match_tokens(rep_member, rep_rel)
+        other_non_self_tokens: list[str] = []
+        for om in all_members:
+            om_name = str(om.get('name') or '').strip()
+            om_rel = str(om.get('relation') or '').strip()
+            if om_rel == '本人':
+                continue
+            for tk in _member_match_tokens(om_name, om_rel):
+                if tk not in other_non_self_tokens:
+                    other_non_self_tokens.append(tk)
+        for generic_kin in ('母亲', '妈妈', '父亲', '爸爸', '婆婆', '岳母', '公公', '岳父', '配偶', '老公', '老婆', '儿子', '女儿'):
+            if generic_kin not in other_non_self_tokens:
+                other_non_self_tokens.append(generic_kin)
+
+        known_name_stems = {
+            PurePosixPath(str(fn)).stem.strip().lower()
+            for fn in (rep_payload.get('file_names') or [])
+            if str(fn).strip() and not str(fn).lower().endswith('.zip')
+        }
+
+        for d in shared_documents(db, user):
+            dp = d.payload or {}
+            if not ((kb_cat_id and dp.get('category_id') == kb_cat_id) or dp.get('crm_customer_id') == cust.id):
+                continue
+            cat_info = enrich_kb_doc_category(dp)
+            if cat_info['file_category'] != 'medical' or dp.get('crm_doc_type') == 'medical_report':
+                continue
+            fid = str(dp.get('crm_file_id') or '').strip()
+            if not fid:
+                continue
+            fn = str(dp.get('file_name') or dp.get('title') or '').strip()
+            if fn.lower().endswith('.zip') or str(dp.get('file_ext') or '').lower() == '.zip':
+                continue
+            if fid in by_fid:
+                if not by_fid[fid].get('kb_doc_id'):
+                    by_fid[fid]['kb_doc_id'] = d.id
+                continue
+            hay = ' '.join(
+                str(dp.get(k) or '')
+                for k in ('title', 'file_name', 'path', 'sender_label', 'context_note')
+            ).lower()
+            stem_low = PurePosixPath(fn).stem.strip().lower()
+            matched_doc = False
+            if stem_low and stem_low in known_name_stems:
+                matched_doc = True
+            elif not is_primary_self:
+                matched_doc = bool(target_tokens and any(tk in hay for tk in target_tokens))
+            else:
+                matched_doc = not any(tk in hay for tk in other_non_self_tokens)
+            if matched_doc:
+                _register_entry(fid, fn, d.id, dp.get('media_kind'))
+
+        entries = [by_fid[fid] for fid in ordered_fids]
+        entries.sort(key=lambda e: str(e.get('file_name') or ''))
+        return entries
+
+    def _check_report_needs_deep_reanalysis(
+        db,
+        rep_payload: dict[str, Any],
+        member_sfs: list[dict[str, Any]],
+        *,
+        has_llm: bool,
+        has_vision: bool,
+    ) -> tuple[bool, int, int]:
+        """Return `(needs_deep_reanalysis, analyzed_count, total_source_count)`."""
+        total_cnt = len(member_sfs)
+        analyzed_fids = {
+            str(x).strip()
+            for x in (rep_payload.get('analyzed_file_ids') or [])
+            if str(x).strip()
+        }
+        if total_cnt == 0:
+            return False, len(analyzed_fids), 0
+        covered_cnt = sum(1 for s in member_sfs if str(s.get('file_id') or '') in analyzed_fids)
+        if rep_payload.get('analysis_version') != 'pdf_full_v3':
+            return True, covered_cnt, total_cnt
+        if covered_cnt < total_cnt:
+            return True, covered_cnt, total_cnt
+        if has_llm and str(rep_payload.get('ai_mode') or '') != 'llm':
+            return True, covered_cnt, total_cnt
+        if has_vision:
+            for sfe in member_sfs:
+                frow = db.get(Record, str(sfe.get('file_id') or ''))
+                if frow and frow.kind == 'crm_file':
+                    fp = frow.payload or {}
+                    ext_low = str(fp.get('ext') or PurePosixPath(str(fp.get('file_name') or '')).suffix).lower()
+                    if ext_low in MEDIA_IMAGE_EXTENSIONS and fp.get('ocr_engine_version') != 'vision_full_v2':
+                        return True, covered_cnt, total_cnt
+        return False, covered_cnt, total_cnt
+
+    def _execute_full_deep_medical_reanalysis(
+        db,
+        user,
+        row: Record,
+        cust: Record,
+        *,
+        extra_text: str = '',
+        report_date_override: str = '',
+        force_reextract: bool = False,
+    ) -> Record:
+        """Read 100% of original files for this family member via full-tile Vision LLM and regenerate the complete timeline summary."""
+        p = dict(row.payload or {})
+        cp = cust.payload or {}
+        cust_disp_name = str(cp.get('name') or cp.get('wechat_name') or '客户').strip()
+        member_name_val = str(p.get('member_name') or cp.get('name') or '本人').strip()
+        relation_val = str(p.get('relation') or '本人').strip()
+
+        member_sfs = _collect_member_medical_source_entries(db, user, cust, p)
+        has_vision = bool(get_vision_llm_configs(app, db))
+
+        file_blocks: list[str] = []
+        detected_dates: list[str] = []
+        all_fids: list[str] = []
+        all_fnames: list[str] = []
+
+        for idx, sfe in enumerate(member_sfs[:35], start=1):
+            fid = str(sfe.get('file_id') or '').strip()
+            if not fid:
+                continue
+            frow = db.get(Record, fid)
+            if not live_record(frow, 'crm_file'):
+                continue
+            fp = dict(frow.payload or {})
+            fname = str(sfe.get('file_name') or fp.get('file_name') or f'原件_{idx}').strip()
+            ext_low = str(fp.get('ext') or PurePosixPath(fname).suffix).lower()
+            is_img = ext_low in MEDIA_IMAGE_EXTENSIONS
+
+            all_fids.append(fid)
+            if fname not in all_fnames:
+                all_fnames.append(fname)
+
+            cur_txt = str(fp.get('extracted_text') or '').strip()
+            cur_ocr_ver = str(fp.get('ocr_engine_version') or '').strip()
+            needs_file_ocr = (
+                force_reextract
+                or not cur_txt
+                or 'SALAS' in cur_txt
+                or (is_img and has_vision and cur_ocr_ver != 'vision_full_v2')
+            )
+
+            if needs_file_ocr:
+                raw_b = _read_crm_file_raw_bytes(db, fp)
+                if raw_b:
+                    ex_res = extract_attachment_text(
+                        app,
+                        db,
+                        filename=fname,
+                        raw_bytes=raw_b,
+                        enable_vision=True,
+                        prefer_vision=True,
+                        max_chars=48000,
+                    )
+                    new_txt = str(ex_res.get('text') or '').strip()
+                    ex_method = str(ex_res.get('method') or '').strip()
+                    if new_txt:
+                        cur_txt = new_txt
+                        ocr_ver = 'vision_full_v2' if ('vision_llm' in ex_method or not is_img or not has_vision) else ''
+                        cache_crm_file_extraction(
+                            db,
+                            fid,
+                            text=new_txt,
+                            method=ex_method,
+                            inner_files=list(ex_res.get('inner_files') or []),
+                            ocr_engine_version=ocr_ver,
+                        )
+                        kb_id = str(sfe.get('kb_doc_id') or '').strip()
+                        if kb_id:
+                            kb_r = db.get(Record, kb_id)
+                            if live_record(kb_r, 'document'):
+                                kp = dict(kb_r.payload or {})
+                                old_doc_txt = str(kp.get('text') or '')
+                                marker = '## 图片文字识别（OCR / 视觉理解）'
+                                if marker in old_doc_txt:
+                                    prefix = old_doc_txt.split(marker)[0]
+                                    kp['text'] = f'{prefix}{marker}\n{new_txt}'.strip()
+                                else:
+                                    marker_doc = '## 附件提取正文'
+                                    if marker_doc in old_doc_txt:
+                                        prefix = old_doc_txt.split(marker_doc)[0]
+                                        kp['text'] = f'{prefix}{marker_doc}\n{new_txt}'.strip()
+                                    else:
+                                        kp['text'] = f'{old_doc_txt}\n\n{marker}\n{new_txt}'.strip() if old_doc_txt else new_txt
+                                kp['extract_method'] = ex_method or 'vision_llm'
+                                kp['has_extracted_text'] = True
+                                kp['extracted_excerpt'] = new_txt[:1500]
+                                kb_r.payload = kp
+                                kb_r.updated_at = now()
+
+            f_date = infer_report_date_from_text_or_filename(cur_txt, [fname])
+            if f_date:
+                detected_dates.append(f_date)
+            if cur_txt:
+                file_blocks.append(
+                    f'--- 检查记录（{f_date or p.get("report_date") or business_today()}｜第 {idx}/{len(member_sfs)} 份原件：{fname}）---\n{cur_txt}'
+                )
+            else:
+                file_blocks.append(
+                    f'--- 检查记录（{f_date or p.get("report_date") or business_today()}｜第 {idx}/{len(member_sfs)} 份原件：{fname}）---\n（该原件未提取到清晰可读文字）'
+                )
+
+        base_prev_raw = '\n\n'.join(file_blocks).strip() if file_blocks else str(p.get('raw_text') or '').strip()
+        prev_dt = max(detected_dates) if detected_dates else str(p.get('report_date') or business_today())
+        if base_prev_raw and not base_prev_raw.startswith('--- 检查记录（'):
+            base_src = '、'.join(all_fnames[:2]) or f'{prev_dt} 体检资料'
+            base_prev_raw = f'--- 检查记录（{prev_dt}｜{base_src}）---\n{base_prev_raw}'
+
+        eff_refresh_date = (
+            report_date_override.strip()
+            or (infer_report_date_from_text_or_filename(extra_text, []) if extra_text else '')
+            or prev_dt
+        )
+        merged_raw = base_prev_raw + (
+            f'\n\n--- 检查记录（{eff_refresh_date}｜{eff_refresh_date} 补充复查记录）---\n{extra_text}'
+            if extra_text
+            else ''
+        )
+
+        prev_other_rows = [
+            r for r in visible_crm(db, user, 'crm_medical_report')
+            if r.id != row.id
+            and (r.payload or {}).get('customer_id') == cust.id
+            and is_same_family_member_report(
+                r.payload or {},
+                member_id=p.get('member_id'),
+                member_name=member_name_val,
+                relation=relation_val,
+                customer_name=cust_disp_name,
+            )
+        ]
+        prev_other_reports = [dict(r.payload or {}) for r in prev_other_rows]
+
+        ai_res = summarize_medical_report(
+            app,
+            db,
+            customer_name=cust_disp_name,
+            member_name=member_name_val,
+            relation=relation_val,
+            report_date=eff_refresh_date,
+            report_text=merged_raw,
+            previous_summary='' if file_blocks else str(p.get('ai_summary') or ''),
+            source_files=all_fnames or list(p.get('file_names') or []),
+            source_file_entries=member_sfs,
+            history_entries=prev_other_reports[:8],
+            allow_llm=True,
+        )
+        for dup_r in prev_other_rows:
+            if can_record(db, user, dup_r, write=True):
+                mark_deleted(dup_r, user.id)
+
+        wechat_name = cp.get('wechat_name') or cp.get('name') or '微信客户'
+        med_extra: dict[str, Any] = {
+            'file_category': 'medical',
+            'file_category_label': '体检与医疗',
+            'sender_role': 'customer',
+            'sender_label': '体检异常时间线总结',
+            'sent_at': eff_refresh_date,
+        }
+        kb_doc, _ = upsert_customer_kb_doc(
+            db,
+            user,
+            wechat_name=wechat_name,
+            doc_title=f'{wechat_name}-体检异常时间线-{member_name_val}',
+            doc_path=f'体检报告总结_{member_name_val}.md',
+            text=ai_res['ai_summary'],
+            status='verified',
+            crm_customer_id=cust.id,
+            crm_doc_type='medical_report',
+            extra_meta=med_extra,
+        )
+
+        std_headline = str((ai_res.get('timeline_data') or {}).get('headline') or p.get('title') or f'{member_name_val}｜异常问题时间线总结')
+        row.payload = {
+            **p,
+            'report_date': max(str(p.get('report_date') or ''), eff_refresh_date),
+            'title': std_headline,
+            'raw_text': merged_raw[:180000],
+            'file_id': all_fids[0] if all_fids else p.get('file_id'),
+            'file_name': all_fnames[0] if all_fnames else p.get('file_name'),
+            'file_ids': all_fids or list(p.get('file_ids') or []),
+            'file_names': all_fnames or list(p.get('file_names') or []),
+            'source_files': member_sfs or list(p.get('source_files') or []),
+            'total_files_count': len(all_fids) or int(p.get('total_files_count') or 0),
+            'analyzed_file_ids': all_fids,
+            'analyzed_files_count': len(all_fids),
+            'total_source_files_count': len(member_sfs),
+            'analysis_version': 'pdf_full_v3',
+            'timeline_data': ai_res.get('timeline_data'),
+            'ai_summary': ai_res['ai_summary'],
+            'abnormal_items': ai_res['abnormal_items'],
+            'underwriting_notes': ai_res['underwriting_notes'],
+            'follow_up_checks': ai_res['follow_up_checks'],
+            'ai_mode': ai_res['ai_mode'],
+            'kb_doc_id': kb_doc.id,
+            'updated_count': int(p.get('updated_count') or 1) + (1 if extra_text else 0),
+        }
+        row.updated_at = now()
+        db.flush()
+        _sync_member_health_notes(
+            db,
+            cust,
+            member_id=p.get('member_id'),
+            member_name=member_name_val,
+            relation=relation_val,
+            abnormal_items=ai_res.get('abnormal_items') or [],
+            report_date=eff_refresh_date,
+        )
+        return row
+
+    def _spawn_bg_deep_medical_reanalysis(report_id: str, actor_user_id: str) -> bool:
+        """Launch a single deduplicated background worker to re-OCR and re-summarize all member files."""
+        with deep_med_lock:
+            if report_id in deep_med_jobs:
+                return False
+            deep_med_jobs.add(report_id)
+
+        def _worker() -> None:
+            try:
+                session_factory = getattr(app.state, 'Session', None)
+                if session_factory is None:
+                    return
+                with session_factory() as bg_db:
+                    bg_user = bg_db.get(User, actor_user_id)
+                    bg_row = bg_db.get(Record, report_id)
+                    if not bg_user or not live_record(bg_row, 'crm_medical_report'):
+                        return
+                    cust_id = str((bg_row.payload or {}).get('customer_id') or '').strip()
+                    bg_cust = bg_db.get(Record, cust_id) if cust_id else None
+                    if not live_record(bg_cust, 'crm_customer'):
+                        return
+                    _execute_full_deep_medical_reanalysis(
+                        bg_db,
+                        bg_user,
+                        bg_row,
+                        bg_cust,
+                        force_reextract=False,
+                    )
+                    bg_db.commit()
+            except Exception:
+                pass
+            finally:
+                with deep_med_lock:
+                    deep_med_jobs.discard(report_id)
+
+        threading.Thread(target=_worker, daemon=True, name=f'crm-deep-med-{report_id[:8]}').start()
+        return True
 
     def _start_async_daily_sync_job(
         *,
@@ -489,6 +952,9 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             if not placed:
                 grouped_med_rows.append([r_med])
 
+        has_llm_cfg = bool(get_llm_config(app, db))
+        has_vision_cfg = bool(get_vision_llm_configs(app, db))
+        in_pytest_env = bool(os.environ.get('PYTEST_CURRENT_TEST'))
         reports = []
         for grp in grouped_med_rows:
             # Filter out old false-positive policy zip rows (`解压自 本人保单`) if actual medical rows exist in the same group
@@ -556,7 +1022,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     **pp,
                     'report_date': latest_dt or pp.get('report_date'),
                     'title': fast_res['timeline_data']['headline'],
-                    'raw_text': merged_raw_txt[:40000],
+                    'raw_text': merged_raw_txt[:180000],
                     'file_id': merged_fids[0] if merged_fids else pp.get('file_id'),
                     'file_name': merged_fnames[0] if merged_fnames else pp.get('file_name'),
                     'file_ids': merged_fids,
@@ -565,6 +1031,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     'timeline_data': fast_res['timeline_data'],
                     'ai_summary': fast_res['ai_summary'],
                     'abnormal_items': fast_res['abnormal_items'] or pp.get('abnormal_items') or [],
+                    'ai_mode': fast_res['ai_mode'],
                     'updated_count': total_ver if len(grp) > 1 else max(1, int(pp.get('updated_count') or 1)),
                 }
                 if cust_writable:
@@ -574,9 +1041,11 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                         if can_record(db, user, extra_r, write=True):
                             mark_deleted(extra_r, user.id)
                     db.flush()
-                    reports.append(as_record(primary_r))
+                    rep_dict = as_record(primary_r)
+                    eff_payload = new_p
                 else:
-                    reports.append({**as_record(primary_r), **new_p})
+                    rep_dict = {**as_record(primary_r), **new_p}
+                    eff_payload = new_p
             elif needs_pdf_v2:
                 from .medical_pdf import normalize_or_upgrade_medical_timeline
 
@@ -586,11 +1055,42 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     primary_r.payload = new_p
                     primary_r.updated_at = now()
                     db.flush()
-                    reports.append(as_record(primary_r))
+                    rep_dict = as_record(primary_r)
+                    eff_payload = new_p
                 else:
-                    reports.append({**as_record(primary_r), **new_p})
+                    rep_dict = {**as_record(primary_r), **new_p}
+                    eff_payload = new_p
             else:
-                reports.append(as_record(primary_r))
+                rep_dict = as_record(primary_r)
+                eff_payload = pp
+
+            member_sfs = _collect_member_medical_source_entries(db, user, cust, eff_payload)
+            needs_deep, cov_cnt, tot_cnt = _check_report_needs_deep_reanalysis(
+                db,
+                eff_payload,
+                member_sfs,
+                has_llm=has_llm_cfg,
+                has_vision=has_vision_cfg,
+            )
+            with deep_med_lock:
+                is_running_deep = primary_r.id in deep_med_jobs
+            if (
+                needs_deep
+                and not is_running_deep
+                and cust_writable
+                and (has_llm_cfg or has_vision_cfg)
+                and not in_pytest_env
+            ):
+                _spawn_bg_deep_medical_reanalysis(primary_r.id, user.id)
+                is_running_deep = True
+
+            rep_dict['total_source_files_count'] = tot_cnt
+            rep_dict['analyzed_files_count'] = tot_cnt if not needs_deep else cov_cnt
+            rep_dict['needs_deep_reanalysis'] = needs_deep
+            rep_dict['deep_reanalyzing'] = is_running_deep
+            if member_sfs and not rep_dict.get('source_files'):
+                rep_dict['source_files'] = member_sfs
+            reports.append(rep_dict)
         policies = [
             as_record(r) for r in visible_crm(db, user, 'crm_policy')
             if (r.payload or {}).get('customer_id') == customer_id
@@ -867,12 +1367,14 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         if report_text.strip():
             text_sections.append(report_text.strip())
 
-        for uf in upload_items[:30]:
+        has_vision_upload = bool(get_vision_llm_configs(app, db))
+        for uf in upload_items[:35]:
             raw = await uf.read()
             if not raw:
                 continue
             fname = uf.filename or '体检报告附件'
             ext_low = PurePosixPath(fname.replace('\\', '/')).suffix.lower()
+            is_img_upload = ext_low in MEDIA_IMAGE_EXTENSIONS
             if ext_low == '.zip':
                 _, _, _ = archive_and_dispatch_exchange_media(
                     app,
@@ -891,7 +1393,13 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             f_meta = save_crm_binary_file(app, db, user, filename=fname, raw=raw, customer_id=customer_id, category='medical_report')
             file_metas.append(f_meta)
             cached_txt = str(f_meta.get('extracted_text') or '').strip()
-            if f_meta.get('extract_method') and cached_txt:
+            frow_cached = db.get(Record, f_meta['file_id'])
+            cached_ver = str((frow_cached.payload or {}).get('ocr_engine_version') or '') if frow_cached else ''
+            if (
+                f_meta.get('extract_method')
+                and cached_txt
+                and (not is_img_upload or not has_vision_upload or cached_ver == 'vision_full_v2')
+            ):
                 f_txt = cached_txt
             else:
                 ex_res = extract_attachment_text(
@@ -900,19 +1408,23 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     filename=fname,
                     raw_bytes=raw,
                     enable_vision=True,
-                    max_chars=24000,
+                    prefer_vision=True,
+                    max_chars=48000,
                 )
                 f_txt = str(ex_res.get('text') or '').strip()
-                if ex_res.get('method') and (f_txt or ex_res.get('inner_files')):
+                ex_method = str(ex_res.get('method') or '')
+                if ex_method and (f_txt or ex_res.get('inner_files')):
+                    ocr_ver = 'vision_full_v2' if ('vision_llm' in ex_method or not is_img_upload or not has_vision_upload) else ''
                     cache_crm_file_extraction(
                         db,
                         f_meta['file_id'],
                         text=f_txt,
-                        method=str(ex_res.get('method') or ''),
+                        method=ex_method,
                         inner_files=list(ex_res.get('inner_files') or []),
+                        ocr_engine_version=ocr_ver,
                     )
                     f_meta['extracted_text'] = f_txt
-                    f_meta['extract_method'] = str(ex_res.get('method') or '')
+                    f_meta['extract_method'] = ex_method
             if ext_low != '.zip':
                 # Archive each uploaded photo/PDF/document individually in `7-客户档案/<客户名>` so batch uploads never overwrite each other
                 arch_doc, _ = archive_customer_exchange_media(
@@ -1007,7 +1519,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 if not any(x.get('file_id') == m['file_id'] for x in merged_source_files):
                     merged_source_files.append(sf_entry)
 
-        new_src_label = '、'.join(new_file_names[:2]) or f'{resolved_date} 录入资料'
+        new_src_label = '、'.join(new_file_names[:3]) or f'{resolved_date} 录入资料'
         tagged_new_block = f'--- 检查记录（{resolved_date}｜{new_src_label}）---\n{extracted_text}'
         full_merged_raw = '\n\n'.join([*hist_raw_blocks, tagged_new_block]).strip()
 
@@ -1018,7 +1530,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             member_name=resolved_member,
             relation=resolved_relation,
             report_date=resolved_date,
-            report_text=tagged_new_block,
+            report_text=full_merged_raw,
             previous_summary=prev_summary,
             source_files=merged_file_names or new_file_names,
             source_file_entries=merged_source_files,
@@ -1046,6 +1558,15 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             extra_meta=med_extra,
         )
 
+        analyzed_fids_now = [
+            str(s.get('file_id') or '').strip()
+            for s in merged_source_files
+            if isinstance(s, dict) and str(s.get('file_id') or '').strip()
+        ]
+        for fid_m in merged_file_ids:
+            if fid_m and fid_m not in analyzed_fids_now:
+                analyzed_fids_now.append(fid_m)
+
         std_headline = str((ai_res.get('timeline_data') or {}).get('headline') or f'{resolved_member}｜异常问题时间线总结')
         if prev_reports:
             row = prev_reports[0]
@@ -1060,7 +1581,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 'relation': resolved_relation,
                 'report_date': latest_eff_date,
                 'title': title.strip() or std_headline,
-                'raw_text': full_merged_raw[:40000],
+                'raw_text': full_merged_raw[:180000],
                 'file_id': primary_meta['file_id'] if primary_meta else old_p.get('file_id'),
                 'file_name': primary_meta['file_name'] if primary_meta else old_p.get('file_name'),
                 'file_ids': merged_file_ids,
@@ -1068,6 +1589,10 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 'source_files': merged_source_files,
                 'uploaded_files_count': len(file_metas),
                 'total_files_count': len(merged_file_ids),
+                'analyzed_file_ids': analyzed_fids_now,
+                'analyzed_files_count': len(analyzed_fids_now),
+                'total_source_files_count': max(len(merged_source_files), len(analyzed_fids_now)),
+                'analysis_version': 'pdf_full_v3',
                 'timeline_data': ai_res.get('timeline_data'),
                 'ai_summary': ai_res['ai_summary'],
                 'abnormal_items': ai_res['abnormal_items'],
@@ -1094,7 +1619,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     'relation': resolved_relation,
                     'report_date': resolved_date,
                     'title': title.strip() or std_headline,
-                    'raw_text': full_merged_raw[:40000],
+                    'raw_text': full_merged_raw[:180000],
                     'file_id': primary_meta['file_id'] if primary_meta else None,
                     'file_name': primary_meta['file_name'] if primary_meta else None,
                     'file_ids': merged_file_ids,
@@ -1102,6 +1627,10 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     'source_files': merged_source_files,
                     'uploaded_files_count': len(file_metas),
                     'total_files_count': len(merged_file_ids),
+                    'analyzed_file_ids': analyzed_fids_now,
+                    'analyzed_files_count': len(analyzed_fids_now),
+                    'total_source_files_count': max(len(merged_source_files), len(analyzed_fids_now)),
+                    'analysis_version': 'pdf_full_v3',
                     'timeline_data': ai_res.get('timeline_data'),
                     'ai_summary': ai_res['ai_summary'],
                     'abnormal_items': ai_res['abnormal_items'],
@@ -1184,143 +1713,22 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         cust = require_crm_row(db, user, p['customer_id'], 'crm_customer', write=True)
         extra_text = str(data.get('append_text') or '').strip()
         reextract_vision = bool(data.get('reextract_vision', False))
-        eff_refresh_date = str(data.get('report_date') or '').strip() or infer_report_date_from_text_or_filename(extra_text, []) if extra_text else str(p.get('report_date') or business_today())
-        base_prev_raw = str(p.get('raw_text') or '').strip()
-        prev_dt = str(p.get('report_date') or business_today())
-        rep_source_entries = [dict(x) for x in (p.get('source_files') or []) if isinstance(x, dict)]
-        rep_source_files = list(p.get('file_names') or ([p['file_name']] if p.get('file_name') else []))
-        for sfe in rep_source_entries:
-            fn_s = str(sfe.get('file_name') or '').strip()
-            if fn_s and fn_s not in rep_source_files:
-                rep_source_files.append(fn_s)
+        eff_date_override = str(data.get('report_date') or '').strip()
 
-        # Re-extract Vision OCR for stored source images if requested or if legacy tesseract OCR was noisy
-        if rep_source_entries and (reextract_vision or 'SALAS' in base_prev_raw or not p.get('timeline_data')):
-            vision_blocks: list[str] = []
-            files_root = Path(app.state.data_dir) / 'crm_files'
-            for sfe in rep_source_entries[:25]:
-                fid = str(sfe.get('file_id') or '').strip()
-                if not fid:
-                    continue
-                frow = db.get(Record, fid)
-                if not frow or frow.kind != 'crm_file':
-                    continue
-                fp = dict(frow.payload or {})
-                cur_method = str(fp.get('extract_method') or '').strip()
-                cur_txt = str(fp.get('extracted_text') or '').strip()
-                if cur_method == 'vision_llm' and cur_txt and not reextract_vision:
-                    vision_blocks.append(f"### {sfe.get('file_name') or fp.get('file_name')}\n{cur_txt}")
-                    continue
-                disk_p = files_root / str(fp.get('disk_name') or '')
-                if disk_p.is_file():
-                    ex_res = extract_attachment_text(
-                        app,
-                        db,
-                        filename=str(sfe.get('file_name') or fp.get('file_name') or disk_p.name),
-                        raw_bytes=disk_p.read_bytes(),
-                        enable_vision=True,
-                        max_chars=16000,
-                    )
-                    v_txt = str(ex_res.get('text') or '').strip()
-                    if v_txt:
-                        cache_crm_file_extraction(
-                            db,
-                            fid,
-                            text=v_txt,
-                            method=str(ex_res.get('method') or ''),
-                            inner_files=list(ex_res.get('inner_files') or []),
-                        )
-                        vision_blocks.append(f"### {sfe.get('file_name') or fp.get('file_name')}\n{v_txt}")
-                        kb_id = str(sfe.get('kb_doc_id') or '').strip()
-                        if kb_id:
-                            kb_r = db.get(Record, kb_id)
-                            if kb_r and kb_r.kind == 'document':
-                                kp = dict(kb_r.payload or {})
-                                old_doc_txt = str(kp.get('text') or '')
-                                marker = '## 图片文字识别（OCR / 视觉理解）'
-                                prefix = old_doc_txt.split(marker)[0] if marker in old_doc_txt else ''
-                                kp['text'] = f'{prefix}{marker}\n{v_txt}'.strip() if prefix else v_txt
-                                kp['extract_method'] = str(ex_res.get('method') or 'vision_llm')
-                                kp['has_extracted_text'] = True
-                                kb_r.payload = kp
-                                kb_r.updated_at = now()
-            if vision_blocks:
-                base_prev_raw = '\n\n'.join(vision_blocks)
-
-        if base_prev_raw and not base_prev_raw.startswith('--- 检查记录（'):
-            base_src = '、'.join(str(x) for x in rep_source_files[:2] if x) or f'{prev_dt} 体检资料'
-            base_prev_raw = f'--- 检查记录（{prev_dt}｜{base_src}）---\n{base_prev_raw}'
-        merged_raw = base_prev_raw + (
-            f'\n\n--- 检查记录（{eff_refresh_date}｜{eff_refresh_date} 补充复查记录）---\n{extra_text}'
-            if extra_text
-            else ''
-        )
-        cust_disp_name = str((cust.payload or {}).get('name') or (cust.payload or {}).get('wechat_name') or '客户')
-        prev_other_rows = [
-            r for r in visible_crm(db, user, 'crm_medical_report')
-            if r.id != report_id
-            and (r.payload or {}).get('customer_id') == cust.id
-            and is_same_family_member_report(
-                r.payload or {},
-                member_id=p.get('member_id'),
-                member_name=str(p.get('member_name') or '本人'),
-                relation=str(p.get('relation') or '本人'),
-                customer_name=cust_disp_name,
-            )
-        ]
-        prev_other_reports = [dict(r.payload or {}) for r in prev_other_rows]
-        ai_res = summarize_medical_report(
-            app,
-            db,
-            customer_name=cust_disp_name,
-            member_name=p.get('member_name') or '本人',
-            relation=p.get('relation') or '本人',
-            report_date=eff_refresh_date,
-            report_text=merged_raw,
-            previous_summary='' if reextract_vision else str(p.get('ai_summary') or ''),
-            source_files=rep_source_files,
-            source_file_entries=rep_source_entries,
-            history_entries=prev_other_reports[:6],
-        )
-        for dup_r in prev_other_rows:
-            if can_record(db, user, dup_r, write=True):
-                mark_deleted(dup_r, user.id)
-        wechat_name = (cust.payload or {}).get('wechat_name') or (cust.payload or {}).get('name') or '微信客户'
-        kb_doc, _ = upsert_customer_kb_doc(
+        _execute_full_deep_medical_reanalysis(
             db,
             user,
-            wechat_name=wechat_name,
-            doc_title=f'{wechat_name}-体检报告总结-{p.get("member_name") or "本人"}',
-            doc_path=f'体检报告总结_{p.get("member_name") or "本人"}.md',
-            text=ai_res['ai_summary'],
-            status='verified',
-            crm_customer_id=cust.id,
-            crm_doc_type='medical_report',
-        )
-        row.payload = {
-            **p,
-            'raw_text': merged_raw[:40000],
-            'timeline_data': ai_res.get('timeline_data'),
-            'ai_summary': ai_res['ai_summary'],
-            'abnormal_items': ai_res['abnormal_items'],
-            'underwriting_notes': ai_res['underwriting_notes'],
-            'follow_up_checks': ai_res['follow_up_checks'],
-            'ai_mode': ai_res['ai_mode'],
-            'kb_doc_id': kb_doc.id,
-            'updated_count': int(p.get('updated_count') or 1) + 1,
-        }
-        row.updated_at = now()
-        db.flush()
-        _sync_member_health_notes(
-            db,
+            row,
             cust,
-            member_id=p.get('member_id'),
-            member_name=str(p.get('member_name') or '本人'),
-            relation=str(p.get('relation') or '本人'),
-            abnormal_items=ai_res.get('abnormal_items') or [],
-            report_date=str(data.get('report_date') or p.get('report_date') or business_today()),
+            extra_text=extra_text,
+            report_date_override=eff_date_override,
+            force_reextract=reextract_vision,
         )
-        return as_record(row)
+        audit(db, user, '全量重读原件并刷新体检异常时间线总结', report_id)
+        rep_out = as_record(row)
+        rep_out['needs_deep_reanalysis'] = False
+        rep_out['deep_reanalyzing'] = False
+        return rep_out
 
     @app.delete('/api/crm/medical-reports/{report_id}')
     def delete_medical_report(report_id: str, user=Depends(current), db=Depends(get_db)):
@@ -1705,7 +2113,14 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         return {'ok': True, 'uploaded': len(created_docs), 'items': created_docs, **dispatch_totals}
 
     @app.get('/api/crm/files/{file_id}')
-    def download_crm_file(file_id: str, inline: bool = False, user=Depends(current), db=Depends(get_db)):
+    def download_crm_file(
+        file_id: str,
+        inline: bool = False,
+        thumb: bool = False,
+        preview: bool = False,
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
         import mimetypes
 
         row = require_crm_row(db, user, file_id, 'crm_file')
@@ -1715,6 +2130,73 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             raise HTTPException(404, '附件文件已不存在')
         path = Path(app.state.data_dir) / 'crm-files' / dname
         fname = str(p.get('file_name') or path.name)
+        ext_low = str(p.get('ext') or PurePosixPath(fname).suffix).lower()
+
+        # Server-side top-cropped thumbnail (`thumb=1`) & GPU-texture-safe preview (`preview=1`)
+        # so ultra-tall WeChat stitched screenshots (>16,384 px) never render blank white in Chrome/WebKit!
+        if (thumb or preview) and ext_low in MEDIA_IMAGE_EXTENSIONS:
+            try:
+                from PIL import Image as _PILImage
+
+                cache_dir = Path(app.state.data_dir) / 'crm-thumbs'
+                cache_name = f'{file_id}_thumb_v1.jpg' if thumb else f'{file_id}_prev_v1.jpg'
+                cache_p = cache_dir / cache_name
+                if cache_p.is_file():
+                    return FileResponse(
+                        cache_p,
+                        media_type='image/jpeg',
+                        headers={'Cache-Control': 'private, max-age=86400'},
+                    )
+                raw_img_bytes = _read_crm_file_raw_bytes(db, p)
+                if raw_img_bytes:
+                    img = _open_normalized_rgb_image(raw_img_bytes)
+                    if img is not None:
+                        w, h = img.size
+                        if thumb:
+                            crop_h = min(h, max(w, int(w * 1.15))) if h > int(w * 1.35) else h
+                            work_img = img.crop((0, 0, w, crop_h)) if crop_h < h else img
+                            max_edge = 560
+                            if max(work_img.size) > max_edge:
+                                scale = max_edge / float(max(work_img.size))
+                                work_img = work_img.resize(
+                                    (max(1, int(work_img.size[0] * scale)), max(1, int(work_img.size[1] * scale))),
+                                    _PILImage.Resampling.LANCZOS,
+                                )
+                            buf = io.BytesIO()
+                            work_img.save(buf, format='JPEG', quality=85, optimize=True)
+                            jpg_bytes = buf.getvalue()
+                            try:
+                                cache_dir.mkdir(parents=True, exist_ok=True)
+                                cache_p.write_bytes(jpg_bytes)
+                            except OSError:
+                                pass
+                            return Response(
+                                content=jpg_bytes,
+                                media_type='image/jpeg',
+                                headers={'Cache-Control': 'private, max-age=86400'},
+                            )
+                        if preview and max(w, h) > 15500:
+                            scale = 15500.0 / float(max(w, h))
+                            work_img = img.resize(
+                                (max(1, int(w * scale)), max(1, int(h * scale))),
+                                _PILImage.Resampling.LANCZOS,
+                            )
+                            buf = io.BytesIO()
+                            work_img.save(buf, format='JPEG', quality=90, optimize=True)
+                            jpg_bytes = buf.getvalue()
+                            try:
+                                cache_dir.mkdir(parents=True, exist_ok=True)
+                                cache_p.write_bytes(jpg_bytes)
+                            except OSError:
+                                pass
+                            return Response(
+                                content=jpg_bytes,
+                                media_type='image/jpeg',
+                                headers={'Cache-Control': 'private, max-age=86400'},
+                            )
+            except Exception:
+                pass
+
         guessed_mime, _ = mimetypes.guess_type(fname)
         storage = getattr(app.state, 'storage', None)
         if storage is not None:

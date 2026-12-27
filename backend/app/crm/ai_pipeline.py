@@ -307,7 +307,7 @@ def call_crm_llm(
         try:
             with httpx.Client(
                 transport=transport,
-                timeout=httpx.Timeout(75.0, connect=12.0),
+                timeout=httpx.Timeout(125.0, connect=12.0),
                 follow_redirects=False,
                 trust_env=False,
             ) as client:
@@ -1916,6 +1916,42 @@ def _parse_dated_medical_segments(
     return deduped, dup_count
 
 
+def _fit_multi_file_medical_text(clean_text: str, *, max_total_chars: int = 80000) -> str:
+    """Ensure every single file in a multi-file medical report batch gets guaranteed representation without tail truncation."""
+    text = str(clean_text or '').strip()
+    if len(text) <= max_total_chars:
+        return text
+
+    # Split by file delimiters (`--- 检查记录（...）---`, `### filename`, or `【附件：filename】`) so later files are never chopped off
+    parts = re.split(r'(?=^(?:---\s*检查记录.+?---|###\s+.+|【附件[：:].+?】)\s*$)', text, flags=re.M)
+    chunks = [p.strip() for p in parts if p and p.strip()]
+    if len(chunks) <= 1:
+        return text[:max_total_chars]
+
+    per_file_budget = max(800, (max_total_chars - len(chunks) * 4) // len(chunks))
+    ab_re = re.compile(
+        r'↑|↓|\+|阳性|弱阳|偏高|偏低|升高|降低|异常|诊断|结论|提示|建议|结节|肿|癌|炎|病|住院|出院|手术|家庭病床|检查时间|报告时间|日期'
+    )
+    fitted: list[str] = []
+    for chk in chunks:
+        if len(chk) <= per_file_budget:
+            fitted.append(chk)
+            continue
+        lines = chk.splitlines()
+        head = lines[:8]
+        priority_body = [ln for ln in lines[8:] if ab_re.search(ln)]
+        other_body = [ln for ln in lines[8:] if not ab_re.search(ln)]
+        acc: list[str] = list(head)
+        used = sum(len(x) + 1 for x in acc)
+        for ln in [*priority_body, *other_body]:
+            if used + len(ln) + 1 > per_file_budget:
+                continue
+            acc.append(ln)
+            used += len(ln) + 1
+        fitted.append('\n'.join(acc))
+    return '\n\n'.join(fitted)[:max_total_chars]
+
+
 def summarize_medical_report(
     app,
     db,
@@ -1954,18 +1990,31 @@ def summarize_medical_report(
         chunks = []
         for h in history_entries[:6]:
             if isinstance(h, dict) and h.get('raw_text'):
-                chunks.append(f"[{h.get('report_date') or '历史报告'}] {_redact_medical_pii(str(h.get('raw_text'))[:2000])}")
+                chunks.append(f"[{h.get('report_date') or '历史报告'}] {_redact_medical_pii(str(h.get('raw_text'))[:4000])}")
         if chunks:
             hist_block = '\n【该成员历次体检原文摘录（请按异常问题归并并按日期从早到晚排列）】\n' + '\n---\n'.join(chunks) + '\n'
-    prev_block = f'\n【该成员既有体检总结参考】\n{clean_prev_summary[:2500]}\n' if clean_prev_summary else ''
+    prev_block = f'\n【该成员既有体检总结参考】\n{clean_prev_summary[:3000]}\n' if clean_prev_summary else ''
+
+    non_zip_files = [f for f in src_files_clean if not f.lower().endswith('.zip')] or src_files_clean
+    file_checklist_block = ''
+    if non_zip_files:
+        numbered_files = '\n'.join(f'  {idx}. {fn}' for idx, fn in enumerate(non_zip_files, start=1))
+        file_checklist_block = (
+            f'\n【逐份原件完整性核对清单（共 {len(non_zip_files)} 份文件，必须 100% 逐份完整解读，严禁遗漏任何一份）】\n'
+            f'{numbered_files}\n'
+            f'硬性要求：你必须从头到尾逐份审阅上述全部 {len(non_zip_files)} 份原件（包含每一份超长截图的所有分段、出院/门诊/家庭病床诊断证明及盖章结论、血常规、尿常规、生化/肝功/肾功/白蛋白/血糖/血脂/电解质/心肌酶/凝血/甲功、超声与心电图等）！\n'
+            f'凡是原件中带有 ↑、↓、+、阳性、弱阳性、超出参考区间、疾病诊断或影像异常的项目，必须全部纳入 `overall_judgments` 与 `issue_sections`（同类系统指标可按医学问题合理归并分节，例如将多项贫血/血常规异常、低白蛋白/营养与肝功指标、肾功/电解质指标、血糖异常、尿检异常、临床诊断等分别清晰立节并列出具体数值与参考范围），绝不允许只挑前几份文件而漏掉后面的文件！\n'
+        )
+
+    fitted_report_text = _fit_multi_file_medical_text(clean_report_text, max_total_chars=80000)
 
     prompt = (
-        f"请严格遵循 `medical-checkup-timeline` 技能规范及标准医疗时间线报告版式，对受检成员的全部体检报告/检验单/病理与影像报告进行结构化时间线总结。\n\n"
+        f"请严格遵循 `medical-checkup-timeline` 技能规范及标准医疗时间线报告版式，对受检成员的全部体检报告/检验单/病历诊断证明与影像报告进行完整无遗漏的结构化时间线总结。\n\n"
         f"【技能规范】\n{skill_spec}\n\n"
         f"【受检信息】\n"
-        f"角色标题：{doc_title} ｜ 主标题：{headline} ｜ 本次报告日期：{report_date or '待从文本核对'} ｜ 归档源文件：{src_label}\n"
-        f"{hist_block}{prev_block}\n"
-        f"【体检与医疗报告原文】\n{clean_report_text[:15000]}\n\n"
+        f"角色标题：{doc_title} ｜ 主标题：{headline} ｜ 本次报告日期：{report_date or '待从文本核对'} ｜ 归档源文件（共 {max(1, len(non_zip_files))} 份）：{', '.join(non_zip_files[:30]) or src_label}\n"
+        f"{file_checklist_block}{hist_block}{prev_block}\n"
+        f"【体检与医疗报告全量原文】\n{fitted_report_text}\n\n"
         f"请只返回合法 JSON 对象（不要 Markdown 代码围栏），结构如下：\n"
         f'{{\n'
         f'  "doc_title": "{doc_title}",\n'
@@ -2010,11 +2059,11 @@ def summarize_medical_report(
             app,
             db,
             system_prompt=(
-                '你是严谨的医学体检异常时间线结构化整理专家（medical-checkup-timeline）。'
-                '严格基于报告直接可见数值、病理、影像与病历原文归并问题并按时间从早到晚排列，绝不越界推断病名或自行开具诊疗间隔，输出合法 JSON。'
+                '你是严谨的医学体检与临床病历异常时间线结构化整理专家（medical-checkup-timeline）。'
+                '你必须100%审阅提供的每一份文件与每一个分段，完整提取所有临床诊断证明、既往史以及全部带 ↑/↓/+/阳性/超参考范围的检验与影像异常，按问题归并并按时间从早到晚排列，绝不遗漏后半部分原件，也不越界编造报告未载明的病名，只输出合法 JSON。'
             ),
             user_prompt=prompt,
-            max_tokens=3000,
+            max_tokens=6500,
             temperature=0.1,
         )
         if allow_llm
@@ -2134,19 +2183,28 @@ def summarize_medical_report(
     urgent_notice = '；'.join(urgent_lines[:2]) if urgent_lines else '现有报告未提供紧急就医提示'
 
     abnormal_patterns = [
+        ('临床诊断与住院/病历记载', r'(?:临床诊断|出院诊断|入院诊断|初步诊断|目前诊断|疾病诊断|家庭病床)[：:\s]*[^\n]{3,80}', '高关注', ('诊断', '入院', '出院', '病历', '家庭病床'), '核对诊断证明、入院/出院小结及病历记载的既往疾病与治疗经过'),
         ('左乳癌术后及乳腺结节', r'乳癌|乳腺原位|保乳|前哨淋巴结|乳腺[^，。；\n]{0,26}(?:结节|低回声|切除|占位)|BI-RADS', '高关注', ('乳腺', '乳癌', '前哨', '左乳', '双乳', 'BI-RADS'), '核对病理分期、保乳术后历次超声分级及最新 BI-RADS 复查结论'),
-        ('甲状腺结节', r'甲状腺[^，。；\n]{0,24}(?:结节|低回声|回声)|TI-RADS', '高关注', ('甲状腺', 'TI-RADS'), '核对报告记载的结节大小、TI-RADS 分级及原报告复查记录'),
-        ('肺结节', r'肺[^，。；\n]{0,24}(?:结节|磨玻璃|微小结节)', '高关注', ('肺', '胸'), '核对报告记载的结节直径、性质描述与胸部影像原件'),
+        ('甲状腺结节 / 甲功指标异常', r'甲状腺[^，。；\n]{0,24}(?:结节|低回声|回声)|TI-RADS|(?:促甲状腺激素|TSH|FT3|FT4|游离甲状腺)[^，。；\n]{0,18}(?:↑|↓|偏高|偏低|升高|降低)', '高关注', ('甲状腺', 'TI-RADS', 'TSH', 'FT3', 'FT4'), '核对报告记载的结节大小、TI-RADS 分级、甲功数值及复查记录'),
+        ('肺结节 / 胸部影像异常', r'肺[^，。；\n]{0,24}(?:结节|磨玻璃|微小结节|斑片|渗出|纤维灶)|胸腔积液', '高关注', ('肺', '胸'), '核对胸部影像原文描述与复查结论'),
         ('血压升高 / 高血压记载', r'高血压|血压偏高|收缩压[^，。；\n]{0,12}(?:偏高|升高|↑)|舒张压[^，。；\n]{0,12}(?:偏高|升高|↑)', '高关注', ('血压',), '核对报告直接记载的血压测量值与既往诊断描述'),
-        ('血糖 / 既往妊娠期糖尿病记载', r'妊娠期糖尿病|糖尿病|血糖[^，。；\n]{0,12}(?:偏高|升高|↑)|糖化血红蛋白[^，。；\n]{0,12}(?:偏高|升高|↑)', '高关注', ('糖尿病', '血糖', '糖化'), '核对病历原文记载、空腹血糖及糖化血红蛋白参考范围'),
+        ('血糖 / 葡萄糖升高或糖尿病记载', r'妊娠期糖尿病|糖尿病|(?:葡萄糖|空腹血糖|餐后血糖|血糖|糖化血红蛋白)[^，。；\n]{0,22}(?:偏高|升高|↑|[6-9]\.\d|\d{2}\.\d)', '高关注', ('糖尿病', '血糖', '葡萄糖', '糖化'), '核对葡萄糖/血糖、糖化血红蛋白原始数值、单位及当次参考范围'),
+        ('白蛋白 / 血清蛋白指标异常', r'(?:白蛋白|总蛋白|球蛋白|白球比|前白蛋白)[^，。；\n]{0,22}(?:↓|↑|偏低|降低|偏高|升高)', '中度观察', ('白蛋白', '总蛋白', '球蛋白', '白球比'), '保留血清蛋白原始数值、单位与参考范围'),
+        ('肾功能指标（肌酐/尿素/胱抑素C）异常', r'(?:肌酐|尿素|尿素氮|胱抑素|估算肾小球滤过率|eGFR)[^，。；\n]{0,22}(?:↑|↓|偏高|升高|偏低|降低)', '高关注', ('肌酐', '尿素', '胱抑素', '肾小球', 'eGFR'), '保留肾功能各项原始数值与参考区间'),
+        ('电解质指标（钾/钠/氯/钙/磷/镁）异常', r'(?:血清钾|血钾|钾|钠|氯|钙|无机磷|镁|二氧化碳结合力)[^，。；\n]{0,18}(?:mmol/L)[^，。；\n]{0,10}(?:↑|↓)|(?:血钾|血钠|血氯|血钙)[^，。；\n]{0,14}(?:↑|↓|偏高|偏低)', '中度观察', ('钾', '钠', '氯', '钙', '电解质'), '保留电解质检测数值、单位与参考范围'),
+        ('血常规指标（血红蛋白/白细胞/血小板等）异常', r'贫血|(?:血红蛋白|红细胞|白细胞|中性粒细胞|淋巴细胞|单核细胞|血小板|红细胞压积)[^，。；\n]{0,24}(?:↑|↓|偏高|偏低|升高|降低)', '中度观察', ('血红蛋白', '红细胞', '白细胞', '中性粒细胞', '血小板', '贫血'), '保留血常规异常项数值、单位及参考范围'),
+        ('尿常规 / 尿检指标异常', r'(?:尿蛋白|尿潜血|尿隐血|尿糖|尿葡萄糖|尿酮体|尿白细胞|尿红细胞|尿胆原|尿胆红素|亚硝酸盐|管型)[^，。；\n]{0,20}(?:\+|阳性|弱阳|↑|偏高)', '中度观察', ('尿', '管型', '潜血', '隐血'), '保留尿常规阳性/异常项原始符号与数值'),
+        ('凝血功能 / D-二聚体指标异常', r'(?:D-二聚体|纤维蛋白原|凝血酶原|活化部分凝血|INR)[^，。；\n]{0,22}(?:↑|↓|偏高|升高|偏低|延长)', '中度观察', ('二聚体', '纤维蛋白原', '凝血'), '保留凝血指标原始数值与参考范围'),
+        ('心肌酶 / 心功能标志物异常', r'(?:肌钙蛋白|BNP|脑钠肽|肌酸激酶|乳酸脱氢酶|羟丁酸脱氢酶)[^，。；\n]{0,22}(?:↑|偏高|升高|阳性)', '高关注', ('肌钙蛋白', 'BNP', '脑钠肽', '肌酸激酶', '脱氢酶'), '保留心肌标志物原始数值与参考范围'),
+        ('炎症指标（CRP/超敏C反应蛋白/血沉）升高', r'(?:C反应蛋白|CRP|降钙素原|PCT|血沉)[^，。；\n]{0,22}(?:↑|偏高|升高)', '中度观察', ('C反应蛋白', 'CRP', '降钙素原', '血沉'), '保留炎症指标原始数值与参考范围'),
         ('乙肝血清学 / 病毒指标异常', r'乙肝|乙型肝炎|HBsAg[^，。；\n]{0,10}(?:阳性|\+)', '高关注', ('乙肝', 'HBsAg', 'HBV'), '核对乙肝标志物原始阳性项、肝功能及参考范围'),
         ('息肉样病变', r'息肉', '中度观察', ('息肉', '胆囊', '胃', '肠', '宫颈'), '核对报告记载部位、测量大小及是否已有复查或病理记录'),
         ('囊肿表现', r'囊肿', '轻度常规', ('囊肿', '肝', '肾', '卵巢'), '核对报告记载部位与测量大小'),
         ('脂肪肝影像提示', r'脂肪肝', '轻度常规', ('脂肪肝', '肝'), '保留超声/影像原文提示，核对同期肝功能检验单'),
-        ('血脂指标异常', r'血脂[^，。；\n]{0,10}(?:异常|偏高|升高)|(?:甘油三酯|低密度脂蛋白|总胆固醇)[^，。；\n]{0,18}(?:偏高|升高|增高|↑|\d)', '中度观察', ('血脂', '甘油三酯', '胆固醇', '脂蛋白'), '保留原始项目数值、单位及当次参考范围'),
+        ('血脂指标异常', r'血脂[^，。；\n]{0,10}(?:异常|偏高|升高)|(?:甘油三酯|低密度脂蛋白|高密度脂蛋白|总胆固醇|载脂蛋白)[^，。；\n]{0,20}(?:偏高|偏低|升高|降低|增高|↑|↓)', '中度观察', ('血脂', '甘油三酯', '胆固醇', '脂蛋白'), '保留原始项目数值、单位及当次参考范围'),
         ('尿酸指标升高', r'尿酸[^，。；\n]{0,16}(?:偏高|升高|增高|↑)|高尿酸|痛风', '中度观察', ('尿酸', '痛风'), '保留报告尿酸原始数值、单位与参考范围'),
         ('异常心电图 / 心电图提示', r'异常心电图|心电图[^，。；\n]{0,20}|窦性心律不齐|左房增大|ST[^，。；\n]{0,12}异常|ST-T[^，。；\n]{0,12}|早搏', '中度观察', ('心电', '窦性', '左房', 'ST', '早搏'), '区分心电图提示与临床诊断，保留心电图原文结论'),
-        ('转氨酶（ALT/AST）指标升高', r'(?:转氨酶|丙氨酸氨基转移酶|天冬氨酸氨基转移酶|\bALT\b|\bAST\b)[^，。；\n]{0,20}(?:偏高|升高|增高|异常|↑|\d)', '中度观察', ('转氨酶', 'ALT', 'AST', '肝功'), '仅保留单项检验升高结果与参考范围，不据单项推断病因'),
+        ('肝酶（ALT/AST）或肝功胆红素指标异常', r'(?:转氨酶|丙氨酸氨基转移酶|天冬氨酸氨基转移酶|谷丙|谷草|碱性磷酸酶|谷氨酰转肽酶|总胆红素|直接胆红素|间接胆红素|\bALT\b|\bAST\b|\bGGT\b|\bALP\b)[^，。；\n]{0,22}(?:偏高|升高|增高|异常|↑)', '中度观察', ('转氨酶', 'ALT', 'AST', '胆红素', '转肽酶', '碱性磷酸酶'), '仅保留检验升高结果与参考范围，不据单项推断病因'),
     ]
 
     found_items: list[dict[str, Any]] = []
@@ -2164,11 +2222,15 @@ def summarize_medical_report(
                 re.search(r'乳癌|原位|保乳|前哨|切除', e['line']) for e in matched_entries
             ):
                 eff_label = '乳腺结节'
-            elif label == '血糖 / 既往妊娠期糖尿病记载':
+            elif label == '甲状腺结节 / 甲功指标异常' and not any(
+                re.search(r'TSH|FT3|FT4|促甲状腺|游离甲状腺', e['line'], flags=re.I) for e in matched_entries
+            ):
+                eff_label = '甲状腺结节'
+            elif label == '血糖 / 葡萄糖升高或糖尿病记载':
                 if all('妊娠期糖尿病' in e['line'] for e in matched_entries):
                     eff_label = '既往妊娠期糖尿病'
-                elif not any('妊娠期糖尿病' in e['line'] for e in matched_entries):
-                    eff_label = '血糖 / 糖化血红蛋白异常'
+                elif not any('糖尿病' in e['line'] for e in matched_entries):
+                    eff_label = '血糖 / 葡萄糖指标升高'
             elif label == '异常心电图 / 心电图提示' and any('异常心电图' in e['line'] for e in matched_entries):
                 eff_label = '异常心电图'
 
