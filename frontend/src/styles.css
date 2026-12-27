@@ -2596,18 +2596,19 @@ footer {
   gap: 3px;
 }
 .topic-collector { white-space: nowrap; font-size: 13px; color: #334155; }
-.topic-time-cell { min-width: 132px; white-space: nowrap; }
+.topic-time-cell { min-width: 132px; white-space: nowrap; text-align: center; }
 .topic-collected-time {
   font-size: 13px;
   font-weight: 600;
   color: #1e293b;
   font-variant-numeric: tabular-nums;
   line-height: 1.45;
+  text-align: center;
 }
 .topic-publish-meta {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: center;
   gap: 3px;
   margin-top: 5px;
 }
@@ -11310,6 +11311,7 @@ td .viral-reason-row {
   text-align: center;
 }
 td .topic-publish-meta {
+  align-items: center;
   justify-content: center;
 }
 

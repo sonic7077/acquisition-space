@@ -1,7 +1,7 @@
 import { Pagination, usePagination, PaginatedList } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { Search, Plus, Sparkles, ArrowDownToLine, Trash2, ArrowUpRight, FileText, Eye } from "lucide-react";
+import { Search, Plus, Sparkles, ArrowDownToLine, Trash2, ArrowUpRight, FileText } from "lucide-react";
 import { api, post, patch, type Row } from "../api";
 import { Badge, Empty, Card, Modal, Field, Notice, fmt, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
@@ -298,24 +298,28 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
 
   return (
     <>
-      <div className="section-actions">
-        <Notice>
-          所有批准都绑定当前版本。点击下方列表中的任意稿件即可弹出完整审核详情页；修改后自动撤销旧批准。
-        </Notice>
-        <button className="primary" onClick={() => openEditor(null)}>
-          <Plus size={16} />
-          导入 / 新建稿件
-        </button>
-      </div>
-
       {draftsLoading && !rows.length ? (
-        <Card>
+        <Card
+          title="审稿列表"
+          action={
+            <button className="primary" onClick={() => openEditor(null)}>
+              <Plus size={16} />
+              导入 / 新建稿件
+            </button>
+          }
+        >
           <CartoonLoading text="正在加载稿件列表，请稍等…" />
         </Card>
       ) : (
         <Card
           title={`审稿列表 · ${filteredDrafts.length}${filteredDrafts.length !== rows.length ? ` / 共 ${rows.length}` : ""}`}
           subtitle="点击任意稿件即可弹出审核详情（正文审阅、规则体检、编辑文案、适配改写与批准通过）"
+          action={
+            <button className="primary" onClick={() => openEditor(null)}>
+              <Plus size={16} />
+              导入 / 新建稿件
+            </button>
+          }
         >
           <div className="drafts-full-toolbar">
             <div className="tabs" role="tablist" aria-label="稿件状态筛选">
@@ -357,7 +361,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                       <th>写手文体</th>
                       <th>状态</th>
                       <th>更新时间</th>
-                      <th>操作</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -385,7 +388,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                               <span className="draft-row-title-text">{d.title || "未命名稿件"}</span>
                             </button>
                             <div className="draft-row-sub">
-                              {d.is_generic_draft && <span className="badge">通用母稿</span>}
                               {wordCount != null && <small className="muted">正文 {wordCount} 字</small>}
                               {d.cover && <small className="muted">· 封面字：{d.cover}</small>}
                             </div>
@@ -398,27 +400,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                           </td>
                           <td>
                             <small className="muted">{fmt(d.updated_at || d.created_at)}</small>
-                          </td>
-                          <td onClick={(e) => e.stopPropagation()}>
-                            <div className="button-row">
-                              <button
-                                type="button"
-                                className="text-button"
-                                onClick={() => setSelected(d.id)}
-                              >
-                                <Eye size={13} />
-                                查看审核
-                              </button>
-                              {!d.read_only && (
-                                <button
-                                  type="button"
-                                  className="text-button"
-                                  onClick={() => setRewrite(d)}
-                                >
-                                  适配改写
-                                </button>
-                              )}
-                            </div>
                           </td>
                         </tr>
                       );
