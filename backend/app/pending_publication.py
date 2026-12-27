@@ -13,6 +13,7 @@ from .integrations.transcript import (
     transcript_key,
     transcript_states,
 )
+from .integrations.transcript_corrector import apply_asr_glossary_fixes
 from .pixel_media import SHORT_SKILLS, package_assets, package_for
 from .rewrite import writer_context
 from .security import can_record, require_record
@@ -172,7 +173,7 @@ def resolve_reference_transcript(
             ) or transcript_map.get(manual_transcript_key(mat.id))
             if isinstance(state, dict) and state.get('status') == 'completed':
                 reference = str(state.get('text') or '').strip()
-    return reference
+    return apply_asr_glossary_fixes(reference)[0] if reference else ''
 
 
 PIXEL_ACTIVE_STATUSES = {'queued', 'narrating', 'presenting', 'rendering', 'covering'}

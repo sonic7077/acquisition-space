@@ -30,6 +30,7 @@ from ..permissions import has_feature
 from . import tikhub
 from .common import client, config as integration_config, IntegrationError, tikhub_budget_key, tikhub_budget_calls, append_tikhub_event
 from .platforms import WX_DETAIL
+from .transcript_corrector import INSURANCE_ASR_INITIAL_PROMPT, apply_asr_glossary_fixes
 from .transcript_network import platform_media_candidates
 
 DOUYIN_DETAIL = '/api/v1/douyin/web/fetch_one_video'
@@ -653,6 +654,14 @@ def audio_file(source, target):
 
 
 def local_whisper():
+    prefer_cli = os.environ.get('WHISPER_PREFER_CLI', '').strip() == '1'
+    if (
+        not prefer_cli
+        and os.environ.get('WHISPER_DISABLE_FASTER', '').strip() != '1'
+        and importlib.util.find_spec('faster_whisper')
+    ):
+        model_name = os.environ.get('FASTER_WHISPER_MODEL', 'small').strip() or 'small'
+        return 'faster-whisper', model_name
     user_dir = Path.home()
     env_bin = os.environ.get('WHISPER_BIN', '').strip()
     binary_candidates = [
@@ -665,17 +674,19 @@ def local_whisper():
     binary = next((p for p in binary_candidates if p and p.is_file() and os.access(p, os.X_OK)), None)
     if binary:
         env_model = os.environ.get('WHISPER_MODEL_PATH', '').strip()
-        model_candidates = [
-            Path(env_model) if env_model else None,
-            Path(os.environ.get('XDG_CACHE_HOME') or user_dir / '.cache') / 'whisper' / 'base.pt',
-            Path('/var/lib/acquisition-space/whisper/base.pt'),
-            Path('/opt/acquisition-space/tools/whisper/base.pt'),
-        ]
+        cache_dir = Path(os.environ.get('XDG_CACHE_HOME') or user_dir / '.cache') / 'whisper'
+        model_candidates = [Path(env_model)] if env_model else []
+        for fname in ('large-v3-turbo.pt', 'medium.pt', 'small.pt', 'base.pt'):
+            model_candidates.extend([
+                cache_dir / fname,
+                Path('/var/lib/acquisition-space/whisper') / fname,
+                Path('/opt/acquisition-space/tools/whisper') / fname,
+            ])
         model = next((p for p in model_candidates if p and p.is_file()), None)
         if model:
             return binary, model
     if os.environ.get('WHISPER_DISABLE_FASTER', '').strip() != '1' and importlib.util.find_spec('faster_whisper'):
-        model_name = os.environ.get('FASTER_WHISPER_MODEL', 'base').strip() or 'base'
+        model_name = os.environ.get('FASTER_WHISPER_MODEL', 'small').strip() or 'small'
         return 'faster-whisper', model_name
     return None
 
@@ -758,7 +769,7 @@ def _faster_whisper_beam_size() -> int:
     raw = os.environ.get('FASTER_WHISPER_BEAM_SIZE', '').strip()
     if raw.isdigit():
         return max(1, min(5, int(raw)))
-    return 2
+    return 3
 
 
 def _transcribe_faster_whisper(
@@ -798,6 +809,7 @@ def _transcribe_faster_whisper(
         'NUMEXPR_NUM_THREADS': t_str,
         'VECLIB_MAXIMUM_THREADS': t_str,
         'CT2_VERBOSE': '0',
+        'FASTER_WHISPER_INITIAL_PROMPT': INSURANCE_ASR_INITIAL_PROMPT,
     })
 
     if stage_progress:
@@ -940,10 +952,9 @@ def transcribe_locally(
                        '--output_dir', str(folder), '--output_format', 'txt', '--task', 'transcribe',
                        '--fp16', 'False', '--verbose', 'False', '--threads', '4',
                        '--temperature', '0', '--temperature_increment_on_fallback', 'None']
+            command.extend(['--initial_prompt', INSURANCE_ASR_INITIAL_PROMPT])
             if language:
                 command.extend(['--language', language, '--condition_on_previous_text', 'False'])
-            else:
-                command.extend(['--initial_prompt', '如果是中文口播，请按原话使用简体中文逐字记录。'])
             stderr_path = folder / 'whisper-progress.log'
             with stderr_path.open('wb') as writer, stderr_path.open('rb') as reader:
                 process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=writer)
@@ -1012,7 +1023,12 @@ def request_cloud_asr(http, url, key, model, audio):
         with audio.open('rb') as stream:
             response = http.post(url, headers={'Authorization': 'Bearer ' + key},
                                  files={'file': ('original-audio.wav', stream, 'audio/wav')},
-                                 data={'model': model, 'response_format': 'json'},
+                                 data={
+                                     'model': model,
+                                     'response_format': 'json',
+                                     'language': 'zh',
+                                     'prompt': INSURANCE_ASR_INITIAL_PROMPT[:480],
+                                 },
                                  timeout=115)
         status = response.status_code
     finally:
@@ -1240,8 +1256,8 @@ def transcribe_uploaded_media_file(app, raw_bytes: bytes, filename: str, *, db=N
                             raise
                     if piece.strip():
                         parts.append(piece.strip())
-                return transcript_text('\n'.join(parts))
-            return _asr_one(http, audio)
+                return transcript_text(apply_asr_glossary_fixes('\n'.join(parts))[0])
+            return apply_asr_glossary_fixes(_asr_one(http, audio))[0]
 
 
 def supported_identity(payload):
@@ -1312,7 +1328,8 @@ def progress_view(payload, *, include_text=False, include_feishu=True, model_rea
                 feishu = {'status': 'pending', 'message': '等待恢复飞书同步'}
             result['feishu'] = feishu
         if include_text:
-            result.update(text=payload['text'], cached=True)
+            cleaned_display, _ = apply_asr_glossary_fixes(str(payload.get('text') or ''))
+            result.update(text=cleaned_display, cached=True)
     return result
 
 
@@ -1858,6 +1875,7 @@ def execute_transcript(app, key, prepared, audit):
                     progress,
                 )
         raw_asr_text = text
+        cleaned_text, glossary_fixes = apply_asr_glossary_fixes(raw_asr_text)
         with app.state.Session() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             user, _, _ = authorized_material(db, user_id, material_id, key)
@@ -1866,8 +1884,9 @@ def execute_transcript(app, key, prepared, audit):
                 raise HTTPException(409, '转写任务已变更，请重新提取')
             row.payload = {'material_id': material_id, 'status': 'completed', 'progress': 100,
                            'stage': '逐字稿已保存',
-                           'text': raw_asr_text,
+                           'text': cleaned_text,
                            'raw_asr_text': raw_asr_text,
+                           'glossary_fixes': glossary_fixes,
                            'proofread': False,
                            'proofread_changed': False,
                            'feishu': {'status': 'pending', 'message': '等待写入飞书作品表'}}

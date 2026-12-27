@@ -514,7 +514,13 @@ def _execute_writer_job(app, claimed):
             len(str(ctx.get('reference') or '')),
             len(str(ctx.get('original_body') or '')),
         )
+        model_lower = model_name.lower()
+        is_reasoning_model = any(
+            tok in model_lower for tok in ('deepseek-flash', 'deepseek-v4', 'deepseek-r1', 'reasoner')
+        )
         output_max_tokens = 8000 if source_chars >= 2600 else (6400 if source_chars >= 1200 else 4500)
+        if is_reasoning_model:
+            output_max_tokens = max(output_max_tokens, 14000 if source_chars >= 2000 else 12000)
         request_body = {
             'model': model_name,
             'messages': [
@@ -523,6 +529,10 @@ def _execute_writer_job(app, claimed):
             ],
             'max_tokens': output_max_tokens,
         }
+        if structured and not any(tok in model_lower for tok in ('o1-', 'o3-', 'o4-')):
+            request_body['temperature'] = 0.7
+        if is_reasoning_model and urlsplit(endpoint).hostname == 'api.apikey.fan':
+            request_body['reasoning_effort'] = 'low'
         # This gateway can return tool calls for structured jobs unless JSON mode is explicit.
         if structured and urlsplit(endpoint).hostname == 'api.apikey.fan':
             request_body['response_format'] = {'type': 'json_object'}
@@ -577,6 +587,10 @@ def _execute_writer_job(app, claimed):
             }
             if structured:
                 retry_body['response_format'] = {'type': 'json_object'}
+                if not any(tok in model_lower for tok in ('o1-', 'o3-', 'o4-')):
+                    retry_body['temperature'] = 0.7
+            if is_reasoning_model and urlsplit(endpoint).hostname == 'api.apikey.fan':
+                retry_body['reasoning_effort'] = 'low'
             retry_resp = _post_writer_completion(
                 app,
                 base_url=config['base_url'],

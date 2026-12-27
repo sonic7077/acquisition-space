@@ -738,20 +738,25 @@ def enrich_writing_strategy_with_llm(
                 '"reason": "30-60字说明为什么该风格最契合本文标题与内容", '
                 '"content_focus": "40-80字说明按此风格改写本文时的核心切入重点与读者情绪落点"}'
             )
+            routing_payload = {
+                'model': model_name,
+                'temperature': 0.2,
+                'max_tokens': 360,
+                'messages': [
+                    {'role': 'system', 'content': sys_prompt},
+                    {'role': 'user', 'content': user_prompt},
+                ],
+            }
+            if 'api.apikey.fan' in (base_url or '') and any(
+                tok in (model_name or '').lower() for tok in ('deepseek-flash', 'deepseek-v4')
+            ):
+                routing_payload['thinking'] = {'type': 'disabled'}
             resp = post_chat_completions(
                 app,
                 base_url=base_url,
                 api_key=api_key,
                 model=model_name,
-                payload={
-                    'model': model_name,
-                    'temperature': 0.2,
-                    'max_tokens': 360,
-                    'messages': [
-                        {'role': 'system', 'content': sys_prompt},
-                        {'role': 'user', 'content': user_prompt},
-                    ],
-                },
+                payload=routing_payload,
                 client=http_client,
                 user_id=str(getattr(user, 'id', '') or 'system'),
                 user_role=str(getattr(user, 'role', '') or 'member'),
@@ -823,20 +828,25 @@ def enrich_writing_strategy_with_llm(
                 '{"route": "A|B1|B2|C|D|E", "reason": "30-60字说明基于本文内容的分流依据", '
                 '"audience_angle": "40-80字说明本条口播前3秒钩子与核心讲法切入角度"}'
             )
+            koubo_payload = {
+                'model': model_name,
+                'temperature': 0.2,
+                'max_tokens': 320,
+                'messages': [
+                    {'role': 'system', 'content': sys_prompt},
+                    {'role': 'user', 'content': user_prompt},
+                ],
+            }
+            if 'api.apikey.fan' in (base_url or '') and any(
+                tok in (model_name or '').lower() for tok in ('deepseek-flash', 'deepseek-v4')
+            ):
+                koubo_payload['thinking'] = {'type': 'disabled'}
             resp = post_chat_completions(
                 app,
                 base_url=base_url,
                 api_key=api_key,
                 model=model_name,
-                payload={
-                    'model': model_name,
-                    'temperature': 0.2,
-                    'max_tokens': 320,
-                    'messages': [
-                        {'role': 'system', 'content': sys_prompt},
-                        {'role': 'user', 'content': user_prompt},
-                    ],
-                },
+                payload=koubo_payload,
                 client=http_client,
                 user_id=str(getattr(user, 'id', '') or 'system'),
                 user_role=str(getattr(user, 'role', '') or 'member'),

@@ -37,8 +37,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--audio', required=True)
     parser.add_argument('--output', required=True)
     parser.add_argument('--threads', type=int, default=1)
-    parser.add_argument('--beam-size', type=int, default=2)
+    parser.add_argument('--beam-size', type=int, default=3)
     parser.add_argument('--language', default='')
+    parser.add_argument('--initial-prompt', default='')
     args = parser.parse_args(argv)
 
     _lower_priority()
@@ -48,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
 
     _emit_progress(0, '加载本机 Whisper 模型')
     threads = max(1, min(4, int(args.threads or 1)))
-    beam_size = max(1, min(5, int(args.beam_size or 2)))
+    beam_size = max(1, min(5, int(args.beam_size or 3)))
     model = WhisperModel(
         args.model_dir,
         device='cpu',
@@ -74,20 +75,26 @@ def main(argv: list[str] | None = None) -> int:
     except (wave.Error, EOFError):
         duration = 0.0
 
+    default_prompt = (
+        '以下是简体中文保险与家庭保障口播，请按原话使用简体中文和规范标点逐字记录。'
+        '常见专业词：百万医疗险、重疾险、意外险、防癌险、癌症复发险、定期寿险、增额终身寿险、年金险、税优健康险、'
+        '惠民保、城乡居民医保、职工医保、社保、免健康告知、健康告知、核保、标体、除外、加费、延期、拒保、'
+        '既往症、并发症、免赔额、等待期、保额、保费、理赔、报销比例、续保、保证续保、豁免、住院津贴、门诊、住院。'
+    )
+    prompt_text = (
+        (args.initial_prompt or '').strip()
+        or os.environ.get('FASTER_WHISPER_INITIAL_PROMPT', '').strip()
+        or default_prompt
+    )
     kwargs: dict[str, object] = {
         'task': 'transcribe',
         'beam_size': beam_size,
         'temperature': 0.0,
         'condition_on_previous_text': False if args.language else True,
+        'initial_prompt': prompt_text,
     }
     if args.language:
         kwargs['language'] = args.language
-    else:
-        kwargs['initial_prompt'] = (
-            '以下是简体中文口播，请按原话使用简体中文和规范标点逐字记录。'
-            '常见专业词：百万医疗险、重疾险、意外险、防癌险、癌症复发险、定期寿险、增额终身寿险、年金险、税优健康险、'
-            '免赔额、等待期、核保、健康告知、保额、保费、理赔、续保、保证续保、社保、医保、门诊、住院、豁免。'
-        )
 
     _emit_progress(1, '识别语音')
     try:
