@@ -3029,7 +3029,7 @@ footer {
 .ip-skill-source-list small { display: block; color: #64748b; }
 .ip-skill-knowledge-empty { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .ip-skill-knowledge-empty p { margin: 0; }
-.ip-skill-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 16px 0 4px; }
+.ip-skill-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 18px 0 4px; padding-top: 14px; border-top: 1px solid #e2e8f0; }
 @media (max-width: 700px) {
   .ip-skill-essentials { grid-template-columns: minmax(0, 1fr); gap: 0; }
 }
@@ -5974,17 +5974,17 @@ footer {
 .writer-q-field {
   display: flex;
   flex-direction: column;
+  justify-content: flex-start;
   gap: 8px;
   margin-bottom: 0;
-  height: 100%;
 }
 .writer-q-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
-  flex: 1;
-  min-height: 22px;
+  flex: 0 0 auto;
+  min-height: 24px;
 }
 .writer-q-head label {
   font-size: 13px;
@@ -5996,7 +5996,7 @@ footer {
 }
 .writer-q-field textarea,
 .writer-q-field > input {
-  margin-top: auto;
+  margin-top: 0;
 }
 .writer-req-star {
   color: #ef4444;
