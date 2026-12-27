@@ -622,6 +622,37 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             'file_categories': [{'key': k, 'label': lbl} for k, lbl in EXCHANGE_FILE_CATEGORIES],
         }
 
+    @app.get('/api/crm/customers/{customer_id}/export-kb-zip')
+    def export_single_customer_kb_zip(customer_id: str, user=Depends(current), db=Depends(get_db)):
+        from urllib.parse import quote
+        from ..knowledge import build_knowledge_export_zip
+        from ..knowledge_categories import sanitize_customer_dir_name
+
+        cust = require_crm_row(db, user, customer_id, 'crm_customer')
+        cp = cust.payload or {}
+        c_name = str(cp.get('name') or cp.get('wechat_name') or '客户').strip()
+        w_name = str(cp.get('wechat_name') or c_name).strip()
+        cat_id = str(cp.get('kb_category_id') or '').strip()
+        cat_path = str(cp.get('kb_category_path') or f'7-客户档案/{sanitize_customer_dir_name(w_name)}').strip()
+        fname, zip_bytes = build_knowledge_export_zip(
+            app,
+            db,
+            user,
+            category_id=cat_id or 'customer_scoped',
+            crm_customer_id=customer_id,
+            explicit_root_prefix=cat_path,
+            explicit_label=c_name,
+        )
+        audit(db, user, f'打包下载单个客户知识库目录（{c_name}）', customer_id)
+        encoded = quote(fname)
+        return Response(
+            content=zip_bytes,
+            media_type='application/zip',
+            headers={
+                'Content-Disposition': f"attachment; filename=\"customer_kb.zip\"; filename*=UTF-8''{encoded}",
+            },
+        )
+
     @app.patch('/api/crm/customers/{customer_id}')
     def patch_customer(customer_id: str, data: dict, user=Depends(current), db=Depends(get_db)):
         cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)

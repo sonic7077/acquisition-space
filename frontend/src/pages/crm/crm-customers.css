@@ -68,6 +68,181 @@
   border: 1px solid transparent;
 }
 
+/* Inline Editable Highlighted Capsule Selectors in 360° Customer Header */
+.crm-hl-select-wrap {
+  position: relative;
+  padding-right: 20px;
+  cursor: pointer;
+  transition: transform 0.14s ease, box-shadow 0.14s ease, filter 0.14s ease;
+}
+
+.crm-hl-select-wrap:hover {
+  transform: translateY(-0.5px);
+  filter: brightness(0.97);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12);
+}
+
+.crm-hl-select-wrap:focus-within {
+  outline: 2px solid #2563eb;
+  outline-offset: 1px;
+}
+
+.crm-hl-select-wrap select.crm-hl-native-select {
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  border-radius: 0;
+  padding: 0 2px 0 0 !important;
+  margin: 0;
+  min-width: 0;
+  min-height: 0;
+  height: auto;
+  width: auto;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: inherit !important;
+  cursor: pointer;
+  outline: none;
+}
+
+.crm-hl-select-wrap select.crm-hl-native-select option {
+  background-color: #ffffff;
+  color: #0f172a;
+  font-weight: 500;
+  font-size: 13px;
+}
+
+.crm-hl-select-caret {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+  opacity: 0.85;
+  flex-shrink: 0;
+}
+
+/* Unified UI Sans-Serif Font for Knowledge Base Directory Paths (No Monospace Code Font) */
+.crm-ui-path-text {
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: 600;
+  color: #334155;
+  letter-spacing: 0;
+}
+
+/* Clickable Family Member Cards that Pop Up Member-Specific Medical Timeline & Originals */
+.crm-member-card.is-clickable {
+  cursor: pointer;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+}
+
+.crm-member-card.is-clickable:hover {
+  background: #ffffff;
+  border-color: #0f766e;
+  box-shadow: 0 4px 14px rgba(15, 118, 110, 0.12);
+  transform: translateY(-1px);
+}
+
+.crm-member-card.is-clickable:focus-visible {
+  outline: 2px solid #0f766e;
+  outline-offset: 2px;
+}
+
+.crm-member-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed #e2e8f0;
+}
+
+.crm-member-med-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: #f0fdfa;
+  color: #0f766e;
+  border: 1px solid #99f6e4;
+  line-height: 1.4;
+}
+
+.crm-member-med-trigger.has-issues {
+  background: #fff1f2;
+  color: #be123c;
+  border-color: #fecdd3;
+}
+
+/* Default-Collapsed Customer Follow-up Summary Strip */
+.crm-followup-collapsed-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  border-radius: 9px;
+  background: #f8fafc;
+  border: 1px dashed #cbd5e1;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.crm-followup-collapsed-bar:hover {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+}
+
+.crm-followup-collapsed-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 13px;
+  color: #334155;
+}
+
+.crm-followup-collapsed-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.crm-followup-collapsed-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: #1d4ed8;
+}
+
+/* Ensure Stacked Member Medical Popup & Sub-modals Layer Cleanly Above 360° Modal */
+.modal-backdrop:has(.crm-med-member-modal) {
+  z-index: 60;
+}
+
+.modal-backdrop:has(.crm-topmost-modal) {
+  z-index: 70;
+}
+
 /* Source Channel Highlights */
 .crm-source-douyin {
   background: linear-gradient(135deg, #1e1b4b 0%, #3730a3 100%);

@@ -16,6 +16,9 @@ import {
   FolderOpen,
   AlertTriangle,
   Clock,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
 } from "lucide-react";
 import {
   api,
@@ -383,6 +386,99 @@ function buildMedicalTimelineView(rep: Row, customerName?: string): MedicalTimel
   };
 }
 
+function isMotherLike(name: string, relation: string): boolean {
+  return name === "妈妈" || name === "母亲" || relation === "母亲";
+}
+
+function isFatherLike(name: string, relation: string): boolean {
+  return name === "爸爸" || name === "父亲" || relation === "父亲";
+}
+
+function doesSingleReportMatchMember(rep: Row, member: Row, allMembers: Row[], customerName: string): boolean {
+  const mId = String(member.id || "").trim();
+  const rMemberId = String(rep.member_id || "").trim();
+  if (mId && mId !== "__self__" && rMemberId) {
+    if (mId === rMemberId) return true;
+    if (allMembers.some((om) => String(om.id || "").trim() === rMemberId)) return false;
+  }
+  const mName = String(member.name || "").trim();
+  const mRel = String(member.relation || "本人").trim();
+  const rName = String(rep.member_name || "").trim();
+  const rRel = String(rep.relation || "本人").trim();
+
+  if (mName && rName && mName === rName) return true;
+  if (
+    buildPersonDesignationFront(customerName, rName, rRel) ===
+    buildPersonDesignationFront(customerName, mName, mRel)
+  ) {
+    return true;
+  }
+  if (mRel === "本人" && rRel === "本人") return true;
+  if (isMotherLike(mName, mRel) && isMotherLike(rName, rRel)) return true;
+  if (isFatherLike(mName, mRel) && isFatherLike(rName, rRel)) return true;
+  if (
+    mRel !== "本人" &&
+    mRel !== "父母" &&
+    mRel !== "家人" &&
+    mRel !== "其他" &&
+    mRel === rRel &&
+    allMembers.filter((om) => String(om.relation || "").trim() === mRel).length === 1
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function doesReportBelongToMember(rep: Row, member: Row, allMembers: Row[], customerName: string): boolean {
+  if (doesSingleReportMatchMember(rep, member, allMembers, customerName)) return true;
+  const isPrimarySelf =
+    String(member.relation || "本人").trim() === "本人" ||
+    (!allMembers.some((om) => String(om.relation || "").trim() === "本人") && allMembers[0]?.id === member.id);
+  if (isPrimarySelf) {
+    const matchedOther = allMembers.some(
+      (om) => om.id !== member.id && doesSingleReportMatchMember(rep, om, allMembers, customerName),
+    );
+    if (!matchedOther) return true;
+  }
+  return false;
+}
+
+function memberDocMatchTokens(member: Row): string[] {
+  const mName = String(member.name || "").trim();
+  const mRel = String(member.relation || "").trim();
+  const rawTokens = [
+    mName,
+    mRel !== "本人" && mRel !== "父母" && mRel !== "家人" && mRel !== "其他" ? mRel : "",
+    isMotherLike(mName, mRel) ? "妈妈" : "",
+    isMotherLike(mName, mRel) ? "母亲" : "",
+    isFatherLike(mName, mRel) ? "爸爸" : "",
+    isFatherLike(mName, mRel) ? "父亲" : "",
+    mRel === "配偶" ? "配偶" : "",
+    mRel === "配偶" ? "老公" : "",
+    mRel === "配偶" ? "老婆" : "",
+  ];
+  return Array.from(new Set(rawTokens.map((t) => t.trim().toLowerCase()).filter((t) => t.length >= 2)));
+}
+
+function doesMedicalDocBelongToMember(doc: Row, member: Row, allMembers: Row[]): boolean {
+  const hay = [doc.title, doc.file_name, doc.context_note, doc.text_preview]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  const isPrimarySelf =
+    String(member.relation || "本人").trim() === "本人" ||
+    (!allMembers.some((om) => String(om.relation || "").trim() === "本人") && allMembers[0]?.id === member.id);
+
+  if (!isPrimarySelf) {
+    const tokens = memberDocMatchTokens(member);
+    return tokens.some((tk) => hay.includes(tk));
+  }
+  const matchedOtherNonSelf = allMembers
+    .filter((om) => om.id !== member.id && String(om.relation || "").trim() !== "本人")
+    .some((om) => memberDocMatchTokens(om).some((tk) => hay.includes(tk)));
+  return !matchedOtherNonSelf;
+}
+
 function buildEmptyCustomerForm(): Row {
   return {
     name: "",
@@ -444,25 +540,25 @@ export default function CrmCustomers(
   // Duplicate name warnings returned from WorkBuddy chat sync
   const [syncDupWarnings, setSyncDupWarnings] = useState<string[]>([]);
 
-  // Followup form
+  // Followup form & default-collapsed state
+  const [followupsExpanded, setFollowupsExpanded] = useState(false);
   const [fuType, setFuType] = useState("manual");
   const [fuSummary, setFuSummary] = useState("");
   const [fuRaw, setFuRaw] = useState("");
   const [fuNextDate, setFuNextDate] = useState("");
-  const [fuSyncKb, setFuSyncKb] = useState(false);
   const [editingFu, setEditingFu] = useState<Row | null>(null);
 
-  // Family member modal
+  // Family member modal & popup medical timeline target member
   const [memberModal, setMemberModal] = useState<Row | null>(null);
+  const [activeMedMemberId, setActiveMedMemberId] = useState<string>("");
+  const [updatingInlineField, setUpdatingInlineField] = useState(false);
 
   // Medical report form (Batch upload, no manual date input) + Timeline view states
-  const [medMemberId, setMedMemberId] = useState("");
   const [medText, setMedText] = useState("");
   const [medFiles, setMedFiles] = useState<File[]>([]);
   const [medUploading, setMedUploading] = useState(false);
   const medFileInputRef = useRef<HTMLInputElement>(null);
   const [refreshMedModal, setRefreshMedModal] = useState<{ id: string; appendText: string } | null>(null);
-  const [medMemberFilter, setMedMemberFilter] = useState<string>("all");
   const [medWritingModeIds, setMedWritingModeIds] = useState<Record<string, boolean>>({});
 
   // Policy modal (Batch upload supported)
@@ -550,7 +646,11 @@ export default function CrmCustomers(
   }, [c.version]);
 
   useEffect(() => {
-    setMedMemberFilter("all");
+    setFollowupsExpanded(false);
+    setActiveMedMemberId("");
+  }, [selectedId]);
+
+  useEffect(() => {
     if (selectedId) loadDetail(selectedId);
     else setDetail(null);
   }, [selectedId, c.version]);
@@ -562,10 +662,74 @@ export default function CrmCustomers(
   const proposals: Row[] = detail?.proposals || [];
   const kbDocs: Row[] = detail?.kb_docs || [];
   const familyMembers: Row[] = customer?.family_members || [];
+  const displayMembers: Row[] =
+    familyMembers.length > 0
+      ? familyMembers
+      : customer
+        ? [
+            {
+              id: "__self__",
+              name: customer.name || customer.wechat_name || "本人",
+              relation: "本人",
+              occupation: "",
+              health_notes: "",
+            },
+          ]
+        : [];
+  const activeMedMember: Row | null = activeMedMemberId
+    ? displayMembers.find((m) => String(m.id || "__self__") === activeMedMemberId) || null
+    : null;
   const totalPremium = policies.reduce((acc, p) => acc + Number(p.annual_premium || 0), 0);
 
   function openCustomerDetailModal(customerId: string) {
     setSelectedId(customerId);
+  }
+
+  function openMemberMedicalModal(member: Row) {
+    setActiveMedMemberId(String(member.id || "__self__"));
+    setMedFiles([]);
+    setMedText("");
+    if (medFileInputRef.current) medFileInputRef.current.value = "";
+  }
+
+  async function quickPatchCustomerField(patchPayload: Row, toastMsg: string) {
+    if (!customer || customer.read_only || updatingInlineField) return;
+    setUpdatingInlineField(true);
+    try {
+      const updated = await patch(`/crm/customers/${encodeURIComponent(customer.id)}`, patchPayload);
+      setDetail((prev) =>
+        prev && prev.customer
+          ? {
+              ...prev,
+              customer: {
+                ...prev.customer,
+                ...(updated || patchPayload),
+                read_only: prev.customer.read_only,
+                is_own: prev.customer.is_own,
+                owner_name: prev.customer.owner_name,
+              },
+            }
+          : prev,
+      );
+      setCustomers((prev) =>
+        prev.map((r) =>
+          r.id === customer.id
+            ? {
+                ...r,
+                ...(updated || patchPayload),
+                read_only: r.read_only,
+                is_own: r.is_own,
+                owner_name: r.owner_name,
+              }
+            : r,
+        ),
+      );
+      c.notify(toastMsg);
+    } catch (e) {
+      c.notify(getError(e));
+    } finally {
+      setUpdatingInlineField(false);
+    }
   }
 
   async function saveCustomerModal(forceDuplicate = false) {
@@ -734,7 +898,7 @@ export default function CrmCustomers(
           summary: fuSummary.trim(),
           raw_content: fuRaw.trim(),
           next_follow_up_at: fuNextDate || undefined,
-          sync_to_kb: fuSyncKb || fuType === "meeting_minutes",
+          sync_to_kb: false,
         }),
       "已保存跟进记录",
     );
@@ -787,7 +951,7 @@ export default function CrmCustomers(
     loadDetail(customer.id);
   }
 
-  async function submitMedicalReport() {
+  async function submitMedicalReport(targetMember?: Row | null) {
     if (!customer || medUploading) return;
     if (!medText.trim() && medFiles.length === 0) {
       c.notify("请选择体检报告文件（支持多选批量上传）或粘贴体检异常内容");
@@ -795,9 +959,11 @@ export default function CrmCustomers(
     }
     setMedUploading(true);
     try {
-      const chosenMember = familyMembers.find((m) => m.id === medMemberId) || familyMembers[0];
+      const chosenMember = targetMember || activeMedMember || displayMembers[0];
+      const realMemberId =
+        chosenMember?.id && String(chosenMember.id) !== "__self__" ? String(chosenMember.id) : "";
       const fd = new FormData();
-      fd.append("member_id", chosenMember?.id || "");
+      fd.append("member_id", realMemberId);
       fd.append("member_name", chosenMember?.name || customer.name || "本人");
       fd.append("relation", chosenMember?.relation || "本人");
       fd.append("report_text", medText.trim());
@@ -807,8 +973,8 @@ export default function CrmCustomers(
       await c.run(
         () => api(`/crm/customers/${encodeURIComponent(customer.id)}/medical-reports`, { method: "POST", body: fd }),
         medFiles.length > 1
-          ? `已批量识别 ${medFiles.length} 份体检报告原件并生成综合异常总结（已同步至知识库）`
-          : "已上传体检报告并生成结构化异常总结（已同步至知识库）",
+          ? `已批量识别 ${medFiles.length} 份体检报告原件并归并至该成员时间线总结`
+          : "已上传体检报告并更新该成员异常问题时间线总结",
       );
       setMedText("");
       setMedFiles([]);
@@ -1373,34 +1539,189 @@ export default function CrmCustomers(
             <Empty title="未找到该客户档案" body="该客户可能已被删除，请关闭弹窗后刷新列表。" />
           ) : (
             <div style={{ display: "grid", gap: 16 }}>
-              {/* TOP PROFILE CARD (Removed Red Box summary, Edit, Delete, and Tab Buttons) */}
+              {/* TOP PROFILE CARD (Inline Editable Highlighted Capsules, Unified Sans-Serif Font, Single-Customer KB Zip) */}
               <Card>
                 <div className="crm-profile-header">
                   <div>
                     <div className="crm-row-title">
                       <h2 style={{ margin: 0, fontSize: 20 }}>{customer.name}</h2>
-                      <span className={`crm-hl-pill ${sourceHighlightClass(customer.source)}`}>
-                        {String(customer.source || "").trim() || "未标注"}
-                      </span>
-                      <span className={`crm-hl-pill ${customerTypeHighlightClass(customer.customer_type)}`}>
-                        {customer.customer_type || "新客户"}
-                      </span>
-                      <span className={`crm-hl-pill ${followGradeHighlightClass(customer.follow_level)}`}>
-                        等级：{customer.follow_level || "C"}
-                      </span>
-                      <span className={`crm-hl-pill ${dealStatusHighlightClass(customer.deal_status)}`}>
-                        {customer.deal_status || "未成交"}
-                      </span>
-                      {customer.proposal_need && customer.proposal_need !== customer.deal_status && (
-                        <span className={`crm-hl-pill ${proposalNeedHighlightClass(customer.proposal_need)}`}>
-                          {customer.proposal_need}
-                        </span>
-                      )}
-                      {customer.has_proposal &&
-                        customer.deal_status !== "已出方案" &&
-                        customer.proposal_need !== "已出方案" && (
-                          <span className="crm-hl-pill crm-prop-done">已出方案</span>
-                        )}
+                      {(() => {
+                        const curSource = String(customer.source || "").trim();
+                        const curType = String(customer.customer_type || "新客户").trim();
+                        const curGrade = normalizeFollowGradeValue(customer.follow_level);
+                        const curDeal = String(customer.deal_status || "未成交").trim();
+                        const curPropNeed = String(
+                          customer.proposal_need || (customer.has_proposal ? "已出方案" : "没聊到方案"),
+                        ).trim();
+
+                        if (customer.read_only) {
+                          return (
+                            <>
+                              <span className={`crm-hl-pill ${sourceHighlightClass(curSource)}`}>
+                                {curSource || "未标注"}
+                              </span>
+                              <span className={`crm-hl-pill ${customerTypeHighlightClass(curType)}`}>{curType}</span>
+                              <span className={`crm-hl-pill ${followGradeHighlightClass(curGrade)}`}>
+                                等级：{curGrade}
+                              </span>
+                              <span className={`crm-hl-pill ${dealStatusHighlightClass(curDeal)}`}>{curDeal}</span>
+                              {curPropNeed && curPropNeed !== curDeal && (
+                                <span className={`crm-hl-pill ${proposalNeedHighlightClass(curPropNeed)}`}>
+                                  {curPropNeed}
+                                </span>
+                              )}
+                            </>
+                          );
+                        }
+
+                        return (
+                          <>
+                            <label
+                              className={`crm-hl-pill crm-hl-select-wrap ${sourceHighlightClass(curSource)}`}
+                              title="点击直接修改客户来源"
+                            >
+                              <select
+                                className="crm-hl-native-select"
+                                aria-label="修改客户来源"
+                                data-testid="crm-inline-source-select"
+                                value={curSource}
+                                disabled={updatingInlineField}
+                                onChange={(e) =>
+                                  void quickPatchCustomerField({ source: e.target.value }, "已更新客户来源")
+                                }
+                              >
+                                {!curSource && <option value="">未标注来源</option>}
+                                {curSource && !SOURCES.includes(curSource) && (
+                                  <option value={curSource}>{curSource}</option>
+                                )}
+                                {SOURCES.map((s) => (
+                                  <option key={s} value={s}>
+                                    {s}
+                                  </option>
+                                ))}
+                              </select>
+                              <ChevronDown size={11} className="crm-hl-select-caret" />
+                            </label>
+
+                            <label
+                              className={`crm-hl-pill crm-hl-select-wrap ${customerTypeHighlightClass(curType)}`}
+                              title="点击直接修改客户属性"
+                            >
+                              <select
+                                className="crm-hl-native-select"
+                                aria-label="修改客户属性"
+                                data-testid="crm-inline-type-select"
+                                value={curType}
+                                disabled={updatingInlineField}
+                                onChange={(e) =>
+                                  void quickPatchCustomerField({ customer_type: e.target.value }, "已更新客户属性")
+                                }
+                              >
+                                {curType && !CUSTOMER_TYPES.includes(curType) && (
+                                  <option value={curType}>{curType}</option>
+                                )}
+                                {CUSTOMER_TYPES.map((t) => (
+                                  <option key={t} value={t}>
+                                    {t}
+                                  </option>
+                                ))}
+                              </select>
+                              <ChevronDown size={11} className="crm-hl-select-caret" />
+                            </label>
+
+                            <label
+                              className={`crm-hl-pill crm-hl-select-wrap ${followGradeHighlightClass(curGrade)}`}
+                              title="点击直接修改跟进等级"
+                            >
+                              <select
+                                className="crm-hl-native-select"
+                                aria-label="修改跟进等级"
+                                data-testid="crm-inline-grade-select"
+                                value={curGrade}
+                                disabled={updatingInlineField}
+                                onChange={(e) =>
+                                  void quickPatchCustomerField(
+                                    { follow_level: e.target.value },
+                                    `已更新跟进等级为 ${e.target.value} 级`,
+                                  )
+                                }
+                              >
+                                {FOLLOW_GRADES.map((g) => (
+                                  <option key={g} value={g}>
+                                    等级：{g}
+                                  </option>
+                                ))}
+                              </select>
+                              <ChevronDown size={11} className="crm-hl-select-caret" />
+                            </label>
+
+                            <label
+                              className={`crm-hl-pill crm-hl-select-wrap ${dealStatusHighlightClass(curDeal)}`}
+                              title="点击直接修改成交状态"
+                            >
+                              <select
+                                className="crm-hl-native-select"
+                                aria-label="修改成交状态"
+                                data-testid="crm-inline-deal-select"
+                                value={curDeal}
+                                disabled={updatingInlineField}
+                                onChange={(e) => {
+                                  const nextDeal = e.target.value;
+                                  const payload: Row = { deal_status: nextDeal };
+                                  if (nextDeal === "已出方案") {
+                                    payload.has_proposal = true;
+                                    payload.proposal_need = "已出方案";
+                                  }
+                                  void quickPatchCustomerField(payload, "已更新成交状态");
+                                }}
+                              >
+                                {curDeal && !DEAL_STATUSES.includes(curDeal) && (
+                                  <option value={curDeal}>{curDeal}</option>
+                                )}
+                                {DEAL_STATUSES.map((ds) => (
+                                  <option key={ds} value={ds}>
+                                    {ds}
+                                  </option>
+                                ))}
+                              </select>
+                              <ChevronDown size={11} className="crm-hl-select-caret" />
+                            </label>
+
+                            <label
+                              className={`crm-hl-pill crm-hl-select-wrap ${proposalNeedHighlightClass(curPropNeed)}`}
+                              title="点击直接修改方案状态"
+                            >
+                              <select
+                                className="crm-hl-native-select"
+                                aria-label="修改方案状态"
+                                data-testid="crm-inline-proposal-select"
+                                value={curPropNeed}
+                                disabled={updatingInlineField}
+                                onChange={(e) => {
+                                  const nextProp = e.target.value;
+                                  void quickPatchCustomerField(
+                                    {
+                                      proposal_need: nextProp,
+                                      has_proposal: nextProp === "已出方案" || curDeal === "已出方案",
+                                    },
+                                    "已更新方案状态",
+                                  );
+                                }}
+                              >
+                                {curPropNeed && !PROPOSAL_NEEDS.includes(curPropNeed) && (
+                                  <option value={curPropNeed}>{curPropNeed}</option>
+                                )}
+                                {PROPOSAL_NEEDS.map((pn) => (
+                                  <option key={pn} value={pn}>
+                                    {pn}
+                                  </option>
+                                ))}
+                              </select>
+                              <ChevronDown size={11} className="crm-hl-select-caret" />
+                            </label>
+                          </>
+                        );
+                      })()}
                       {customer.is_own === false && customer.owner_name && (
                         <span className="crm-chip neutral">所属账号：{customer.owner_name}</span>
                       )}
@@ -1427,7 +1748,8 @@ export default function CrmCustomers(
                       {customer.budget ? ` · 预算：${customer.budget}` : ""}
                     </p>
                     <p className="crm-row-sub">
-                      共享知识库专属目录：<code>{customer.kb_category_path || "7-客户档案"}</code>
+                      共享知识库专属目录：
+                      <span className="crm-ui-path-text">{customer.kb_category_path || "7-客户档案"}</span>
                       {customer.last_chat_sync_at && <> · 上次同步：{customer.last_chat_sync_at}</>}
                       {Array.isArray(customer.wechat_tags) && customer.wechat_tags.length > 0 && (
                         <>
@@ -1449,16 +1771,15 @@ export default function CrmCustomers(
                     )}
                   </div>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-start" }}>
-                    {customer.kb_category_id && (
-                      <a
-                        className="crm-btn-link"
-                        href={`/api/knowledge/export-zip?category_id=${encodeURIComponent(customer.kb_category_id)}`}
-                        download
-                        title="打包下载该客户名下知识库文件夹与全部原件"
-                      >
-                        <Download size={14} /> 打包下载知识库 (.zip)
-                      </a>
-                    )}
+                    <a
+                      className="crm-btn-link"
+                      href={`/api/crm/customers/${encodeURIComponent(customer.id)}/export-kb-zip`}
+                      download
+                      data-testid="crm-export-single-customer-kb-zip"
+                      title={`仅打包下载「${customer.name || customer.wechat_name}」专属知识库文件夹（不包含其他客户及系统知识库）`}
+                    >
+                      <Download size={14} /> 打包下载知识库 (.zip)
+                    </a>
                     {customer.kb_category_id && c.can("knowledge") && (
                       <button type="button" onClick={() => c.go("knowledge", customer.kb_category_id)}>
                         <BookOpen size={14} /> 知识库档案
@@ -1468,173 +1789,16 @@ export default function CrmCustomers(
                 </div>
               </Card>
 
-              {/* CARD 1: 客户跟进记录卡片 (Only the most recent record idx === 0 allows 编辑/追加) */}
-              <Card
-                title={`客户跟进与沟通纪要（${followups.length}）`}
-                subtitle="微信聊天记录按日期（YYYY-MM-DD）自动分天归档于此，同时支持手工跟进与会议纪要；仅最近一次沟通记录支持编辑或追加"
-              >
-                {!customer.read_only && (
-                  <div className="crm-subform">
-                    <div className="crm-form-row-3">
-                      <select value={fuType} onChange={(e) => setFuType(e.target.value)}>
-                        <option value="manual">日常人工跟进</option>
-                        <option value="meeting_minutes">腾讯会议 / 飞书录音豆沟通纪要</option>
-                        <option value="proposal_comm">产品方案沟通记录</option>
-                      </select>
-                      <input
-                        type="date"
-                        value={fuNextDate}
-                        onChange={(e) => setFuNextDate(e.target.value)}
-                        title="下次跟进日期（可选）"
-                      />
-                      <label className="crm-checkbox-label">
-                        <input
-                          type="checkbox"
-                          checked={fuSyncKb || fuType === "meeting_minutes"}
-                          onChange={(e) => setFuSyncKb(e.target.checked)}
-                        />
-                        <span>同步归档至知识库 7-客户档案</span>
-                      </label>
-                    </div>
-                    <input
-                      placeholder="一句话结论性总结（例如：1.0方案已沟通，客户重点关注配偶甲状腺结节核保）"
-                      value={fuSummary}
-                      onChange={(e) => setFuSummary(e.target.value)}
-                    />
-                    <textarea
-                      rows={3}
-                      placeholder="详细沟通记录 / 粘贴腾讯会议或飞书录音豆 Markdown 纪要（可选）…"
-                      value={fuRaw}
-                      onChange={(e) => setFuRaw(e.target.value)}
-                    />
-                    <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                      <button type="button" className="primary" onClick={() => void submitFollowup()}>
-                        <Plus size={14} /> 保存跟进 / 纪要
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {followups.length ? (
-                  <div className="crm-timeline">
-                    {followups.map((fu, idx) => {
-                      const canEditThisFollowup = !customer.read_only && idx === 0 && fu.can_edit !== false;
-                      return (
-                        <div className="crm-timeline-item" key={fu.id}>
-                          <div className="crm-timeline-head">
-                            <div className="crm-row-title">
-                              <strong>{fu.contact_date || fmt(fu.created_at)}</strong>
-                              <span className="crm-chip teal">
-                                {fu.record_type === "wechat_daily"
-                                  ? `微信按天记录${fu.message_count ? ` · ${fu.message_count}条` : ""}`
-                                  : fu.record_type === "wechat_ai"
-                                    ? "微信AI归纳"
-                                    : fu.record_type === "meeting_minutes"
-                                      ? "会议/录音纪要"
-                                      : fu.record_type === "proposal_comm"
-                                        ? "方案沟通"
-                                        : "人工跟进"}
-                              </span>
-                              {idx === 0 && <span className="crm-chip good">最近一次</span>}
-                              {fu.source_ref && <span className="crm-row-sub">{fu.source_ref}</span>}
-                            </div>
-                            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                              {fu.kb_doc_id && (
-                                <button
-                                  type="button"
-                                  className="text-button"
-                                  onClick={() => void openKbDocPreview(fu.kb_doc_id)}
-                                >
-                                  查看知识库归档
-                                </button>
-                              )}
-                              {canEditThisFollowup && (
-                                <button
-                                  type="button"
-                                  className="text-button"
-                                  data-testid={`crm-edit-followup-${fu.id}`}
-                                  onClick={() => setEditingFu({ ...fu })}
-                                  title="编辑或追加最近一次沟通记录"
-                                >
-                                  编辑/追加
-                                </button>
-                              )}
-                              {!customer.read_only && (
-                                <button
-                                  type="button"
-                                  className="text-button"
-                                  onClick={async () => {
-                                    await c.run(() => del(`/crm/followups/${encodeURIComponent(fu.id)}`), "已删除跟进记录");
-                                    loadList();
-                                    loadDetail(customer.id);
-                                  }}
-                                >
-                                  删除
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                          <p className="crm-timeline-summary">{fu.summary}</p>
-                          {(fu.thought_analysis || fu.intent_analysis) && (
-                            <div
-                              style={{
-                                fontSize: 12.5,
-                                background: "#f8fafc",
-                                border: "1px solid #e2e8f0",
-                                borderRadius: 8,
-                                padding: "8px 10px",
-                                marginBottom: 6,
-                                display: "grid",
-                                gap: 4,
-                              }}
-                            >
-                              {fu.thought_analysis && (
-                                <div>
-                                  <strong>当日客户想法：</strong>
-                                  {fu.thought_analysis}
-                                </div>
-                              )}
-                              {fu.intent_analysis && (
-                                <div>
-                                  <strong>当日客户意图：</strong>
-                                  {fu.intent_analysis}
-                                </div>
-                              )}
-                            </div>
-                          )}
-                          {fu.next_action && <p className="crm-row-sub">下一步建议：{fu.next_action}</p>}
-                          {fu.raw_content && (
-                            <details>
-                              <summary className="crm-details-summary">
-                                {fu.record_type === "wechat_daily"
-                                  ? `展开 ${fu.contact_date || "当日"} 完整微信聊天记录（含语音转写）`
-                                  : "展开原始纪要 / 聊天节选"}
-                              </summary>
-                              <pre className="crm-code-pre">{fu.raw_content}</pre>
-                            </details>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <Empty title="暂无跟进记录" body="可在客户列表点击「同步本地聊天」按天导入微信聊天记录，或在上方表单录入沟通跟进。" />
-                )}
-              </Card>
-
-              {/* CARD 2: 家庭成员与体检报告卡片 */}
+              {/* CARD 1: 家庭成员卡片（置于客户沟通记录上面；点击不同家庭人员弹出展示该成员体检异常时间线与体检原件） */}
               {(() => {
                 const medicalKbDocs = kbDocs.filter((d) => String(d.file_category || "") === "medical");
-                const medicalZipDocs = medicalKbDocs.filter((d) => String(d.file_ext || "").toLowerCase() === ".zip");
                 const medicalItemDocs = medicalKbDocs.filter(
                   (d) => String(d.file_ext || "").toLowerCase() !== ".zip" && d.crm_doc_type !== "medical_report",
                 );
-                const medicalImgDocs = medicalItemDocs.filter((d) => d.media_kind === "image");
-                const medicalFileDocs = medicalItemDocs.filter((d) => d.media_kind !== "image");
                 return (
                   <Card
-                    title={`家庭成员与体检报告（家庭成员 ${familyMembers.length} 人 · 异常总结 ${reports.length} 份 · 归类原件 ${medicalItemDocs.length} 份）`}
-                    subtitle="按家庭成员维护年龄、职业与基础体况；支持多张体检长截图 / PDF / ZIP 批量上传，自动提炼异常总结并回填体况备注"
+                    title={`家庭成员与体检报告（家庭成员 ${displayMembers.length} 人 · 异常总结 ${reports.length} 份 · 归类原件 ${medicalItemDocs.length} 份）`}
+                    subtitle="点击下方任意家庭成员卡片，即可弹窗查看该成员的体检异常问题时间线总结、已归类体检原件及补充上传体检报告"
                     action={
                       !customer.read_only ? (
                         <button
@@ -1650,509 +1814,320 @@ export default function CrmCustomers(
                     }
                   >
                     <div className="crm-member-grid">
-                      {familyMembers.map((m) => (
-                        <div className="crm-member-card" key={m.id}>
-                          <div className="crm-row-title">
-                            <strong>{m.name}</strong>
-                            <span className="crm-chip neutral">{m.relation || "家人"}</span>
-                            {m.age && <span className="crm-row-sub">{m.age}岁</span>}
-                          </div>
-                          <p className="crm-row-sub">职业：{m.occupation || "未填写"}</p>
-                          <p className="crm-row-sub">
-                            体况备注：
-                            {m.health_notes ? (
-                              <strong style={{ color: "#b45309", fontWeight: 600 }}>{m.health_notes}</strong>
-                            ) : (
-                              "暂无异常备注"
-                            )}
-                          </p>
-                          {!customer.read_only && (
-                            <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
-                              <button type="button" className="text-button" onClick={() => setMemberModal({ ...m })}>
-                                编辑
-                              </button>
-                              <button
-                                type="button"
-                                className="text-button"
-                                onClick={async () => {
-                                  await c.run(
-                                    () =>
-                                      del(
-                                        `/crm/customers/${encodeURIComponent(customer.id)}/family-members/${encodeURIComponent(m.id)}`,
-                                      ),
-                                    "已移除家庭成员",
-                                  );
-                                  loadList();
-                                  loadDetail(customer.id);
-                                }}
-                              >
-                                移除
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
+                      {displayMembers.map((m) => {
+                        const custDisplayName = customer.name || customer.wechat_name || "客户";
+                        const memberReports = reports.filter((rep) =>
+                          doesReportBelongToMember(rep, m, displayMembers, custDisplayName),
+                        );
+                        const memberMedDocs = medicalItemDocs.filter((doc) =>
+                          doesMedicalDocBelongToMember(doc, m, displayMembers),
+                        );
+                        const issueCount = memberReports.reduce((acc, rep) => {
+                          const v = buildMedicalTimelineView(rep, custDisplayName);
+                          return acc + v.issueSections.length;
+                        }, 0);
+                        const hasIssues = issueCount > 0 || Boolean(String(m.health_notes || "").trim());
 
-                    <div className="crm-card-section-divider">
-                      <div className="crm-med-member-filter-bar">
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                          <span style={{ fontWeight: 700, fontSize: 14.5, color: "#0f172a" }}>
-                            体检异常时间线总结
-                          </span>
-                          <span className="crm-row-sub" style={{ margin: 0 }}>
-                            一人一份总时间线 · 按问题归并 · 按时间从早到晚排列
-                          </span>
-                        </div>
-                        {(() => {
-                          const memberLabels = Array.from(
-                            new Set(
-                              reports.map((r) =>
-                                buildPersonDesignationFront(
-                                  customer.name || "客户",
-                                  String(r.member_name || ""),
-                                  String(r.relation || "本人"),
-                                ),
-                              ),
-                            ),
-                          );
-                          return memberLabels.length > 1 ? (
-                            <div className="crm-med-member-pills" role="tablist" aria-label="按受检人员筛选体检时间线">
-                              <button
-                                type="button"
-                                className={`crm-med-member-pill ${medMemberFilter === "all" ? "is-active" : ""}`}
-                                onClick={() => setMedMemberFilter("all")}
-                              >
-                                全部人员（{memberLabels.length}）
-                              </button>
-                              {memberLabels.map((lbl) => (
-                                <button
-                                  key={lbl}
-                                  type="button"
-                                  className={`crm-med-member-pill ${medMemberFilter === lbl ? "is-active" : ""}`}
-                                  onClick={() => setMedMemberFilter(lbl)}
-                                >
-                                  {lbl}
-                                </button>
-                              ))}
-                            </div>
-                          ) : null;
-                        })()}
-                      </div>
-
-                      {reports.length ? (
-                        <div className="crm-med-timeline-stack">
-                          {reports
-                            .filter((rep) => {
-                              if (medMemberFilter === "all") return true;
-                              const lbl = buildPersonDesignationFront(
-                                customer.name || "客户",
-                                String(rep.member_name || ""),
-                                String(rep.relation || "本人"),
-                              );
-                              return lbl === medMemberFilter;
-                            })
-                            .map((rep) => {
-                              const view = buildMedicalTimelineView(rep, customer.name || customer.wechat_name);
-                              const isRawMdMode = Boolean(medWritingModeIds[rep.id]);
-                              const dateRangeDisp = view.dateRange.replace(/\s*~\s*/g, " 至 ");
-                              const introText = `资料日期范围：${dateRangeDisp}。${view.dedupNote.replace(/[。；;]+$/, "")}。${view.dataGaps.replace(/[。；;]+$/, "")}。`;
-                              return (
-                                <article
-                                  className="crm-med-doc-sheet"
-                                  key={rep.id}
-                                  data-testid={`crm-med-timeline-card-${rep.id}`}
-                                >
-                                  <div className="crm-med-doc-toolbar">
-                                    <div className="crm-med-doc-meta-left">
-                                      <span className="crm-med-doc-tag">
-                                        <FileText size={12} /> {view.personLabel}
-                                      </span>
-                                      <span>资料范围：{dateRangeDisp}</span>
-                                      {Number(rep.updated_count || 1) > 1 && (
-                                        <span>· 已累计合并 {rep.updated_count} 次上传/复查</span>
-                                      )}
-                                    </div>
-
-                                    <div className="crm-med-doc-actions">
-                                      <div className="crm-med-view-switch" role="group" aria-label="写作块显示模式">
-                                        <button
-                                          type="button"
-                                          className={!isRawMdMode ? "is-active" : ""}
-                                          onClick={() =>
-                                            setMedWritingModeIds((prev) => ({ ...prev, [rep.id]: false }))
-                                          }
-                                        >
-                                          排版阅读
-                                        </button>
-                                        <button
-                                          type="button"
-                                          className={isRawMdMode ? "is-active" : ""}
-                                          onClick={() =>
-                                            setMedWritingModeIds((prev) => ({ ...prev, [rep.id]: true }))
-                                          }
-                                        >
-                                          Markdown 原文
-                                        </button>
-                                      </div>
-
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          void navigator.clipboard?.writeText(view.copyMarkdown);
-                                          c.notify(`已复制「${view.headline}」完整 Markdown 总结`);
-                                        }}
-                                        title="一键复制整份完整 Markdown 总结"
-                                      >
-                                        <Copy size={12} /> 复制全文
-                                      </button>
-
-                                      {rep.file_id && (
-                                        <a className="crm-btn-link small" href={`/api/crm/files/${rep.file_id}`} download>
-                                          <Download size={12} /> 下载原件
-                                        </a>
-                                      )}
-
-                                      {!customer.read_only && (
-                                        <>
-                                          <button
-                                            type="button"
-                                            onClick={() => setRefreshMedModal({ id: rep.id, appendText: "" })}
-                                            title="向该人员的同一份时间线总结追加最新复查记录"
-                                          >
-                                            <RefreshCw size={12} /> 追加复查
-                                          </button>
-                                          <button
-                                            type="button"
-                                            title="删除该人员的体检时间线总结"
-                                            onClick={async () => {
-                                              await c.run(
-                                                () => del(`/crm/medical-reports/${encodeURIComponent(rep.id)}`),
-                                                "已删除体检时间线总结",
-                                              );
-                                              loadList();
-                                              loadDetail(customer.id);
-                                            }}
-                                          >
-                                            <Trash2 size={12} />
-                                          </button>
-                                        </>
-                                      )}
-                                    </div>
-                                  </div>
-
-                                  {isRawMdMode ? (
-                                    <pre className="crm-med-raw-pre">{view.copyMarkdown}</pre>
-                                  ) : (
-                                    <div className="crm-med-doc-paper">
-                                      <h3 className="crm-med-doc-h1">{view.headline}</h3>
-                                      <p className="crm-med-doc-intro">{introText}</p>
-
-                                      <section className="crm-med-doc-section">
-                                        <h4 className="crm-med-doc-h2">主要发现与复查提示</h4>
-                                        <p className="crm-med-doc-p">{view.overview}</p>
-                                        <ul className="crm-med-doc-ul">
-                                          {view.priorityFollowups.map((pf, pIdx) => (
-                                            <li key={pIdx}>
-                                              <strong>原报告建议复查事项</strong>：{pf.advice}
-                                              {pf.basis ? `（依据：${pf.basis}）` : ""}
-                                            </li>
-                                          ))}
-                                          <li>
-                                            <strong>紧急提示</strong>：{view.urgentNotice.replace(/[。]+$/, "")}。
-                                          </li>
-                                        </ul>
-                                      </section>
-
-                                      {view.issueSections.map((sec, sIdx) => (
-                                        <section className="crm-med-doc-section" key={sIdx}>
-                                          <h4 className="crm-med-doc-h2">
-                                            {sIdx + 1}. {sec.issueName}
-                                          </h4>
-                                          {sec.conclusion && (
-                                            <p className="crm-med-doc-p">
-                                              <strong>结论</strong>：{sec.conclusion}
-                                            </p>
-                                          )}
-
-                                          {sec.records.length >= 2 ? (
-                                            <div className="crm-med-doc-table-wrap">
-                                              <table className="crm-med-doc-table">
-                                                <thead>
-                                                  <tr>
-                                                    <th>时间</th>
-                                                    <th>检查发现</th>
-                                                    <th>变化与解读</th>
-                                                  </tr>
-                                                </thead>
-                                                <tbody>
-                                                  {sec.records.map((rec, rIdx) => (
-                                                    <tr key={rIdx}>
-                                                      <td>{rec.date}</td>
-                                                      <td>{rec.finding}</td>
-                                                      <td>{rec.changeInterpretation}</td>
-                                                    </tr>
-                                                  ))}
-                                                </tbody>
-                                              </table>
-                                            </div>
-                                          ) : sec.records.length === 1 ? (
-                                            <p className="crm-med-doc-single-line">
-                                              <strong>{sec.records[0].date}</strong>｜{sec.records[0].finding}｜
-                                              {sec.records[0].changeInterpretation}
-                                            </p>
-                                          ) : null}
-
-                                          <ul className="crm-med-doc-ul">
-                                            <li>
-                                              <strong>目前重点</strong>：{sec.currentFocus}
-                                            </li>
-                                            <li>
-                                              <strong>来源</strong>：{sec.sources.join("、") || dateRangeDisp}
-                                            </li>
-                                          </ul>
-                                        </section>
-                                      ))}
-                                    </div>
-                                  )}
-                                </article>
-                              );
-                            })}
-                        </div>
-                      ) : !medicalItemDocs.length ? (
-                        <Empty
-                          title="暂无体检异常时间线总结"
-                          body="下方选择家庭成员并批量上传体检照片/PDF/压缩包后，同一人员的历次资料将自动合并为唯一一份干净可复制的时间线总结。"
-                        />
-                      ) : null}
-
-                      {/* Categorized Medical Original Files & Images */}
-                      {(medicalItemDocs.length > 0 || medicalZipDocs.length > 0) && (
-                        <div
-                          style={{
-                            border: "1px solid #fecaca",
-                            borderRadius: 10,
-                            background: "#fff",
-                            overflow: "hidden",
-                            marginBottom: 16,
-                          }}
-                        >
+                        return (
                           <div
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              alignItems: "center",
-                              flexWrap: "wrap",
-                              gap: 8,
-                              padding: "10px 14px",
-                              background: "#fef2f2",
-                              borderBottom: "1px solid #fecaca",
+                            className="crm-member-card is-clickable"
+                            key={m.id || m.name}
+                            role="button"
+                            tabIndex={0}
+                            data-testid={`crm-member-card-${m.id || "self"}`}
+                            onClick={() => openMemberMedicalModal(m)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                openMemberMedicalModal(m);
+                              }
                             }}
                           >
-                            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                              <HeartPulse size={15} style={{ color: "#b91c1c" }} />
-                              <strong style={{ fontSize: 13.5, color: "#b91c1c" }}>
-                                已归类体检与病历原件（共 {medicalItemDocs.length} 份
-                                {medicalZipDocs.length > 0 ? ` · 含 ${medicalZipDocs.length} 个原始压缩包` : ""}）
-                              </strong>
-                            </div>
-                            {medicalZipDocs.length > 0 && (
-                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                                {medicalZipDocs.map((z) =>
-                                  z.crm_file_id ? (
-                                    <a
-                                      key={z.id}
-                                      className="crm-btn-link small"
-                                      href={`/api/crm/files/${encodeURIComponent(z.crm_file_id)}`}
-                                      download
-                                    >
-                                      <Download size={12} /> 打包下载 {z.file_name}
-                                    </a>
-                                  ) : null,
-                                )}
+                            <div>
+                              <div className="crm-row-title">
+                                <strong>{m.name}</strong>
+                                <span className="crm-chip neutral">{m.relation || "家人"}</span>
+                                {m.age && <span className="crm-row-sub">{m.age}岁</span>}
                               </div>
-                            )}
-                          </div>
+                              <p className="crm-row-sub">职业：{m.occupation || "未填写"}</p>
+                              <p className="crm-row-sub">
+                                体况备注：
+                                {m.health_notes ? (
+                                  <strong style={{ color: "#b45309", fontWeight: 600 }}>{m.health_notes}</strong>
+                                ) : (
+                                  "暂无异常备注"
+                                )}
+                              </p>
+                            </div>
 
-                          <div style={{ padding: 12, display: "grid", gap: 12 }}>
-                            {medicalImgDocs.length > 0 && (
-                              <div
-                                style={{
-                                  display: "grid",
-                                  gridTemplateColumns: "repeat(auto-fill, minmax(168px, 1fr))",
-                                  gap: 10,
-                                }}
-                              >
-                                {medicalImgDocs.map((img) => (
-                                  <div
-                                    key={img.id}
-                                    style={{
-                                      border: "1px solid #e2e8f0",
-                                      borderRadius: 8,
-                                      overflow: "hidden",
-                                      background: "#fff",
-                                      display: "flex",
-                                      flexDirection: "column",
+                            <div className="crm-member-card-footer">
+                              <span className={`crm-member-med-trigger ${hasIssues ? "has-issues" : ""}`}>
+                                <HeartPulse size={12} />
+                                {memberReports.length > 0
+                                  ? issueCount > 0
+                                    ? `查看体检异常时间线（${issueCount} 项）`
+                                    : "查看体检时间线总结"
+                                  : memberMedDocs.length > 0
+                                    ? `查看体检原件（${memberMedDocs.length} 份）`
+                                    : "查看 / 上传体检报告"}
+                                <ChevronRight size={13} />
+                              </span>
+
+                              {!customer.read_only && m.id && m.id !== "__self__" && (
+                                <div
+                                  style={{ display: "inline-flex", gap: 8 }}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onKeyDown={(e) => e.stopPropagation()}
+                                >
+                                  <button type="button" className="text-button" onClick={() => setMemberModal({ ...m })}>
+                                    编辑
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="text-button"
+                                    onClick={async () => {
+                                      await c.run(
+                                        () =>
+                                          del(
+                                            `/crm/customers/${encodeURIComponent(customer.id)}/family-members/${encodeURIComponent(m.id)}`,
+                                          ),
+                                        "已移除家庭成员",
+                                      );
+                                      loadList();
+                                      loadDetail(customer.id);
                                     }}
                                   >
-                                    {img.crm_file_id ? (
-                                      <button
-                                        type="button"
-                                        onClick={() => void openKbDocPreview(img.id)}
-                                        style={{
-                                          padding: 0,
-                                          border: 0,
-                                          borderRadius: 0,
-                                          background: "#f8fafc",
-                                          height: 118,
-                                          width: "100%",
-                                          overflow: "hidden",
-                                        }}
-                                        title="点击查看大图与 OCR 识别文字"
-                                      >
-                                        <img
-                                          src={`/api/crm/files/${encodeURIComponent(img.crm_file_id)}?inline=1`}
-                                          alt={img.file_name || img.title}
-                                          loading="lazy"
-                                          style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
-                                        />
-                                      </button>
-                                    ) : null}
-                                    <div style={{ padding: "7px 8px", display: "grid", gap: 4, fontSize: 12 }}>
-                                      <div
-                                        style={{
-                                          fontWeight: 600,
-                                          color: "#1e293b",
-                                          overflow: "hidden",
-                                          textOverflow: "ellipsis",
-                                          whiteSpace: "nowrap",
-                                        }}
-                                        title={img.file_name || img.title}
-                                      >
-                                        {img.file_name || img.title}
-                                      </div>
-                                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
-                                        <button
-                                          type="button"
-                                          className="text-button"
-                                          style={{ padding: 0, fontSize: 11.5 }}
-                                          onClick={() => void openKbDocPreview(img.id)}
-                                        >
-                                          {img.has_extracted_text ? "看图/OCR" : "查看大图"}
-                                        </button>
-                                        {img.crm_file_id && (
-                                          <a
-                                            className="crm-btn-link small"
-                                            href={`/api/crm/files/${encodeURIComponent(img.crm_file_id)}`}
-                                            download
-                                          >
-                                            <Download size={11} /> 下载
-                                          </a>
-                                        )}
-                                      </div>
-                                    </div>
-                                  </div>
-                                ))}
-                              </div>
-                            )}
-
-                            {medicalFileDocs.length > 0 && (
-                              <div className="crm-kb-file-table-wrap">
-                                <table className="crm-kb-file-table">
-                                  <thead>
-                                    <tr>
-                                      <th className="crm-kb-col-name">体检 / 病历文件</th>
-                                      <th className="crm-kb-col-time">时间</th>
-                                      <th className="crm-kb-col-actions">操作</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody>
-                                    {medicalFileDocs.map((d) => (
-                                      <tr key={d.id}>
-                                        <td className="crm-kb-col-name">
-                                          <strong>{d.file_name || d.title}</strong>
-                                          {d.context_note && <div className="crm-row-sub">{d.context_note}</div>}
-                                        </td>
-                                        <td className="crm-kb-col-time">{d.sent_at || fmt(d.updated_at)}</td>
-                                        <td className="crm-kb-col-actions">
-                                          <div className="crm-kb-actions-row">
-                                            <button
-                                              type="button"
-                                              className="text-button"
-                                              onClick={() => void openKbDocPreview(d.id)}
-                                            >
-                                              查看详情
-                                            </button>
-                                            {d.crm_file_id && (
-                                              <a
-                                                className="crm-btn-link small"
-                                                href={`/api/crm/files/${encodeURIComponent(d.crm_file_id)}`}
-                                                download
-                                              >
-                                                <Download size={12} /> 下载原件
-                                              </a>
-                                            )}
-                                          </div>
-                                        </td>
-                                      </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      )}
-
-                      {!customer.read_only && (
-                        <div className="crm-subform" style={{ marginBottom: 0 }}>
-                          <div style={{ fontWeight: 600, fontSize: 13, color: "#334155" }}>
-                            手动补充上传体检报告（支持多选批量上传 PDF / Word / Excel / ZIP 压缩包 / 多张体检照片）
-                          </div>
-                          <div className="crm-form-row-2">
-                            <select
-                              value={medMemberId}
-                              onChange={(e) => setMedMemberId(e.target.value)}
-                              aria-label="受检家庭成员"
-                            >
-                              {familyMembers.map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  {m.name}（{m.relation}）
-                                </option>
-                              ))}
-                            </select>
-                            <input
-                              ref={medFileInputRef}
-                              type="file"
-                              multiple
-                              data-testid="crm-medical-batch-input"
-                              accept=".pdf,.docx,.doc,.xlsx,.xls,.zip,.md,.txt,.rtf,.png,.jpg,.jpeg,.webp,.gif,.bmp"
-                              onChange={(e) => setMedFiles(e.target.files ? Array.from(e.target.files) : [])}
-                            />
-                          </div>
-                          {medFiles.length > 0 && (
-                            <div className="crm-row-sub" style={{ color: "#1d4ed8", fontWeight: 600 }}>
-                              已选择 {medFiles.length} 个文件：{medFiles.map((f) => f.name).join("、")}
+                                    移除
+                                  </button>
+                                </div>
+                              )}
                             </div>
-                          )}
-                          <textarea
-                            rows={3}
-                            placeholder="粘贴体检报告异常结论（可选，如：甲状腺右叶见4mm结节 TI-RADS 3级，轻度脂肪肝，甘油三酯偏高…）"
-                            value={medText}
-                            onChange={(e) => setMedText(e.target.value)}
-                          />
-                          <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                            <button type="button" className="primary" onClick={() => void submitMedicalReport()} disabled={medUploading}>
-                              <HeartPulse size={14} />{" "}
-                              {medUploading ? "正在识别报告并生成总结…" : "上传并生成体检异常总结"}
-                            </button>
                           </div>
-                        </div>
-                      )}
+                        );
+                      })}
                     </div>
                   </Card>
                 );
               })()}
+
+              {/* CARD 2: 客户跟进与沟通纪要卡片（默认折叠；去掉知识库同步复选框；仅最近一次沟通记录 idx === 0 可编辑/追加） */}
+              <Card
+                title={`客户跟进与沟通纪要（${followups.length}）`}
+                subtitle="微信聊天记录按日期（YYYY-MM-DD）自动分天归档于此，同时支持手工跟进与会议纪要；仅最近一次沟通记录支持编辑或追加"
+                action={
+                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    {!customer.read_only && !followupsExpanded && (
+                      <button
+                        type="button"
+                        className="primary"
+                        data-testid="crm-expand-add-followup-btn"
+                        onClick={() => setFollowupsExpanded(true)}
+                      >
+                        <Plus size={13} /> 新增跟进
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="crm-toggle-followups-btn"
+                      onClick={() => setFollowupsExpanded((prev) => !prev)}
+                    >
+                      {followupsExpanded ? (
+                        <>
+                          <ChevronUp size={14} /> 收起纪要
+                        </>
+                      ) : (
+                        <>
+                          <ChevronDown size={14} /> 展开纪要（{followups.length}）
+                        </>
+                      )}
+                    </button>
+                  </div>
+                }
+              >
+                {!followupsExpanded ? (
+                  <div
+                    className="crm-followup-collapsed-bar"
+                    role="button"
+                    tabIndex={0}
+                    data-testid="crm-followup-collapsed-bar"
+                    onClick={() => setFollowupsExpanded(true)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setFollowupsExpanded(true);
+                      }
+                    }}
+                  >
+                    <div className="crm-followup-collapsed-preview">
+                      {followups.length > 0 ? (
+                        <>
+                          <span className="crm-chip teal">
+                            最近沟通：{followups[0].contact_date || fmt(followups[0].created_at)}
+                          </span>
+                          <span className="crm-followup-collapsed-text">
+                            {followups[0].summary || "点击展开查看完整沟通纪要"}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="crm-row-sub" style={{ margin: 0 }}>
+                          暂无跟进记录，点击展开录入沟通跟进或同步本地聊天记录
+                        </span>
+                      )}
+                    </div>
+                    <span className="crm-followup-collapsed-hint">
+                      展开全部 {followups.length} 条纪要 <ChevronDown size={14} />
+                    </span>
+                  </div>
+                ) : (
+                  <>
+                    {!customer.read_only && (
+                      <div className="crm-subform">
+                        <div className="crm-form-row-2">
+                          <select value={fuType} onChange={(e) => setFuType(e.target.value)}>
+                            <option value="manual">日常人工跟进</option>
+                            <option value="meeting_minutes">腾讯会议 / 飞书录音豆沟通纪要</option>
+                            <option value="proposal_comm">产品方案沟通记录</option>
+                          </select>
+                          <input
+                            type="date"
+                            value={fuNextDate}
+                            onChange={(e) => setFuNextDate(e.target.value)}
+                            title="下次跟进日期（可选）"
+                          />
+                        </div>
+                        <input
+                          placeholder="一句话结论性总结（例如：1.0方案已沟通，客户重点关注配偶甲状腺结节核保）"
+                          value={fuSummary}
+                          onChange={(e) => setFuSummary(e.target.value)}
+                        />
+                        <textarea
+                          rows={3}
+                          placeholder="详细沟通记录 / 粘贴腾讯会议或飞书录音豆 Markdown 纪要（可选）…"
+                          value={fuRaw}
+                          onChange={(e) => setFuRaw(e.target.value)}
+                        />
+                        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                          <button type="button" className="primary" onClick={() => void submitFollowup()}>
+                            <Plus size={14} /> 保存跟进 / 纪要
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {followups.length ? (
+                      <div className="crm-timeline">
+                        {followups.map((fu, idx) => {
+                          const canEditThisFollowup = !customer.read_only && idx === 0 && fu.can_edit !== false;
+                          return (
+                            <div className="crm-timeline-item" key={fu.id}>
+                              <div className="crm-timeline-head">
+                                <div className="crm-row-title">
+                                  <strong>{fu.contact_date || fmt(fu.created_at)}</strong>
+                                  <span className="crm-chip teal">
+                                    {fu.record_type === "wechat_daily"
+                                      ? `微信按天记录${fu.message_count ? ` · ${fu.message_count}条` : ""}`
+                                      : fu.record_type === "wechat_ai"
+                                        ? "微信AI归纳"
+                                        : fu.record_type === "meeting_minutes"
+                                          ? "会议/录音纪要"
+                                          : fu.record_type === "proposal_comm"
+                                            ? "方案沟通"
+                                            : "人工跟进"}
+                                  </span>
+                                  {idx === 0 && <span className="crm-chip good">最近一次</span>}
+                                  {fu.source_ref && <span className="crm-row-sub">{fu.source_ref}</span>}
+                                </div>
+                                <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                                  {fu.kb_doc_id && (
+                                    <button
+                                      type="button"
+                                      className="text-button"
+                                      onClick={() => void openKbDocPreview(fu.kb_doc_id)}
+                                    >
+                                      查看知识库归档
+                                    </button>
+                                  )}
+                                  {canEditThisFollowup && (
+                                    <button
+                                      type="button"
+                                      className="text-button"
+                                      data-testid={`crm-edit-followup-${fu.id}`}
+                                      onClick={() => setEditingFu({ ...fu })}
+                                      title="编辑或追加最近一次沟通记录"
+                                    >
+                                      编辑/追加
+                                    </button>
+                                  )}
+                                  {!customer.read_only && (
+                                    <button
+                                      type="button"
+                                      className="text-button"
+                                      onClick={async () => {
+                                        await c.run(
+                                          () => del(`/crm/followups/${encodeURIComponent(fu.id)}`),
+                                          "已删除跟进记录",
+                                        );
+                                        loadList();
+                                        loadDetail(customer.id);
+                                      }}
+                                    >
+                                      删除
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                              <p className="crm-timeline-summary">{fu.summary}</p>
+                              {(fu.thought_analysis || fu.intent_analysis) && (
+                                <div
+                                  style={{
+                                    fontSize: 12.5,
+                                    background: "#f8fafc",
+                                    border: "1px solid #e2e8f0",
+                                    borderRadius: 8,
+                                    padding: "8px 10px",
+                                    marginBottom: 6,
+                                    display: "grid",
+                                    gap: 4,
+                                  }}
+                                >
+                                  {fu.thought_analysis && (
+                                    <div>
+                                      <strong>当日客户想法：</strong>
+                                      {fu.thought_analysis}
+                                    </div>
+                                  )}
+                                  {fu.intent_analysis && (
+                                    <div>
+                                      <strong>当日客户意图：</strong>
+                                      {fu.intent_analysis}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                              {fu.next_action && <p className="crm-row-sub">下一步建议：{fu.next_action}</p>}
+                              {fu.raw_content && (
+                                <details>
+                                  <summary className="crm-details-summary">
+                                    {fu.record_type === "wechat_daily"
+                                      ? `展开 ${fu.contact_date || "当日"} 完整微信聊天记录（含语音转写）`
+                                      : "展开原始纪要 / 聊天节选"}
+                                  </summary>
+                                  <pre className="crm-code-pre">{fu.raw_content}</pre>
+                                </details>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <Empty
+                        title="暂无跟进记录"
+                        body="可在客户列表点击「同步本地聊天」按天导入微信聊天记录，或在上方表单录入沟通跟进。"
+                      />
+                    )}
+                  </>
+                )}
+              </Card>
 
               {/* CARD 3: 家庭保单卡片 */}
               <Card
@@ -2270,8 +2245,9 @@ export default function CrmCustomers(
                   />
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                     <span className="crm-row-sub">
-                      自动检索共享知识库 <code>2-产品库</code> 与 <code>1-老板说明书</code>，方案同步归档至{" "}
-                      <code>{customer.kb_category_path}</code>
+                      自动检索共享知识库 <span className="crm-ui-path-text">2-产品库</span> 与{" "}
+                      <span className="crm-ui-path-text">1-老板说明书</span>，方案同步归档至{" "}
+                      <span className="crm-ui-path-text">{customer.kb_category_path || "7-客户档案"}</span>
                     </span>
                     <button
                       type="button"
@@ -2384,6 +2360,444 @@ export default function CrmCustomers(
           )}
         </Modal>
       )}
+
+      {/* POPUP MODAL: Member-Specific Medical Checkup Timeline & Original Files (Opened by clicking a family member card) */}
+      {activeMedMember && customer && (() => {
+        const custDisplayName = customer.name || customer.wechat_name || "客户";
+        const memberReports = reports.filter((rep) =>
+          doesReportBelongToMember(rep, activeMedMember, displayMembers, custDisplayName),
+        );
+        const medicalKbDocs = kbDocs.filter((d) => String(d.file_category || "") === "medical");
+        const memberZipDocs = medicalKbDocs
+          .filter((d) => String(d.file_ext || "").toLowerCase() === ".zip")
+          .filter((d) => doesMedicalDocBelongToMember(d, activeMedMember, displayMembers));
+        const memberItemDocs = medicalKbDocs
+          .filter((d) => String(d.file_ext || "").toLowerCase() !== ".zip" && d.crm_doc_type !== "medical_report")
+          .filter((d) => doesMedicalDocBelongToMember(d, activeMedMember, displayMembers));
+        const memberImgDocs = memberItemDocs.filter((d) => d.media_kind === "image");
+        const memberFileDocs = memberItemDocs.filter((d) => d.media_kind !== "image");
+
+        return (
+          <Modal
+            title={`体检异常时间线与体检原件 — ${activeMedMember.name}（${activeMedMember.relation || "家人"}）`}
+            onClose={() => setActiveMedMemberId("")}
+            closeOnBackdrop={true}
+            className="crm-customer-detail-modal crm-med-member-modal"
+          >
+            <div style={{ display: "grid", gap: 16 }} data-testid="crm-member-medical-modal">
+              {displayMembers.length > 1 && (
+                <div className="crm-med-member-filter-bar" style={{ marginBottom: 0 }}>
+                  <span className="crm-row-sub" style={{ margin: 0 }}>
+                    切换查看其他家庭成员体检档案：
+                  </span>
+                  <div className="crm-med-member-pills" role="tablist" aria-label="切换家庭成员体检弹窗">
+                    {displayMembers.map((m) => {
+                      const mKey = String(m.id || "__self__");
+                      const isCurrent = mKey === String(activeMedMember.id || "__self__");
+                      return (
+                        <button
+                          key={mKey}
+                          type="button"
+                          className={`crm-med-member-pill ${isCurrent ? "is-active" : ""}`}
+                          onClick={() => openMemberMedicalModal(m)}
+                        >
+                          {m.name}（{m.relation || "家人"}）
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {memberReports.length > 0 ? (
+                <div className="crm-med-timeline-stack" style={{ marginBottom: 0 }}>
+                  {memberReports.map((rep) => {
+                    const view = buildMedicalTimelineView(rep, custDisplayName);
+                    const isRawMdMode = Boolean(medWritingModeIds[rep.id]);
+                    const dateRangeDisp = view.dateRange.replace(/\s*~\s*/g, " 至 ");
+                    const introText = `资料日期范围：${dateRangeDisp}。${view.dedupNote.replace(/[。；;]+$/, "")}。${view.dataGaps.replace(/[。；;]+$/, "")}。`;
+                    return (
+                      <article
+                        className="crm-med-doc-sheet"
+                        key={rep.id}
+                        data-testid={`crm-med-timeline-card-${rep.id}`}
+                      >
+                        <div className="crm-med-doc-toolbar">
+                          <div className="crm-med-doc-meta-left">
+                            <span className="crm-med-doc-tag">
+                              <FileText size={12} /> {view.personLabel}
+                            </span>
+                            <span>资料范围：{dateRangeDisp}</span>
+                            {Number(rep.updated_count || 1) > 1 && (
+                              <span>· 已累计合并 {rep.updated_count} 次上传/复查</span>
+                            )}
+                          </div>
+
+                          <div className="crm-med-doc-actions">
+                            <div className="crm-med-view-switch" role="group" aria-label="写作块显示模式">
+                              <button
+                                type="button"
+                                className={!isRawMdMode ? "is-active" : ""}
+                                onClick={() => setMedWritingModeIds((prev) => ({ ...prev, [rep.id]: false }))}
+                              >
+                                排版阅读
+                              </button>
+                              <button
+                                type="button"
+                                className={isRawMdMode ? "is-active" : ""}
+                                onClick={() => setMedWritingModeIds((prev) => ({ ...prev, [rep.id]: true }))}
+                              >
+                                Markdown 原文
+                              </button>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void navigator.clipboard?.writeText(view.copyMarkdown);
+                                c.notify(`已复制「${view.headline}」完整 Markdown 总结`);
+                              }}
+                              title="一键复制整份完整 Markdown 总结"
+                            >
+                              <Copy size={12} /> 复制全文
+                            </button>
+
+                            {rep.file_id && (
+                              <a className="crm-btn-link small" href={`/api/crm/files/${rep.file_id}`} download>
+                                <Download size={12} /> 下载原件
+                              </a>
+                            )}
+
+                            {!customer.read_only && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setRefreshMedModal({ id: rep.id, appendText: "" })}
+                                  title="向该人员的同一份时间线总结追加最新复查记录"
+                                >
+                                  <RefreshCw size={12} /> 追加复查
+                                </button>
+                                <button
+                                  type="button"
+                                  title="删除该人员的体检时间线总结"
+                                  onClick={async () => {
+                                    await c.run(
+                                      () => del(`/crm/medical-reports/${encodeURIComponent(rep.id)}`),
+                                      "已删除体检时间线总结",
+                                    );
+                                    loadList();
+                                    loadDetail(customer.id);
+                                  }}
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        {isRawMdMode ? (
+                          <pre className="crm-med-raw-pre">{view.copyMarkdown}</pre>
+                        ) : (
+                          <div className="crm-med-doc-paper">
+                            <h3 className="crm-med-doc-h1">{view.headline}</h3>
+                            <p className="crm-med-doc-intro">{introText}</p>
+
+                            <section className="crm-med-doc-section">
+                              <h4 className="crm-med-doc-h2">主要发现与复查提示</h4>
+                              <p className="crm-med-doc-p">{view.overview}</p>
+                              <ul className="crm-med-doc-ul">
+                                {view.priorityFollowups.map((pf, pIdx) => (
+                                  <li key={pIdx}>
+                                    <strong>原报告建议复查事项</strong>：{pf.advice}
+                                    {pf.basis ? `（依据：${pf.basis}）` : ""}
+                                  </li>
+                                ))}
+                                <li>
+                                  <strong>紧急提示</strong>：{view.urgentNotice.replace(/[。]+$/, "")}。
+                                </li>
+                              </ul>
+                            </section>
+
+                            {view.issueSections.map((sec, sIdx) => (
+                              <section className="crm-med-doc-section" key={sIdx}>
+                                <h4 className="crm-med-doc-h2">
+                                  {sIdx + 1}. {sec.issueName}
+                                </h4>
+                                {sec.conclusion && (
+                                  <p className="crm-med-doc-p">
+                                    <strong>结论</strong>：{sec.conclusion}
+                                  </p>
+                                )}
+
+                                {sec.records.length >= 2 ? (
+                                  <div className="crm-med-doc-table-wrap">
+                                    <table className="crm-med-doc-table">
+                                      <thead>
+                                        <tr>
+                                          <th>时间</th>
+                                          <th>检查发现</th>
+                                          <th>变化与解读</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody>
+                                        {sec.records.map((rec, rIdx) => (
+                                          <tr key={rIdx}>
+                                            <td>{rec.date}</td>
+                                            <td>{rec.finding}</td>
+                                            <td>{rec.changeInterpretation}</td>
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                ) : sec.records.length === 1 ? (
+                                  <p className="crm-med-doc-single-line">
+                                    <strong>{sec.records[0].date}</strong>｜{sec.records[0].finding}｜
+                                    {sec.records[0].changeInterpretation}
+                                  </p>
+                                ) : null}
+
+                                <ul className="crm-med-doc-ul">
+                                  <li>
+                                    <strong>目前重点</strong>：{sec.currentFocus}
+                                  </li>
+                                  <li>
+                                    <strong>来源</strong>：{sec.sources.join("、") || dateRangeDisp}
+                                  </li>
+                                </ul>
+                              </section>
+                            ))}
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              ) : (
+                <Empty
+                  title={`暂无「${activeMedMember.name}（${activeMedMember.relation || "家人"}）」的体检异常时间线总结`}
+                  body="在下方上传该成员的体检报告图片 / PDF / 压缩包或粘贴异常结论后，系统将按问题归并、按时间从早到晚自动生成一体化时间线总结。"
+                />
+              )}
+
+              {(memberItemDocs.length > 0 || memberZipDocs.length > 0) && (
+                <div
+                  style={{
+                    border: "1px solid #fecaca",
+                    borderRadius: 10,
+                    background: "#fff",
+                    overflow: "hidden",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 8,
+                      padding: "10px 14px",
+                      background: "#fef2f2",
+                      borderBottom: "1px solid #fecaca",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <HeartPulse size={15} style={{ color: "#b91c1c" }} />
+                      <strong style={{ fontSize: 13.5, color: "#b91c1c" }}>
+                        已归类体检与病历原件（共 {memberItemDocs.length} 份
+                        {memberZipDocs.length > 0 ? ` · 含 ${memberZipDocs.length} 个原始压缩包` : ""}）
+                      </strong>
+                    </div>
+                    {memberZipDocs.length > 0 && (
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        {memberZipDocs.map((z) =>
+                          z.crm_file_id ? (
+                            <a
+                              key={z.id}
+                              className="crm-btn-link small"
+                              href={`/api/crm/files/${encodeURIComponent(z.crm_file_id)}`}
+                              download
+                            >
+                              <Download size={12} /> 打包下载 {z.file_name}
+                            </a>
+                          ) : null,
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div style={{ padding: 12, display: "grid", gap: 12 }}>
+                    {memberImgDocs.length > 0 && (
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "repeat(auto-fill, minmax(168px, 1fr))",
+                          gap: 10,
+                        }}
+                      >
+                        {memberImgDocs.map((img) => (
+                          <div
+                            key={img.id}
+                            style={{
+                              border: "1px solid #e2e8f0",
+                              borderRadius: 8,
+                              overflow: "hidden",
+                              background: "#fff",
+                              display: "flex",
+                              flexDirection: "column",
+                            }}
+                          >
+                            {img.crm_file_id ? (
+                              <button
+                                type="button"
+                                onClick={() => void openKbDocPreview(img.id)}
+                                style={{
+                                  padding: 0,
+                                  border: 0,
+                                  borderRadius: 0,
+                                  background: "#f8fafc",
+                                  height: 118,
+                                  width: "100%",
+                                  overflow: "hidden",
+                                }}
+                                title="点击查看大图与 OCR 识别文字"
+                              >
+                                <img
+                                  src={`/api/crm/files/${encodeURIComponent(img.crm_file_id)}?inline=1`}
+                                  alt={img.file_name || img.title}
+                                  loading="lazy"
+                                  style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+                                />
+                              </button>
+                            ) : null}
+                            <div style={{ padding: "7px 8px", display: "grid", gap: 4, fontSize: 12 }}>
+                              <div
+                                style={{
+                                  fontWeight: 600,
+                                  color: "#1e293b",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                                title={img.file_name || img.title}
+                              >
+                                {img.file_name || img.title}
+                              </div>
+                              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                                <button
+                                  type="button"
+                                  className="text-button"
+                                  style={{ padding: 0, fontSize: 11.5 }}
+                                  onClick={() => void openKbDocPreview(img.id)}
+                                >
+                                  {img.has_extracted_text ? "看图/OCR" : "查看大图"}
+                                </button>
+                                {img.crm_file_id && (
+                                  <a
+                                    className="crm-btn-link small"
+                                    href={`/api/crm/files/${encodeURIComponent(img.crm_file_id)}`}
+                                    download
+                                  >
+                                    <Download size={11} /> 下载
+                                  </a>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {memberFileDocs.length > 0 && (
+                      <div className="crm-kb-file-table-wrap">
+                        <table className="crm-kb-file-table">
+                          <thead>
+                            <tr>
+                              <th className="crm-kb-col-name">体检 / 病历文件</th>
+                              <th className="crm-kb-col-time">时间</th>
+                              <th className="crm-kb-col-actions">操作</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {memberFileDocs.map((d) => (
+                              <tr key={d.id}>
+                                <td className="crm-kb-col-name">
+                                  <strong>{d.file_name || d.title}</strong>
+                                  {d.context_note && <div className="crm-row-sub">{d.context_note}</div>}
+                                </td>
+                                <td className="crm-kb-col-time">{d.sent_at || fmt(d.updated_at)}</td>
+                                <td className="crm-kb-col-actions">
+                                  <div className="crm-kb-actions-row">
+                                    <button
+                                      type="button"
+                                      className="text-button"
+                                      onClick={() => void openKbDocPreview(d.id)}
+                                    >
+                                      查看详情
+                                    </button>
+                                    {d.crm_file_id && (
+                                      <a
+                                        className="crm-btn-link small"
+                                        href={`/api/crm/files/${encodeURIComponent(d.crm_file_id)}`}
+                                        download
+                                      >
+                                        <Download size={12} /> 下载原件
+                                      </a>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {!customer.read_only && (
+                <div className="crm-subform" style={{ marginBottom: 0 }}>
+                  <div style={{ fontWeight: 600, fontSize: 13, color: "#334155" }}>
+                    补充上传「{activeMedMember.name}（{activeMedMember.relation || "家人"}）」体检报告（支持多选 PDF / Word / Excel / ZIP / 体检照片）
+                  </div>
+                  <input
+                    ref={medFileInputRef}
+                    type="file"
+                    multiple
+                    data-testid="crm-medical-batch-input"
+                    accept=".pdf,.docx,.doc,.xlsx,.xls,.zip,.md,.txt,.rtf,.png,.jpg,.jpeg,.webp,.gif,.bmp"
+                    onChange={(e) => setMedFiles(e.target.files ? Array.from(e.target.files) : [])}
+                  />
+                  {medFiles.length > 0 && (
+                    <div className="crm-row-sub" style={{ color: "#1d4ed8", fontWeight: 600 }}>
+                      已选择 {medFiles.length} 个文件：{medFiles.map((f) => f.name).join("、")}
+                    </div>
+                  )}
+                  <textarea
+                    rows={3}
+                    placeholder="粘贴体检报告异常结论（可选，如：甲状腺右叶见4mm结节 TI-RADS 3级，轻度脂肪肝，甘油三酯偏高…）"
+                    value={medText}
+                    onChange={(e) => setMedText(e.target.value)}
+                  />
+                  <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={() => void submitMedicalReport(activeMedMember)}
+                      disabled={medUploading}
+                    >
+                      <HeartPulse size={14} />{" "}
+                      {medUploading ? "正在识别并合并至该成员时间线…" : "上传并更新体检异常时间线"}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </Modal>
+        );
+      })()}
 
       {/* Modal: Create / Edit Customer ("录入新客户") — Added 客户备注, S Grade, Removed 微信私域 + 其他 */}
       {custModal && (
@@ -2594,6 +3008,7 @@ export default function CrmCustomers(
         </Modal>
       )}
 
+
       {/* Modal: Import Customers from Excel/CSV Template */}
       {importModalOpen && (
         <Modal title="批量导入客户资料（Excel / CSV 模板）" onClose={() => setImportModalOpen(false)}>
@@ -2678,6 +3093,7 @@ export default function CrmCustomers(
         </Modal>
       )}
 
+
       {/* Modal: Confirm Delete Customer (二次确认) */}
       {deleteTarget && (
         <Modal title="确认删除客户" onClose={() => (deleting ? undefined : setDeleteTarget(null))}>
@@ -2716,6 +3132,7 @@ export default function CrmCustomers(
         </Modal>
       )}
 
+
       {/* Modal: Edit Latest Followup */}
       {editingFu && (
         <Modal title="编辑 / 追加最近一次沟通记录" onClose={() => setEditingFu(null)}>
@@ -2745,6 +3162,7 @@ export default function CrmCustomers(
           </div>
         </Modal>
       )}
+
 
       {/* Modal: Family Member */}
       {memberModal && (
@@ -2806,9 +3224,14 @@ export default function CrmCustomers(
         </Modal>
       )}
 
+
       {/* Modal: Incremental Refresh Medical Report */}
       {refreshMedModal && (
-        <Modal title="补充复查记录并刷新体检异常总结" onClose={() => setRefreshMedModal(null)}>
+        <Modal
+          title="补充复查记录并刷新体检异常总结"
+          onClose={() => setRefreshMedModal(null)}
+          className="crm-topmost-modal"
+        >
           <div style={{ display: "grid", gap: 10 }}>
             <Field label="补充最新复查 / 体检变化内容">
               <textarea
@@ -2829,6 +3252,7 @@ export default function CrmCustomers(
           </div>
         </Modal>
       )}
+
 
       {/* Modal: Add Family Policy (Batch file upload supported) */}
       {policyModal && (
@@ -2922,13 +3346,14 @@ export default function CrmCustomers(
         </Modal>
       )}
 
+
       {/* Modal: Preview KB Doc / Medical Original Image or File */}
       {kbPreview && (
-        <Modal title={kbPreview.title} onClose={() => setKbPreview(null)}>
+        <Modal title={kbPreview.title} onClose={() => setKbPreview(null)} className="crm-topmost-modal">
           <div style={{ display: "grid", gap: 12 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
               <div className="crm-row-sub">
-                知识库路径：<code>{kbPreview.category_path}</code>
+                知识库路径：<span className="crm-ui-path-text">{kbPreview.category_path}</span>
                 {kbPreview.file_category_label ? ` · 分类：${kbPreview.file_category_label}` : ""}
                 {kbPreview.sender_label ? ` · ${kbPreview.sender_label}` : ""}
                 {kbPreview.sent_at ? ` · ${kbPreview.sent_at}` : ""}
@@ -2991,6 +3416,7 @@ export default function CrmCustomers(
           </div>
         </Modal>
       )}
+
     </>
   );
 }

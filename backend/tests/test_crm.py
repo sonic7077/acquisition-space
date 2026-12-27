@@ -2549,4 +2549,90 @@ def test_crm_medical_checkup_timeline_skill_format(tmp_path):
         assert len(det_two['medical_reports']) == 2
 
 
+def test_single_customer_kb_export_zip_isolated_from_system_and_other_customers(tmp_path):
+    """Verify `GET /api/crm/customers/{customer_id}/export-kb-zip` and `?category_id=<cust_cat_id>`
+    ONLY package the target customer's folder (`<客户名>/...`) and NEVER include system KB folders
+    (`1-老板说明书` ~ `6-内容生产`) or other customers' folders.
+    """
+    import io
+    import zipfile
+
+    app = create_app(tmp_path / 'data')
+    with TestClient(app) as admin:
+        _login(admin)
+
+        # 1. Seed a system knowledge base doc in `2-产品库`
+        prev = admin.post(
+            '/api/knowledge/preview',
+            data={'category_id': 'product-medical-simple'},
+            files=[
+                (
+                    'files',
+                    (
+                        '全局产品库百万医疗条款.md',
+                        '这是全局系统知识库 2-产品库 内容，单客户下载时绝不能混入。'.encode('utf-8'),
+                        'text/markdown',
+                    ),
+                )
+            ],
+        )
+        assert prev.status_code == 200, prev.text
+        conf = admin.post('/api/knowledge/confirm', json={'batch_id': prev.json()['id']})
+        assert conf.status_code == 200, conf.text
+
+        # 2. Create two separate customers (`花花` and `李先生`) and upload files to each
+        cust_a = admin.post('/api/crm/customers', json={'name': '花花', 'source': '小红书'}).json()
+        cust_b = admin.post('/api/crm/customers', json={'name': '李先生', 'source': '抖音'}).json()
+
+        up_a = admin.post(
+            f"/api/crm/customers/{cust_a['id']}/proposals/upload",
+            data={'title': '花花专属保障方案'},
+            files=[('files', ('花花家庭配置表.md', '花花专属方案内容'.encode('utf-8'), 'text/markdown'))],
+        )
+        assert up_a.status_code == 200, up_a.text
+
+        up_b = admin.post(
+            f"/api/crm/customers/{cust_b['id']}/proposals/upload",
+            data={'title': '李先生专属保障方案'},
+            files=[('files', ('李先生家庭配置表.md', '李先生专属方案内容'.encode('utf-8'), 'text/markdown'))],
+        )
+        assert up_b.status_code == 200, up_b.text
+
+        # 3. Export ONLY `花花` via `/api/crm/customers/{id}/export-kb-zip`
+        zip_res = admin.get(f"/api/crm/customers/{cust_a['id']}/export-kb-zip")
+        assert zip_res.status_code == 200
+        assert zip_res.headers['content-type'] == 'application/zip'
+
+        with zipfile.ZipFile(io.BytesIO(zip_res.content)) as zf:
+            names = zf.namelist()
+            assert len(names) >= 1
+            # Every entry in the zip must be rooted under `花花/`
+            assert all(n.startswith('花花/') for n in names), names
+            assert any('花花' in n for n in names)
+            # Must NOT contain system KB or other customer's files
+            assert not any('产品库' in n or '老板说明书' in n for n in names), names
+            assert not any('李先生' in n for n in names), names
+
+        # 4. Also verify inline status PATCH updates (`source`, `customer_type`, `follow_level`, `deal_status`, `proposal_need`)
+        patched = admin.patch(
+            f"/api/crm/customers/{cust_a['id']}",
+            json={
+                'source': '抖音',
+                'customer_type': '老客户',
+                'follow_level': 'S',
+                'deal_status': '核保中',
+                'proposal_need': '已出方案',
+                'has_proposal': True,
+            },
+        )
+        assert patched.status_code == 200, patched.text
+        p_body = patched.json()
+        assert p_body['source'] == '抖音'
+        assert p_body['customer_type'] == '老客户'
+        assert p_body['follow_level'] == 'S'
+        assert p_body['deal_status'] == '核保中'
+        assert p_body['proposal_need'] == '已出方案'
+
+
+
 

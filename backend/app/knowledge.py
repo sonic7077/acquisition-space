@@ -387,7 +387,16 @@ def _unique_arcname(desired: str, used: set[str]) -> str:
         idx += 1
 
 
-def build_knowledge_export_zip(app, db, user, category_id: str = 'all') -> tuple[str, bytes]:
+def build_knowledge_export_zip(
+    app,
+    db,
+    user,
+    category_id: str = 'all',
+    *,
+    crm_customer_id: str = '',
+    explicit_root_prefix: str = '',
+    explicit_label: str = '',
+) -> tuple[str, bytes]:
     """Package the selected Knowledge Base directory tree (or entire KB) together with all files inside it."""
     from .kb_images import KB_IMAGE_KIND, _kb_image_file_path
     from .knowledge_categories import flatten, get_user_tree
@@ -398,17 +407,43 @@ def build_knowledge_export_zip(app, db, user, category_id: str = 'all') -> tuple
     cat_by_id = {c['id']: c for c in cats}
 
     req_id = str(category_id or 'all').strip() or 'all'
-    if req_id != 'all':
+    if explicit_root_prefix.strip():
+        root_prefix = explicit_root_prefix.strip().strip('/')
+        zip_label = _sanitize_zip_seg(explicit_label or PurePosixPath(root_prefix).name)
+        scoped_cats = [c for c in cats if c['path'] == root_prefix or c['path'].startswith(root_prefix + '/')]
+        if not scoped_cats:
+            scoped_cats = [{'id': req_id, 'name': zip_label, 'path': root_prefix}]
+    elif req_id != 'all':
         target_cat = cat_by_id.get(req_id)
         if not target_cat:
-            raise HTTPException(404, '所选知识库目录不存在')
+            # Fallback: check visible CRM customers (e.g. Admin/Leader exporting a team member's customer folder)
+            matched_cust_cat = None
+            for crow in db.scalars(select(Record).where(Record.kind == 'crm_customer')):
+                if not live_record(crow, 'crm_customer') or not can_record(db, user, crow):
+                    continue
+                cp = crow.payload or {}
+                if str(cp.get('kb_category_id') or '').strip() == req_id and cp.get('kb_category_path'):
+                    c_path = str(cp['kb_category_path']).strip().strip('/')
+                    c_name = str(cp.get('name') or cp.get('wechat_name') or PurePosixPath(c_path).name).strip()
+                    matched_cust_cat = {'id': req_id, 'name': c_name, 'path': c_path}
+                    if not crm_customer_id:
+                        crm_customer_id = crow.id
+                    break
+            if not matched_cust_cat:
+                raise HTTPException(404, '所选知识库目录不存在')
+            target_cat = matched_cust_cat
         root_prefix = target_cat['path']
-        zip_label = _sanitize_zip_seg(target_cat['name'])
+        zip_label = _sanitize_zip_seg(explicit_label or target_cat['name'])
         scoped_cats = [c for c in cats if c['path'] == root_prefix or c['path'].startswith(root_prefix + '/')]
+        if not scoped_cats:
+            scoped_cats = [target_cat]
     else:
         root_prefix = ''
         zip_label = '全部知识库'
         scoped_cats = cats
+
+    # When exporting a single customer folder (`7-客户档案/<客户名>`), root the zip directly at `<客户名>/`
+    is_single_customer_export = bool(root_prefix.startswith('7-客户档案/') and '/' in root_prefix)
 
     storage = getattr(app.state, 'storage', None)
     kb_files_dir = Path(app.state.data_dir) / 'knowledge-files'
@@ -418,8 +453,11 @@ def build_knowledge_export_zip(app, db, user, category_id: str = 'all') -> tuple
     used_arcnames: set[str] = set()
 
     def _safe_rel_dir(cat_path: str) -> str:
-        segs = [_sanitize_zip_seg(s) for s in str(cat_path or '').split('/') if s.strip()]
-        return '/'.join(segs) if segs else '未归类'
+        raw_p = str(cat_path or '').strip().strip('/')
+        if is_single_customer_export and raw_p.startswith('7-客户档案/'):
+            raw_p = raw_p[len('7-客户档案/'):]
+        segs = [_sanitize_zip_seg(s) for s in raw_p.split('/') if s.strip()]
+        return '/'.join(segs) if segs else (zip_label if is_single_customer_export else '未归类')
 
     with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
         # 1. Materialize directory structure (including empty folders)
@@ -429,13 +467,15 @@ def build_knowledge_export_zip(app, db, user, category_id: str = 'all') -> tuple
                 used_arcnames.add(dir_arc)
                 zf.writestr(dir_arc, b'')
 
-        # 2. Materialize all visible knowledge documents & original binaries
+        # 2. Materialize all visible knowledge documents & original binaries strictly inside the target scope
         for doc in shared_documents(db, user):
             p = doc.payload or {}
-            cpath = str(p.get('category_path') or '').strip()
-            if root_prefix and not (cpath == root_prefix or cpath.startswith(root_prefix + '/')):
+            cpath = str(p.get('category_path') or '').strip().strip('/')
+            matches_path = bool(root_prefix and (cpath == root_prefix or cpath.startswith(root_prefix + '/')))
+            matches_cust = bool(crm_customer_id and str(p.get('crm_customer_id') or '').strip() == crm_customer_id)
+            if root_prefix and not (matches_path or matches_cust):
                 continue
-            dir_arc = _safe_rel_dir(cpath)
+            dir_arc = _safe_rel_dir(cpath if matches_path else root_prefix)
             raw_bytes: bytes | None = None
             out_name = ''
 
