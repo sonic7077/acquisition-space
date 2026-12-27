@@ -137,6 +137,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [pasteType, setPasteType] = useState<"video" | "cover" | "cover2" | "image">("video");
   const [pastePaths, setPastePaths] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [refreshTick, setRefreshTick] = useState(0);
   const [approvedNotice, setApprovedNotice] = useState<{ draftId?: string; title: string } | null>(null);
   const [zoomImg, setZoomImg] = useState<LightboxImage | null>(null);
   const previewTrigger = useRef<HTMLButtonElement>(null);
@@ -155,7 +156,15 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
         if (controller.signal.aborted) return;
         setGroups(rows);
         setLoadError("");
-        retry = rows.some((parent) => parent.jobs.some((job: Row) => ["queued", "running"].includes(job.status)));
+        const hasPendingTextJobs = rows.some((parent) =>
+          (parent.jobs || []).some((job: Row) => ["queued", "running"].includes(job.status)),
+        );
+        const hasPendingMediaJobs = rows.some(
+          (parent) =>
+            Boolean(parent.media_job?.active) ||
+            (parent.children || []).some((child: Row) => Boolean(child.media_job?.active)),
+        );
+        retry = hasPendingTextJobs || hasPendingMediaJobs;
       } catch (error) {
         if (controller.signal.aborted) return;
         setLoadError(getError(error));
@@ -163,7 +172,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
       } finally {
         if (!controller.signal.aborted) {
           setLoading(false);
-          if (retry) timer = window.setTimeout(load, 2000);
+          if (retry) timer = window.setTimeout(load, 2500);
         }
       }
     }
@@ -172,7 +181,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [c.version]);
+  }, [c.version, refreshTick]);
 
   useEffect(() => {
     try {
@@ -332,35 +341,64 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
       : mediaComplete(draft)
         ? `${formatCategoryShortName(draft.skill)}生成（管理）`
         : formatGenerateButtonLabel(draft.skill);
+    const mediaJob = draft.media_job as Row | null | undefined;
+    const showMediaProgress = Boolean(mediaJob && (mediaJob.active || mediaJob.status === "ready"));
+    const mediaPct = showMediaProgress
+      ? Math.max(0, Math.min(100, Math.round(Number(mediaJob?.progress ?? 0))))
+      : 0;
+    const mediaStage = showMediaProgress ? String(mediaJob?.stage || "正在生成") : "";
     return (
-      <>
-        {mediaComplete(draft) && <Badge value="completed" />}
-        {draft.media_status === "generated_incomplete" && <span className="badge warn">媒体待补齐</span>}
-        {!draft.read_only && (
+      <div className="pending-media-action-wrap">
+        <div className="pending-media-action-btns">
+          {mediaComplete(draft) && <Badge value="completed" />}
+          {draft.media_status === "generated_incomplete" && <span className="badge warn">媒体待补齐</span>}
+          {!draft.read_only && (
+            <button
+              className="text-button format-generate-link"
+              type="button"
+              aria-haspopup="dialog"
+              disabled={busy}
+              onClick={(event) => {
+                previewTrigger.current = event.currentTarget;
+                openUpload(draft.id);
+              }}
+            >
+              {actionLabel}
+            </button>
+          )}
+          {canSendToPublish(draft) && (
+            <button
+              className="text-button"
+              type="button"
+              disabled={busy}
+              onClick={() => c.go("ops-tasks/new", draft.id)}
+            >
+              发送到发布任务
+            </button>
+          )}
+        </div>
+        {showMediaProgress && (
           <button
-            className="text-button format-generate-link"
             type="button"
-            aria-haspopup="dialog"
-            disabled={busy}
+            className={`pending-media-progress${mediaJob?.active ? "" : " is-ready"}`}
+            title={`${mediaStage}（${mediaPct}%），点击打开查看详情`}
             onClick={(event) => {
               previewTrigger.current = event.currentTarget;
               openUpload(draft.id);
             }}
           >
-            {actionLabel}
+            <div className="pending-media-progress-head">
+              <span className="pending-media-progress-stage">{mediaStage}</span>
+              <strong>{mediaPct}%</strong>
+            </div>
+            <progress
+              max={100}
+              value={mediaPct}
+              aria-label={`${formatCategoryShortName(draft.skill)}生成进度 ${mediaPct}%`}
+            />
           </button>
         )}
-        {canSendToPublish(draft) && (
-          <button
-            className="text-button"
-            type="button"
-            disabled={busy}
-            onClick={() => c.go("ops-tasks/new", draft.id)}
-          >
-            发送到发布任务
-          </button>
-        )}
-      </>
+      </div>
     );
   }
 
@@ -377,6 +415,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   function closeUpload() {
     if (busy) return;
     setTarget("");
+    setRefreshTick((v) => v + 1);
     previewTrigger.current?.focus();
   }
 
@@ -538,7 +577,6 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
     if (allowsVideoGeneration) {
       return [
         { id: "primary", label: "AI 视频与封面生成" },
-        { id: "cover", label: "单独生成 AI 封面" },
         { id: "upload", label: "本地上传视频 / 封面" },
       ];
     }
@@ -670,7 +708,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                           )}
                         </td>
                         <td>
-                          {(parent.media_status || (parent.origin_material?.exists && parent.origin_material?.id && c.can("materials"))) && (
+                          {(parent.media_status || parent.media_job || (parent.origin_material?.exists && parent.origin_material?.id && c.can("materials"))) && (
                             <div className="pending-row-actions">
                               {parent.origin_material?.exists && parent.origin_material?.id && c.can("materials") && (
                                 <button
@@ -686,7 +724,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                                   <ArrowUpRight size={13} />
                                 </button>
                               )}
-                              {parent.media_status && mediaActions(parent)}
+                              {(parent.media_status || parent.media_job) && mediaActions(parent)}
                             </div>
                           )}
                         </td>
@@ -1027,7 +1065,11 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
             )}
 
             {/* Single-level clean workflow switcher */}
-            <div className="media-subtabs is-three" role="tablist" aria-label="媒体生成与上传方式">
+            <div
+              className={`media-subtabs${studioTabs.length === 3 ? " is-three" : ""}`}
+              role="tablist"
+              aria-label="媒体生成与上传方式"
+            >
               {studioTabs.map((t) => (
                 <button
                   key={t.id}
@@ -1104,8 +1146,8 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               </div>
             )}
 
-            {/* Tab 2: Dedicated Cover / Info Card Generation */}
-            {studioTab === "cover" && (
+            {/* Tab 2: Dedicated Cover / Info Card Generation (non-video formats only) */}
+            {studioTab === "cover" && !allowsVideoGeneration && (
               <div className="media-studio-pane" style={{ display: "grid", gap: 10 }}>
                 {isWechatDerivative ? (
                   <>

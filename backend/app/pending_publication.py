@@ -119,14 +119,70 @@ def resolve_origin_material(db, user, row, draft_by_id=None, material_cache=None
     return None
 
 
-def draft_fields(db, app, user, row, media_types, draft_by_id=None, material_cache=None):
+PIXEL_ACTIVE_STATUSES = {'queued', 'narrating', 'presenting', 'rendering', 'covering'}
+AI_MEDIA_ACTIVE_STATUSES = {'queued', 'running'}
+MEDIA_JOB_KINDS = ('pixel_media_jobs', 'wechat_image_jobs', 'social_card_jobs', 'ai_cover_jobs')
+PIXEL_STAGE_LABELS = {
+    'queued': '排队等待生成',
+    'narrating': '正在生成配音',
+    'presenting': '正在合成数字人',
+    'rendering': '正在渲染视频',
+    'covering': '正在生成封面',
+    'ready': '已生成，待确认关联',
+}
+
+
+def media_job_summary(job: Record) -> dict | None:
+    p = job.payload or {}
+    status = str(p.get('status') or '')
+    if job.kind == 'pixel_media_jobs':
+        active = status in PIXEL_ACTIVE_STATUSES
+        ready = status == 'ready'
+        if not (active or ready):
+            return None
+        pct = 100 if ready else max(0, min(100, int(p.get('progress') or 0)))
+        stage = PIXEL_STAGE_LABELS.get(status, '视频生成中')
+        if status == 'queued' and pct == 0:
+            pct = 2
+        return {
+            'id': job.id,
+            'kind': job.kind,
+            'status': status,
+            'active': active,
+            'progress': pct,
+            'stage': stage,
+        }
+    active = status in AI_MEDIA_ACTIVE_STATUSES
+    ready = status == 'ready'
+    if not (active or ready):
+        return None
+    pct = 100 if ready else max(0, min(100, int(p.get('progress') or 0)))
+    default_stage = '已生成，待勾选关联' if ready else ('排队等待生成' if status == 'queued' else '正在生成媒体')
+    stage = str(p.get('stage') or '').strip() or default_stage
+    if status == 'queued' and pct == 0:
+        pct = 5
+    return {
+        'id': job.id,
+        'kind': job.kind,
+        'status': status,
+        'active': active,
+        'progress': pct,
+        'stage': stage,
+    }
+
+
+def draft_fields(db, app, user, row, media_types, draft_by_id=None, material_cache=None, media_jobs=None):
     fields = ('title', 'body', 'cover', 'publish_copy', 'skill', 'version', 'status',
               'approved_version', 'approved_at', 'parent_draft_id', 'parent_version',
               'publish_derivative', 'wechat_layout')
     status, types = draft_media_state(db, app, user, row, media_types)
+    mjob = (media_jobs or {}).get((row.id, row.payload.get('version')))
+    if mjob and not mjob.get('active') and status in ('complete', 'generated'):
+        mjob = None
     return {**{key: row.payload.get(key) for key in fields}, 'id': row.id, 'ip_id': row.ip_id,
             'read_only': not can_record(db, user, row, write=True), 'media_status': status,
             'has_video': status == 'generated' or 'video' in types,
+            'media_job': mjob,
             'origin_material': resolve_origin_material(db, user, row, draft_by_id, material_cache)}
 
 
@@ -165,16 +221,36 @@ def register(app, get_db, current, audit, review_image_fields):
                 p = asset.payload
                 if p.get('source_type') != 'ai_generated' and app.state.ops_service._asset_record_available(asset):
                     media_types.setdefault((p.get('draft_id'), p.get('draft_version')), set()).add(p['type'])
+        media_jobs: dict[tuple[str, int], dict] = {}
+        for mrow in db.scalars(
+            select(Record)
+            .where(Record.kind.in_(MEDIA_JOB_KINDS))
+            .order_by(Record.created_at.desc(), Record.id.desc())
+        ):
+            if not live_record(mrow, mrow.kind) or not can_record(db, user, mrow):
+                continue
+            mp = mrow.payload or {}
+            d_id = mp.get('draft_id')
+            d_ver = mp.get('version')
+            if not d_id or d_ver is None:
+                continue
+            summary = media_job_summary(mrow)
+            if not summary:
+                continue
+            mkey = (str(d_id), int(d_ver))
+            existing_m = media_jobs.get(mkey)
+            if existing_m is None or (summary['active'] and not existing_m['active']):
+                media_jobs[mkey] = summary
         draft_by_id = {row.id: row for row in drafts}
         material_cache = {}
-        parents = {row.id: draft_fields(db, app, user, row, media_types, draft_by_id, material_cache)
+        parents = {row.id: draft_fields(db, app, user, row, media_types, draft_by_id, material_cache, media_jobs)
                    for row in drafts if approved(row)}
         for row in drafts:
             if not row.payload.get('publish_derivative'):
                 continue
             source = parents.get(row.payload.get('parent_draft_id'))
             if source:
-                child = draft_fields(db, app, user, row, media_types, draft_by_id, material_cache)
+                child = draft_fields(db, app, user, row, media_types, draft_by_id, material_cache, media_jobs)
                 if child['skill'] == 'tietu-writer':
                     child['review_images'] = review_image_fields(db, user, row)
                 source.setdefault('children', []).append(child)

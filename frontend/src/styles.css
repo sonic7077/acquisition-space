@@ -3439,6 +3439,89 @@ footer {
 .pending-content-table td:last-child { width: 1%; white-space: nowrap; }
 .pending-content-table td:nth-child(2) { min-width: 160px; white-space: nowrap; }
 .pending-row-actions { display: inline-flex; align-items: center; gap: 12px; white-space: nowrap; }
+.pending-media-action-wrap {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+}
+.pending-media-action-btns {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  white-space: nowrap;
+}
+.pending-media-progress {
+  width: 156px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid #bfdbfe;
+  background: #f0f7ff;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+  text-align: left;
+  min-height: 0;
+  box-shadow: none;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.pending-media-progress:hover {
+  border-color: #60a5fa;
+  background: #e0f2fe;
+}
+.pending-media-progress.is-ready {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+}
+.pending-media-progress.is-ready:hover {
+  border-color: #4ade80;
+  background: #dcfce7;
+}
+.pending-media-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.25;
+  color: #1e3a8a;
+}
+.pending-media-progress.is-ready .pending-media-progress-head {
+  color: #166534;
+}
+.pending-media-progress-stage {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.pending-media-progress progress {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  appearance: none;
+  border: none;
+  background: #dbeafe;
+}
+.pending-media-progress progress::-webkit-progress-bar {
+  background: #dbeafe;
+  border-radius: 999px;
+}
+.pending-media-progress progress::-webkit-progress-value {
+  background: linear-gradient(90deg, #2563eb, #38bdf8);
+  border-radius: 999px;
+  transition: width 0.3s ease;
+}
+.pending-media-progress.is-ready progress::-webkit-progress-bar {
+  background: #dcfce7;
+}
+.pending-media-progress.is-ready progress::-webkit-progress-value {
+  background: linear-gradient(90deg, #16a34a, #22c55e);
+}
 .pending-row-actions .text-button,
 .pending-content-table td:last-child .text-button {
   white-space: nowrap;
