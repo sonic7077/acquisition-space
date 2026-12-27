@@ -1,0 +1,356 @@
+/* CRM Customers Directory: Left-aligned Name, Multi-dimension Highlights, Countdown & Solid Action Buttons */
+
+.crm-customers-table th:first-child,
+.crm-customers-table td:first-child {
+  text-align: left !important;
+}
+
+.crm-customers-table td.crm-col-summary {
+  text-align: left;
+}
+
+.crm-customer-name-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  text-align: left;
+  gap: 4px;
+}
+
+.crm-customer-name-cell .crm-customer-name-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  text-align: left;
+  align-self: flex-start;
+  margin: 0;
+}
+
+.crm-customer-name-cell .crm-row-sub {
+  margin: 0;
+  text-align: left;
+}
+
+.crm-customer-tags-row {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  margin-top: 2px;
+}
+
+.crm-tag-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+  line-height: 1.45;
+}
+
+/* Distinct Highlighted Pills across Source, Customer Type, Follow Grade, Proposal/Deal Status & Metrics */
+.crm-hl-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+
+/* Source Channel Highlights */
+.crm-source-douyin {
+  background: linear-gradient(135deg, #1e1b4b 0%, #3730a3 100%);
+  color: #ffffff;
+  border-color: #4338ca;
+  box-shadow: 0 1px 3px rgba(55, 48, 163, 0.22);
+}
+.crm-source-xhs {
+  background: linear-gradient(135deg, #ffe4e6 0%, #fecdd3 100%);
+  color: #be123c;
+  border-color: #fb7185;
+}
+.crm-source-channels {
+  background: linear-gradient(135deg, #ffedd5 0%, #fed7aa 100%);
+  color: #c2410c;
+  border-color: #fb923c;
+}
+.crm-source-gzh {
+  background: linear-gradient(135deg, #d1fae5 0%, #a7f3d0 100%);
+  color: #047857;
+  border-color: #34d399;
+}
+.crm-source-referral {
+  background: linear-gradient(135deg, #ede9fe 0%, #ddd6fe 100%);
+  color: #6d28d9;
+  border-color: #a78bfa;
+}
+.crm-source-acquaintance {
+  background: linear-gradient(135deg, #fef3c7 0%, #fde68a 100%);
+  color: #b45309;
+  border-color: #fbbf24;
+}
+.crm-source-repurchase {
+  background: linear-gradient(135deg, #cffafe 0%, #a5f3fc 100%);
+  color: #0e7490;
+  border-color: #22d3ee;
+}
+.crm-source-default {
+  background: #f1f5f9;
+  color: #475569;
+  border-color: #cbd5e1;
+}
+
+/* Customer Type Highlights */
+.crm-type-new {
+  background: #e0f2fe;
+  color: #0369a1;
+  border-color: #7dd3fc;
+}
+.crm-type-old {
+  background: #dcfce7;
+  color: #15803d;
+  border-color: #86efac;
+}
+.crm-type-referral {
+  background: #fae8ff;
+  color: #a21caf;
+  border-color: #f0abfc;
+}
+.crm-type-potential {
+  background: #fffbeb;
+  color: #b45309;
+  border-color: #fcd34d;
+}
+.crm-type-partner {
+  background: #e0e7ff;
+  color: #4338ca;
+  border-color: #a5b4fc;
+}
+
+/* Follow Grade Highlights (S / A / B / C / D) */
+.crm-grade-s {
+  background: linear-gradient(135deg, #7c3aed 0%, #db2777 100%);
+  color: #ffffff;
+  border-color: #9333ea;
+  box-shadow: 0 2px 6px rgba(124, 58, 237, 0.28);
+}
+.crm-grade-a {
+  background: linear-gradient(135deg, #fee2e2 0%, #fecaca 100%);
+  color: #b91c1c;
+  border-color: #f87171;
+}
+.crm-grade-b {
+  background: linear-gradient(135deg, #ccfbf1 0%, #99f6e4 100%);
+  color: #0f766e;
+  border-color: #2dd4bf;
+}
+.crm-grade-c {
+  background: linear-gradient(135deg, #fef3c7 0%, #fde68a 100%);
+  color: #b45309;
+  border-color: #fbbf24;
+}
+.crm-grade-d {
+  background: linear-gradient(135deg, #e0e7ff 0%, #c7d2fe 100%);
+  color: #3730a3;
+  border-color: #818cf8;
+}
+
+/* Deal Status & Proposal Need Highlights */
+.crm-deal-won {
+  background: linear-gradient(135deg, #059669 0%, #047857 100%);
+  color: #ffffff;
+  border-color: #047857;
+}
+.crm-deal-underwriting {
+  background: #f3e8ff;
+  color: #7e22ce;
+  border-color: #d8b4fe;
+}
+.crm-deal-proposed {
+  background: #dbeafe;
+  color: #1d4ed8;
+  border-color: #93c5fd;
+}
+.crm-deal-following {
+  background: #ccfbf1;
+  color: #0f766e;
+  border-color: #5eead4;
+}
+.crm-deal-open {
+  background: #fff7ed;
+  color: #c2410c;
+  border-color: #fdba74;
+}
+.crm-deal-lost {
+  background: #f1f5f9;
+  color: #64748b;
+  border-color: #cbd5e1;
+}
+
+.crm-prop-needed {
+  background: #fef3c7;
+  color: #b45309;
+  border-color: #fcd34d;
+}
+.crm-prop-making {
+  background: #e0f2fe;
+  color: #0369a1;
+  border-color: #7dd3fc;
+}
+.crm-prop-done {
+  background: #dcfce7;
+  color: #15803d;
+  border-color: #86efac;
+}
+.crm-prop-idle {
+  background: #f8fafc;
+  color: #475569;
+  border-color: #cbd5e1;
+}
+
+/* Day Countdown Pill under Recent Communication */
+.crm-comm-dates-cell {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  text-align: left;
+}
+
+.crm-countdown-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+.crm-countdown-pill.is-overdue {
+  background: #fee2e2;
+  color: #b91c1c;
+  border-color: #fca5a5;
+}
+.crm-countdown-pill.is-today {
+  background: #fef3c7;
+  color: #b45309;
+  border-color: #fbbf24;
+}
+.crm-countdown-pill.is-soon {
+  background: #e0f2fe;
+  color: #0369a1;
+  border-color: #7dd3fc;
+}
+.crm-countdown-pill.is-calm {
+  background: #ecfdf5;
+  color: #047857;
+  border-color: #6ee7b7;
+}
+.crm-countdown-pill.is-elapsed {
+  background: #f1f5f9;
+  color: #475569;
+  border-color: #cbd5e1;
+}
+
+/* Highlighted Sedimentation Metric Badges */
+.crm-metric-badges {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  margin-top: 6px;
+}
+.crm-metric-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1.5px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #f8fafc;
+  color: #94a3b8;
+  border: 1px solid #e2e8f0;
+}
+.crm-metric-pill.is-active.tone-followup {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border-color: #bfdbfe;
+}
+.crm-metric-pill.is-active.tone-family {
+  background: #f5f3ff;
+  color: #6d28d9;
+  border-color: #ddd6fe;
+}
+.crm-metric-pill.is-active.tone-medical {
+  background: #fff1f2;
+  color: #be123c;
+  border-color: #fecdd3;
+}
+.crm-metric-pill.is-active.tone-policy {
+  background: #ecfdf5;
+  color: #047857;
+  border-color: #a7f3d0;
+}
+.crm-metric-pill.is-active.tone-proposal {
+  background: #fffbeb;
+  color: #b45309;
+  border-color: #fde68a;
+}
+
+/* Solid Danger Delete Button matching "查看明细" (.primary) exact style */
+button.primary.crm-solid-danger-btn {
+  background-color: #dc2626;
+  border-color: #b91c1c;
+  color: #ffffff;
+  font-weight: 500;
+  box-shadow: 0 2px 6px rgba(220, 38, 38, 0.28);
+}
+button.primary.crm-solid-danger-btn:hover:not(:disabled) {
+  background-color: #b91c1c;
+  border-color: #991b1b;
+  color: #ffffff;
+  box-shadow: 0 5px 14px rgba(185, 28, 28, 0.36);
+  transform: translateY(-0.5px);
+}
+button.primary.crm-solid-danger-btn:active:not(:disabled) {
+  background-color: #991b1b;
+  border-color: #7f1d1d;
+  color: #ffffff;
+  transform: translateY(1px) scale(0.985);
+  box-shadow: inset 0 2px 5px rgba(15, 23, 42, 0.3);
+}
+
+.crm-row-actions {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Compact spacing inside "录入新客户" modal so all fields & footer buttons fit cleanly */
+.modal.crm-entry-modal .field {
+  margin-bottom: 0;
+}
+
+/* Section Divider inside stacked 360° Customer Detail Cards */
+.crm-card-section-divider {
+  margin: 18px 0 14px;
+  padding-top: 16px;
+  border-top: 1px dashed #dbe3ef;
+}

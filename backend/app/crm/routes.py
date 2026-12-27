@@ -445,7 +445,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 dup_label = str(dp.get('name') or dp.get('wechat_name') or req_name)
                 raise HTTPException(
                     status_code=409,
-                    detail=f'系统中已存在完全同名客户「{dup_label}」（来源：{dp.get("source") or "微信私域"}），请确认是否仍要重复添加',
+                    detail=f'系统中已存在完全同名客户「{dup_label}」（来源：{dp.get("source") or "未设置"}），请确认是否仍要重复添加',
                     headers={'X-Duplicate-Customer-Id': dup_row.id},
                 )
         row = create_customer(db, user, data)
@@ -460,6 +460,9 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             if (r.payload or {}).get('customer_id') == customer_id
         ]
         followups.sort(key=lambda x: (x.get('contact_date') or '', x.get('created_at') or ''), reverse=True)
+        cust_writable = can_record(db, user, cust, write=True)
+        for idx, fu_item in enumerate(followups):
+            fu_item['can_edit'] = bool(idx == 0 and cust_writable)
         reports = [
             as_record(r) for r in visible_crm(db, user, 'crm_medical_report')
             if (r.payload or {}).get('customer_id') == customer_id
@@ -646,6 +649,18 @@ def register_crm(app, get_db, current, audit, authenticated_user):
     def patch_followup(followup_id: str, data: dict, user=Depends(current), db=Depends(get_db)):
         row = require_crm_row(db, user, followup_id, 'crm_followup', write=True)
         p = dict(row.payload or {})
+        cust_id = str(p.get('customer_id') or '').strip()
+        if cust_id:
+            cust_followups = [
+                r for r in visible_crm(db, user, 'crm_followup')
+                if (r.payload or {}).get('customer_id') == cust_id
+            ]
+            cust_followups.sort(
+                key=lambda r: ((r.payload or {}).get('contact_date') or '', r.created_at or ''),
+                reverse=True,
+            )
+            if cust_followups and cust_followups[0].id != followup_id:
+                raise HTTPException(409, '仅支持编辑或追加最近一次沟通记录，历史沟通记录不可编辑')
         for k in ('summary', 'raw_content', 'next_action', 'next_follow_up_at', 'contact_date', 'source_ref'):
             if k in data:
                 p[k] = data[k]

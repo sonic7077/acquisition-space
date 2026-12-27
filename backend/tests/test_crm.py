@@ -2349,3 +2349,93 @@ def test_crm_revamped_customer_schema_template_import_duplicate_alerts_and_smart
     assert qout['duplicate_display_names'][0]['display_name'] == '王总-抖音重疾咨询'
     folder_names = {c['export_folder_name'] for c in qout['contacts'] if c['username'].startswith('wxid_rem_hit')}
     assert len(folder_names) == 2
+
+
+def test_crm_s_grade_sources_remark_and_latest_only_followup_edit(tmp_path):
+    """Verify:
+    1) `GET /api/crm/meta` includes grade `S` and excludes `微信私域` & `其他` from `sources`;
+    2) Manual customer creation supports `客户备注` (`wechat_remark` / `customer_remark`) and `S` grade (`high_intent_count` counts `S` + `A`);
+    3) `.xlsx` import template includes `客户备注` column and maps it cleanly;
+    4) Only the most recent communication follow-up record (`can_edit=True`) can be edited via `PATCH /api/crm/followups/{id}`, while older records return `HTTP 409`.
+    """
+    import io
+    from openpyxl import load_workbook
+
+    app = create_app(tmp_path / 'data')
+    with TestClient(app) as admin:
+        _login(admin)
+
+        meta = admin.get('/api/crm/meta').json()
+        assert meta['follow_grades'] == ['S', 'A', 'B', 'C', 'D']
+        assert '微信私域' not in meta['sources']
+        assert '其他' not in meta['sources']
+        assert '抖音' in meta['sources'] and '转介绍' in meta['sources']
+
+        # Create S-grade customer with `wechat_remark`
+        created = admin.post(
+            '/api/crm/customers',
+            json={
+                'name': '陈总',
+                'wechat_remark': '私行高净值转介绍',
+                'source': '转介绍',
+                'customer_type': '转介绍客户',
+                'follow_level': 'S',
+                'last_contact_at': '2026-12-20',
+                'next_follow_up_at': '2026-12-29',
+                'communication_notes': '首次沟通家族年金与终身寿需求',
+            },
+        )
+        assert created.status_code == 200, created.text
+        c_data = created.json()
+        cid = c_data['id']
+        assert c_data['follow_level'] == 'S'
+        assert c_data['wechat_remark'] == '私行高净值转介绍'
+
+        s_filtered = admin.get('/api/crm/customers?follow_level=S').json()
+        assert [r['id'] for r in s_filtered] == [cid]
+
+        ov = admin.get('/api/crm/overview').json()
+        assert ov['high_intent_count'] == 1
+
+        # Add a newer follow-up on 2026-12-26 -> now customer has 2 follow-ups (2026-12-26 latest, 2026-12-20 older)
+        fu_new = admin.post(
+            f'/api/crm/customers/{cid}/followups',
+            json={
+                'record_type': 'manual',
+                'contact_date': '2026-12-26',
+                'summary': '二次沟通确认年缴50万预算方案',
+            },
+        )
+        assert fu_new.status_code == 200, fu_new.text
+
+        det = admin.get(f'/api/crm/customers/{cid}').json()
+        fus = det['followups']
+        assert len(fus) == 2
+        latest_fu, older_fu = fus[0], fus[1]
+        assert latest_fu['contact_date'] == '2026-12-26'
+        assert latest_fu['can_edit'] is True
+        assert older_fu['contact_date'] == '2026-12-20'
+        assert older_fu['can_edit'] is False
+
+        # Editing the latest follow-up succeeds
+        ok_patch = admin.patch(
+            f"/api/crm/followups/{latest_fu['id']}",
+            json={'summary': '二次沟通确认年缴50万预算方案（已追加配偶体况说明）'},
+        )
+        assert ok_patch.status_code == 200, ok_patch.text
+        assert '已追加配偶体况说明' in ok_patch.json()['summary']
+
+        # Editing any older follow-up is rejected with HTTP 409
+        blocked_patch = admin.patch(
+            f"/api/crm/followups/{older_fu['id']}",
+            json={'summary': '尝试篡改历史沟通记录'},
+        )
+        assert blocked_patch.status_code == 409
+
+        # Verify Excel template contains `客户备注` header
+        tpl = admin.get('/api/crm/customers/import-template')
+        assert tpl.status_code == 200
+        wb = load_workbook(io.BytesIO(tpl.content))
+        headers = [cell.value for cell in wb['客户资料导入'][2]]
+        assert '客户备注' in headers
+

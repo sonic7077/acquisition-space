@@ -146,9 +146,9 @@ export default function CrmOverview(c: Ctx) {
             <Clock size={22} />
           </span>
         </button>
-        <button className="stat card" onClick={() => c.go("crm-customers", "level:A-高意向")}>
+        <button className="stat card" onClick={() => c.go("crm-customers", "level:A")}>
           <div>
-            <span>A级高意向客户</span>
+            <span>S/A级高意向客户</span>
             <strong>
               {stats.high_intent_count ?? 0}
               <small>位</small>

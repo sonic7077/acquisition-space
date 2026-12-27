@@ -20,8 +20,8 @@ FEATURES = {
     'knowledge': ('知识库', '内容基础'),
     'writers': ('规则管理', '内容基础'),
     'help': ('使用说明', '内容基础'),
-    'crm-overview': ('客户看板', '客户关系管理'),
     'crm-customers': ('客户档案与跟进', '客户关系管理'),
+    'crm-overview': ('客户看板', '客户关系管理'),
     'crm-wechat-sync': ('微信与WorkBuddy同步', '客户关系管理'),
     'crm-resources': ('客户常用资料', '客户关系管理'),
 }

@@ -260,7 +260,7 @@ export default function Dashboard(c: Ctx) {
                   <strong>{crm.due_followups_count ?? 0}</strong>
                 </div>
                 <div>
-                  <span>A级高意向</span>
+                  <span>S/A级高意向</span>
                   <strong className={Number(crm.high_intent_count || 0) > 0 ? "highlight-teal" : ""}>
                     {crm.high_intent_count ?? 0}
                   </strong>
@@ -273,7 +273,7 @@ export default function Dashboard(c: Ctx) {
               <div className="system-entry-actions">
                 <button
                   className="primary crm-primary-btn"
-                  onClick={() => c.go(c.can("crm-overview") ? "crm-overview" : "crm-customers")}
+                  onClick={() => c.go(c.can("crm-customers") ? "crm-customers" : "crm-overview")}
                 >
                   进入客户管理系统 <ArrowRight size={15} />
                 </button>

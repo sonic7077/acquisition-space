@@ -54,11 +54,11 @@ from .archive_dispatcher import (
     unpack_and_dispatch_zip_archive,
 )
 
-FOLLOW_LEVELS = ('A', 'B', 'C', 'D', 'A-高意向', 'B-持续跟进', 'C-潜在培育', 'D-已成交老客', 'E-暂缓')
-FOLLOW_GRADE_OPTIONS = ('A', 'B', 'C', 'D')
+FOLLOW_LEVELS = ('S', 'A', 'B', 'C', 'D', 'S-超高意向', 'A-高意向', 'B-持续跟进', 'C-潜在培育', 'D-已成交老客', 'E-暂缓')
+FOLLOW_GRADE_OPTIONS = ('S', 'A', 'B', 'C', 'D')
 CUSTOMER_TYPES = ('新客户', '老客户', '转介绍客户', '潜在客户', '同行/合作')
 PROPOSAL_NEEDS = ('没聊到方案', '需要做方案', '方案制作中', '已出方案', '暂不需要')
-CUSTOMER_SOURCES = ('抖音', '小红书', '视频号', '公众号', '转介绍', '缘故', '老客复购', '微信私域', '其他')
+CUSTOMER_SOURCES = ('抖音', '小红书', '视频号', '公众号', '转介绍', '缘故', '老客复购')
 DEAL_STATUSES = ('未成交', '跟进中', '已出方案', '核保中', '已成交', '已流失', '潜在沟通', '需求调研')
 POLICY_CATEGORIES = ('医疗险', '重疾险', '意外险', '定期寿险', '终身寿险', '年金险', '护理险', '财产险', '其他')
 
@@ -714,9 +714,9 @@ def find_customer_by_wechat(
 
 
 def normalize_follow_grade(level: str | None) -> str:
-    """Return leading grade letter (`A`/`B`/`C`/`D`/`E`) for compatible filtering across `A` and `A-高意向`."""
+    """Return leading grade letter (`S`/`A`/`B`/`C`/`D`/`E`) for compatible filtering across `S`/`A` and `A-高意向`."""
     s = str(level or '').strip().upper()
-    if s and s[0] in ('A', 'B', 'C', 'D', 'E'):
+    if s and s[0] in ('S', 'A', 'B', 'C', 'D', 'E'):
         return s[0]
     return ''
 
@@ -759,10 +759,10 @@ def create_customer(db, user, data: dict[str, Any]) -> Record:
     payload = {
         'name': name[:60],
         'wechat_name': wechat_name[:60],
-        'wechat_remark': str(data.get('wechat_remark') or '').strip()[:80],
+        'wechat_remark': str(data.get('wechat_remark') or data.get('customer_remark') or '').strip()[:80],
         'wechat_id': str(data.get('wechat_id') or '').strip()[:64],
         'phone': str(data.get('phone') or '').strip()[:30],
-        'source': str(data.get('source') or '微信私域').strip()[:30],
+        'source': str(data.get('source') or '').strip()[:30],
         'customer_type': customer_type,
         'wechat_tags': wechat_tags[:20],
         'follow_level': follow_level,
@@ -811,6 +811,8 @@ def update_customer(db, user, customer_row: Record, data: dict[str, Any]) -> Rec
     for k in allowed:
         if k in data:
             p[k] = data[k]
+    if 'customer_remark' in data and 'wechat_remark' not in data:
+        p['wechat_remark'] = str(data.get('customer_remark') or '').strip()[:80]
     if p.get('proposal_need') == '已出方案' or p.get('deal_status') == '已出方案':
         if 'has_proposal' not in data:
             p['has_proposal'] = True
@@ -2674,7 +2676,7 @@ def get_crm_dashboard_summary(db, user) -> dict[str, Any]:
 
     for c in customers:
         p = c.payload or {}
-        src = str(p.get('source') or '微信私域')
+        src = str(p.get('source') or '未标注来源')
         source_counts[src] = source_counts.get(src, 0) + 1
         lvl = str(p.get('follow_level') or 'B-持续跟进')
         level_counts[lvl] = level_counts.get(lvl, 0) + 1
@@ -2718,7 +2720,7 @@ def get_crm_dashboard_summary(db, user) -> dict[str, Any]:
     renewals.sort(key=lambda x: x['renewal_date'])
 
     pending_reviews = [r for r in reviews if (r.payload or {}).get('status') == 'pending']
-    high_intent_count = sum(int(cnt) for lvl, cnt in level_counts.items() if normalize_follow_grade(lvl) == 'A')
+    high_intent_count = sum(int(cnt) for lvl, cnt in level_counts.items() if normalize_follow_grade(lvl) in ('S', 'A'))
     return {
         'total_customers': len(customers),
         'due_followups_count': len(due_followups),
@@ -2759,7 +2761,7 @@ def send_wecom_crm_reminders(app, db, user) -> dict[str, Any]:
     summary = get_crm_dashboard_summary(db, user)
     lines = [
         f"【客户关系管理 CRM 每日主动提醒 · {business_today()}】",
-        f"• 客户总数：{summary['total_customers']} 位｜A级高意向客户：{summary['high_intent_count']} 位",
+        f"• 客户总数：{summary['total_customers']} 位｜S/A级高意向客户：{summary['high_intent_count']} 位",
         f"• 今日/逾期需跟进：{summary['due_followups_count']} 位｜30天内续保预警：{summary['renewals_30d_count']} 单",
     ]
     if summary['due_followups']:
@@ -3567,8 +3569,8 @@ CUSTOMER_TEMPLATE_COLUMNS: list[tuple[str, str, int]] = [
     ('成交状态', 'deal_status', 14),
     ('客户情况描述', 'summary', 38),
     ('沟通备注', 'communication_notes', 36),
+    ('客户备注', 'wechat_remark', 20),
     ('微信名称（选填）', 'wechat_name', 18),
-    ('微信备注（选填）', 'wechat_remark', 18),
     ('微信标签（选填）', 'wechat_tags', 20),
     ('手机号（选填）', 'phone', 16),
     ('年预算（选填）', 'budget', 14),
@@ -3607,6 +3609,8 @@ _HEADER_ALIAS_TO_FIELD: dict[str, str] = {
     '微信昵称': 'wechat_name',
     '微信备注': 'wechat_remark',
     '微信备注（选填）': 'wechat_remark',
+    '客户备注': 'wechat_remark',
+    '客户备注（选填）': 'wechat_remark',
     '微信标签': 'wechat_tags',
     '微信标签（选填）': 'wechat_tags',
     '标签': 'wechat_tags',
@@ -3669,8 +3673,8 @@ def build_customer_import_template_xlsx() -> bytes:
         '未成交',
         '34岁宝妈，一家三口，丈夫体检查出轻度脂肪肝，重点关注家庭百万医疗与重疾保障，预算约1.2万/年',
         '已初步沟通健康告知情况，约定周五晚8点发送家庭保障初版方案',
-        '张女士-抖音',
         '抖音张姐(一家三口)',
+        '张女士-抖音',
         '抖音,保险咨询',
         '13800000000',
         '1.2万/年',
@@ -3705,9 +3709,9 @@ def build_customer_import_template_xlsx() -> bytes:
     guide_rows = [
         ('字段名称', '填写规则与可选值说明'),
         ('客户名*', '必填。如：张女士、李先生。系统导入时会自动检测完全重名客户并给予明确提示。'),
-        ('客户来源', f'选填（默认 微信私域）。可选：{" / ".join(CUSTOMER_SOURCES)}'),
+        ('客户来源', f'选填。可选：{" / ".join(CUSTOMER_SOURCES)}'),
         ('客户属性', f'选填（默认 新客户）。可选：{" / ".join(CUSTOMER_TYPES)}'),
-        ('跟进等级', '选填（默认 C）。可选：A / B / C / D'),
+        ('跟进等级', '选填（默认 C）。可选：S / A / B / C / D'),
         ('最近沟通 / 下次跟进', '选填，日期格式推荐 YYYY-MM-DD（如 2026-12-26），也兼容 Excel 日期单元格或 2026/12/26。'),
         ('是否需要做方案', f'选填（默认 没聊到方案）。可选：{" / ".join(PROPOSAL_NEEDS)}'),
         ('成交状态', '选填（默认 未成交）。可选：未成交 / 跟进中 / 已出方案 / 核保中 / 已成交 / 已流失'),
@@ -3856,7 +3860,7 @@ def import_customers_from_template_bytes(
         payload_in = {
             'name': cname,
             'wechat_name': wname,
-            'source': rec_data.get('source') or '微信私域',
+            'source': rec_data.get('source') or '',
             'customer_type': rec_data.get('customer_type') or '新客户',
             'follow_level': rec_data.get('follow_level') or 'C',
             'last_contact_at': rec_data.get('last_contact_at') or business_today(),
