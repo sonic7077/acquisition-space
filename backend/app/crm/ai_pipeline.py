@@ -1827,83 +1827,10 @@ def is_same_family_member_report(
 
 
 def _render_medical_timeline_markdown(timeline_data: dict[str, Any]) -> str:
-    """Render pure, unified copyable Markdown summary strictly conforming to `medical-checkup-timeline/SKILL.md`."""
-    headline = str(timeline_data.get('headline') or '受检人｜异常问题时间线总结').strip()
-    date_range_raw = str(timeline_data.get('date_range') or '未注明日期').strip()
-    date_range_disp = re.sub(r'\s*~\s*', ' 至 ', date_range_raw)
-    dedup_note = str(
-        timeline_data.get('dedup_note') or '已按同一检查日期与内容去重核对，重复截图/页面只计一次'
-    ).strip().rstrip('。；;')
-    data_gaps = str(
-        timeline_data.get('data_gaps') or '未发现明显缺页；历史材料仅反映各报告日期的情况'
-    ).strip().rstrip('。；;')
-    if '历史材料仅反映各报告日期的情况' not in data_gaps:
-        data_gaps = f'{data_gaps}；历史材料仅反映各报告日期的情况'
-    urgent_notice = str(timeline_data.get('urgent_notice') or '现有报告未提供紧急就医提示').strip().rstrip('。')
-    overview = str(timeline_data.get('overview') or '').strip()
-    priority_followups = (
-        timeline_data.get('priority_followups') if isinstance(timeline_data.get('priority_followups'), list) else []
-    )
-    sections = timeline_data.get('issue_sections') if isinstance(timeline_data.get('issue_sections'), list) else []
+    """Render pure, unified copyable Markdown summary strictly conforming to the 4-page PDF structure."""
+    from .medical_pdf import render_pdf_structured_markdown
 
-    intro_line = f'资料日期范围：{date_range_disp}。{dedup_note}。{data_gaps}。'
-    lines = [
-        f'# {headline}',
-        '',
-        intro_line,
-        '',
-        '## 主要发现与复查提示',
-        overview or '本次已对现有报告中直接可见的异常指标与影像提示按问题归并整理。',
-    ]
-
-    for pf in priority_followups:
-        if isinstance(pf, dict):
-            item_txt = str(pf.get('advice') or pf.get('item') or '').strip()
-            basis_txt = str(pf.get('basis') or pf.get('source') or '').strip()
-            if item_txt:
-                lines.append(
-                    f'- **原报告建议复查事项**：{item_txt}' + (f'（依据：{basis_txt}）' if basis_txt else '')
-                )
-        elif str(pf).strip():
-            lines.append(f'- **原报告建议复查事项**：{str(pf).strip()}')
-
-    lines.append(f'- **紧急提示**：{urgent_notice}。')
-
-    for idx, sec in enumerate(sections, start=1):
-        if not isinstance(sec, dict):
-            continue
-        iname = str(sec.get('issue_name') or f'异常问题 {idx}').strip()
-        concl = str(sec.get('conclusion') or '').strip()
-        focus = str(sec.get('current_focus') or '建议携原报告向医生确认').strip()
-        srcs = sec.get('sources') if isinstance(sec.get('sources'), list) else []
-        src_str = '、'.join(str(x).strip() for x in srcs if str(x).strip()) or date_range_disp
-        recs = [r for r in (sec.get('records') or []) if isinstance(r, dict)]
-        recs.sort(key=lambda r: str(r.get('date') or ''))
-
-        lines.extend(['', f'## {idx}. {iname}'])
-        if concl:
-            lines.append(f'结论：{concl}')
-        if len(recs) >= 2:
-            lines.append('')
-            lines.append('| 时间 | 检查发现 | 变化与解读 |')
-            lines.append('| --- | --- | --- |')
-            for r in recs:
-                dt = str(r.get('date') or date_range_raw).replace('|', '｜').strip()
-                fd = str(r.get('finding') or '详见原报告').replace('|', '｜').strip()
-                ch = str(r.get('change_interpretation') or '按报告可见记录对照').replace('|', '｜').strip()
-                lines.append(f'| {dt} | {fd} | {ch} |')
-            lines.append('')
-        elif len(recs) == 1:
-            r0 = recs[0]
-            dt = str(r0.get('date') or date_range_raw).strip()
-            fd = str(r0.get('finding') or '详见原报告').strip()
-            ch = str(r0.get('change_interpretation') or '本次报告首次记载').strip()
-            lines.append(f'{dt}｜{fd}｜{ch}')
-            lines.append('')
-        lines.append(f'- **目前重点**：{focus}')
-        lines.append(f'- **来源**：{src_str}')
-
-    return '\n'.join(lines).strip()
+    return render_pdf_structured_markdown(timeline_data)
 
 
 def _parse_dated_medical_segments(
@@ -2000,55 +1927,78 @@ def summarize_medical_report(
     report_text: str,
     previous_summary: str = '',
     source_files: list[str] | None = None,
+    source_file_entries: list[dict[str, Any]] | None = None,
     history_entries: list[dict[str, Any]] | None = None,
     allow_llm: bool = True,
 ) -> dict[str, Any]:
-    """Generate structured medical checkup timeline summary following `medical-checkup-timeline/SKILL.md`."""
-    person_label = _build_person_designation(customer_name, member_name, relation)
-    headline = f'{person_label}｜异常问题时间线总结'
+    """Generate PDF-structured medical checkup timeline summary following `medical-checkup-timeline/SKILL.md`."""
+    from .medical_pdf import build_pdf_titles, format_cn_date, normalize_or_upgrade_medical_timeline
+
+    titles = build_pdf_titles(customer_name, member_name, relation)
+    doc_title = titles['doc_title']
+    person_label = titles['person_label']
+    headline = titles['headline']
     clean_report_text = _redact_medical_pii(report_text)
     clean_prev_summary = _redact_medical_pii(previous_summary)
     src_files_clean = [str(f).strip() for f in (source_files or []) if str(f).strip()]
-    src_label = '、'.join(src_files_clean[:5]) if src_files_clean else f'{report_date or business_today()} 录入资料'
+    for sfe in source_file_entries or []:
+        if isinstance(sfe, dict):
+            fn_e = str(sfe.get('file_name') or '').strip()
+            if fn_e and fn_e not in src_files_clean:
+                src_files_clean.append(fn_e)
+    src_label = '、'.join(src_files_clean[:12]) if src_files_clean else f'{report_date or business_today()} 录入资料'
     skill_spec = get_medical_timeline_skill_spec()
 
     hist_block = ''
     if history_entries:
         chunks = []
-        for h in history_entries[:5]:
+        for h in history_entries[:6]:
             if isinstance(h, dict) and h.get('raw_text'):
-                chunks.append(f"[{h.get('report_date') or '历史报告'}] {_redact_medical_pii(str(h.get('raw_text'))[:1800])}")
+                chunks.append(f"[{h.get('report_date') or '历史报告'}] {_redact_medical_pii(str(h.get('raw_text'))[:2000])}")
         if chunks:
             hist_block = '\n【该成员历次体检原文摘录（请按异常问题归并并按日期从早到晚排列）】\n' + '\n---\n'.join(chunks) + '\n'
     prev_block = f'\n【该成员既有体检总结参考】\n{clean_prev_summary[:2500]}\n' if clean_prev_summary else ''
 
     prompt = (
-        f"请严格遵循以下 `medical-checkup-timeline` 技能规范，对受检成员的体检报告/检验单/影像报告进行异常问题时间线分析，同时兼顾保险顾问核对健康告知所需字段。\n\n"
+        f"请严格遵循 `medical-checkup-timeline` 技能规范及标准医疗时间线报告版式，对受检成员的全部体检报告/检验单/病理与影像报告进行结构化时间线总结。\n\n"
         f"【技能规范】\n{skill_spec}\n\n"
         f"【受检信息】\n"
-        f"人员代称：{person_label} ｜ 本次报告日期：{report_date or '待从文本核对'} ｜ 来源文件：{src_label}\n"
+        f"角色标题：{doc_title} ｜ 主标题：{headline} ｜ 本次报告日期：{report_date or '待从文本核对'} ｜ 归档源文件：{src_label}\n"
         f"{hist_block}{prev_block}\n"
-        f"【本次体检报告原文】\n{clean_report_text[:12000]}\n\n"
+        f"【体检与医疗报告原文】\n{clean_report_text[:15000]}\n\n"
         f"请只返回合法 JSON 对象（不要 Markdown 代码围栏），结构如下：\n"
         f'{{\n'
+        f'  "doc_title": "{doc_title}",\n'
         f'  "headline": "{headline}",\n'
-        f'  "date_range": "资料覆盖日期或日期范围（如 2025-09-01 ~ 2026-12-18 或单次日期）",\n'
-        f'  "dedup_note": "核对原件份数与重复截图/打印页去重说明",\n'
-        f'  "data_gaps": "缺失页、模糊图片、缺失单位/参考范围说明；末尾保留 历史材料仅反映各报告日期的情况",\n'
-        f'  "urgent_notice": "原报告明确紧急就医提示及依据；若无则固定填 现有报告未提供紧急就医提示",\n'
-        f'  "overview": "主要发现一段话概括（仅陈述可核验事实，不越界推断病名/病因）",\n'
-        f'  "priority_followups": [{{"advice": "原报告明确建议复查或就诊的事项", "basis": "原文依据与日期/文件名"}}],\n'
+        f'  "date_range": "YYYY-MM-DD ~ YYYY-MM-DD 或单次 YYYY-MM-DD",\n'
+        f'  "scope_paragraph": "资料时间范围为YYYY年M月D日至YYYY年M月D日，均为历史医疗资料，不能代表当前状态。交代同次检查纸质报告/截图/病历合并处理情况；重复报告不重复计算。",\n'
+        f'  "dedup_note": "同次检查与重复页面合并去重说明",\n'
+        f'  "data_gaps": "缺失页/缺参考范围/模糊图片说明；末尾保留 历史材料仅反映各报告日期的情况",\n'
+        f'  "overall_judgments": [\n'
+        f'    "对应【总体判断】下的每一条核心问题要点（按重要性分条列出，仅陈述报告明确记载的事实，不越界推断病名）"\n'
+        f'  ],\n'
         f'  "issue_sections": [\n'
         f'    {{\n'
-        f'      "issue_name": "归并后的异常问题名称（如仅ALT升高则写ALT升高，不推断肝炎/脂肪肝）",\n'
+        f'      "issue_name": "归并后的问题标题（不带序号，如 左乳癌术后及乳腺结节 / 甲状腺左叶多发结节 / 异常心电图；仅ALT升高则写ALT升高，不推断肝炎/脂肪肝）",\n'
         f'      "severity": "高关注|中度观察|轻度常规",\n'
-        f'      "conclusion": "该问题一句话客观结论",\n'
+        f'      "conclusion": "不带‘项目结论：’前缀的一句话项目结论",\n'
         f'      "records": [\n'
-        f'        {{"date": "YYYY-MM-DD（按从早到晚排序）", "finding": "检查发现（保留原始项目名、数值、单位、参考范围及疑似/考虑限定词）", "change_interpretation": "变化与解读（首次检出写本次报告首次记载；跨次注明测量差异与对比限制）", "source": "文件名/页码/检查日期"}}\n'
+        f'        {{"date": "YYYY-MM-DD（按从早到晚排序）", "finding": "检查及发现（保留原始项目名、数值、单位、参考范围及疑似/考虑限定词）", "change_interpretation": "变化与解读（首次记载写首次资料明确记载/本次报告首次记载；跨次客观对比变化）", "source": "对应源文件名或检查日期"}}\n'
         f'      ],\n'
-        f'      "current_focus": "仅转述原报告复查/随诊建议；无原文建议时固定填 建议携原报告向医生确认",\n'
-        f'      "sources": ["文件名或检查日期来源"]\n'
+        f'      "single_narrative": "当该问题仅有1个时间点时，用自然中文短段落描述检查日期、检查描述与结论（不要用竖线拼接）",\n'
+        f'      "single_bullets": ["可选：若单次检查含多条并列记载（如心电图多项结论），可分条列出，否则空数组"],\n'
+        f'      "single_note": "可选：针对可疑性描述或未给参考范围数值的解读边界说明，否则空字符串",\n'
+        f'      "focus_points": ["【目前重点】要点列表：有原报告建议时写 **需复查：**按照报告原文建议...；无原报告建议时写 报告未提供进一步检查、复查周期或就诊建议，建议携原报告向医生确认。"],\n'
+        f'      "sources": ["该问题涉及的源文件名或日期检查名"]\n'
         f'    }}\n'
+        f'  ],\n'
+        f'  "priority_order": [\n'
+        f'    "【建议优先顺序】编号项1：优先列出原报告明确建议复查的事项，格式：**问题名｜报告依据：**...｜**原文建议：**...",\n'
+        f'    "编号项末尾：其余报告未给出明确复查或就诊建议的问题，说明不依据现有材料排列优先级，建议分别携原报告向医生确认。"\n'
+        f'  ],\n'
+        f'  "urgent_notice": "【需要尽快就医的情况】：若无紧急提示固定填 现有报告未提供紧急就医提示",\n'
+        f'  "source_groups": [\n'
+        f'    {{"group_title": "资料分组名（如 手术病理及住院记录 / 乳腺复查 / 其他检查）", "items": [{{"label": "YYYY年M月D日检查名", "file_name": "对应源文件名（如有）"}}]}}\n'
         f'  ],\n'
         f'  "abnormal_items": [{{"item": "异常项目", "value": "检查值/描述", "severity": "高关注|中度观察|轻度常规", "underwriting_hint": "健康告知核对要点"}}],\n'
         f'  "underwriting_notes": "健康告知与核保资料核对提示",\n'
@@ -2060,11 +2010,11 @@ def summarize_medical_report(
             app,
             db,
             system_prompt=(
-                '你是严谨的体检异常时间线整理助手（medical-checkup-timeline）。'
-                '严格基于报告直接可见数值、影像与原文描述归并问题并按时间从早到晚排列，绝不越界推断病名或自行开具诊疗/随访间隔，输出合法 JSON。'
+                '你是严谨的医学体检异常时间线结构化整理专家（medical-checkup-timeline）。'
+                '严格基于报告直接可见数值、病理、影像与病历原文归并问题并按时间从早到晚排列，绝不越界推断病名或自行开具诊疗间隔，输出合法 JSON。'
             ),
             user_prompt=prompt,
-            max_tokens=2200,
+            max_tokens=3000,
             temperature=0.1,
         )
         if allow_llm
@@ -2079,35 +2029,61 @@ def summarize_medical_report(
                 continue
             recs = [r for r in (sec.get('records') or []) if isinstance(r, dict)]
             recs.sort(key=lambda r: str(r.get('date') or ''))
+            raw_fps = sec.get('focus_points') if isinstance(sec.get('focus_points'), list) else []
+            fps = [_redact_medical_pii(str(fp).strip()) for fp in raw_fps if str(fp).strip()]
+            cur_f = _redact_medical_pii(str(sec.get('current_focus') or '').strip())
+            if not fps and cur_f:
+                fps = [cur_f]
             norm_sections.append({
-                'issue_name': _redact_medical_pii(str(sec.get('issue_name') or '').strip()),
+                'issue_name': _redact_medical_pii(re.sub(r'^\d+[\.、\s]+', '', str(sec.get('issue_name') or '').strip())),
                 'severity': str(sec.get('severity') or '中度观察').strip(),
                 'conclusion': _redact_medical_pii(str(sec.get('conclusion') or '').strip()),
                 'records': [
                     {
                         'date': str(r.get('date') or report_date or business_today()).strip(),
                         'finding': _redact_medical_pii(str(r.get('finding') or '').strip()),
-                        'change_interpretation': _redact_medical_pii(str(r.get('change_interpretation') or '本次报告首次记载').strip()),
+                        'change_interpretation': _redact_medical_pii(str(r.get('change_interpretation') or '本次报告首次记载。').strip()),
                         'source': str(r.get('source') or src_label).strip(),
                     }
                     for r in recs
                 ],
-                'current_focus': _redact_medical_pii(str(sec.get('current_focus') or '建议携原报告向医生确认').strip()),
-                'sources': [str(s).strip() for s in (sec.get('sources') or [src_label]) if str(s).strip()],
+                'single_narrative': _redact_medical_pii(str(sec.get('single_narrative') or '').strip()),
+                'single_bullets': [_redact_medical_pii(str(b).strip()) for b in (sec.get('single_bullets') or []) if str(b).strip()],
+                'single_note': _redact_medical_pii(str(sec.get('single_note') or '').strip()),
+                'focus_points': fps,
+                'current_focus': cur_f or (fps[0] if fps else '建议携原报告向医生确认'),
+                'sources': [str(s).strip() for s in (sec.get('sources') or src_files_clean[:4] or [src_label]) if str(s).strip()],
             })
-        timeline_data = {
+        raw_td = {
             'skill': 'medical-checkup-timeline',
+            'format_version': 'pdf_v2',
+            'doc_title': _redact_medical_pii(str(parsed.get('doc_title') or doc_title).strip()),
             'person_label': person_label,
             'headline': _redact_medical_pii(str(parsed.get('headline') or headline).strip()),
             'date_range': str(parsed.get('date_range') or report_date or business_today()).strip(),
-            'dedup_note': str(parsed.get('dedup_note') or f'已核对 {max(1, len(src_files_clean))} 份资料，重复截图/页面只计一次').strip(),
+            'scope_paragraph': _redact_medical_pii(str(parsed.get('scope_paragraph') or '').strip()),
+            'dedup_note': str(parsed.get('dedup_note') or f'已核对 {max(1, len(src_files_clean))} 份资料，同次检查重复报告已合并处理').strip(),
             'data_gaps': str(parsed.get('data_gaps') or '基于当前已提供页面整理；历史材料仅反映各报告日期的情况。').strip(),
+            'overall_judgments': [_redact_medical_pii(str(x).strip()) for x in (parsed.get('overall_judgments') or []) if str(x).strip()],
             'urgent_notice': str(parsed.get('urgent_notice') or '现有报告未提供紧急就医提示').strip(),
             'overview': _redact_medical_pii(str(parsed.get('overview') or '').strip()),
             'priority_followups': parsed.get('priority_followups') if isinstance(parsed.get('priority_followups'), list) else [],
+            'priority_order': [_redact_medical_pii(str(x).strip()) for x in (parsed.get('priority_order') or []) if str(x).strip()],
+            'source_groups': parsed.get('source_groups') if isinstance(parsed.get('source_groups'), list) else [],
             'issue_sections': norm_sections,
         }
-        rendered_md = _render_medical_timeline_markdown(timeline_data)
+        timeline_data, rendered_md = normalize_or_upgrade_medical_timeline(
+            {
+                'member_name': member_name,
+                'relation': relation,
+                'report_date': report_date,
+                'file_names': src_files_clean,
+                'source_files': source_file_entries or [],
+                'timeline_data': raw_td,
+            },
+            customer_name=customer_name,
+            extra_source_files=source_file_entries,
+        )
         ab_items = parsed.get('abnormal_items') if isinstance(parsed.get('abnormal_items'), list) else []
         if not ab_items and norm_sections:
             ab_items = [
@@ -2128,7 +2104,7 @@ def summarize_medical_report(
             'ai_mode': 'llm',
         }
 
-    # Deterministic structured fallback strictly aligned with `medical-checkup-timeline/SKILL.md`
+    # Deterministic structured fallback strictly aligned with the 4-page PDF layout
     is_unreadable = '未识别到清晰文字' in clean_report_text
     entries, dup_line_count = _parse_dated_medical_segments(
         clean_report_text,
@@ -2138,13 +2114,12 @@ def summarize_medical_report(
     )
     all_dates = sorted({e['date'] for e in entries if e.get('date')}) or [report_date or business_today()]
     date_range = all_dates[0] if len(all_dates) == 1 else f'{all_dates[0]} ~ {all_dates[-1]}'
-    file_cnt = max(1, len(src_files_clean))
+    file_cnt = len([f for f in src_files_clean if not f.lower().endswith('.zip')]) or max(1, len(src_files_clean))
     dedup_note = (
-        f'共核对 {file_cnt} 份资料（覆盖 {len(all_dates)} 个检查日期），同一检查重复截图/段落已自动去重'
-        + (f'（合并重复行 {dup_line_count} 处）' if dup_line_count > 0 else '（只计一次）')
+        f'共核对 {file_cnt} 份医疗及体检资料（覆盖 {len(all_dates)} 个检查日期），同次检查的报告与截图已合并处理'
+        + (f'（去重合并 {dup_line_count} 处重复文本）' if dup_line_count > 0 else '')
     )
 
-    # Extract original report advice lines without inventing departments or intervals
     advice_lines: list[tuple[str, str, str]] = []
     urgent_lines: list[str] = []
     for e in entries:
@@ -2159,39 +2134,52 @@ def summarize_medical_report(
     urgent_notice = '；'.join(urgent_lines[:2]) if urgent_lines else '现有报告未提供紧急就医提示'
 
     abnormal_patterns = [
+        ('左乳癌术后及乳腺结节', r'乳癌|乳腺原位|保乳|前哨淋巴结|乳腺[^，。；\n]{0,26}(?:结节|低回声|切除|占位)|BI-RADS', '高关注', ('乳腺', '乳癌', '前哨', '左乳', '双乳', 'BI-RADS'), '核对病理分期、保乳术后历次超声分级及最新 BI-RADS 复查结论'),
         ('甲状腺结节', r'甲状腺[^，。；\n]{0,24}(?:结节|低回声|回声)|TI-RADS', '高关注', ('甲状腺', 'TI-RADS'), '核对报告记载的结节大小、TI-RADS 分级及原报告复查记录'),
-        ('乳腺结节', r'乳腺[^，。；\n]{0,24}(?:结节|低回声|增生)|BI-RADS', '高关注', ('乳腺', 'BI-RADS'), '核对报告记载的 BI-RADS 分级及超声原文描述'),
         ('肺结节', r'肺[^，。；\n]{0,24}(?:结节|磨玻璃|微小结节)', '高关注', ('肺', '胸'), '核对报告记载的结节直径、性质描述与胸部影像原件'),
         ('血压升高 / 高血压记载', r'高血压|血压偏高|收缩压[^，。；\n]{0,12}(?:偏高|升高|↑)|舒张压[^，。；\n]{0,12}(?:偏高|升高|↑)', '高关注', ('血压',), '核对报告直接记载的血压测量值与既往诊断描述'),
-        ('血糖 / 糖化血红蛋白异常', r'糖尿病|血糖[^，。；\n]{0,12}(?:偏高|升高|↑)|糖化血红蛋白[^，。；\n]{0,12}(?:偏高|升高|↑)', '高关注', ('血糖', '糖化'), '核对空腹血糖、糖化血红蛋白数值及该次报告参考范围'),
+        ('血糖 / 既往妊娠期糖尿病记载', r'妊娠期糖尿病|糖尿病|血糖[^，。；\n]{0,12}(?:偏高|升高|↑)|糖化血红蛋白[^，。；\n]{0,12}(?:偏高|升高|↑)', '高关注', ('糖尿病', '血糖', '糖化'), '核对病历原文记载、空腹血糖及糖化血红蛋白参考范围'),
         ('乙肝血清学 / 病毒指标异常', r'乙肝|乙型肝炎|HBsAg[^，。；\n]{0,10}(?:阳性|\+)', '高关注', ('乙肝', 'HBsAg', 'HBV'), '核对乙肝标志物原始阳性项、肝功能及参考范围'),
         ('息肉样病变', r'息肉', '中度观察', ('息肉', '胆囊', '胃', '肠', '宫颈'), '核对报告记载部位、测量大小及是否已有复查或病理记录'),
         ('囊肿表现', r'囊肿', '轻度常规', ('囊肿', '肝', '肾', '卵巢'), '核对报告记载部位与测量大小'),
         ('脂肪肝影像提示', r'脂肪肝', '轻度常规', ('脂肪肝', '肝'), '保留超声/影像原文提示，核对同期肝功能检验单'),
         ('血脂指标异常', r'血脂[^，。；\n]{0,10}(?:异常|偏高|升高)|(?:甘油三酯|低密度脂蛋白|总胆固醇)[^，。；\n]{0,18}(?:偏高|升高|增高|↑|\d)', '中度观察', ('血脂', '甘油三酯', '胆固醇', '脂蛋白'), '保留原始项目数值、单位及当次参考范围'),
         ('尿酸指标升高', r'尿酸[^，。；\n]{0,16}(?:偏高|升高|增高|↑)|高尿酸|痛风', '中度观察', ('尿酸', '痛风'), '保留报告尿酸原始数值、单位与参考范围'),
-        ('心电图提示', r'心电图[^，。；\n]{0,20}|窦性心律不齐|ST-T[^，。；\n]{0,12}|早搏', '中度观察', ('心电', '窦性', 'ST-T', '早搏'), '区分心电图常规提示与临床诊断，保留心电图原文结论'),
+        ('异常心电图 / 心电图提示', r'异常心电图|心电图[^，。；\n]{0,20}|窦性心律不齐|左房增大|ST[^，。；\n]{0,12}异常|ST-T[^，。；\n]{0,12}|早搏', '中度观察', ('心电', '窦性', '左房', 'ST', '早搏'), '区分心电图提示与临床诊断，保留心电图原文结论'),
         ('转氨酶（ALT/AST）指标升高', r'(?:转氨酶|丙氨酸氨基转移酶|天冬氨酸氨基转移酶|\bALT\b|\bAST\b)[^，。；\n]{0,20}(?:偏高|升高|增高|异常|↑|\d)', '中度观察', ('转氨酶', 'ALT', 'AST', '肝功'), '仅保留单项检验升高结果与参考范围，不据单项推断病因'),
     ]
 
     found_items: list[dict[str, Any]] = []
     issue_sections: list[dict[str, Any]] = []
+    overall_judgments: list[str] = []
 
     if not is_unreadable:
         for label, pattern, sev, organ_keys, hint in abnormal_patterns:
             matched_entries = [e for e in entries if re.search(pattern, e['line'], flags=re.I)]
             if not matched_entries:
                 continue
-            # Also include related follow-up normal/negative lines on later dates for the SAME organ to explain timeline
+            # If matched breast nodule WITHOUT breast cancer/surgery keywords, keep concise title `乳腺结节`
+            eff_label = label
+            if label == '左乳癌术后及乳腺结节' and not any(
+                re.search(r'乳癌|原位|保乳|前哨|切除', e['line']) for e in matched_entries
+            ):
+                eff_label = '乳腺结节'
+            elif label == '血糖 / 既往妊娠期糖尿病记载':
+                if all('妊娠期糖尿病' in e['line'] for e in matched_entries):
+                    eff_label = '既往妊娠期糖尿病'
+                elif not any('妊娠期糖尿病' in e['line'] for e in matched_entries):
+                    eff_label = '血糖 / 糖化血红蛋白异常'
+            elif label == '异常心电图 / 心电图提示' and any('异常心电图' in e['line'] for e in matched_entries):
+                eff_label = '异常心电图'
+
             earliest_hit_date = min(e['date'] for e in matched_entries)
             for e in entries:
                 if e not in matched_entries and e['date'] >= earliest_hit_date:
                     if any(k.lower() in e['line'].lower() for k in organ_keys) and any(
-                        w in e['line'] for w in ('未见明显异常', '无明显变化', '正常', '稳定', '较前', '复查', '阴性')
+                        w in e['line'] for w in ('未见明显异常', '未见明显占位', '无明显变化', '正常', '稳定', '较前', '复查', '阴性')
                     ):
                         matched_entries.append(e)
 
-            # Group and sort chronologically from earliest to latest
             matched_entries.sort(key=lambda x: x['date'])
             records: list[dict[str, str]] = []
             seen_rec: set[tuple[str, str]] = set()
@@ -2201,17 +2189,17 @@ def summarize_medical_report(
                     continue
                 seen_rec.add(rk)
                 idx_r = len(records)
-                ln_txt = e['line'][:180]
+                ln_txt = e['line'][:220]
                 if idx_r == 0:
-                    qual_note = '（原文含不确定限定词，按原文保留）' if any(q in ln_txt for q in ('疑似', '考虑', '可能', '待排')) else ''
-                    chg = f'本次报告首次记载{qual_note}。'
+                    qual_note = '（原文含可疑/考虑限定词，按原文保留）' if any(q in ln_txt for q in ('疑似', '考虑', '可疑', '可能', '待排')) else ''
+                    chg = f'首次资料明确记载{qual_note}。'
                 else:
-                    if any(w in ln_txt for w in ('无明显变化', '大小稳定', '未见明显变化', '相仿')):
-                        chg = '复查对照：报告记载较前无明显变化（不同批次测量存在方法或切面对比限制）。'
-                    elif any(w in ln_txt for w in ('未见明显异常', '阴性', '参考范围内', '正常')):
-                        chg = '复查对照：本次报告该项在参考范围内或未见明显异常。'
+                    if any(w in ln_txt for w in ('无明显变化', '大小稳定', '未见明显变化', '相仿', '相近')):
+                        chg = '复查结果与前次记录相近，较前无明显变化（不同批次测量存在方法或切面对比限制）。'
+                    elif any(w in ln_txt for w in ('未见明显异常', '未见明显占位', '阴性', '参考范围内', '正常')):
+                        chg = '本次复查未见明显占位或异常，结果在参考范围内。'
                     else:
-                        chg = '历次记录对照：按各次报告直接可见数值/描述排列，不同设备、方法或参考范围存在对比限制。'
+                        chg = '历次记录对照：按各次报告直接可见数值与影像描述排列，不同批次存在对比限制。'
                 records.append({
                     'date': e['date'],
                     'finding': ln_txt,
@@ -2219,30 +2207,48 @@ def summarize_medical_report(
                     'source': f"{e['source']}（{e['date']}）" if e['date'] not in e['source'] else e['source'],
                 })
 
-            # Match original report follow-up advice for this specific issue; never invent clinical instructions
-            matched_adv = ''
+            matched_adv_list: list[str] = []
             for adv_txt, adv_src, adv_dt in advice_lines:
                 if any(k.lower() in adv_txt.lower() for k in organ_keys):
-                    matched_adv = f'原报告建议：{adv_txt}（依据：{adv_src}）'
+                    matched_adv_list.append(f'**需复查：**按照{format_cn_date(adv_dt)}报告原文建议：{adv_txt}')
                     break
-            current_focus = matched_adv or '建议携原报告向医生确认'
-            latest_finding = records[-1]['finding'] if records else f'报告记载{label}'
-            concl = (
-                f'跨 {len({r["date"] for r in records})} 次检查记录追踪「{label}」，最新一次（{records[-1]["date"]}）记载：{latest_finding}'
-                if len(records) >= 2
-                else f'{records[0]["date"]} 报告记载：{latest_finding}'
-            )
+
+            if matched_adv_list:
+                focus_points = matched_adv_list
+                current_focus = matched_adv_list[0]
+            else:
+                focus_points = ['报告未提供进一步检查、复查周期或就诊建议，建议携原报告向医生确认。']
+                current_focus = '建议携原报告向医生确认'
+
+            latest_finding = records[-1]['finding'] if records else f'报告记载{eff_label}'
+            distinct_dates = sorted({r['date'] for r in records})
+            if len(records) >= 2:
+                concl = (
+                    f'{format_cn_date(distinct_dates[0])}至{format_cn_date(distinct_dates[-1])}共{len(records)}条记录追踪{eff_label}，'
+                    f'最新记录（{format_cn_date(records[-1]["date"])}）记载：{latest_finding.rstrip("。") }。'
+                )
+                single_narrative = ''
+            else:
+                dt0_cn = format_cn_date(records[0]['date'])
+                concl = f'{dt0_cn}报告明确记载：{latest_finding.rstrip("。") }。'
+                single_narrative = f'检查记录日期为{dt0_cn}。报告原文记载：{latest_finding.rstrip("。") }。'
+
+            overall_judgments.append(concl)
             sources_list = list(dict.fromkeys(r['source'] for r in records))
             issue_sections.append({
-                'issue_name': label,
+                'issue_name': eff_label,
                 'severity': sev,
                 'conclusion': concl,
                 'records': records,
+                'single_narrative': single_narrative,
+                'single_bullets': [],
+                'single_note': '',
+                'focus_points': focus_points,
                 'current_focus': current_focus,
                 'sources': sources_list,
             })
             found_items.append({
-                'item': label,
+                'item': eff_label,
                 'value': latest_finding[:100],
                 'severity': sev,
                 'underwriting_hint': hint,
@@ -2255,18 +2261,23 @@ def summarize_medical_report(
                 and '未识别到清晰文字' not in e['line']
             ]
             for g_idx, e in enumerate(generic_hits[:6], start=1):
-                ln_txt = e['line'][:160]
+                ln_txt = e['line'][:180]
+                dt_cn = format_cn_date(e['date'])
                 src_tag = f"{e['source']}（{e['date']}）" if e['date'] not in e['source'] else e['source']
+                concl_g = f'{dt_cn}报告原文标注：{ln_txt.rstrip("。") }。'
+                overall_judgments.append(concl_g)
                 issue_sections.append({
                     'issue_name': f'报告标注异常项 {g_idx}',
                     'severity': '中度观察',
-                    'conclusion': f"{e['date']} 报告原文标注：{ln_txt}",
+                    'conclusion': concl_g,
                     'records': [{
                         'date': e['date'],
                         'finding': ln_txt,
                         'change_interpretation': '本次报告首次记载。',
                         'source': src_tag,
                     }],
+                    'single_narrative': f'报告日期为{dt_cn}。原文记载：{ln_txt.rstrip("。") }。',
+                    'focus_points': ['报告未提供进一步检查、复查周期或就诊建议，建议携原报告向医生确认。'],
                     'current_focus': '建议携原报告向医生确认',
                     'sources': [src_tag],
                 })
@@ -2285,16 +2296,11 @@ def summarize_medical_report(
         gap_bits = []
         if not has_ref_range:
             gap_bits.append('部分摘录未附带当次报告参考范围或页码')
-        if len(all_dates) == 1:
-            gap_bits.append('当前仅含单次日期资料，暂无历年同项对比')
         gap_bits.append('历史材料仅反映各报告日期的情况')
         data_gaps = '；'.join(gap_bits) + '。'
         if issue_sections:
             names_preview = '、'.join(s['issue_name'] for s in issue_sections[:6])
-            overview = (
-                f'基于 {date_range} 可核验资料，共归并整理 {len(issue_sections)} 项异常/关注问题（{names_preview}）。'
-                + ('已按时间从早到晚建立跨期变化对照。' if len(all_dates) > 1 else '各单项发现均已保留报告原始表述与来源回溯。')
-            )
+            overview = f'资料明确记载的主要问题包括：{names_preview}。'
         else:
             overview = f'已核对 {date_range} 资料内容，当前可见文本中未检出明确标注的超范围数值或阳性影像异常项；建议结合完整原件核对。'
 
@@ -2303,19 +2309,33 @@ def summarize_medical_report(
         for adv_txt, adv_src, adv_dt in advice_lines[:5]
     ]
 
-    timeline_data = {
+    raw_td = {
         'skill': 'medical-checkup-timeline',
+        'format_version': 'pdf_v2',
+        'doc_title': doc_title,
         'person_label': person_label,
         'headline': headline,
         'date_range': date_range,
         'dedup_note': dedup_note,
         'data_gaps': data_gaps,
+        'overall_judgments': overall_judgments,
         'urgent_notice': urgent_notice,
         'overview': overview,
         'priority_followups': priority_followups,
         'issue_sections': issue_sections,
     }
-    summary_md = _render_medical_timeline_markdown(timeline_data)
+    timeline_data, summary_md = normalize_or_upgrade_medical_timeline(
+        {
+            'member_name': member_name,
+            'relation': relation,
+            'report_date': report_date,
+            'file_names': src_files_clean,
+            'source_files': source_file_entries or [],
+            'timeline_data': raw_td,
+        },
+        customer_name=customer_name,
+        extra_source_files=source_file_entries,
+    )
 
     notes = (
         '资料图片尚未识别出清晰文字，待补齐清晰原件后再核对医疗险、重疾险及寿险健康告知。'

@@ -740,6 +740,7 @@ def upsert_auto_medical_report_record(
         report_text=tagged_new,
         previous_summary=prev_summary,
         source_files=merged_fnames or src_file_list,
+        source_file_entries=merged_src_files,
         history_entries=member_hist[:6],
     )
 

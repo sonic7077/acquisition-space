@@ -2441,12 +2441,15 @@ def test_crm_s_grade_sources_remark_and_latest_only_followup_edit(tmp_path):
 
 
 def test_crm_medical_checkup_timeline_skill_format(tmp_path):
-    """Verify `medical-checkup-timeline` skill rules:
-    1) Headline `人员代称｜异常问题时间线总结`, PII redaction (ID card, phone, inpatient ID), `现有报告未提供紧急就医提示`;
-    2) Interpretation boundaries: ALT elevation alone does NOT infer hepatitis/fatty liver; qualifiers (`考虑`) preserved;
-       missing original advice defaults to `建议携原报告向医生确认`, while explicit report advice is cited verbatim;
-    3) Single-date finding uses short paragraph; multi-date longitudinal checkups sort earliest-to-latest and render `| 时间 | 检查发现 | 变化与解读 |` table.
+    """Verify `medical-checkup-timeline` PDF-aligned structure (`pdf_v2`) and PDF export:
+    1) Top role title (`{成员}的异常分析总结`) + Headline (`{客户名} {成员}｜异常问题时间线总结`), scope paragraph, PII redaction;
+    2) Full 6-part PDF sections: `总体判断`, per-issue sections (`项目结论：...`, multi-date `| 时间 | 检查及发现 | 变化与解读 |` table or single-date prose, `目前重点`),
+       `建议优先顺序`, `需要尽快就医的情况` (`现有报告未提供紧急就医提示。`), and grouped `资料来源` links;
+    3) Interpretation boundaries: ALT elevation alone does NOT infer hepatitis/fatty liver; qualifiers (`考虑`) preserved;
+    4) `GET /api/crm/medical-reports/{id}/export-pdf` streams a valid downloadable multi-section PDF document.
     """
+    import pypdf
+
     app = create_app(tmp_path / 'data')
     with TestClient(app) as admin:
         _login(admin)
@@ -2469,21 +2472,33 @@ def test_crm_medical_checkup_timeline_skill_format(tmp_path):
                 'report_date': '2026-06-10',
                 'report_text': raw_report,
             },
+            files=[('files', ('26-6-10甲状腺超声.txt', raw_report.encode('utf-8'), 'text/plain'))],
         )
         assert r1.status_code == 200, r1.text
         d1 = r1.json()
         td1 = d1['timeline_data']
         assert td1['skill'] == 'medical-checkup-timeline'
-        assert td1['headline'] == '母亲｜异常问题时间线总结'
+        assert td1['format_version'] == 'pdf_v2'
+        assert td1['doc_title'] == '母亲的异常分析总结'
+        assert td1['headline'] == '周女士 母亲｜异常问题时间线总结'
         assert td1['urgent_notice'] == '现有报告未提供紧急就医提示'
-        assert '历史材料仅反映各报告日期的情况' in td1['data_gaps']
+        assert '历史医疗资料，不能代表当前状态' in td1['scope_paragraph']
+        assert '重复报告不重复计算' in td1['scope_paragraph']
 
         # PII must never leak into timeline summary or markdown
         md1 = d1['ai_summary']
         assert '310101196508123456' not in md1
         assert '13912345678' not in md1
         assert 'ZY2026061088' not in md1
-        assert '# 母亲｜异常问题时间线总结' in md1
+        assert '# 母亲的异常分析总结' in md1
+        assert '# 周女士 母亲｜异常问题时间线总结' in md1
+        assert '## 总体判断' in md1
+        assert '资料明确记载的主要问题包括：' in md1
+        assert '**项目结论：' in md1
+        assert '### 目前重点' in md1
+        assert '## 建议优先顺序' in md1
+        assert '## 需要尽快就医的情况' in md1
+        assert '## 资料来源' in md1
 
         # Boundary checks: ALT elevation does not infer fatty liver or hepatitis
         assert '脂肪肝' not in md1
@@ -2497,7 +2512,7 @@ def test_crm_medical_checkup_timeline_skill_format(tmp_path):
         alt_sec = next(s for k, s in sec_by_name.items() if 'ALT' in k)
         assert alt_sec['current_focus'] == '建议携原报告向医生确认'
 
-        # Append a follow-up checkup on 2026-12-18 -> thyroid now spans 2 dates (sorted 2026-06-10 -> 2026-12-18) and renders table
+        # Append a follow-up checkup on 2026-12-18 -> thyroid now spans 2 dates (sorted 2026-06-10 -> 2026-12-18) and renders PDF 3-col table
         r2 = admin.post(
             f"/api/crm/medical-reports/{d1['id']}/refresh-summary",
             json={
@@ -2511,7 +2526,7 @@ def test_crm_medical_checkup_timeline_skill_format(tmp_path):
         assert td2['date_range'] == '2026-06-10 ~ 2026-12-18'
         thyroid_2 = next(s for s in td2['issue_sections'] if s['issue_name'] == '甲状腺结节')
         assert [rec['date'] for rec in thyroid_2['records']] == ['2026-06-10', '2026-12-18']
-        assert '| 时间 | 检查发现 | 变化与解读 |' in d2['ai_summary']
+        assert '| 时间 | 检查及发现 | 变化与解读 |' in d2['ai_summary']
 
         # A second separate upload for the SAME member (`母亲`) with an earlier 2025 report merges into the SAME single document!
         r3 = admin.post(
@@ -2527,9 +2542,25 @@ def test_crm_medical_checkup_timeline_skill_format(tmp_path):
         d3 = r3.json()
         assert d3['id'] == d1['id']
         assert d3['updated_count'] == 3
-        assert '资料日期范围：2025-05-18 至 2026-12-18。' in d3['ai_summary']
+        assert '资料时间范围为2025年5月18日至2026年12月18日' in d3['ai_summary']
         thyroid_3 = next(s for s in d3['timeline_data']['issue_sections'] if s['issue_name'] == '甲状腺结节')
         assert [rec['date'] for rec in thyroid_3['records']] == ['2025-05-18', '2026-06-10', '2026-12-18']
+
+        # Verify PDF export endpoint (`GET /api/crm/medical-reports/{id}/export-pdf`)
+        pdf_res = admin.get(f"/api/crm/medical-reports/{d3['id']}/export-pdf")
+        assert pdf_res.status_code == 200
+        assert pdf_res.headers['content-type'] == 'application/pdf'
+        assert pdf_res.content.startswith(b'%PDF-')
+        pdf_reader = pypdf.PdfReader(io.BytesIO(pdf_res.content))
+        assert len(pdf_reader.pages) >= 1
+        pdf_text = '\n'.join(pg.extract_text() or '' for pg in pdf_reader.pages)
+        norm_pdf_text = ''.join(pdf_text.split())
+        if norm_pdf_text:
+            assert '异常问题时间线总结' in norm_pdf_text
+            assert '总体判断' in norm_pdf_text
+            assert '项目结论' in norm_pdf_text
+            assert '建议优先顺序' in norm_pdf_text
+            assert '需要尽快就医的情况' in norm_pdf_text
 
         det_after = admin.get(f'/api/crm/customers/{cid}').json()
         assert len(det_after['medical_reports']) == 1
