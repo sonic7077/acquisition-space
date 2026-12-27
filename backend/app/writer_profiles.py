@@ -7,7 +7,7 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from .db import Record, User, as_record, now, uid, live_record, mark_deleted
-from .knowledge import search_documents, shared_documents, verified_document
+from .knowledge import is_customer_archive_document, search_documents, verified_document, writer_knowledge_documents
 from .knowledge_categories import leaf as knowledge_leaf
 from .security import require_ip, require_record, can_record, approver
 from .career_growth import (
@@ -255,8 +255,8 @@ def selected_knowledge(db, user, ids):
     selected = list(dict.fromkeys(ids))
     for key in selected:
         document = db.get(Record,key)
-        if not verified_document(document) or document.ip_id is not None or not can_record(db, user, document):
-            raise HTTPException(422,'仅可关联已核验、未过期的共享知识')
+        if not verified_document(document) or document.ip_id is not None or is_customer_archive_document(document) or not can_record(db, user, document):
+            raise HTTPException(422,'仅可关联已核验、未过期的共享知识（不含客户档案）')
     return selected
 
 
@@ -264,7 +264,7 @@ def compiled_fields(db, user, writer_id, profile):
     text, limit = compile_skill(writer_id, profile)
     answers = profile['answers']
     docs = [
-        doc for doc in shared_documents(db, user)
+        doc for doc in writer_knowledge_documents(db, user)
         if (doc.payload or {}).get('source_writer_id') != writer_id
         and (doc.payload or {}).get('category_id') != 'owner-manual'
     ]

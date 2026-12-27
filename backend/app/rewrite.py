@@ -9,7 +9,7 @@ from pydantic import BaseModel,Field
 from sqlalchemy import select
 from .db import Record,as_record,live_record,now
 from .security import can_record, require_ip, require_record
-from .knowledge import shared_documents
+from .knowledge import writer_knowledge_documents
 from .writer_profiles import CONTENT_SKILLS, FORMAT_REFERENCE_HEADING, get_writer, revision
 from .writing import DRAFT_LIMITS, ORAL_SKILLS, PUBLISH_COPY_INSTRUCTION, attach_knowledge, build_context, is_generic_draft, length_instruction, reference_context, relative_length_ranges, video_publish_copy
 from .demand_analysis import attach_demand, labels
@@ -66,7 +66,7 @@ def writer_context(db,user,ctx,writer_id,writer_version,*,knowledge_query='', ge
         knowledge_query = demand_terms[:1500] + '\n' + knowledge_query
     if writer_id.startswith('default:'):
         from .default_writers import apply_context
-        attach_knowledge(ctx, shared_documents(db, user), knowledge_query=knowledge_query)
+        attach_knowledge(ctx, writer_knowledge_documents(db, user), knowledge_query=knowledge_query)
         return apply_context(db,user,ctx,writer_id,writer_version,generic=generic)
     row=get_writer(db,user,writer_id);revision(row,writer_version)
     if row.payload['status']!='active':raise HTTPException(409,'请先生成并启用可用写手')
@@ -74,7 +74,7 @@ def writer_context(db,user,ctx,writer_id,writer_version,*,knowledge_query='', ge
     content = ctx['skill'] in CONTENT_SKILLS
     if p.get('skill') and ctx['skill'] != p['skill'] and (not content or p['skill'] not in CONTENT_SKILLS):
         raise HTTPException(422, '辅助分析写手须使用对应的基础 Skill')
-    docs = shared_documents(db, user)
+    docs = writer_knowledge_documents(db, user)
     if generic:
         docs = [
             doc for doc in docs

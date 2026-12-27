@@ -278,10 +278,29 @@ def expand_uploads(files, ignored=None, *, file_store_dir: Path | None = None):
     return result
 
 
+def is_customer_archive_document(row) -> bool:
+    """Return True when a knowledge record belongs to CRM `7-客户档案` (unrelated to public content writers)."""
+    if row is None:
+        return False
+    p = getattr(row, 'payload', None) or {}
+    if not isinstance(p, dict):
+        return False
+    from .knowledge_categories import is_customer_category
+    return bool(
+        is_customer_category(p.get('category_id'), p.get('category_path'))
+        or p.get('crm_customer_id')
+    )
+
+
 def shared_documents(db, user=None):
     from .security import can_record
     return [row for row in db.scalars(select(Record).where(Record.kind == 'knowledge', Record.ip_id.is_(None)))
             if live_record(row, 'knowledge') and (user is None or can_record(db, user, row))]
+
+
+def writer_knowledge_documents(db, user=None):
+    """Shared knowledge pool for writers/content generation, strictly excluding private CRM `7-客户档案` records."""
+    return [row for row in shared_documents(db, user) if not is_customer_archive_document(row)]
 
 
 def verified_document(row):

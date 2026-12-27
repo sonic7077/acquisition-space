@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 
 from ..db import AgentCommand, ExecutorNode, Record, User, now, uid
-from ..knowledge import search_documents, shared_documents, verified_document
+from ..knowledge import search_documents, verified_document, writer_knowledge_documents
 from ..operations.transport import classify_command_routing, sanitize_summary
 from .packs import load_pack_catalog
 from .render_profiles import (
@@ -267,8 +267,8 @@ def list_reusable_inputs(db, user: User) -> dict[str, Any]:
             "created_at": row.created_at,
         })
 
-    # 6. Verified knowledge documents (for optional pinning in KB enrich skill)
-    docs = [d for d in shared_documents(db, user) if verified_document(d)]
+    # 6. Verified knowledge documents (for optional pinning in KB enrich skill, excluding CRM customer archives)
+    docs = [d for d in writer_knowledge_documents(db, user) if verified_document(d)]
     knowledge_items = [
         {
             "id": d.id,
@@ -384,7 +384,7 @@ def run_text_kb_enrich_job(
     sources: list[dict[str, Any]] = []
     pinned = tuple(str(x).strip() for x in (pinned_knowledge_ids or []) if str(x).strip())
     if kb_enabled:
-        all_docs = [d for d in shared_documents(db, user) if verified_document(d)]
+        all_docs = [d for d in writer_knowledge_documents(db, user) if verified_document(d)]
         sources = search_documents(
             all_docs,
             eff_title_in or raw_text[:80],

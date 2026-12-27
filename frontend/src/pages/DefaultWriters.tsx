@@ -13,6 +13,19 @@ const SOURCE_LABELS: Record<string, string> = {
   manual: '人工偏好',
 };
 
+function isCustomerArchiveDoc(doc: Row): boolean {
+  const cid = String(doc?.category_id || '').trim();
+  const cpath = String(doc?.category_path || '').trim();
+  return (
+    cid === 'customers' ||
+    cid.startsWith('customers-') ||
+    cid.startsWith('customer-') ||
+    cpath === '7-客户档案' ||
+    cpath.startsWith('7-客户档案/') ||
+    Boolean(doc?.crm_customer_id)
+  );
+}
+
 export default function DefaultWriters(c: Ctx) {
   const [selected, setSelected] = useState('');
   const [proposal, setProposal] = useState<Row | null>(null);
@@ -24,7 +37,7 @@ export default function DefaultWriters(c: Ctx) {
   const [oralHighlights, setOralHighlights] = useState<string[]>([]);
 
   const defaults = useRows('/default-writers', c.version);
-  const docs = verifiedKnowledge(useRows('/knowledge', c.version));
+  const docs = verifiedKnowledge(useRows('/knowledge', c.version)).filter(d => !isCustomerArchiveDoc(d));
   const current = defaults.find(w => w.id === selected);
   const manage = c.me.role !== 'member';
 

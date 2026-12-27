@@ -12,7 +12,16 @@ from fastapi import Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from .db import Record, as_record, now, uid
-from .knowledge import EXTENSIONS as TEXT_EXTENSIONS, MAX_FILE, safe_path, shared_documents, text_from, verified_document
+from .knowledge import (
+    EXTENSIONS as TEXT_EXTENSIONS,
+    MAX_FILE,
+    is_customer_archive_document,
+    safe_path,
+    shared_documents,
+    text_from,
+    verified_document,
+    writer_knowledge_documents,
+)
 from .security import can_access_owner, can_record, require_ip, require_record, approver
 from .writing import SKILLS, ROOT, PUBLISH_COPY_INSTRUCTION, length_instruction
 from .writer_profiles import CONTENT_SKILLS
@@ -50,7 +59,10 @@ def builtin(key):
 
 
 def knowledge_state(db, user):
-    docs = sorted((doc for doc in shared_documents(db, user) if verified_document(doc)), key=lambda doc: doc.id)
+    docs = sorted(
+        (doc for doc in writer_knowledge_documents(db, user) if verified_document(doc)),
+        key=lambda doc: doc.id,
+    )
     manifest = [
         {
             'id': d.id,
@@ -336,6 +348,8 @@ def resolve_candidate(db, user, data):
         require_record(db, user, r)
         if not verified_document(r):
             raise HTTPException(422, '仅可引用已核验且未过期的知识')
+        if is_customer_archive_document(r):
+            raise HTTPException(422, '客户档案记录不可作为写手规则知识证据')
         sources.append({'id': r.id, 'hash': r.payload['hash'], 'title': r.payload['title']})
     if data.source == 'business' and not sources:
         raise HTTPException(422, '知识库规则来源需要至少选择 1 条已核验知识')

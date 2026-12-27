@@ -25,7 +25,7 @@ from .db import (
     database, now, uid, as_record, business_today, live_record, mark_deleted,
 )
 from .security import password_hash, password_ok, public_user, admin_only, approver, active_ip, can_ip, require_ip, SecretStore, ROLES, can_access_owner, can_record, require_record, sharing_key
-from .knowledge import expand_uploads, MAX_BATCH, MAX_FILE, MAX_FILES, shared_documents, template_text, verified_document
+from .knowledge import expand_uploads, MAX_BATCH, MAX_FILE, MAX_FILES, shared_documents, template_text, verified_document, writer_knowledge_documents
 from .writing import (
     DRAFT_LIMITS, DRAFT_TEXT_INSTRUCTION, SKILLS, build_context, clean_format_markers,
     draft_checks, is_generic_draft, length_instruction, reference_context, relative_length_ranges, transcript_available, video_publish_copy,
@@ -2015,7 +2015,7 @@ def create_app(data_dir=None):
         if data.skill not in SKILLS:
             raise HTTPException(422, '未知写手能力')
         ip = db.get(Record, data.ip_id) if data.ip_id else None
-        docs = None if data.writer_id else shared_documents(db, user)
+        docs = None if data.writer_id else writer_knowledge_documents(db, user)
         ctx = build_context(ip, docs, data.topic, data.skill)
         if data.skill == 'viral-rewrite-writer':
             ctx.update(reference=data.reference, transcript_confirmed=bool(data.reference.strip()))
