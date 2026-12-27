@@ -673,14 +673,19 @@ def upsert_auto_medical_report_record(
 
     # Incremental comparison against previous medical summary for the same member
     prev_summary = ''
+    member_hist: list[dict[str, Any]] = []
     for row in existing:
         ep = row.payload or {}
         if (member_id and ep.get('member_id') == member_id) or ep.get('member_name') == resolved_member:
-            prev_summary = str(ep.get('ai_summary') or '')
-            break
+            if not prev_summary:
+                prev_summary = str(ep.get('ai_summary') or '')
+            member_hist.append(dict(ep))
 
     clean_text = (combined_text or '').strip() or f'已自动归档体检/医疗资料：{file_name}'
     eff_date = _normalize_date_str(report_date) or business_today()
+    src_file_list = [str(sf.get('file_name') or '').strip() for sf in (source_files or []) if isinstance(sf, dict) and sf.get('file_name')]
+    if not src_file_list and file_name:
+        src_file_list = [file_name]
     ai_res = summarize_medical_report(
         app,
         db,
@@ -690,6 +695,8 @@ def upsert_auto_medical_report_record(
         report_date=eff_date,
         report_text=clean_text,
         previous_summary=prev_summary,
+        source_files=src_file_list,
+        history_entries=member_hist[:6],
     )
 
     row = Record(
@@ -707,6 +714,7 @@ def upsert_auto_medical_report_record(
             'file_id': file_id,
             'file_name': file_name[:120],
             'source_files': (source_files or [])[:50],
+            'timeline_data': ai_res.get('timeline_data'),
             'ai_summary': ai_res['ai_summary'],
             'abnormal_items': ai_res['abnormal_items'],
             'underwriting_notes': ai_res['underwriting_notes'],

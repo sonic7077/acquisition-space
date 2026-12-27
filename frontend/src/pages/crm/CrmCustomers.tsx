@@ -154,6 +154,238 @@ function computeFollowupCountdown(
   return null;
 }
 
+interface MedicalTimelineRecord {
+  date: string;
+  finding: string;
+  changeInterpretation: string;
+  source: string;
+}
+
+interface MedicalIssueSection {
+  issueName: string;
+  severity: string;
+  conclusion: string;
+  records: MedicalTimelineRecord[];
+  currentFocus: string;
+  sources: string[];
+}
+
+interface MedicalTimelineView {
+  personLabel: string;
+  headline: string;
+  dateRange: string;
+  dedupNote: string;
+  dataGaps: string;
+  urgentNotice: string;
+  isUrgentAlert: boolean;
+  overview: string;
+  priorityFollowups: Array<{ advice: string; basis: string }>;
+  issueSections: MedicalIssueSection[];
+  copyMarkdown: string;
+}
+
+function stripInlineMd(raw: string): string {
+  return String(raw || "")
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/__(.+?)__/g, "$1")
+    .replace(/^#+\s*/, "")
+    .trim();
+}
+
+function buildPersonDesignationFront(customerName: string, memberName: string, relation: string): string {
+  const cName = String(customerName || "客户").trim();
+  const mName = String(memberName || "").trim();
+  const rel = String(relation || "本人").trim();
+  if (rel === "本人") {
+    const base = mName && mName !== "本人" ? mName : cName;
+    return `${base}（本人）`;
+  }
+  if (!mName || mName === rel) return rel;
+  return `${mName}（${rel}）`;
+}
+
+function renderTimelineMarkdownFront(view: Omit<MedicalTimelineView, "copyMarkdown">): string {
+  const lines: string[] = [
+    `# ${view.headline}`,
+    "",
+    `- **资料日期范围**：${view.dateRange}`,
+    `- **去重与资料核对**：${view.dedupNote}`,
+    `- **资料缺口与时效说明**：${view.dataGaps}`,
+    `- **紧急就医提示**：${view.urgentNotice}`,
+    "",
+    "## 主要发现概括",
+    view.overview,
+  ];
+  if (view.priorityFollowups.length > 0) {
+    lines.push("", "### 原报告复查与就诊建议");
+    for (const pf of view.priorityFollowups) {
+      lines.push(`- ${pf.advice}${pf.basis ? `（原文依据：${pf.basis}）` : ""}`);
+    }
+  }
+  if (view.issueSections.length > 0) {
+    lines.push("", "## 按异常问题时间线分节");
+    view.issueSections.forEach((sec, idx) => {
+      lines.push("", `### ${idx + 1}. ${sec.issueName}`);
+      if (sec.conclusion) lines.push(`**结论**：${sec.conclusion}`, "");
+      if (sec.records.length >= 2) {
+        lines.push("| 时间 | 检查发现 | 变化与解读 |", "| --- | --- | --- |");
+        for (const r of sec.records) {
+          lines.push(
+            `| ${r.date.replace(/\|/g, "｜")} | ${r.finding.replace(/\|/g, "｜")} | ${r.changeInterpretation.replace(/\|/g, "｜")} |`,
+          );
+        }
+      } else if (sec.records.length === 1) {
+        const r0 = sec.records[0];
+        lines.push(`- **${r0.date}** ｜ **检查发现**：${r0.finding} ｜ **变化与解读**：${r0.changeInterpretation}`);
+      }
+      lines.push(
+        "",
+        `- **目前重点**：${sec.currentFocus}`,
+        `- **来源回溯**：${sec.sources.join("、") || view.dateRange}`,
+      );
+    });
+  }
+  return lines.join("\n").trim();
+}
+
+function buildMedicalTimelineView(rep: Row, customerName?: string): MedicalTimelineView {
+  const personLabel = buildPersonDesignationFront(
+    customerName || "客户",
+    String(rep.member_name || ""),
+    String(rep.relation || "本人"),
+  );
+  const repDate = String(rep.report_date || "").trim() || "未注明日期";
+  const fileNames: string[] = Array.isArray(rep.file_names) && rep.file_names.length > 0
+    ? rep.file_names.map((x: any) => String(x || "").trim()).filter(Boolean)
+    : Array.isArray(rep.source_files) && rep.source_files.length > 0
+      ? rep.source_files.map((x: any) => String(x?.file_name || x || "").trim()).filter(Boolean)
+      : rep.file_name
+        ? [String(rep.file_name).trim()]
+        : [];
+  const defaultSource = fileNames.length > 0 ? fileNames.slice(0, 3).join("、") : `${repDate} 体检资料`;
+
+  const td = rep.timeline_data;
+  if (td && typeof td === "object" && (Array.isArray(td.issue_sections) || td.headline)) {
+    const urgentNotice = String(td.urgent_notice || "现有报告未提供紧急就医提示").trim();
+    const issueSections: MedicalIssueSection[] = (Array.isArray(td.issue_sections) ? td.issue_sections : []).map(
+      (sec: any, idx: number) => {
+        const recsRaw = Array.isArray(sec?.records) ? sec.records : [];
+        const records: MedicalTimelineRecord[] = recsRaw
+          .map((r: any) => ({
+            date: String(r?.date || repDate).trim(),
+            finding: stripInlineMd(String(r?.finding || "")),
+            changeInterpretation: stripInlineMd(String(r?.change_interpretation || "本次报告首次记载。")),
+            source: String(r?.source || defaultSource).trim(),
+          }))
+          .sort((a: MedicalTimelineRecord, b: MedicalTimelineRecord) => a.date.localeCompare(b.date));
+        const sources = Array.isArray(sec?.sources) && sec.sources.length > 0
+          ? sec.sources.map((s: any) => String(s || "").trim()).filter(Boolean)
+          : [defaultSource];
+        return {
+          issueName: stripInlineMd(String(sec?.issue_name || `异常问题 ${idx + 1}`)),
+          severity: String(sec?.severity || "中度观察").trim(),
+          conclusion: stripInlineMd(String(sec?.conclusion || "")),
+          records,
+          currentFocus: stripInlineMd(String(sec?.current_focus || "建议携原报告向医生确认")),
+          sources,
+        };
+      },
+    );
+    const priorityFollowups = (Array.isArray(td.priority_followups) ? td.priority_followups : [])
+      .map((pf: any) =>
+        typeof pf === "object" && pf
+          ? { advice: stripInlineMd(String(pf.advice || pf.item || "")), basis: String(pf.basis || pf.source || "").trim() }
+          : { advice: stripInlineMd(String(pf || "")), basis: "" },
+      )
+      .filter((x: { advice: string; basis: string }) => Boolean(x.advice));
+
+    const baseView = {
+      personLabel: String(td.person_label || personLabel),
+      headline: stripInlineMd(String(td.headline || `${personLabel}｜异常问题时间线总结`)),
+      dateRange: String(td.date_range || repDate).trim(),
+      dedupNote: String(td.dedup_note || `共核对 ${Math.max(1, fileNames.length)} 份资料，重复截图/页面只计一次`).trim(),
+      dataGaps: String(td.data_gaps || "历史材料仅反映各报告日期的情况。").trim(),
+      urgentNotice,
+      isUrgentAlert: urgentNotice !== "现有报告未提供紧急就医提示" && !urgentNotice.includes("未提供紧急"),
+      overview: stripInlineMd(String(td.overview || "已对现有报告可见异常指标与影像提示按问题归并整理。")),
+      priorityFollowups,
+      issueSections,
+    };
+    const rawMd = String(rep.ai_summary || "").trim();
+    const copyMarkdown =
+      rawMd.startsWith(`# ${baseView.headline}`) || rawMd.includes("｜异常问题时间线总结")
+        ? rawMd
+        : renderTimelineMarkdownFront(baseView);
+    return { ...baseView, copyMarkdown };
+  }
+
+  // Fallback parser for legacy stored medical reports so historical DB records also render in Timeline style
+  const rawSummary = String(rep.ai_summary || "");
+  const isUnreadable =
+    rawSummary.includes("未识别到清晰文字") || String(rep.raw_text || "").includes("未识别到清晰文字");
+  const abList: Row[] = Array.isArray(rep.abnormal_items) ? rep.abnormal_items : [];
+
+  const issueSections: MedicalIssueSection[] = !isUnreadable
+    ? abList
+        .filter((ab) => ab && String(ab.item || "").trim())
+        .map((ab) => {
+          const itemName = stripInlineMd(String(ab.item || "异常提示"));
+          const valTxt = stripInlineMd(String(ab.value || `报告提及${itemName}`));
+          return {
+            issueName: itemName,
+            severity: String(ab.severity || "中度观察"),
+            conclusion: `${repDate} 报告记载：${valTxt}`,
+            records: [
+              {
+                date: repDate,
+                finding: valTxt,
+                changeInterpretation: "本次报告首次记载。",
+                source: defaultSource,
+              },
+            ],
+            currentFocus: "建议携原报告向医生确认",
+            sources: [defaultSource],
+          };
+        })
+    : [];
+
+  const dataGaps = isUnreadable
+    ? "报告图片暂未识别到清晰文字，缺少可核验数值、单位与参考范围（不代表体检正常），请补充清晰原件；历史材料仅反映各报告日期的情况。"
+    : "基于既有归档摘要转换，部分项目未附带当次参考范围或页码；历史材料仅反映各报告日期的情况。";
+
+  const overview = isUnreadable
+    ? "当前上传资料未识别出清晰的检验或影像文字，暂无法提取或分级异常项，可补充清晰报告图片/PDF或点击「增量更新总结」粘贴关键结论。"
+    : issueSections.length > 0
+      ? `基于 ${repDate} 已归档资料，共整理 ${issueSections.length} 项关注问题（${issueSections
+          .slice(0, 5)
+          .map((s) => s.issueName)
+          .join("、")}）。点击右上角「刷新时间线」可结合完整原文升级多期对比。`
+      : stripInlineMd(
+          rawSummary
+            .split("\n")
+            .map((l) => stripInlineMd(l))
+            .find((l) => l.length > 10 && !l.startsWith("客户") && !l.startsWith("受检") && !l.startsWith("报告日期")) ||
+            `已核对 ${repDate} 报告资料，当前摘要未列出明确超范围异常项，建议结合原件复核。`,
+        );
+
+  const baseView = {
+    personLabel,
+    headline: `${personLabel}｜异常问题时间线总结`,
+    dateRange: repDate,
+    dedupNote: `已归档 ${Math.max(1, fileNames.length)} 份资料，同一检查重复页面只计一次`,
+    dataGaps,
+    urgentNotice: "现有报告未提供紧急就医提示",
+    isUrgentAlert: false,
+    overview,
+    priorityFollowups: [],
+    issueSections,
+  };
+  return {
+    ...baseView,
+    copyMarkdown: renderTimelineMarkdownFront(baseView),
+  };
+}
+
 function buildEmptyCustomerForm(): Row {
   return {
     name: "",
@@ -226,13 +458,15 @@ export default function CrmCustomers(
   // Family member modal
   const [memberModal, setMemberModal] = useState<Row | null>(null);
 
-  // Medical report form (Batch upload, no manual date input)
+  // Medical report form (Batch upload, no manual date input) + Timeline view states
   const [medMemberId, setMedMemberId] = useState("");
   const [medText, setMedText] = useState("");
   const [medFiles, setMedFiles] = useState<File[]>([]);
   const [medUploading, setMedUploading] = useState(false);
   const medFileInputRef = useRef<HTMLInputElement>(null);
   const [refreshMedModal, setRefreshMedModal] = useState<{ id: string; appendText: string } | null>(null);
+  const [medMemberFilter, setMedMemberFilter] = useState<string>("all");
+  const [medWritingModeIds, setMedWritingModeIds] = useState<Record<string, boolean>>({});
 
   // Policy modal (Batch upload supported)
   const [policyModal, setPolicyModal] = useState<Row | null>(null);
@@ -319,6 +553,7 @@ export default function CrmCustomers(
   }, [c.version]);
 
   useEffect(() => {
+    setMedMemberFilter("all");
     if (selectedId) loadDetail(selectedId);
     else setDetail(null);
   }, [selectedId, c.version]);
@@ -1463,85 +1698,374 @@ export default function CrmCustomers(
                     </div>
 
                     <div className="crm-card-section-divider">
-                      <div style={{ fontWeight: 700, fontSize: 14, color: "#1e293b", marginBottom: 10 }}>
-                        体检报告 AI 异常总结与归类原件
+                      <div className="crm-med-member-filter-bar">
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ fontWeight: 700, fontSize: 14.5, color: "#0f172a" }}>
+                            体检异常时间线分析
+                          </span>
+                          <span className="crm-med-skill-badge">按异常问题归并 · 按时间从早到晚</span>
+                        </div>
+                        {(() => {
+                          const memberLabels = Array.from(
+                            new Set(
+                              reports.map((r) =>
+                                buildPersonDesignationFront(
+                                  customer.name || "客户",
+                                  String(r.member_name || ""),
+                                  String(r.relation || "本人"),
+                                ),
+                              ),
+                            ),
+                          );
+                          return memberLabels.length > 1 ? (
+                            <div className="crm-med-member-pills" role="tablist" aria-label="按受检人员筛选体检时间线">
+                              <button
+                                type="button"
+                                className={`crm-med-member-pill ${medMemberFilter === "all" ? "is-active" : ""}`}
+                                onClick={() => setMedMemberFilter("all")}
+                              >
+                                全部人员（{reports.length}）
+                              </button>
+                              {memberLabels.map((lbl) => (
+                                <button
+                                  key={lbl}
+                                  type="button"
+                                  className={`crm-med-member-pill ${medMemberFilter === lbl ? "is-active" : ""}`}
+                                  onClick={() => setMedMemberFilter(lbl)}
+                                >
+                                  {lbl}
+                                </button>
+                              ))}
+                            </div>
+                          ) : null;
+                        })()}
                       </div>
 
                       {reports.length ? (
-                        <div className="crm-timeline" style={{ marginBottom: 16 }}>
-                          {reports.map((rep) => (
-                            <div className="crm-timeline-item" key={rep.id}>
-                              <div className="crm-timeline-head">
-                                <div className="crm-row-title">
-                                  <strong>{rep.title}</strong>
-                                  <span className="crm-chip neutral">
-                                    {rep.member_name}（{rep.relation}）
-                                  </span>
-                                  <span className="crm-row-sub">
-                                    已更新 {rep.updated_count || 1} 版 · {rep.report_date}
-                                  </span>
-                                </div>
-                                <div style={{ display: "flex", gap: 6, flexWrap: "nowrap", alignItems: "center" }}>
-                                  {rep.file_id && (
-                                    <a className="crm-btn-link small" href={`/api/crm/files/${rep.file_id}`} download>
-                                      <Download size={12} /> 下载原件
-                                    </a>
-                                  )}
-                                  {!customer.read_only && (
-                                    <>
+                        <div className="crm-med-timeline-stack">
+                          {reports
+                            .filter((rep) => {
+                              if (medMemberFilter === "all") return true;
+                              const lbl = buildPersonDesignationFront(
+                                customer.name || "客户",
+                                String(rep.member_name || ""),
+                                String(rep.relation || "本人"),
+                              );
+                              return lbl === medMemberFilter;
+                            })
+                            .map((rep) => {
+                              const view = buildMedicalTimelineView(rep, customer.name || customer.wechat_name);
+                              const isWritingMode = Boolean(medWritingModeIds[rep.id]);
+                              return (
+                                <div
+                                  className="crm-med-timeline-card"
+                                  key={rep.id}
+                                  data-testid={`crm-med-timeline-card-${rep.id}`}
+                                >
+                                  <div className="crm-med-card-head">
+                                    <div className="crm-med-head-left">
+                                      <span className="crm-med-head-icon">
+                                        <HeartPulse size={18} />
+                                      </span>
+                                      <div className="crm-med-head-titles">
+                                        <div className="crm-med-headline-row">
+                                          <h4 className="crm-med-headline">{view.headline}</h4>
+                                          <span className="crm-chip teal">{rep.relation || "本人"}</span>
+                                          <span className="crm-chip neutral">第 {rep.updated_count || 1} 版</span>
+                                        </div>
+                                        <div className="crm-med-head-sub">
+                                          <span>最近报告日期：{rep.report_date || view.dateRange}</span>
+                                          {view.issueSections.length > 0 && (
+                                            <span>· 归并异常问题 {view.issueSections.length} 项</span>
+                                          )}
+                                        </div>
+                                      </div>
+                                    </div>
+
+                                    <div className="crm-med-head-actions">
+                                      <div className="crm-med-view-switch" role="group" aria-label="报告视图切换">
+                                        <button
+                                          type="button"
+                                          className={!isWritingMode ? "is-active" : ""}
+                                          onClick={() =>
+                                            setMedWritingModeIds((prev) => ({ ...prev, [rep.id]: false }))
+                                          }
+                                        >
+                                          时间线分节
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className={isWritingMode ? "is-active" : ""}
+                                          onClick={() =>
+                                            setMedWritingModeIds((prev) => ({ ...prev, [rep.id]: true }))
+                                          }
+                                        >
+                                          Markdown 写作块
+                                        </button>
+                                      </div>
+
                                       <button
                                         type="button"
-                                        onClick={() => setRefreshMedModal({ id: rep.id, appendText: "" })}
-                                        title="追加最新复查结论，重新生成体检总结并同步知识库"
-                                      >
-                                        <RefreshCw size={12} /> 增量更新总结
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={async () => {
-                                          await c.run(
-                                            () => del(`/crm/medical-reports/${encodeURIComponent(rep.id)}`),
-                                            "已删除体检报告",
-                                          );
-                                          loadList();
-                                          loadDetail(customer.id);
+                                        onClick={() => {
+                                          void navigator.clipboard?.writeText(view.copyMarkdown);
+                                          c.notify(`已复制「${view.headline}」完整 Markdown 总结`);
                                         }}
+                                        title="一键复制符合体检时间线规范的完整 Markdown 总结"
                                       >
-                                        <Trash2 size={12} />
+                                        <Copy size={12} /> 复制总结
                                       </button>
-                                    </>
-                                  )}
-                                </div>
-                              </div>
 
-                              {Array.isArray(rep.abnormal_items) && rep.abnormal_items.length > 0 && (
-                                <div className="crm-sync-detail-chips" style={{ margin: "8px 0" }}>
-                                  {rep.abnormal_items.map((ab: Row, i: number) => (
-                                    <span
-                                      key={i}
-                                      className={
-                                        "crm-chip " +
-                                        (ab.severity === "高关注"
-                                          ? "danger"
-                                          : ab.severity === "中度观察"
-                                            ? "warn"
-                                            : "neutral")
-                                      }
-                                    >
-                                      {ab.item}（{ab.severity}）
-                                    </span>
-                                  ))}
-                                </div>
-                              )}
+                                      {rep.file_id && (
+                                        <a className="crm-btn-link small" href={`/api/crm/files/${rep.file_id}`} download>
+                                          <Download size={12} /> 下载原件
+                                        </a>
+                                      )}
 
-                              <pre className="crm-code-pre">{rep.ai_summary}</pre>
-                            </div>
-                          ))}
+                                      {!customer.read_only && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            onClick={() => setRefreshMedModal({ id: rep.id, appendText: "" })}
+                                            title="追加复查记录或重新按体检时间线规范刷新总结"
+                                          >
+                                            <RefreshCw size={12} /> 追加复查 / 刷新
+                                          </button>
+                                          <button
+                                            type="button"
+                                            title="删除该体检时间线报告"
+                                            onClick={async () => {
+                                              await c.run(
+                                                () => del(`/crm/medical-reports/${encodeURIComponent(rep.id)}`),
+                                                "已删除体检报告",
+                                              );
+                                              loadList();
+                                              loadDetail(customer.id);
+                                            }}
+                                          >
+                                            <Trash2 size={12} />
+                                          </button>
+                                        </>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  <div className="crm-med-card-body">
+                                    {isWritingMode ? (
+                                      <div className="crm-med-writing-block">
+                                        <div className="crm-med-writing-head">
+                                          <span>完整可复制 Markdown 写作块（{view.headline}）</span>
+                                          <button
+                                            type="button"
+                                            className="text-button"
+                                            onClick={() => {
+                                              void navigator.clipboard?.writeText(view.copyMarkdown);
+                                              c.notify("已复制整份写作块内容");
+                                            }}
+                                          >
+                                            <Copy size={12} /> 复制全文
+                                          </button>
+                                        </div>
+                                        <pre className="crm-med-writing-pre">{view.copyMarkdown}</pre>
+                                      </div>
+                                    ) : (
+                                      <>
+                                        {/* 1. 开头资料日期范围、去重核对与紧急就医提示 */}
+                                        <div className="crm-med-meta-grid">
+                                          <div className="crm-med-meta-box">
+                                            <span className="crm-med-meta-label">
+                                              <Clock size={12} /> 资料日期范围
+                                            </span>
+                                            <div className="crm-med-meta-val">{view.dateRange}</div>
+                                          </div>
+                                          <div className="crm-med-meta-box">
+                                            <span className="crm-med-meta-label">
+                                              <FileText size={12} /> 去重与资料核对
+                                            </span>
+                                            <div className="crm-med-meta-val">{view.dedupNote}</div>
+                                          </div>
+                                          <div
+                                            className={`crm-med-meta-box ${
+                                              view.isUrgentAlert ? "is-urgent-alert" : "is-urgent-calm"
+                                            }`}
+                                          >
+                                            <span className="crm-med-meta-label">
+                                              <AlertTriangle size={12} /> 紧急就医提示
+                                            </span>
+                                            <div className="crm-med-meta-val">{view.urgentNotice}</div>
+                                          </div>
+                                        </div>
+
+                                        {/* 资料缺口与解读时效边界 */}
+                                        {view.dataGaps && (
+                                          <div className="crm-med-gap-strip">
+                                            <AlertTriangle size={14} />
+                                            <span>
+                                              <strong>资料缺口与解读边界：</strong>
+                                              {view.dataGaps}
+                                            </span>
+                                          </div>
+                                        )}
+
+                                        {/* 2. 主要发现概括 + 原报告明确建议复查/就诊事项 */}
+                                        <div className="crm-med-overview-box">
+                                          <div className="crm-med-overview-title">
+                                            <Sparkles size={13} /> 主要发现概括
+                                          </div>
+                                          <p className="crm-med-overview-text">{view.overview}</p>
+
+                                          {view.priorityFollowups.length > 0 && (
+                                            <div className="crm-med-priority-list">
+                                              <div className="crm-med-priority-head">
+                                                原报告明确复查 / 就诊建议（附原文依据）：
+                                              </div>
+                                              {view.priorityFollowups.map((pf, pIdx) => (
+                                                <div className="crm-med-priority-item" key={pIdx}>
+                                                  <span>• {pf.advice}</span>
+                                                  {pf.basis && (
+                                                    <span className="crm-med-basis-tag">依据：{pf.basis}</span>
+                                                  )}
+                                                </div>
+                                              ))}
+                                            </div>
+                                          )}
+                                        </div>
+
+                                        {/* 3. 按异常问题归并分节：结论 + 单次短段落 / 跨多次表格 + 目前重点与来源 */}
+                                        {view.issueSections.length > 0 && (
+                                          <div className="crm-med-issues-list">
+                                            {view.issueSections.map((sec, sIdx) => {
+                                              const sevTone =
+                                                sec.severity === "高关注"
+                                                  ? "is-high"
+                                                  : sec.severity === "中度观察"
+                                                    ? "is-medium"
+                                                    : "is-low";
+                                              const sevChip =
+                                                sec.severity === "高关注"
+                                                  ? "danger"
+                                                  : sec.severity === "中度观察"
+                                                    ? "warn"
+                                                    : "teal";
+                                              return (
+                                                <div className={`crm-med-issue-card ${sevTone}`} key={sIdx}>
+                                                  <div className="crm-med-issue-head">
+                                                    <div className="crm-med-issue-title-wrap">
+                                                      <span className="crm-med-issue-index">
+                                                        {String(sIdx + 1).padStart(2, "0")}
+                                                      </span>
+                                                      <span className="crm-med-issue-name">{sec.issueName}</span>
+                                                      <span className={`crm-chip ${sevChip}`}>{sec.severity}</span>
+                                                    </div>
+                                                    <span className="crm-chip neutral">
+                                                      {sec.records.length >= 2
+                                                        ? `跨 ${sec.records.length} 次检查时间线对比`
+                                                        : "单次检查记载"}
+                                                    </span>
+                                                  </div>
+
+                                                  {sec.conclusion && (
+                                                    <p className="crm-med-issue-conclusion">
+                                                      <strong>结论：</strong>
+                                                      {sec.conclusion}
+                                                    </p>
+                                                  )}
+
+                                                  {sec.records.length >= 2 ? (
+                                                    <div className="crm-med-compare-wrap">
+                                                      <table className="crm-med-compare-table">
+                                                        <thead>
+                                                          <tr>
+                                                            <th>时间（从早到晚）</th>
+                                                            <th>检查发现</th>
+                                                            <th>变化与解读</th>
+                                                          </tr>
+                                                        </thead>
+                                                        <tbody>
+                                                          {sec.records.map((rec, rIdx) => (
+                                                            <tr key={rIdx}>
+                                                              <td>
+                                                                <span className="crm-med-date-badge">{rec.date}</span>
+                                                              </td>
+                                                              <td>{rec.finding}</td>
+                                                              <td>{rec.changeInterpretation}</td>
+                                                            </tr>
+                                                          ))}
+                                                        </tbody>
+                                                      </table>
+                                                    </div>
+                                                  ) : sec.records.length === 1 ? (
+                                                    <div className="crm-med-single-node">
+                                                      <div className="crm-med-node-row">
+                                                        <span className="crm-med-date-badge">{sec.records[0].date}</span>
+                                                        <span>
+                                                          <strong>检查发现：</strong>
+                                                          {sec.records[0].finding}
+                                                        </span>
+                                                      </div>
+                                                      <div className="crm-med-node-row" style={{ color: "#475569", fontSize: 12.2 }}>
+                                                        <span>
+                                                          <strong>变化与解读：</strong>
+                                                          {sec.records[0].changeInterpretation}
+                                                        </span>
+                                                      </div>
+                                                    </div>
+                                                  ) : null}
+
+                                                  <div className="crm-med-issue-foot">
+                                                    <div className="crm-med-focus-text">
+                                                      🎯 目前重点：{sec.currentFocus}
+                                                    </div>
+                                                    <div className="crm-med-source-chips">
+                                                      <span style={{ color: "#64748b", fontSize: 11.5 }}>来源：</span>
+                                                      {sec.sources.map((src, srcIdx) => (
+                                                        <span className="crm-med-source-chip" key={srcIdx}>
+                                                          {src}
+                                                        </span>
+                                                      ))}
+                                                    </div>
+                                                  </div>
+                                                </div>
+                                              );
+                                            })}
+                                          </div>
+                                        )}
+
+                                        {/* 顾问核保与待补资料折叠辅助栏 */}
+                                        {(rep.underwriting_notes ||
+                                          (Array.isArray(rep.follow_up_checks) && rep.follow_up_checks.length > 0)) && (
+                                          <details className="crm-med-uw-details">
+                                            <summary>顾问健康告知核对与待补资料提示</summary>
+                                            <div style={{ display: "grid", gap: 6, marginTop: 8, lineHeight: 1.6 }}>
+                                              {rep.underwriting_notes && (
+                                                <div>
+                                                  <strong>核保核对提示：</strong>
+                                                  {rep.underwriting_notes}
+                                                </div>
+                                              )}
+                                              {Array.isArray(rep.follow_up_checks) && rep.follow_up_checks.length > 0 && (
+                                                <div>
+                                                  <strong>待核实 / 待补资料：</strong>
+                                                  <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>
+                                                    {rep.follow_up_checks.map((fc: string, fcIdx: number) => (
+                                                      <li key={fcIdx}>{fc}</li>
+                                                    ))}
+                                                  </ul>
+                                                </div>
+                                              )}
+                                            </div>
+                                          </details>
+                                        )}
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
                         </div>
                       ) : !medicalItemDocs.length ? (
                         <Empty
-                          title="暂无体检报告"
-                          body="同步微信含体检报告压缩包或下方批量上传家庭成员体检照片/PDF后，AI 将自动识别文字并沉淀结构化异常总结。"
+                          title="暂无体检异常时间线报告"
+                          body="同步微信含体检报告压缩包或下方批量上传家庭成员体检照片/PDF后，系统将按异常问题归并并按时间从早到晚生成时间线总结。"
                         />
                       ) : null}
 

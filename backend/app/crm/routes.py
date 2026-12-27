@@ -804,6 +804,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             )
         ]
         prev_summary = str((prev_reports[0].payload or {}).get('ai_summary') or '') if prev_reports else ''
+        history_entries = [dict(r.payload or {}) for r in prev_reports[:6]]
 
         ai_res = summarize_medical_report(
             app,
@@ -814,6 +815,8 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             report_date=resolved_date,
             report_text=extracted_text,
             previous_summary=prev_summary,
+            source_files=[m['file_name'] for m in file_metas],
+            history_entries=history_entries,
         )
 
         wechat_name = cp.get('wechat_name') or cp.get('name') or '微信客户'
@@ -859,6 +862,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 'file_ids': [m['file_id'] for m in file_metas],
                 'file_names': [m['file_name'] for m in file_metas],
                 'uploaded_files_count': len(file_metas),
+                'timeline_data': ai_res.get('timeline_data'),
                 'ai_summary': ai_res['ai_summary'],
                 'abnormal_items': ai_res['abnormal_items'],
                 'underwriting_notes': ai_res['underwriting_notes'],
@@ -889,6 +893,17 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         cust = require_crm_row(db, user, p['customer_id'], 'crm_customer', write=True)
         extra_text = str(data.get('append_text') or '').strip()
         merged_raw = (p.get('raw_text') or '') + (f'\n\n--- 补充更新（{business_today()}）---\n{extra_text}' if extra_text else '')
+        prev_other_reports = [
+            dict(r.payload or {})
+            for r in visible_crm(db, user, 'crm_medical_report')
+            if r.id != report_id
+            and (r.payload or {}).get('customer_id') == cust.id
+            and (
+                (p.get('member_id') and (r.payload or {}).get('member_id') == p.get('member_id'))
+                or (r.payload or {}).get('member_name') == p.get('member_name')
+            )
+        ]
+        rep_source_files = list(p.get('file_names') or ([p['file_name']] if p.get('file_name') else []))
         ai_res = summarize_medical_report(
             app,
             db,
@@ -898,6 +913,8 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             report_date=str(data.get('report_date') or p.get('report_date') or business_today()),
             report_text=merged_raw,
             previous_summary=str(p.get('ai_summary') or ''),
+            source_files=rep_source_files,
+            history_entries=prev_other_reports[:6],
         )
         wechat_name = (cust.payload or {}).get('wechat_name') or (cust.payload or {}).get('name') or '微信客户'
         kb_doc, _ = upsert_customer_kb_doc(
@@ -914,6 +931,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         row.payload = {
             **p,
             'raw_text': merged_raw[:40000],
+            'timeline_data': ai_res.get('timeline_data'),
             'ai_summary': ai_res['ai_summary'],
             'abnormal_items': ai_res['abnormal_items'],
             'underwriting_notes': ai_res['underwriting_notes'],

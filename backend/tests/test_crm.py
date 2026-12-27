@@ -2439,3 +2439,78 @@ def test_crm_s_grade_sources_remark_and_latest_only_followup_edit(tmp_path):
         headers = [cell.value for cell in wb['客户资料导入'][2]]
         assert '客户备注' in headers
 
+
+def test_crm_medical_checkup_timeline_skill_format(tmp_path):
+    """Verify `medical-checkup-timeline` skill rules:
+    1) Headline `人员代称｜异常问题时间线总结`, PII redaction (ID card, phone, inpatient ID), `现有报告未提供紧急就医提示`;
+    2) Interpretation boundaries: ALT elevation alone does NOT infer hepatitis/fatty liver; qualifiers (`考虑`) preserved;
+       missing original advice defaults to `建议携原报告向医生确认`, while explicit report advice is cited verbatim;
+    3) Single-date finding uses short paragraph; multi-date longitudinal checkups sort earliest-to-latest and render `| 时间 | 检查发现 | 变化与解读 |` table.
+    """
+    app = create_app(tmp_path / 'data')
+    with TestClient(app) as admin:
+        _login(admin)
+
+        cust = admin.post('/api/crm/customers', json={'name': '周女士', 'source': '抖音'}).json()
+        cid = cust['id']
+
+        raw_report = (
+            '姓名：周母  身份证：310101196508123456  手机：13912345678  住院号：ZY2026061088\n'
+            '检查日期：2026-06-10\n'
+            '1. 甲状腺超声：甲状腺右叶考虑低回声结节 5x4mm（TI-RADS 3类）。建议6个月后超声复查。\n'
+            '2. 肝功能检验：丙氨酸氨基转移酶 ALT 72 U/L ↑（参考范围 7-40 U/L）。\n'
+            '3. 肝功能检验：丙氨酸氨基转移酶 ALT 72 U/L ↑（参考范围 7-40 U/L）。\n'
+        )
+        r1 = admin.post(
+            f'/api/crm/customers/{cid}/medical-reports',
+            data={
+                'member_name': '母亲',
+                'relation': '母亲',
+                'report_date': '2026-06-10',
+                'report_text': raw_report,
+            },
+        )
+        assert r1.status_code == 200, r1.text
+        d1 = r1.json()
+        td1 = d1['timeline_data']
+        assert td1['skill'] == 'medical-checkup-timeline'
+        assert td1['headline'] == '母亲｜异常问题时间线总结'
+        assert td1['urgent_notice'] == '现有报告未提供紧急就医提示'
+        assert '历史材料仅反映各报告日期的情况' in td1['data_gaps']
+
+        # PII must never leak into timeline summary or markdown
+        md1 = d1['ai_summary']
+        assert '310101196508123456' not in md1
+        assert '13912345678' not in md1
+        assert 'ZY2026061088' not in md1
+        assert '# 母亲｜异常问题时间线总结' in md1
+
+        # Boundary checks: ALT elevation does not infer fatty liver or hepatitis
+        assert '脂肪肝' not in md1
+        assert '肝炎' not in md1
+        sec_by_name = {s['issue_name']: s for s in td1['issue_sections']}
+        assert '甲状腺结节' in sec_by_name
+        thyroid_1 = sec_by_name['甲状腺结节']
+        assert '考虑' in thyroid_1['records'][0]['finding']
+        assert '建议6个月后超声复查' in thyroid_1['current_focus']
+
+        alt_sec = next(s for k, s in sec_by_name.items() if 'ALT' in k)
+        assert alt_sec['current_focus'] == '建议携原报告向医生确认'
+
+        # Append a follow-up checkup on 2026-12-18 -> thyroid now spans 2 dates (sorted 2026-06-10 -> 2026-12-18) and renders table
+        r2 = admin.post(
+            f"/api/crm/medical-reports/{d1['id']}/refresh-summary",
+            json={
+                'report_date': '2026-12-18',
+                'append_text': '2026-12-18 复查甲状腺超声：甲状腺右叶低回声结节 5x4mm（TI-RADS 3类），较前无明显变化，大小稳定。',
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        d2 = r2.json()
+        td2 = d2['timeline_data']
+        assert td2['date_range'] == '2026-06-10 ~ 2026-12-18'
+        thyroid_2 = next(s for s in td2['issue_sections'] if s['issue_name'] == '甲状腺结节')
+        assert [rec['date'] for rec in thyroid_2['records']] == ['2026-06-10', '2026-12-18']
+        assert '| 时间 | 检查发现 | 变化与解读 |' in d2['ai_summary']
+
+
