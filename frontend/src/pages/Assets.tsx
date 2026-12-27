@@ -1336,7 +1336,8 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
         </Modal>
       )}
 
-      <Card title="已关联媒体资产">
+      {c.me.role === "admin" && (
+        <Card title="已关联媒体资产">
         {assets.length ? (
           <div className="table-scroll">
             <table>
@@ -1443,7 +1444,8 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
           <Empty title="还没有上传资产" body="审核通过后点击分类生成按钮即可制作或上传媒体。" />
         )}
         <Pagination label="媒体资产" state={assetPage} />
-      </Card>
+        </Card>
+      )}
 
       {availablePreview && (
         <PendingContentDialog
