@@ -11016,10 +11016,16 @@ input[type="time"] {
   color: #475569;
   cursor: default;
 }
+.media-studio-pane {
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  max-width: 100%;
+}
 .media-attached-info {
   min-width: 0;
   flex: 1;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
 }
 .media-attached-info strong {

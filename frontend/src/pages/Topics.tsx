@@ -917,17 +917,23 @@ export default function Topics(
               borderRadius: 10,
               background: '#f8fafc',
               border: '1px solid #e2e8f0',
-              display: 'grid',
+              display: 'flex',
+              flexDirection: 'column',
               gap: 8,
+              width: '100%',
+              maxWidth: '100%',
+              minWidth: 0,
+              boxSizing: 'border-box',
+              overflow: 'hidden',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 13 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', minWidth: 0, width: '100%' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 13, minWidth: 0 }}>
                 <Sparkles size={15} style={{ color: '#2563eb', flexShrink: 0 }} />
                 <strong>当前角色人设预判：</strong>
                 <span className="badge good">{personaCtx?.source_label || '正在读取人设…'}</span>
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flexShrink: 0 }}>
                 <button
                   type="button"
                   className="persona-calibrate-btn"
@@ -942,19 +948,29 @@ export default function Topics(
             </div>
 
             {personaCtx?.summary && (
-              <p className="muted" style={{ margin: 0, fontSize: 12, lineHeight: 1.55 }}>
+              <p className="muted" style={{ margin: 0, fontSize: 12, lineHeight: 1.55, overflowWrap: 'anywhere' }}>
                 {personaCtx.summary}
               </p>
             )}
 
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', fontSize: 12 }}>
-              <span className="muted" style={{ minWidth: 0, flex: '1 1 260px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, minWidth: 0, width: '100%', fontSize: 12 }}>
+              <span
+                className="muted"
+                title={personaExcludeText.trim() || '暂未设置非目标过滤词'}
+                style={{
+                  minWidth: 0,
+                  flex: '1 1 0%',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
                 非目标词：{personaExcludeText.trim() ? personaExcludeText.trim() : '暂未设置非目标过滤词'}
               </span>
               <button
                 type="button"
                 className="text-button"
-                style={{ fontSize: 12, fontWeight: 600, flexShrink: 0 }}
+                style={{ fontSize: 12, fontWeight: 600, flexShrink: 0, whiteSpace: 'nowrap' }}
                 onClick={() => {
                   setExcludeDraft(personaExcludeText);
                   setEditingExcludeModal(true);
