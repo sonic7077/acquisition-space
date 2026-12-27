@@ -819,24 +819,24 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
           onClose={closeUpload}
         >
           <div className="media-studio-shell">
-            {/* Compact header summary + attached media visual strip */}
-            <div className="media-studio-target-bar">
-              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
-                <FormatCategoryIcon skill={selectedDraft.skill} withLabel />
-                <strong style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{selectedDraft.title}</strong>
-                {mediaComplete(selectedDraft) && <Badge value="completed" />}
+            {(mediaComplete(selectedDraft) || canSendToPublish(selectedDraft)) && (
+              <div className="media-studio-target-bar">
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
+                  <FormatCategoryIcon skill={selectedDraft.skill} withLabel />
+                  {mediaComplete(selectedDraft) && <Badge value="completed" />}
+                </div>
+                {canSendToPublish(selectedDraft) && (
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={busy}
+                    onClick={() => c.go("ops-tasks/new", selectedDraft.id)}
+                  >
+                    发送到发布任务
+                  </button>
+                )}
               </div>
-              {canSendToPublish(selectedDraft) && (
-                <button
-                  type="button"
-                  className="primary"
-                  disabled={busy}
-                  onClick={() => c.go("ops-tasks/new", selectedDraft.id)}
-                >
-                  发送到发布任务
-                </button>
-              )}
-            </div>
+            )}
 
             {totalAttachedForSelected > 0 && (
               <section className="media-attached-strip" aria-label="当前已关联媒体">

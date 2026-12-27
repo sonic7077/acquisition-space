@@ -781,72 +781,95 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         </ul>
       )}
     </div>}
-    {formVisible && config && <form ref={formRef} onSubmit={generate}>
-      <Field label="生成方案"><select value={selectedPlanKey} disabled={busy} onChange={event => {
-        const val = event.target.value;
-        if (val === "animation") {
-          if (ANIMATION_SCHEME_IDS.has(scheme.id)) return;
-          const next = animationSchemes.find(item => item.variants.some(style => style.available !== false)) ?? animationSchemes[0];
+    {formVisible && config && <form ref={formRef} className="pixel-media-form" onSubmit={generate}>
+      <div className="pixel-form-row">
+        <Field label="生成方案"><select value={selectedPlanKey} disabled={busy} onChange={event => {
+          const val = event.target.value;
+          if (val === "animation") {
+            if (ANIMATION_SCHEME_IDS.has(scheme.id)) return;
+            const next = animationSchemes.find(item => item.variants.some(style => style.available !== false)) ?? animationSchemes[0];
+            if (next) {
+              const nextVariant = next.variants.find(item => item.available !== false) ?? next.variants[0];
+              setSchemeId(next.id);
+              setVariantId(nextVariant.id);
+              setAspectRatio(next.default_aspect ?? (next.id === "lanshu" ? "16:9" : "9:16"));
+            }
+            return;
+          }
+          const next = schemes.find(item => item.id === val);
           if (next) {
             const nextVariant = next.variants.find(item => item.available !== false) ?? next.variants[0];
             setSchemeId(next.id);
             setVariantId(nextVariant.id);
             setAspectRatio(next.default_aspect ?? (next.id === "lanshu" ? "16:9" : "9:16"));
+            if (next.id === "framevideo" && nextVariant.id === "agent") {
+              setDigitalPerson("public");
+            }
           }
-          return;
-        }
-        const next = schemes.find(item => item.id === val);
-        if (next) {
-          const nextVariant = next.variants.find(item => item.available !== false) ?? next.variants[0];
-          setSchemeId(next.id);
-          setVariantId(nextVariant.id);
-          setAspectRatio(next.default_aspect ?? (next.id === "lanshu" ? "16:9" : "9:16"));
-          if (next.id === "framevideo" && nextVariant.id === "agent") {
-            setDigitalPerson("public");
-          }
-        }
-      }}>
-        {animationSchemes.length > 0 && (
-          <option
-            value="animation"
-            disabled={animationSchemes.every(item => item.variants.every(style => style.available === false))}
-          >
-            动画方案
-          </option>
-        )}
-        {otherSchemes.map(item => <option value={item.id} key={item.id} disabled={item.variants.every(style => style.available === false)}>
-          {item.name}
-        </option>)}
-      </select></Field>
-      {isAnimationGroup ? (
-        totalAnimationVariants > 1 ? (
+        }}>
+          {animationSchemes.length > 0 && (
+            <option
+              value="animation"
+              disabled={animationSchemes.every(item => item.variants.every(style => style.available === false))}
+            >
+              动画方案
+            </option>
+          )}
+          {otherSchemes.map(item => <option value={item.id} key={item.id} disabled={item.variants.every(style => style.available === false)}>
+            {item.name}
+          </option>)}
+        </select></Field>
+        {isAnimationGroup ? (
+          totalAnimationVariants > 1 ? (
+            <div className="pixel-style-options">
+              <Field label="生成风格"><select value={`${scheme.id}:${variant.id}`} disabled={busy} onChange={event => {
+                const raw = event.target.value;
+                const sep = raw.indexOf(":");
+                if (sep < 0) return;
+                const nextSchemeId = raw.slice(0, sep);
+                const nextVariantId = raw.slice(sep + 1);
+                const nextSchemeObj = animationSchemes.find(item => item.id === nextSchemeId);
+                if (nextSchemeId !== scheme.id) {
+                  setSchemeId(nextSchemeId);
+                  setAspectRatio(nextSchemeObj?.default_aspect ?? (nextSchemeId === "lanshu" ? "16:9" : "9:16"));
+                }
+                setVariantId(nextVariantId);
+              }}>
+                {animationSchemes.length > 1 ? animationSchemes.map(group => (
+                  <optgroup key={group.id} label={group.name}>
+                    {group.variants.map(item => (
+                      <option key={`${group.id}:${item.id}`} value={`${group.id}:${item.id}`} disabled={item.available === false}>
+                        {item.name}{item.available === false ? "（暂不可用）" : ""}
+                      </option>
+                    ))}
+                  </optgroup>
+                )) : animationSchemes[0].variants.map(item => (
+                  <option key={`${animationSchemes[0].id}:${item.id}`} value={`${animationSchemes[0].id}:${item.id}`} disabled={item.available === false}>
+                    {item.name}{item.available === false ? "（暂不可用）" : ""}
+                  </option>
+                ))}
+              </select></Field>
+              {demoUrl && <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
+                查看 Demo
+              </button>}
+            </div>
+          ) : demoUrl ? (
+            <div className="pixel-style-options">
+              <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
+                查看 Demo
+              </button>
+            </div>
+          ) : null
+        ) : activeVariants.length > 1 ? (
           <div className="pixel-style-options">
-            <Field label="生成风格"><select value={`${scheme.id}:${variant.id}`} disabled={busy} onChange={event => {
-              const raw = event.target.value;
-              const sep = raw.indexOf(":");
-              if (sep < 0) return;
-              const nextSchemeId = raw.slice(0, sep);
-              const nextVariantId = raw.slice(sep + 1);
-              const nextSchemeObj = animationSchemes.find(item => item.id === nextSchemeId);
-              if (nextSchemeId !== scheme.id) {
-                setSchemeId(nextSchemeId);
-                setAspectRatio(nextSchemeObj?.default_aspect ?? (nextSchemeId === "lanshu" ? "16:9" : "9:16"));
-              }
-              setVariantId(nextVariantId);
+            <Field label="生成风格"><select value={variant.id} disabled={busy} onChange={event => {
+              const nextVariant = event.target.value;
+              setVariantId(nextVariant);
+              if (scheme.id === "framevideo" && nextVariant === "agent") setDigitalPerson("public");
             }}>
-              {animationSchemes.length > 1 ? animationSchemes.map(group => (
-                <optgroup key={group.id} label={group.name}>
-                  {group.variants.map(item => (
-                    <option key={`${group.id}:${item.id}`} value={`${group.id}:${item.id}`} disabled={item.available === false}>
-                      {item.name}{item.available === false ? "（暂不可用）" : ""}
-                    </option>
-                  ))}
-                </optgroup>
-              )) : animationSchemes[0].variants.map(item => (
-                <option key={`${animationSchemes[0].id}:${item.id}`} value={`${animationSchemes[0].id}:${item.id}`} disabled={item.available === false}>
-                  {item.name}{item.available === false ? "（暂不可用）" : ""}
-                </option>
-              ))}
+              {activeVariants.map(item => <option value={item.id} key={item.id} disabled={item.available === false}>
+                {item.name}{item.available === false ? "（暂不可用）" : ""}
+              </option>)}
             </select></Field>
             {demoUrl && <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
               查看 Demo
@@ -858,49 +881,31 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
               查看 Demo
             </button>
           </div>
-        ) : null
-      ) : activeVariants.length > 1 ? (
-        <div className="pixel-style-options">
-          <Field label="生成风格"><select value={variant.id} disabled={busy} onChange={event => {
-            const nextVariant = event.target.value;
-            setVariantId(nextVariant);
-            if (scheme.id === "framevideo" && nextVariant === "agent") setDigitalPerson("public");
-          }}>
-            {activeVariants.map(item => <option value={item.id} key={item.id} disabled={item.available === false}>
-              {item.name}{item.available === false ? "（暂不可用）" : ""}
-            </option>)}
-          </select></Field>
-          {demoUrl && <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
-            查看 Demo
-          </button>}
-        </div>
-      ) : demoUrl ? (
-        <div className="pixel-style-options">
-          <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
-            查看 Demo
-          </button>
-        </div>
-      ) : null}
-      {scheme.id === "pixel" ? (
+        ) : null}
+      </div>
+      {(variant.description || scheme.id !== "pixel") && (
+        <p className="muted pixel-scheme-note">
+          {scheme.id !== "pixel" && <span className="badge" style={{ marginRight: 6 }}>画幅 {variant.aspect ?? scheme.aspect}</span>}
+          {variant.description}
+        </p>
+      )}
+      {scheme.id === "pixel" && (
         <fieldset className="field" disabled={busy}>
           <legend>成片画幅</legend>
           <div className="media-mode-options">
             <label>
               <input type="radio" name="pixel-aspect" checked={aspectRatio === "9:16"}
                 onChange={() => setAspectRatio("9:16")} />
-              9∶16 竖屏（短视频 720×1280，默认推荐）
+              9∶16 竖屏（720×1280 · 推荐）
             </label>
             <label>
               <input type="radio" name="pixel-aspect" checked={aspectRatio === "16:9"}
                 onChange={() => setAspectRatio("16:9")} />
-              16∶9 横屏（官方完整像素画幅 1920×1080）
+              16∶9 横屏（1920×1080）
             </label>
           </div>
         </fieldset>
-      ) : (
-        <p className="muted">成片画幅：{variant.aspect ?? scheme.aspect}</p>
       )}
-      <p className="muted">{variant.description}</p>
       {!isFramevideo && (
         <>
           <fieldset className="field" disabled={busy}>
@@ -909,29 +914,37 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
               <label>
                 <input type="radio" name="video-quality" checked={quality === "ai"}
                   onChange={() => setQuality("ai")} />
-                AI 智能分镜（推荐 · 自动编排图表/对比/公式/节奏）
+                AI 智能分镜（推荐 · 自动编排图表/节奏）
               </label>
               <label>
                 <input type="radio" name="video-quality" checked={quality === "refined"}
                   onChange={() => setQuality("refined")} />
-                官方精制模式（深度编排{scheme.id === "lanshu" ? " + 逐集定制脚本" : ""}，耗时略长）
+                官方精制模式（深度编排{scheme.id === "lanshu" ? " + 逐集脚本" : ""}）
               </label>
             </div>
           </fieldset>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+          <div className="pixel-inline-flags">
             <span
               className="pill"
               style={{
-                fontSize: 11,
+                fontSize: 11.5,
                 background: config.llm_director_ready ? "rgba(22,163,74,0.12)" : "rgba(217,119,6,0.14)",
                 color: config.llm_director_ready ? "#15803d" : "#b45309",
               }}
             >
               AI 导演：{config.llm_director_ready ? "已就绪" : "未配置模型（走增强规则）"}
             </span>
+            {supportsTransition && (
+              <label className="check-row" style={{ margin: 0 }}>
+                <input type="checkbox" checked={transition} disabled={busy || (!transition && !config.transition_available)}
+                  onChange={event => setTransition(event.target.checked)} />使用数字人转场
+              </label>
+            )}
           </div>
+          {supportsTransition && transition && <p className="muted pixel-scheme-note">数字人开场出镜，随后缩入右上角圆框直到结尾。配音由统一音频服务生成，仅将生成的音频发送给数字人做口型同步，可能消耗数字人时长额度。</p>}
+          {supportsTransition && !config.transition_available && <p className="muted pixel-scheme-note">请管理员启用数字人后使用转场。</p>}
           {runtimeSetup?.state === "installing" && (
-            <div style={{ marginBottom: 10, padding: "8px 10px", borderRadius: 8, background: "rgba(37,99,235,0.06)", border: "1px solid rgba(37,99,235,0.18)" }}>
+            <div style={{ marginBottom: 8, padding: "8px 10px", borderRadius: 8, background: "rgba(37,99,235,0.06)", border: "1px solid rgba(37,99,235,0.18)" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#1d4ed8", fontWeight: 500 }}>
                 <Loader2 size={14} className="spin" />
                 <span>正在同步补齐线上完全体（{runtimeSetup.progress}%）：{runtimeSetup.stage}</span>
@@ -944,7 +957,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           {!config.using_system_media
             && runtimeSetup?.state !== "installing"
             && (config.lanshu_engine !== "hyperframes" || !config.pixel_word_align_ready) && (
-            <div style={{ marginBottom: 10, padding: "8px 10px", borderRadius: 8, background: "rgba(217,119,6,0.08)", border: "1px solid rgba(217,119,6,0.22)", display: "flex", flexDirection: "column", gap: 6 }}>
+            <div style={{ marginBottom: 8, padding: "8px 10px", borderRadius: 8, background: "rgba(217,119,6,0.08)", border: "1px solid rgba(217,119,6,0.22)", display: "flex", flexDirection: "column", gap: 6 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                 <span style={{ fontSize: 12, color: "#92400e" }}>
                   当前服务器尚未补齐全部完全体组件，点击后将在后台自动安装并与本地保持一致。
@@ -968,75 +981,182 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           )}
         </>
       )}
-      {supportsTransition && <>
-        <label className="check-row">
+      {isFramevideo && supportsTransition && <>
+        <label className="check-row" style={{ margin: "0 0 8px" }}>
           <input type="checkbox" checked={transition} disabled={busy || (!transition && !config.transition_available)}
             onChange={event => setTransition(event.target.checked)} />使用数字人转场
         </label>
-        {transition && <p className="muted">数字人开场出镜，随后缩入右上角圆框直到结尾。配音由统一音频服务生成，仅将生成的音频发送给数字人做口型同步，可能消耗数字人时长额度。</p>}
-        {!config.transition_available && <p className="muted">请管理员启用数字人后使用转场。</p>}
+        {transition && <p className="muted pixel-scheme-note">数字人开场出镜，随后缩入右上角圆框直到结尾。配音由统一音频服务生成，仅将生成的音频发送给数字人做口型同步，可能消耗数字人时长额度。</p>}
+        {!config.transition_available && <p className="muted pixel-scheme-note">请管理员启用数字人后使用转场。</p>}
       </>}
-      {showsPerson && <Field label="数字人形象">
-        <select value={digitalPerson} disabled={busy}
-          onChange={event => {
-            const next = event.target.value as DigitalPerson;
-            setDigitalPerson(next);
-            if (next !== "public") setPublicAvatar("");
-          }}>
-          <option value="public">公共数字人</option>
-          <option value="self" disabled={!config.personal_avatar}>
-            {config.personal_avatar
-              ? `本人数字人 · ${config.personal_avatar.name}`
-              : config.using_system_media
-                ? "本人数字人（请先在「个人配置 → 禅境数字人」完成认证并绑定）"
-                : "本人数字人（请先在系统设置完成认证并绑定）"}
-          </option>
-        </select>
-      </Field>}
-      <fieldset className="field" disabled={busy} data-testid="audio-provider-selector">
-        <legend>配音服务（请先选择音频引擎）</legend>
-        <div className="media-mode-options">
-          <label>
-            <input
-              type="radio"
-              name="audio-provider"
-              value="minimax"
-              checked={audioProvider === "minimax"}
-              disabled={!minimaxAvailable}
-              onChange={() => {
-                setAudioProvider("minimax");
-                setVoice("");
-                setAudio(undefined);
-                setAuthorized(false);
-                clearVoiceRelatedErrors();
-              }}
-            />
-            MiniMax 音频{!minimaxAvailable ? "（未开通）" : ""}
-          </label>
-          <label>
-            <input
-              type="radio"
-              name="audio-provider"
-              value="chanjing"
-              checked={audioProvider === "chanjing"}
-              disabled={!chanjingAudioAvailable}
-              onChange={() => {
-                setAudioProvider("chanjing");
-                setVoice("");
-                setAudio(undefined);
-                setAuthorized(false);
-                clearVoiceRelatedErrors();
-              }}
-            />
-            禅境音频{!chanjingAudioAvailable ? "（未开通）" : ""}
-          </label>
+      {(showsPerson || pickTransitionGender) && (
+        <div className="pixel-form-row">
+          {showsPerson && <Field label="数字人形象">
+            <select value={digitalPerson} disabled={busy}
+              onChange={event => {
+                const next = event.target.value as DigitalPerson;
+                setDigitalPerson(next);
+                if (next !== "public") setPublicAvatar("");
+              }}>
+              <option value="public">公共数字人</option>
+              <option value="self" disabled={!config.personal_avatar}>
+                {config.personal_avatar
+                  ? `本人数字人 · ${config.personal_avatar.name}`
+                  : config.using_system_media
+                    ? "本人数字人（请先在「个人配置 → 禅境数字人」完成认证并绑定）"
+                    : "本人数字人（请先在系统设置完成认证并绑定）"}
+              </option>
+            </select>
+          </Field>}
+          {pickTransitionGender && <Field label="公共数字人形象性别"><select value={transitionGender} disabled={busy}
+            onChange={event => { setTransitionGender(event.target.value as Gender); setPublicAvatar(""); }}>
+            <option value="male">男性形象</option>
+            <option value="female">女性形象</option>
+          </select></Field>}
         </div>
-        {!audioProvider && (
-          <p className="muted" style={{ margin: "6px 0 0", fontSize: 12 }}>
-            请先在上方选择使用 <strong>MiniMax 音频</strong> 或 <strong>禅境音频</strong>，再进一步选择具体视频配音并试听。
-          </p>
+      )}
+      <div className="pixel-audio-grid">
+        <fieldset className="field" disabled={busy} data-testid="audio-provider-selector">
+          <legend>配音服务（音频引擎）</legend>
+          <div className="media-mode-options">
+            <label>
+              <input
+                type="radio"
+                name="audio-provider"
+                value="minimax"
+                checked={audioProvider === "minimax"}
+                disabled={!minimaxAvailable}
+                onChange={() => {
+                  setAudioProvider("minimax");
+                  setVoice("");
+                  setAudio(undefined);
+                  setAuthorized(false);
+                  clearVoiceRelatedErrors();
+                }}
+              />
+              MiniMax 音频{!minimaxAvailable ? "（未开通）" : ""}
+            </label>
+            <label>
+              <input
+                type="radio"
+                name="audio-provider"
+                value="chanjing"
+                checked={audioProvider === "chanjing"}
+                disabled={!chanjingAudioAvailable}
+                onChange={() => {
+                  setAudioProvider("chanjing");
+                  setVoice("");
+                  setAudio(undefined);
+                  setAuthorized(false);
+                  clearVoiceRelatedErrors();
+                }}
+              />
+              禅境音频{!chanjingAudioAvailable ? "（未开通）" : ""}
+            </label>
+          </div>
+          {!audioProvider && (
+            <p className="muted" style={{ margin: "6px 0 0", fontSize: 12 }}>
+              请先选择使用 <strong>MiniMax 音频</strong> 或 <strong>禅境音频</strong>，再选择具体视频配音。
+            </p>
+          )}
+        </fieldset>
+
+        {audioProvider === "minimax" && (
+          <Field label="选择 MiniMax 视频音频">
+            <select
+              data-testid="audio-voice-selector"
+              value={minimaxSelectValue}
+              disabled={busy || !minimaxAvailable}
+              aria-describedby={isFramevideo ? "pixel-framevideo-notice" : undefined}
+              onChange={event => {
+                const raw = event.target.value;
+                clearVoiceRelatedErrors();
+                setAudio(undefined);
+                setAuthorized(false);
+                if (!raw) {
+                  setVoice("");
+                  return;
+                }
+                if (raw === "male" || raw === "female") {
+                  if (raw !== avatarGender) setPublicAvatar("");
+                  setTransitionGender(raw);
+                  setVoice(raw);
+                  return;
+                }
+                if (raw === "minimax:upload") {
+                  setVoice("minimax");
+                  setCloneSource("upload");
+                  return;
+                }
+                if (raw.startsWith("minimax:")) {
+                  const recId = raw.slice("minimax:".length);
+                  setVoice("minimax");
+                  setCloneSource("saved");
+                  if (recId && recId !== "__default__") setSelectedVoiceRecordId(recId);
+                }
+              }}
+            >
+              <option value="">请选择具体视频音频…</option>
+              <option value="male">默认男声</option>
+              <option value="female">默认女声</option>
+              {config.minimax_voice_configured && (config.minimax_voices?.length ? (
+                config.minimax_voices.map((item) => (
+                  <option key={item.id} value={`minimax:${item.id}`}>
+                    我的克隆声音 · {item.voice_name}{item.is_default ? "（默认）" : ""}
+                  </option>
+                ))
+              ) : (
+                <option value="minimax:__default__">
+                  我的克隆声音 · {config.minimax_voice_name || "个人音色"}
+                </option>
+              ))}
+              <option value="minimax:upload">临时上传参考音频克隆</option>
+            </select>
+          </Field>
         )}
-      </fieldset>
+
+        {audioProvider === "chanjing" && (
+          <Field label="选择禅境视频音频">
+            <select
+              data-testid="audio-voice-selector"
+              value={usingChanjingAudio ? selectedVoice : ""}
+              disabled={busy || !chanjingAudioAvailable}
+              aria-describedby={isFramevideo ? "pixel-framevideo-notice" : undefined}
+              onChange={event => {
+                const raw = event.target.value as Voice | "";
+                clearVoiceRelatedErrors();
+                if (!raw) {
+                  setVoice("");
+                  return;
+                }
+                if (raw === "chanjing_male" || raw === "chanjing_female") {
+                  const nextGender: Gender = raw === "chanjing_female" ? "female" : "male";
+                  if (nextGender !== avatarGender) setPublicAvatar("");
+                  setTransitionGender(nextGender);
+                }
+                setVoice(raw);
+              }}
+            >
+              <option value="">请选择具体视频音频…</option>
+              {config.chanjing_audio_voice_id ? (
+                <option
+                  value="chanjing"
+                  disabled={!isFramevideo && config.chanjing_audio_voice_source === 1}
+                >
+                  {config.chanjing_audio_voice_bound ? "已绑定个人声音" : "默认音色"} · {config.chanjing_audio_voice_name || config.chanjing_audio_voice_id}
+                  {!isFramevideo && config.chanjing_audio_voice_source === 1
+                    ? "（主站音色仅支持数字人口播，动画方案请改选公共音色或克隆 OpenAPI 音色）"
+                    : ""}
+                </option>
+              ) : (
+                <option value="chanjing">禅境音频 · 自动匹配中文公共音色</option>
+              )}
+              <option value="chanjing_male">禅境公共男声</option>
+              <option value="chanjing_female">禅境公共女声</option>
+            </select>
+          </Field>
+        )}
+      </div>
       {activeErrorText && (
         <p role="alert" className="error-text" data-testid="voice-panel-error" style={{ margin: "4px 0 8px" }}>
           {activeErrorText}
@@ -1047,114 +1167,18 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           role="status"
           data-testid="voice-preflight-warning"
           style={{
-            margin: "4px 0 10px",
-            padding: "9px 12px",
+            margin: "4px 0 8px",
+            padding: "8px 12px",
             borderRadius: 8,
             border: "1px solid #f59e0b",
             background: "#fffbeb",
             color: "#92400e",
-            fontSize: 12.5,
+            fontSize: 12,
             lineHeight: 1.5,
           }}
         >
           <strong>配音前置提醒：</strong>该配音服务最近一次调用返回「{config.audio_warnings[audioProvider]}」。为避免排队渲染失败，建议先确认账户余额/配置，或切换另一项可用配音服务。
         </div>
-      )}
-
-      {audioProvider === "minimax" && (
-        <Field label="选择 MiniMax 视频音频">
-          <select
-            data-testid="audio-voice-selector"
-            value={minimaxSelectValue}
-            disabled={busy || !minimaxAvailable}
-            aria-describedby={isFramevideo ? "pixel-framevideo-notice" : undefined}
-            onChange={event => {
-              const raw = event.target.value;
-              clearVoiceRelatedErrors();
-              setAudio(undefined);
-              setAuthorized(false);
-              if (!raw) {
-                setVoice("");
-                return;
-              }
-              if (raw === "male" || raw === "female") {
-                if (raw !== avatarGender) setPublicAvatar("");
-                setTransitionGender(raw);
-                setVoice(raw);
-                return;
-              }
-              if (raw === "minimax:upload") {
-                setVoice("minimax");
-                setCloneSource("upload");
-                return;
-              }
-              if (raw.startsWith("minimax:")) {
-                const recId = raw.slice("minimax:".length);
-                setVoice("minimax");
-                setCloneSource("saved");
-                if (recId && recId !== "__default__") setSelectedVoiceRecordId(recId);
-              }
-            }}
-          >
-            <option value="">请选择具体视频音频…</option>
-            <option value="male">默认男声</option>
-            <option value="female">默认女声</option>
-            {config.minimax_voice_configured && (config.minimax_voices?.length ? (
-              config.minimax_voices.map((item) => (
-                <option key={item.id} value={`minimax:${item.id}`}>
-                  我的克隆声音 · {item.voice_name}{item.is_default ? "（默认）" : ""}
-                </option>
-              ))
-            ) : (
-              <option value="minimax:__default__">
-                我的克隆声音 · {config.minimax_voice_name || "个人音色"}
-              </option>
-            ))}
-            <option value="minimax:upload">临时上传参考音频克隆</option>
-          </select>
-        </Field>
-      )}
-
-      {audioProvider === "chanjing" && (
-        <Field label="选择禅境视频音频">
-          <select
-            data-testid="audio-voice-selector"
-            value={usingChanjingAudio ? selectedVoice : ""}
-            disabled={busy || !chanjingAudioAvailable}
-            aria-describedby={isFramevideo ? "pixel-framevideo-notice" : undefined}
-            onChange={event => {
-              const raw = event.target.value as Voice | "";
-              clearVoiceRelatedErrors();
-              if (!raw) {
-                setVoice("");
-                return;
-              }
-              if (raw === "chanjing_male" || raw === "chanjing_female") {
-                const nextGender: Gender = raw === "chanjing_female" ? "female" : "male";
-                if (nextGender !== avatarGender) setPublicAvatar("");
-                setTransitionGender(nextGender);
-              }
-              setVoice(raw);
-            }}
-          >
-            <option value="">请选择具体视频音频…</option>
-            {config.chanjing_audio_voice_id ? (
-              <option
-                value="chanjing"
-                disabled={!isFramevideo && config.chanjing_audio_voice_source === 1}
-              >
-                {config.chanjing_audio_voice_bound ? "已绑定个人声音" : "默认音色"} · {config.chanjing_audio_voice_name || config.chanjing_audio_voice_id}
-                {!isFramevideo && config.chanjing_audio_voice_source === 1
-                  ? "（主站音色仅支持数字人口播，动画方案请改选公共音色或克隆 OpenAPI 音色）"
-                  : ""}
-              </option>
-            ) : (
-              <option value="chanjing">禅境音频 · 自动匹配中文公共音色</option>
-            )}
-            <option value="chanjing_male">禅境公共男声</option>
-            <option value="chanjing_female">禅境公共女声</option>
-          </select>
-        </Field>
       )}
 
       {audioProvider === "chanjing" && usingChanjingAudio && chanjingAudioAvailable && (
@@ -1226,11 +1250,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         <span className="muted">{sample.label}</span>
         <audio key={sample.url} aria-label={sample.label} controls preload="none" src={sample.url} />
       </div>}
-      {pickTransitionGender && <Field label="公共数字人形象性别"><select value={transitionGender} disabled={busy}
-        onChange={event => { setTransitionGender(event.target.value as Gender); setPublicAvatar(""); }}>
-        <option value="male">男性形象</option>
-        <option value="female">女性形象</option>
-      </select></Field>}
       {showPublicAvatars && <fieldset className="field" disabled={busy}>
         <legend>选择公共数字人形象</legend>
         <label className="check-row"><input type="radio" name="public-avatar" checked={!publicAvatar}
@@ -1325,7 +1344,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         提交后，当前稿件将由所选音频服务合成配音并驱动数字人生成视频，可能消耗数字人时长额度。
       </p>}
       {(!isFramevideo || job) && <>
-        <Field label={isFramevideo ? "调整提示词（可选）" : "导演与画面要求（可选）"}><textarea rows={3} maxLength={600} value={prompt}
+        <Field label={isFramevideo ? "调整提示词（可选）" : "导演与画面要求（可选）"}><textarea rows={2} maxLength={600} value={prompt}
           placeholder={isFramevideo
             ? "例：暖色、大字幕、封面文案：先查保障"
             : "例：第二段用柱状图对比保费，节奏紧凑，重点突出等待期和免赔额，不要配乐"}

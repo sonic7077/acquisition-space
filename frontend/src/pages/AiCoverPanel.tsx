@@ -282,17 +282,17 @@ export default function AiCoverPanel({
               </label>
             ))}
           </div>
-          <Field label="封面主标题（可选微调）">
-            <input
-              type="text"
-              maxLength={120}
-              value={coverTitle}
-              disabled={busy || running}
-              placeholder="默认使用当前稿件封面文案或标题"
-              onChange={(e) => setCoverTitle(e.target.value)}
-            />
-          </Field>
-          <div className="ai-cover-action-bar">
+          <div className="ai-cover-title-row">
+            <Field label="封面主标题（可选微调）">
+              <input
+                type="text"
+                maxLength={120}
+                value={coverTitle}
+                disabled={busy || running}
+                placeholder="默认使用当前稿件封面文案或标题"
+                onChange={(e) => setCoverTitle(e.target.value)}
+              />
+            </Field>
             <button
               type="button"
               className={previews.length ? "" : "primary"}
