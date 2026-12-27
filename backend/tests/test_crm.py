@@ -2513,4 +2513,40 @@ def test_crm_medical_checkup_timeline_skill_format(tmp_path):
         assert [rec['date'] for rec in thyroid_2['records']] == ['2026-06-10', '2026-12-18']
         assert '| 时间 | 检查发现 | 变化与解读 |' in d2['ai_summary']
 
+        # A second separate upload for the SAME member (`母亲`) with an earlier 2025 report merges into the SAME single document!
+        r3 = admin.post(
+            f'/api/crm/customers/{cid}/medical-reports',
+            data={
+                'member_name': '母亲',
+                'relation': '母亲',
+                'report_date': '2025-05-18',
+                'report_text': '检查日期：2025-05-18\n甲状腺超声：甲状腺右叶低回声结节 4.8x3.6mm（TI-RADS 3类）。',
+            },
+        )
+        assert r3.status_code == 200, r3.text
+        d3 = r3.json()
+        assert d3['id'] == d1['id']
+        assert d3['updated_count'] == 3
+        assert '资料日期范围：2025-05-18 至 2026-12-18。' in d3['ai_summary']
+        thyroid_3 = next(s for s in d3['timeline_data']['issue_sections'] if s['issue_name'] == '甲状腺结节')
+        assert [rec['date'] for rec in thyroid_3['records']] == ['2025-05-18', '2026-06-10', '2026-12-18']
+
+        det_after = admin.get(f'/api/crm/customers/{cid}').json()
+        assert len(det_after['medical_reports']) == 1
+
+        # Uploading for a DIFFERENT family member (`配偶`) creates a second independent timeline document
+        r_spouse = admin.post(
+            f'/api/crm/customers/{cid}/medical-reports',
+            data={
+                'member_name': '配偶',
+                'relation': '配偶',
+                'report_date': '2026-10-08',
+                'report_text': '检查日期：2026-10-08\n血尿酸 498 umol/L ↑（参考范围 208-428 umol/L）。',
+            },
+        )
+        assert r_spouse.status_code == 200
+        det_two = admin.get(f'/api/crm/customers/{cid}').json()
+        assert len(det_two['medical_reports']) == 2
+
+
 

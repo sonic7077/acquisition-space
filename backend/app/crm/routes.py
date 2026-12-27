@@ -20,6 +20,7 @@ from .ai_pipeline import (
     DEFAULT_SUMMARY_SKILL_PROMPT,
     EXCHANGE_FILE_CATEGORIES,
     generate_product_recommendation,
+    is_same_family_member_report,
     normalize_conversation_item,
     parse_virtual_export_files,
     parse_wechat_upload_files,
@@ -463,10 +464,96 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         cust_writable = can_record(db, user, cust, write=True)
         for idx, fu_item in enumerate(followups):
             fu_item['can_edit'] = bool(idx == 0 and cust_writable)
-        reports = [
-            as_record(r) for r in visible_crm(db, user, 'crm_medical_report')
+        raw_report_rows = [
+            r for r in visible_crm(db, user, 'crm_medical_report')
             if (r.payload or {}).get('customer_id') == customer_id
         ]
+        # Ensure one unified timeline document per family member (consolidate legacy multi-upload rows cleanly)
+        cust_name_for_med = str((cust.payload or {}).get('name') or (cust.payload or {}).get('wechat_name') or '客户')
+        grouped_med_rows: list[list[Record]] = []
+        for r_med in raw_report_rows:
+            rp_med = r_med.payload or {}
+            placed = False
+            for grp in grouped_med_rows:
+                gp0 = grp[0].payload or {}
+                if is_same_family_member_report(
+                    gp0,
+                    member_id=rp_med.get('member_id'),
+                    member_name=str(rp_med.get('member_name') or ''),
+                    relation=str(rp_med.get('relation') or '本人'),
+                    customer_name=cust_name_for_med,
+                ):
+                    grp.append(r_med)
+                    placed = True
+                    break
+            if not placed:
+                grouped_med_rows.append([r_med])
+
+        reports = []
+        for grp in grouped_med_rows:
+            primary_r = grp[0]
+            pp = dict(primary_r.payload or {})
+            if len(grp) > 1 or not isinstance(pp.get('timeline_data'), dict):
+                grp_chron = sorted(grp, key=lambda x: (str((x.payload or {}).get('report_date') or ''), x.created_at or ''))
+                merged_fids: list[str] = []
+                merged_fnames: list[str] = []
+                raw_chunks: list[str] = []
+                total_ver = 0
+                latest_dt = ''
+                for gr in grp_chron:
+                    gp = gr.payload or {}
+                    gdt = str(gp.get('report_date') or business_today())
+                    latest_dt = max(latest_dt, gdt)
+                    total_ver += max(1, int(gp.get('updated_count') or 1))
+                    for fid in (gp.get('file_ids') or ([gp['file_id']] if gp.get('file_id') else [])):
+                        if fid and str(fid) not in merged_fids:
+                            merged_fids.append(str(fid))
+                    g_names = list(gp.get('file_names') or ([gp['file_name']] if gp.get('file_name') else []))
+                    for fn in g_names:
+                        if fn and str(fn) not in merged_fnames:
+                            merged_fnames.append(str(fn))
+                    g_raw = str(gp.get('raw_text') or '').strip()
+                    if g_raw:
+                        src_hint = '、'.join(str(x) for x in g_names[:2] if x) or f'{gdt} 体检资料'
+                        raw_chunks.append(f'--- 检查记录（{gdt}｜{src_hint}）---\n{g_raw}')
+                merged_raw_txt = '\n\n'.join(raw_chunks) or str(pp.get('ai_summary') or '')
+                fast_res = summarize_medical_report(
+                    app,
+                    db,
+                    customer_name=cust_name_for_med,
+                    member_name=str(pp.get('member_name') or '本人'),
+                    relation=str(pp.get('relation') or '本人'),
+                    report_date=latest_dt or str(pp.get('report_date') or business_today()),
+                    report_text=merged_raw_txt,
+                    source_files=merged_fnames,
+                    allow_llm=False,
+                )
+                new_p = {
+                    **pp,
+                    'report_date': latest_dt or pp.get('report_date'),
+                    'title': fast_res['timeline_data']['headline'],
+                    'raw_text': merged_raw_txt[:40000],
+                    'file_id': merged_fids[0] if merged_fids else pp.get('file_id'),
+                    'file_name': merged_fnames[0] if merged_fnames else pp.get('file_name'),
+                    'file_ids': merged_fids,
+                    'file_names': merged_fnames,
+                    'timeline_data': fast_res['timeline_data'],
+                    'ai_summary': fast_res['ai_summary'],
+                    'abnormal_items': fast_res['abnormal_items'] or pp.get('abnormal_items') or [],
+                    'updated_count': total_ver if len(grp) > 1 else max(1, int(pp.get('updated_count') or 1)),
+                }
+                if cust_writable:
+                    primary_r.payload = new_p
+                    primary_r.updated_at = now()
+                    for extra_r in grp[1:]:
+                        if can_record(db, user, extra_r, write=True):
+                            mark_deleted(extra_r, user.id)
+                    db.flush()
+                    reports.append(as_record(primary_r))
+                else:
+                    reports.append({**as_record(primary_r), **new_p})
+            else:
+                reports.append(as_record(primary_r))
         policies = [
             as_record(r) for r in visible_crm(db, user, 'crm_policy')
             if (r.payload or {}).get('customer_id') == customer_id
@@ -794,28 +881,64 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             [m['file_name'] for m in file_metas],
         )
 
-        # Find previous summary for the same family member to support incremental merge
+        # Find existing timeline report(s) for the same family member so one member ALWAYS maintains ONE unified timeline document
+        cust_display_name = str(cp.get('name') or cp.get('wechat_name') or '客户')
         prev_reports = [
             r for r in visible_crm(db, user, 'crm_medical_report')
             if (r.payload or {}).get('customer_id') == customer_id
-            and (
-                (member_id and (r.payload or {}).get('member_id') == member_id)
-                or (r.payload or {}).get('member_name') == resolved_member
+            and is_same_family_member_report(
+                r.payload or {},
+                member_id=member_id or None,
+                member_name=resolved_member,
+                relation=resolved_relation,
+                customer_name=cust_display_name,
             )
         ]
         prev_summary = str((prev_reports[0].payload or {}).get('ai_summary') or '') if prev_reports else ''
-        history_entries = [dict(r.payload or {}) for r in prev_reports[:6]]
+        history_entries = [dict(r.payload or {}) for r in prev_reports[:8]]
+
+        new_file_names = [m['file_name'] for m in file_metas]
+        merged_file_ids: list[str] = []
+        merged_file_names: list[str] = []
+        hist_raw_blocks: list[str] = []
+        for pr in sorted(prev_reports, key=lambda x: (str((x.payload or {}).get('report_date') or ''), x.created_at or '')):
+            pp = pr.payload or {}
+            p_dt = str(pp.get('report_date') or business_today())
+            for fid in (pp.get('file_ids') or ([pp['file_id']] if pp.get('file_id') else [])):
+                if fid and str(fid) not in merged_file_ids:
+                    merged_file_ids.append(str(fid))
+            p_fnames = list(pp.get('file_names') or ([pp['file_name']] if pp.get('file_name') else []))
+            for fn in p_fnames:
+                if fn and str(fn) not in merged_file_names:
+                    merged_file_names.append(str(fn))
+            p_raw = str(pp.get('raw_text') or '').strip()
+            if p_raw:
+                if p_raw.startswith('--- 检查记录（'):
+                    hist_raw_blocks.append(p_raw)
+                else:
+                    p_src = '、'.join(str(x) for x in p_fnames[:2] if x) or f'{p_dt} 历史报告'
+                    hist_raw_blocks.append(f'--- 检查记录（{p_dt}｜{p_src}）---\n{p_raw}')
+
+        for m in file_metas:
+            if m['file_id'] not in merged_file_ids:
+                merged_file_ids.append(m['file_id'])
+            if m['file_name'] not in merged_file_names:
+                merged_file_names.append(m['file_name'])
+
+        new_src_label = '、'.join(new_file_names[:2]) or f'{resolved_date} 录入资料'
+        tagged_new_block = f'--- 检查记录（{resolved_date}｜{new_src_label}）---\n{extracted_text}'
+        full_merged_raw = '\n\n'.join([*hist_raw_blocks, tagged_new_block]).strip()
 
         ai_res = summarize_medical_report(
             app,
             db,
-            customer_name=cp.get('name') or cp.get('wechat_name') or '客户',
+            customer_name=cust_display_name,
             member_name=resolved_member,
             relation=resolved_relation,
             report_date=resolved_date,
-            report_text=extracted_text,
+            report_text=tagged_new_block,
             previous_summary=prev_summary,
-            source_files=[m['file_name'] for m in file_metas],
+            source_files=merged_file_names or new_file_names,
             history_entries=history_entries,
         )
 
@@ -824,14 +947,14 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             'file_category': 'medical',
             'file_category_label': '体检与医疗',
             'sender_role': 'customer',
-            'sender_label': 'AI体检异常总结',
+            'sender_label': '体检异常时间线总结',
             'sent_at': resolved_date,
         }
         kb_doc, _ = upsert_customer_kb_doc(
             db,
             user,
             wechat_name=wechat_name,
-            doc_title=f'{wechat_name}-体检报告总结-{resolved_member}',
+            doc_title=f'{wechat_name}-体检异常时间线-{resolved_member}',
             doc_path=f'体检报告总结_{resolved_member}.md',
             text=ai_res['ai_summary'],
             status='verified',
@@ -840,28 +963,27 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             extra_meta=med_extra,
         )
 
-        default_title = (
-            f'{resolved_member}体检报告（共 {len(file_metas)} 份原件 · {resolved_date}）'
-            if len(file_metas) > 1
-            else f'{resolved_member}体检报告（{resolved_date}）'
-        )
-        row = Record(
-            kind='crm_medical_report',
-            ip_id=None,
-            owner_id=user.id,
-            payload={
+        std_headline = str((ai_res.get('timeline_data') or {}).get('headline') or f'{resolved_member}｜异常问题时间线总结')
+        if prev_reports:
+            row = prev_reports[0]
+            old_p = dict(row.payload or {})
+            prev_ver = sum(max(1, int((r.payload or {}).get('updated_count') or 1)) for r in prev_reports)
+            latest_eff_date = max(str(old_p.get('report_date') or ''), resolved_date)
+            row.payload = {
+                **old_p,
                 'customer_id': customer_id,
-                'member_id': member_id or None,
+                'member_id': member_id or old_p.get('member_id'),
                 'member_name': resolved_member,
                 'relation': resolved_relation,
-                'report_date': resolved_date,
-                'title': title.strip() or default_title,
-                'raw_text': extracted_text[:40000],
-                'file_id': primary_meta['file_id'] if primary_meta else None,
-                'file_name': primary_meta['file_name'] if primary_meta else None,
-                'file_ids': [m['file_id'] for m in file_metas],
-                'file_names': [m['file_name'] for m in file_metas],
+                'report_date': latest_eff_date,
+                'title': title.strip() or std_headline,
+                'raw_text': full_merged_raw[:40000],
+                'file_id': primary_meta['file_id'] if primary_meta else old_p.get('file_id'),
+                'file_name': primary_meta['file_name'] if primary_meta else old_p.get('file_name'),
+                'file_ids': merged_file_ids,
+                'file_names': merged_file_names,
                 'uploaded_files_count': len(file_metas),
+                'total_files_count': len(merged_file_ids),
                 'timeline_data': ai_res.get('timeline_data'),
                 'ai_summary': ai_res['ai_summary'],
                 'abnormal_items': ai_res['abnormal_items'],
@@ -869,11 +991,44 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 'follow_up_checks': ai_res['follow_up_checks'],
                 'ai_mode': ai_res['ai_mode'],
                 'kb_doc_id': kb_doc.id,
-                'updated_count': 1,
-            },
-        )
-        db.add(row)
-        db.flush()
+                'updated_count': prev_ver + 1,
+            }
+            row.updated_at = now()
+            for dup_r in prev_reports[1:]:
+                if can_record(db, user, dup_r, write=True):
+                    mark_deleted(dup_r, user.id)
+            db.flush()
+        else:
+            row = Record(
+                kind='crm_medical_report',
+                ip_id=None,
+                owner_id=user.id,
+                payload={
+                    'customer_id': customer_id,
+                    'member_id': member_id or None,
+                    'member_name': resolved_member,
+                    'relation': resolved_relation,
+                    'report_date': resolved_date,
+                    'title': title.strip() or std_headline,
+                    'raw_text': full_merged_raw[:40000],
+                    'file_id': primary_meta['file_id'] if primary_meta else None,
+                    'file_name': primary_meta['file_name'] if primary_meta else None,
+                    'file_ids': merged_file_ids,
+                    'file_names': merged_file_names,
+                    'uploaded_files_count': len(file_metas),
+                    'total_files_count': len(merged_file_ids),
+                    'timeline_data': ai_res.get('timeline_data'),
+                    'ai_summary': ai_res['ai_summary'],
+                    'abnormal_items': ai_res['abnormal_items'],
+                    'underwriting_notes': ai_res['underwriting_notes'],
+                    'follow_up_checks': ai_res['follow_up_checks'],
+                    'ai_mode': ai_res['ai_mode'],
+                    'kb_doc_id': kb_doc.id,
+                    'updated_count': 1,
+                },
+            )
+            db.add(row)
+            db.flush()
         _sync_member_health_notes(
             db,
             cust,
@@ -892,30 +1047,47 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         p = dict(row.payload or {})
         cust = require_crm_row(db, user, p['customer_id'], 'crm_customer', write=True)
         extra_text = str(data.get('append_text') or '').strip()
-        merged_raw = (p.get('raw_text') or '') + (f'\n\n--- 补充更新（{business_today()}）---\n{extra_text}' if extra_text else '')
-        prev_other_reports = [
-            dict(r.payload or {})
-            for r in visible_crm(db, user, 'crm_medical_report')
+        eff_refresh_date = str(data.get('report_date') or '').strip() or infer_report_date_from_text_or_filename(extra_text, []) if extra_text else str(p.get('report_date') or business_today())
+        base_prev_raw = str(p.get('raw_text') or '').strip()
+        prev_dt = str(p.get('report_date') or business_today())
+        rep_source_files = list(p.get('file_names') or ([p['file_name']] if p.get('file_name') else []))
+        if base_prev_raw and not base_prev_raw.startswith('--- 检查记录（'):
+            base_src = '、'.join(str(x) for x in rep_source_files[:2] if x) or f'{prev_dt} 体检资料'
+            base_prev_raw = f'--- 检查记录（{prev_dt}｜{base_src}）---\n{base_prev_raw}'
+        merged_raw = base_prev_raw + (
+            f'\n\n--- 检查记录（{eff_refresh_date}｜{eff_refresh_date} 补充复查记录）---\n{extra_text}'
+            if extra_text
+            else ''
+        )
+        cust_disp_name = str((cust.payload or {}).get('name') or (cust.payload or {}).get('wechat_name') or '客户')
+        prev_other_rows = [
+            r for r in visible_crm(db, user, 'crm_medical_report')
             if r.id != report_id
             and (r.payload or {}).get('customer_id') == cust.id
-            and (
-                (p.get('member_id') and (r.payload or {}).get('member_id') == p.get('member_id'))
-                or (r.payload or {}).get('member_name') == p.get('member_name')
+            and is_same_family_member_report(
+                r.payload or {},
+                member_id=p.get('member_id'),
+                member_name=str(p.get('member_name') or '本人'),
+                relation=str(p.get('relation') or '本人'),
+                customer_name=cust_disp_name,
             )
         ]
-        rep_source_files = list(p.get('file_names') or ([p['file_name']] if p.get('file_name') else []))
+        prev_other_reports = [dict(r.payload or {}) for r in prev_other_rows]
         ai_res = summarize_medical_report(
             app,
             db,
-            customer_name=(cust.payload or {}).get('name') or '客户',
+            customer_name=cust_disp_name,
             member_name=p.get('member_name') or '本人',
             relation=p.get('relation') or '本人',
-            report_date=str(data.get('report_date') or p.get('report_date') or business_today()),
+            report_date=eff_refresh_date,
             report_text=merged_raw,
             previous_summary=str(p.get('ai_summary') or ''),
             source_files=rep_source_files,
             history_entries=prev_other_reports[:6],
         )
+        for dup_r in prev_other_rows:
+            if can_record(db, user, dup_r, write=True):
+                mark_deleted(dup_r, user.id)
         wechat_name = (cust.payload or {}).get('wechat_name') or (cust.payload or {}).get('name') or '微信客户'
         kb_doc, _ = upsert_customer_kb_doc(
             db,

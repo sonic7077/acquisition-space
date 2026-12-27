@@ -356,7 +356,7 @@ button.primary.crm-solid-danger-btn:active:not(:disabled) {
 }
 
 /* =========================================================
-   Medical Checkup Timeline Skill UI (medical-checkup-timeline)
+   Medical Checkup Timeline Skill UI — Pure Unified Writing Block
    ========================================================= */
 
 .crm-med-member-filter-bar {
@@ -388,10 +388,10 @@ button.primary.crm-solid-danger-btn:active:not(:disabled) {
 }
 .crm-med-member-pill.is-active,
 .crm-med-member-pill.is-active:hover:not(:disabled) {
-  background: linear-gradient(135deg, #0f766e 0%, #0d9488 100%);
+  background: #0f766e;
   border-color: #0f766e;
   color: #ffffff;
-  box-shadow: 0 2px 6px rgba(13, 148, 136, 0.24);
+  box-shadow: 0 1px 4px rgba(15, 118, 110, 0.2);
 }
 
 .crm-med-timeline-stack {
@@ -400,100 +400,59 @@ button.primary.crm-solid-danger-btn:active:not(:disabled) {
   margin-bottom: 16px;
 }
 
-.crm-med-timeline-card {
-  border: 1px solid #dbe4f0;
-  border-radius: 14px;
+/* Unified Single Writing-Block Document Container */
+.crm-med-doc-sheet {
+  border: 1px solid #dbe2ec;
+  border-radius: 12px;
   background: #ffffff;
   overflow: hidden;
-  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
 }
 
-.crm-med-card-head {
+.crm-med-doc-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
-  padding: 14px 18px;
-  background: linear-gradient(135deg, #f0fdfa 0%, #f8fafc 55%, #eff6ff 100%);
+  padding: 9px 16px;
+  background: #f8fafc;
   border-bottom: 1px solid #e2e8f0;
 }
 
-.crm-med-head-left {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-  flex: 1 1 280px;
-}
-
-.crm-med-head-icon {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-  background: linear-gradient(135deg, #0d9488 0%, #0284c7 100%);
-  color: #ffffff;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  box-shadow: 0 3px 8px rgba(13, 148, 136, 0.24);
-}
-
-.crm-med-head-titles {
-  display: grid;
-  gap: 3px;
-  min-width: 0;
-}
-
-.crm-med-headline-row {
+.crm-med-doc-meta-left {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  font-size: 12px;
+  color: #64748b;
 }
 
-.crm-med-headline {
-  margin: 0;
-  font-size: 15.5px;
-  font-weight: 700;
-  color: #0f172a;
-  letter-spacing: -0.2px;
-}
-
-.crm-med-skill-badge {
+.crm-med-doc-tag {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 700;
-  background: #ccfbf1;
+  border-radius: 6px;
+  background: #f0fdfa;
   color: #0f766e;
-  border: 1px solid #99f6e4;
+  border: 1px solid #ccfbf1;
+  font-size: 11.5px;
+  font-weight: 600;
 }
 
-.crm-med-head-sub {
-  font-size: 12px;
-  color: #64748b;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.crm-med-head-actions {
+.crm-med-doc-actions {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
 }
 
-.crm-med-head-actions button,
-.crm-med-head-actions a.crm-btn-link {
-  min-height: 31px;
-  padding: 5px 10px;
+.crm-med-doc-actions button,
+.crm-med-doc-actions a.crm-btn-link {
+  min-height: 29px;
+  padding: 4px 10px;
   font-size: 12px;
 }
 
@@ -502,15 +461,15 @@ button.primary.crm-solid-danger-btn:active:not(:disabled) {
   align-items: center;
   background: #e2e8f0;
   padding: 2px;
-  border-radius: 8px;
+  border-radius: 7px;
   gap: 2px;
 }
 
 .crm-med-view-switch button {
-  min-height: 27px;
-  padding: 3px 10px;
+  min-height: 25px;
+  padding: 2px 10px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 5px;
   background: transparent;
   color: #475569;
   font-size: 11.5px;
@@ -521,405 +480,141 @@ button.primary.crm-solid-danger-btn:active:not(:disabled) {
 .crm-med-view-switch button.is-active,
 .crm-med-view-switch button.is-active:hover:not(:disabled) {
   background: #ffffff;
-  color: #0f766e;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+  color: #0f172a;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
-.crm-med-card-body {
-  padding: 16px 18px;
-  display: grid;
-  gap: 14px;
+/* Clean Continuous Markdown Writing-Block Paper Typography */
+.crm-med-doc-paper {
+  padding: 22px 26px 24px;
+  background: #ffffff;
+  color: #1e293b;
+  font-size: 13.5px;
+  line-height: 1.78;
+  text-align: left;
 }
 
-/* Top Metadata Verification Grid (Date Range, Dedup, Urgent Notice, Data Gaps) */
-.crm-med-meta-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-@media (max-width: 860px) {
-  .crm-med-meta-grid {
-    grid-template-columns: 1fr;
+@media (max-width: 640px) {
+  .crm-med-doc-paper {
+    padding: 16px 15px 18px;
   }
 }
 
-.crm-med-meta-box {
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  display: grid;
-  gap: 4px;
-  align-content: start;
-}
-
-.crm-med-meta-box.is-urgent-calm {
-  background: #f0fdf4;
-  border-color: #bbf7d0;
-}
-
-.crm-med-meta-box.is-urgent-alert {
-  background: #fef2f2;
-  border-color: #fecaca;
-}
-
-.crm-med-meta-label {
-  font-size: 11px;
+.crm-med-doc-h1 {
+  margin: 0 0 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid #e2e8f0;
+  font-size: 18px;
   font-weight: 700;
-  color: #64748b;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+  color: #0f172a;
+  line-height: 1.4;
+  letter-spacing: -0.2px;
 }
 
-.crm-med-meta-box.is-urgent-calm .crm-med-meta-label {
-  color: #15803d;
-}
-.crm-med-meta-box.is-urgent-alert .crm-med-meta-label {
-  color: #b91c1c;
-}
-
-.crm-med-meta-val {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: #1e293b;
-  line-height: 1.5;
-}
-
-.crm-med-gap-strip {
-  padding: 8px 12px;
-  border-radius: 9px;
-  background: #fffbeb;
-  border: 1px solid #fde68a;
-  color: #92400e;
-  font-size: 12px;
-  line-height: 1.55;
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-}
-.crm-med-gap-strip svg {
-  flex-shrink: 0;
-  margin-top: 2px;
-}
-
-/* Executive Summary & Original Report Priority Follow-ups */
-.crm-med-overview-box {
-  padding: 12px 14px;
-  border-radius: 10px;
-  background: linear-gradient(135deg, #f8fbff 0%, #f0fdfa 100%);
-  border: 1px solid #bae6fd;
-  display: grid;
-  gap: 8px;
-}
-
-.crm-med-overview-title {
-  font-size: 12.5px;
-  font-weight: 700;
-  color: #0369a1;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.crm-med-overview-text {
-  margin: 0;
+.crm-med-doc-intro {
+  margin: 0 0 18px;
   font-size: 13px;
-  color: #0f172a;
-  line-height: 1.65;
+  color: #475569;
+  line-height: 1.72;
 }
 
-.crm-med-priority-list {
-  margin: 2px 0 0;
-  padding: 8px 11px;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.85);
-  border: 1px dashed #7dd3fc;
-  display: grid;
-  gap: 5px;
+.crm-med-doc-section {
+  margin-top: 18px;
 }
 
-.crm-med-priority-head {
-  font-size: 11.5px;
+.crm-med-doc-h2 {
+  margin: 0 0 8px;
+  font-size: 15px;
   font-weight: 700;
-  color: #0f766e;
+  color: #0f172a;
+  line-height: 1.45;
 }
 
-.crm-med-priority-item {
-  font-size: 12.5px;
+.crm-med-doc-p {
+  margin: 0 0 8px;
   color: #1e293b;
-  line-height: 1.5;
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  flex-wrap: wrap;
+  line-height: 1.75;
 }
 
-.crm-med-basis-tag {
-  font-size: 11px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: #e0f2fe;
-  color: #0369a1;
-  font-weight: 600;
-}
-
-/* Problem-Grouped Timeline Issue Cards */
-.crm-med-issues-list {
-  display: grid;
-  gap: 12px;
-}
-
-.crm-med-issue-card {
-  border: 1px solid #e2e8f0;
-  border-left: 4px solid #0d9488;
-  border-radius: 11px;
-  background: #ffffff;
-  padding: 13px 15px;
-  display: grid;
-  gap: 10px;
-}
-.crm-med-issue-card.is-high {
-  border-left-color: #ef4444;
-  background: linear-gradient(180deg, #fffafa 0%, #ffffff 36px);
-}
-.crm-med-issue-card.is-medium {
-  border-left-color: #f59e0b;
-  background: linear-gradient(180deg, #fffdf7 0%, #ffffff 36px);
-}
-.crm-med-issue-card.is-low {
-  border-left-color: #14b8a6;
-}
-
-.crm-med-issue-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.crm-med-issue-title-wrap {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.crm-med-issue-index {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  background: #0f172a;
-  color: #ffffff;
-  font-size: 11px;
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-.crm-med-issue-card.is-high .crm-med-issue-index {
-  background: #dc2626;
-}
-.crm-med-issue-card.is-medium .crm-med-issue-index {
-  background: #d97706;
-}
-.crm-med-issue-card.is-low .crm-med-issue-index {
-  background: #0d9488;
-}
-
-.crm-med-issue-name {
-  font-size: 14.5px;
-  font-weight: 700;
-  color: #0f172a;
-}
-
-.crm-med-issue-conclusion {
-  margin: 0;
-  font-size: 12.8px;
-  color: #334155;
-  line-height: 1.6;
-  padding: 6px 10px;
+.crm-med-doc-single-line {
+  margin: 6px 0 8px;
+  padding: 8px 12px;
   background: #f8fafc;
-  border-radius: 7px;
-  border: 1px solid #eef2f7;
+  border-left: 3px solid #cbd5e1;
+  border-radius: 0 6px 6px 0;
+  color: #0f172a;
+  font-size: 13.2px;
+  line-height: 1.7;
 }
 
-/* Single-Checkup Timeline Node Paragraph */
-.crm-med-single-node {
-  position: relative;
-  padding: 10px 12px 10px 16px;
-  border-radius: 9px;
-  border: 1px solid #e2e8f0;
-  background: #fcfdff;
+.crm-med-doc-ul {
+  margin: 6px 0 0;
+  padding-left: 20px;
+  color: #334155;
   display: grid;
-  gap: 6px;
-}
-.crm-med-single-node::before {
-  content: "";
-  position: absolute;
-  left: 6px;
-  top: 14px;
-  bottom: 14px;
-  width: 3px;
-  border-radius: 999px;
-  background: #bae6fd;
-}
-
-.crm-med-node-row {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 12.8px;
-  line-height: 1.6;
-  color: #1e293b;
-}
-
-.crm-med-date-badge {
-  display: inline-flex;
-  align-items: center;
   gap: 4px;
-  padding: 2px 8px;
-  border-radius: 6px;
-  background: #eff6ff;
-  color: #1d4ed8;
-  border: 1px solid #bfdbfe;
-  font-size: 11.5px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 
-/* Multi-Checkup Longitudinal Comparison Table (时间｜检查发现｜变化与解读) */
-.crm-med-compare-wrap {
+.crm-med-doc-ul li {
+  line-height: 1.68;
+}
+
+.crm-med-doc-table-wrap {
+  margin: 10px 0;
   width: 100%;
   overflow-x: auto;
   border: 1px solid #e2e8f0;
-  border-radius: 9px;
+  border-radius: 8px;
 }
 
-table.crm-med-compare-table {
+table.crm-med-doc-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12.5px;
+  font-size: 13px;
 }
 
-table.crm-med-compare-table th {
-  background: #f1f5f9;
+table.crm-med-doc-table th {
+  background: #f8fafc;
   color: #334155;
   font-weight: 700;
-  font-size: 12px;
+  font-size: 12.5px;
   padding: 8px 12px;
   text-align: left !important;
   border-bottom: 1px solid #e2e8f0;
 }
 
-table.crm-med-compare-table td {
+table.crm-med-doc-table td {
   padding: 9px 12px;
   text-align: left !important;
   vertical-align: top;
   color: #1e293b;
-  line-height: 1.55;
+  line-height: 1.62;
   border-bottom: 1px solid #f1f5f9;
 }
 
-table.crm-med-compare-table tr:last-child td {
+table.crm-med-doc-table tr:last-child td {
   border-bottom: 0;
 }
 
-table.crm-med-compare-table td:first-child {
-  width: 128px;
+table.crm-med-doc-table td:first-child {
+  width: 120px;
   white-space: nowrap;
-}
-
-/* Issue Footer: Current Focus (目前重点) & Traceable Sources (来源回溯) */
-.crm-med-issue-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding-top: 8px;
-  border-top: 1px dashed #e2e8f0;
-  font-size: 12px;
-}
-
-.crm-med-focus-text {
-  color: #0f766e;
+  font-variant-numeric: tabular-nums;
   font-weight: 600;
-  line-height: 1.5;
+  color: #0f172a;
 }
 
-.crm-med-source-chips {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-}
-
-.crm-med-source-chip {
-  display: inline-flex;
-  align-items: center;
-  padding: 1.5px 8px;
-  border-radius: 6px;
-  background: #f1f5f9;
-  color: #475569;
-  border: 1px solid #cbd5e1;
-  font-size: 11px;
-  font-weight: 500;
-}
-
-/* Unified Copyable Markdown Writing Block View */
-.crm-med-writing-block {
-  border: 1px solid #cbd5e1;
-  border-radius: 10px;
-  background: #f8fafc;
-  overflow: hidden;
-}
-
-.crm-med-writing-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 12px;
-  background: #f1f5f9;
-  border-bottom: 1px solid #e2e8f0;
-  font-size: 12px;
-  color: #334155;
-  font-weight: 600;
-}
-
-.crm-med-writing-pre {
+.crm-med-raw-pre {
   margin: 0;
-  padding: 14px 16px;
+  padding: 20px 24px;
   white-space: pre-wrap;
   word-break: break-word;
-  font-family: "PingFang SC", "Noto Sans SC", ui-sans-serif, system-ui, sans-serif;
-  font-size: 13px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "PingFang SC", monospace;
+  font-size: 12.8px;
   line-height: 1.75;
   color: #0f172a;
-  max-height: 460px;
-  overflow-y: auto;
   background: #ffffff;
-}
-
-/* Advisor Underwriting Helper Footer */
-.crm-med-uw-details {
-  border: 1px solid #e2e8f0;
-  border-radius: 9px;
-  background: #f8fafc;
-  padding: 8px 12px;
-  font-size: 12px;
-  color: #475569;
-}
-
-.crm-med-uw-details > summary {
-  cursor: pointer;
-  font-weight: 600;
-  color: #334155;
-  user-select: none;
+  max-height: 540px;
+  overflow-y: auto;
 }
 

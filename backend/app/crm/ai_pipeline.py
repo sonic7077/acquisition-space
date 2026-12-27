@@ -1795,76 +1795,113 @@ def _build_person_designation(customer_name: str, member_name: str, relation: st
     return f'{m_name}（{rel}）'
 
 
+def is_same_family_member_report(
+    ep: dict[str, Any],
+    *,
+    member_id: str | None,
+    member_name: str,
+    relation: str,
+    customer_name: str = '',
+) -> bool:
+    """Return True if an existing `crm_medical_report` payload belongs to the exact same family member."""
+    if member_id and ep.get('member_id') and str(ep.get('member_id')) == str(member_id):
+        return True
+    target_design = _build_person_designation(customer_name, member_name, relation).strip().lower()
+    ep_design = _build_person_designation(
+        customer_name,
+        str(ep.get('member_name') or ''),
+        str(ep.get('relation') or '本人'),
+    ).strip().lower()
+    if target_design and target_design == ep_design:
+        return True
+    t_rel = str(relation or '本人').strip()
+    e_rel = str(ep.get('relation') or '本人').strip()
+    if t_rel == '本人' and e_rel == '本人':
+        return True
+    if t_rel in ('配偶', '父亲', '母亲', '岳父', '岳母') and t_rel == e_rel:
+        t_nm = str(member_name or '').strip()
+        e_nm = str(ep.get('member_name') or '').strip()
+        if not t_nm or not e_nm or t_nm == t_rel or e_nm == e_rel or t_nm.lower() == e_nm.lower():
+            return True
+    return False
+
+
 def _render_medical_timeline_markdown(timeline_data: dict[str, Any]) -> str:
-    """Render canonical copyable Markdown summary strictly conforming to `medical-checkup-timeline/SKILL.md`."""
+    """Render pure, unified copyable Markdown summary strictly conforming to `medical-checkup-timeline/SKILL.md`."""
     headline = str(timeline_data.get('headline') or '受检人｜异常问题时间线总结').strip()
-    date_range = str(timeline_data.get('date_range') or '未注明日期').strip()
-    dedup_note = str(timeline_data.get('dedup_note') or '已按同一检查日期与内容去重核对，重复截图/页面只计一次').strip()
-    data_gaps = str(timeline_data.get('data_gaps') or '未发现明显缺页；历史材料仅反映各报告日期的情况').strip()
+    date_range_raw = str(timeline_data.get('date_range') or '未注明日期').strip()
+    date_range_disp = re.sub(r'\s*~\s*', ' 至 ', date_range_raw)
+    dedup_note = str(
+        timeline_data.get('dedup_note') or '已按同一检查日期与内容去重核对，重复截图/页面只计一次'
+    ).strip().rstrip('。；;')
+    data_gaps = str(
+        timeline_data.get('data_gaps') or '未发现明显缺页；历史材料仅反映各报告日期的情况'
+    ).strip().rstrip('。；;')
     if '历史材料仅反映各报告日期的情况' not in data_gaps:
-        data_gaps = f"{data_gaps.rstrip('。；;')}；历史材料仅反映各报告日期的情况。"
-    urgent_notice = str(timeline_data.get('urgent_notice') or '现有报告未提供紧急就医提示').strip()
+        data_gaps = f'{data_gaps}；历史材料仅反映各报告日期的情况'
+    urgent_notice = str(timeline_data.get('urgent_notice') or '现有报告未提供紧急就医提示').strip().rstrip('。')
     overview = str(timeline_data.get('overview') or '').strip()
-    priority_followups = timeline_data.get('priority_followups') if isinstance(timeline_data.get('priority_followups'), list) else []
+    priority_followups = (
+        timeline_data.get('priority_followups') if isinstance(timeline_data.get('priority_followups'), list) else []
+    )
     sections = timeline_data.get('issue_sections') if isinstance(timeline_data.get('issue_sections'), list) else []
 
+    intro_line = f'资料日期范围：{date_range_disp}。{dedup_note}。{data_gaps}。'
     lines = [
         f'# {headline}',
         '',
-        f'- **资料日期范围**：{date_range}',
-        f'- **去重与资料核对**：{dedup_note}',
-        f'- **资料缺口与时效说明**：{data_gaps}',
-        f'- **紧急就医提示**：{urgent_notice}',
+        intro_line,
         '',
-        '## 主要发现概括',
+        '## 主要发现与复查提示',
         overview or '本次已对现有报告中直接可见的异常指标与影像提示按问题归并整理。',
     ]
 
-    if priority_followups:
-        lines.extend(['', '### 原报告复查与就诊建议（按原文依据列出）'])
-        for pf in priority_followups:
-            if isinstance(pf, dict):
-                item_txt = str(pf.get('advice') or pf.get('item') or '').strip()
-                basis_txt = str(pf.get('basis') or pf.get('source') or '').strip()
-                if item_txt:
-                    lines.append(f'- {item_txt}' + (f'（原文依据：{basis_txt}）' if basis_txt else ''))
-            elif str(pf).strip():
-                lines.append(f'- {str(pf).strip()}')
+    for pf in priority_followups:
+        if isinstance(pf, dict):
+            item_txt = str(pf.get('advice') or pf.get('item') or '').strip()
+            basis_txt = str(pf.get('basis') or pf.get('source') or '').strip()
+            if item_txt:
+                lines.append(
+                    f'- **原报告建议复查事项**：{item_txt}' + (f'（依据：{basis_txt}）' if basis_txt else '')
+                )
+        elif str(pf).strip():
+            lines.append(f'- **原报告建议复查事项**：{str(pf).strip()}')
 
-    if sections:
-        lines.extend(['', '## 按异常问题时间线分节'])
-        for idx, sec in enumerate(sections, start=1):
-            if not isinstance(sec, dict):
-                continue
-            iname = str(sec.get('issue_name') or f'异常问题 {idx}').strip()
-            concl = str(sec.get('conclusion') or '').strip()
-            focus = str(sec.get('current_focus') or '建议携原报告向医生确认').strip()
-            srcs = sec.get('sources') if isinstance(sec.get('sources'), list) else []
-            src_str = '、'.join(str(x).strip() for x in srcs if str(x).strip()) or date_range
-            recs = [r for r in (sec.get('records') or []) if isinstance(r, dict)]
-            recs.sort(key=lambda r: str(r.get('date') or ''))
+    lines.append(f'- **紧急提示**：{urgent_notice}。')
 
-            lines.extend(['', f'### {idx}. {iname}'])
-            if concl:
-                lines.append(f'**结论**：{concl}')
+    for idx, sec in enumerate(sections, start=1):
+        if not isinstance(sec, dict):
+            continue
+        iname = str(sec.get('issue_name') or f'异常问题 {idx}').strip()
+        concl = str(sec.get('conclusion') or '').strip()
+        focus = str(sec.get('current_focus') or '建议携原报告向医生确认').strip()
+        srcs = sec.get('sources') if isinstance(sec.get('sources'), list) else []
+        src_str = '、'.join(str(x).strip() for x in srcs if str(x).strip()) or date_range_disp
+        recs = [r for r in (sec.get('records') or []) if isinstance(r, dict)]
+        recs.sort(key=lambda r: str(r.get('date') or ''))
+
+        lines.extend(['', f'## {idx}. {iname}'])
+        if concl:
+            lines.append(f'结论：{concl}')
+        if len(recs) >= 2:
             lines.append('')
-            if len(recs) >= 2:
-                lines.append('| 时间 | 检查发现 | 变化与解读 |')
-                lines.append('| --- | --- | --- |')
-                for r in recs:
-                    dt = str(r.get('date') or date_range).replace('|', '｜').strip()
-                    fd = str(r.get('finding') or '详见原报告').replace('|', '｜').strip()
-                    ch = str(r.get('change_interpretation') or '按报告可见记录对照').replace('|', '｜').strip()
-                    lines.append(f'| {dt} | {fd} | {ch} |')
-            elif len(recs) == 1:
-                r0 = recs[0]
-                dt = str(r0.get('date') or date_range).strip()
-                fd = str(r0.get('finding') or '详见原报告').strip()
-                ch = str(r0.get('change_interpretation') or '本次报告首次记载').strip()
-                lines.append(f'- **{dt}** ｜ **检查发现**：{fd} ｜ **变化与解读**：{ch}')
+            lines.append('| 时间 | 检查发现 | 变化与解读 |')
+            lines.append('| --- | --- | --- |')
+            for r in recs:
+                dt = str(r.get('date') or date_range_raw).replace('|', '｜').strip()
+                fd = str(r.get('finding') or '详见原报告').replace('|', '｜').strip()
+                ch = str(r.get('change_interpretation') or '按报告可见记录对照').replace('|', '｜').strip()
+                lines.append(f'| {dt} | {fd} | {ch} |')
             lines.append('')
-            lines.append(f'- **目前重点**：{focus}')
-            lines.append(f'- **来源回溯**：{src_str}')
+        elif len(recs) == 1:
+            r0 = recs[0]
+            dt = str(r0.get('date') or date_range_raw).strip()
+            fd = str(r0.get('finding') or '详见原报告').strip()
+            ch = str(r0.get('change_interpretation') or '本次报告首次记载').strip()
+            lines.append(f'{dt}｜{fd}｜{ch}')
+            lines.append('')
+        lines.append(f'- **目前重点**：{focus}')
+        lines.append(f'- **来源**：{src_str}')
 
     return '\n'.join(lines).strip()
 
@@ -1892,16 +1929,30 @@ def _parse_dated_medical_segments(
         hs_files = h.get('file_names') or ([h['file_name']] if h.get('file_name') else [])
         hs = '、'.join(str(x) for x in hs_files[:2] if x) or f'{hd} 历史报告'
         htxt = _redact_medical_pii(str(h.get('raw_text') or ''))
+        h_cur_d, h_cur_s = hd, hs
         for ln in htxt.splitlines():
             clean_ln = ln.strip()
-            if clean_ln and not clean_ln.startswith(('【附件：', '--- 补充更新')):
-                raw_entries.append((hd, hs, clean_ln))
+            if not clean_ln:
+                continue
+            chk_m = re.match(r'^---\s*检查记录[（(](20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})(?:[｜|](.+?))?[)）]\s*---$', clean_ln)
+            if chk_m:
+                h_cur_d = _norm_ymd(chk_m.group(1))
+                h_cur_s = (chk_m.group(2) or hs).strip()
+                continue
+            if clean_ln.startswith(('【附件：', '--- 补充更新')):
+                continue
+            raw_entries.append((h_cur_d, h_cur_s, clean_ln))
 
     cur_date = _norm_ymd(default_date)
     cur_source = base_source
     for ln in _redact_medical_pii(report_text).splitlines():
         s = ln.strip()
         if not s:
+            continue
+        chk_m = re.match(r'^---\s*检查记录[（(](20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})(?:[｜|](.+?))?[)）]\s*---$', s)
+        if chk_m:
+            cur_date = _norm_ymd(chk_m.group(1))
+            cur_source = (chk_m.group(2) or base_source).strip()
             continue
         att_m = re.match(r'^【附件[：:]\s*(.+?)】$', s)
         if att_m:
@@ -1950,6 +2001,7 @@ def summarize_medical_report(
     previous_summary: str = '',
     source_files: list[str] | None = None,
     history_entries: list[dict[str, Any]] | None = None,
+    allow_llm: bool = True,
 ) -> dict[str, Any]:
     """Generate structured medical checkup timeline summary following `medical-checkup-timeline/SKILL.md`."""
     person_label = _build_person_designation(customer_name, member_name, relation)
@@ -2003,18 +2055,22 @@ def summarize_medical_report(
         f'  "follow_up_checks": ["待核实或补充的报告页/复查资料"]\n'
         f'}}'
     )
-    llm_raw = call_crm_llm(
-        app,
-        db,
-        system_prompt=(
-            '你是严谨的体检异常时间线整理助手（medical-checkup-timeline）。'
-            '严格基于报告直接可见数值、影像与原文描述归并问题并按时间从早到晚排列，绝不越界推断病名或自行开具诊疗/随访间隔，输出合法 JSON。'
-        ),
-        user_prompt=prompt,
-        max_tokens=2200,
-        temperature=0.1,
+    llm_raw = (
+        call_crm_llm(
+            app,
+            db,
+            system_prompt=(
+                '你是严谨的体检异常时间线整理助手（medical-checkup-timeline）。'
+                '严格基于报告直接可见数值、影像与原文描述归并问题并按时间从早到晚排列，绝不越界推断病名或自行开具诊疗/随访间隔，输出合法 JSON。'
+            ),
+            user_prompt=prompt,
+            max_tokens=2200,
+            temperature=0.1,
+        )
+        if allow_llm
+        else ''
     )
-    parsed = extract_json_object(llm_raw)
+    parsed = extract_json_object(llm_raw) if llm_raw else None
     if parsed and (isinstance(parsed.get('issue_sections'), list) or str(parsed.get('summary_markdown') or '').strip()):
         raw_sections = parsed.get('issue_sections') if isinstance(parsed.get('issue_sections'), list) else []
         norm_sections = []
@@ -2051,7 +2107,7 @@ def summarize_medical_report(
             'priority_followups': parsed.get('priority_followups') if isinstance(parsed.get('priority_followups'), list) else [],
             'issue_sections': norm_sections,
         }
-        rendered_md = str(parsed.get('summary_markdown') or '').strip() or _render_medical_timeline_markdown(timeline_data)
+        rendered_md = _render_medical_timeline_markdown(timeline_data)
         ab_items = parsed.get('abnormal_items') if isinstance(parsed.get('abnormal_items'), list) else []
         if not ab_items and norm_sections:
             ab_items = [

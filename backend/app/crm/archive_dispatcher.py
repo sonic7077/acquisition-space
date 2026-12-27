@@ -11,13 +11,14 @@ import re
 from typing import Any
 import zipfile
 
-from ..db import Record, business_today, now, uid
+from ..db import Record, business_today, mark_deleted, now, uid
 from .ai_pipeline import (
     EXCHANGE_FILE_CATEGORY_MAP,
     MEDIA_IMAGE_EXTENSIONS,
     call_crm_llm,
     classify_customer_exchange_file,
     extract_json_object,
+    is_same_family_member_report,
     summarize_medical_report,
 )
 from .file_extractor import (
@@ -667,68 +668,149 @@ def upsert_auto_medical_report_record(
             return row, False
 
     cp = cust.payload or {}
+    cust_disp = str(cp.get('name') or cp.get('wechat_name') or '客户')
     resolved_member = (member_name or cp.get('name') or '本人').strip()
     resolved_relation = (relation or '本人').strip()
     member_id = _ensure_family_member_on_customer(db, cust, member_name=resolved_member, relation=resolved_relation)
 
-    # Incremental comparison against previous medical summary for the same member
-    prev_summary = ''
-    member_hist: list[dict[str, Any]] = []
-    for row in existing:
-        ep = row.payload or {}
-        if (member_id and ep.get('member_id') == member_id) or ep.get('member_name') == resolved_member:
-            if not prev_summary:
-                prev_summary = str(ep.get('ai_summary') or '')
-            member_hist.append(dict(ep))
+    # Merge into the same family member's single unified timeline record if one already exists
+    same_member_rows = [
+        row for row in existing
+        if is_same_family_member_report(
+            row.payload or {},
+            member_id=member_id,
+            member_name=resolved_member,
+            relation=resolved_relation,
+            customer_name=cust_disp,
+        )
+    ]
+    prev_summary = str((same_member_rows[0].payload or {}).get('ai_summary') or '') if same_member_rows else ''
+    member_hist = [dict(r.payload or {}) for r in same_member_rows]
 
     clean_text = (combined_text or '').strip() or f'已自动归档体检/医疗资料：{file_name}'
     eff_date = _normalize_date_str(report_date) or business_today()
     src_file_list = [str(sf.get('file_name') or '').strip() for sf in (source_files or []) if isinstance(sf, dict) and sf.get('file_name')]
     if not src_file_list and file_name:
         src_file_list = [file_name]
+
+    merged_fids: list[str] = []
+    merged_fnames: list[str] = []
+    merged_src_files: list[dict[str, Any]] = []
+    hist_blocks: list[str] = []
+    for pr in sorted(same_member_rows, key=lambda x: (str((x.payload or {}).get('report_date') or ''), x.created_at or '')):
+        pp = pr.payload or {}
+        p_dt = str(pp.get('report_date') or eff_date)
+        for fid in (pp.get('file_ids') or ([pp['file_id']] if pp.get('file_id') else [])):
+            if fid and str(fid) not in merged_fids:
+                merged_fids.append(str(fid))
+        p_fns = list(pp.get('file_names') or ([pp['file_name']] if pp.get('file_name') else []))
+        for fn in p_fns:
+            if fn and str(fn) not in merged_fnames:
+                merged_fnames.append(str(fn))
+        for sf in (pp.get('source_files') or []):
+            if isinstance(sf, dict) and sf not in merged_src_files:
+                merged_src_files.append(sf)
+        p_raw = str(pp.get('raw_text') or '').strip()
+        if p_raw:
+            if p_raw.startswith('--- 检查记录（'):
+                hist_blocks.append(p_raw)
+            else:
+                p_src = '、'.join(str(x) for x in p_fns[:2] if x) or f'{p_dt} 历史报告'
+                hist_blocks.append(f'--- 检查记录（{p_dt}｜{p_src}）---\n{p_raw}')
+
+    if file_id and file_id not in merged_fids:
+        merged_fids.append(file_id)
+    for fn in src_file_list:
+        if fn and fn not in merged_fnames:
+            merged_fnames.append(fn)
+    for sf in (source_files or []):
+        if isinstance(sf, dict) and sf not in merged_src_files:
+            merged_src_files.append(sf)
+
+    tagged_new = f"--- 检查记录（{eff_date}｜{'、'.join(src_file_list[:2]) or file_name or eff_date}）---\n{clean_text}"
+    full_raw = '\n\n'.join([*hist_blocks, tagged_new]).strip()
+
     ai_res = summarize_medical_report(
         app,
         db,
-        customer_name=str(cp.get('name') or cp.get('wechat_name') or '客户'),
+        customer_name=cust_disp,
         member_name=resolved_member,
         relation=resolved_relation,
         report_date=eff_date,
-        report_text=clean_text,
+        report_text=tagged_new,
         previous_summary=prev_summary,
-        source_files=src_file_list,
+        source_files=merged_fnames or src_file_list,
         history_entries=member_hist[:6],
     )
 
-    row = Record(
-        kind='crm_medical_report',
-        ip_id=None,
-        owner_id=user.id,
-        payload={
+    std_headline = str((ai_res.get('timeline_data') or {}).get('headline') or title)[:120]
+    if same_member_rows:
+        row = same_member_rows[0]
+        old_p = dict(row.payload or {})
+        prev_ver = sum(max(1, int((r.payload or {}).get('updated_count') or 1)) for r in same_member_rows)
+        row.payload = {
+            **old_p,
             'customer_id': cust.id,
             'member_id': member_id,
             'member_name': resolved_member[:40],
             'relation': resolved_relation[:20],
-            'report_date': eff_date,
-            'title': title[:120],
-            'raw_text': clean_text[:40000],
-            'file_id': file_id,
-            'file_name': file_name[:120],
-            'source_files': (source_files or [])[:50],
+            'report_date': max(str(old_p.get('report_date') or ''), eff_date),
+            'title': std_headline,
+            'raw_text': full_raw[:40000],
+            'file_id': file_id or old_p.get('file_id'),
+            'file_name': (file_name or str(old_p.get('file_name') or ''))[:120],
+            'file_ids': merged_fids,
+            'file_names': merged_fnames,
+            'source_files': merged_src_files[:50],
             'timeline_data': ai_res.get('timeline_data'),
             'ai_summary': ai_res['ai_summary'],
             'abnormal_items': ai_res['abnormal_items'],
             'underwriting_notes': ai_res['underwriting_notes'],
             'follow_up_checks': ai_res['follow_up_checks'],
             'ai_mode': ai_res['ai_mode'],
-            'kb_doc_id': kb_doc_id,
-            'updated_count': 1,
+            'kb_doc_id': kb_doc_id or old_p.get('kb_doc_id'),
+            'updated_count': prev_ver + 1,
             'source_key': source_key,
-            'source_zip_name': source_zip_name[:120],
+            'source_zip_name': (source_zip_name or str(old_p.get('source_zip_name') or ''))[:120],
             'auto_extracted': True,
-        },
-    )
-    db.add(row)
-    db.flush()
+        }
+        row.updated_at = now()
+        for dup_r in same_member_rows[1:]:
+            mark_deleted(dup_r, user.id)
+        db.flush()
+    else:
+        row = Record(
+            kind='crm_medical_report',
+            ip_id=None,
+            owner_id=user.id,
+            payload={
+                'customer_id': cust.id,
+                'member_id': member_id,
+                'member_name': resolved_member[:40],
+                'relation': resolved_relation[:20],
+                'report_date': eff_date,
+                'title': std_headline,
+                'raw_text': full_raw[:40000],
+                'file_id': file_id,
+                'file_name': file_name[:120],
+                'file_ids': merged_fids,
+                'file_names': merged_fnames,
+                'source_files': merged_src_files[:50],
+                'timeline_data': ai_res.get('timeline_data'),
+                'ai_summary': ai_res['ai_summary'],
+                'abnormal_items': ai_res['abnormal_items'],
+                'underwriting_notes': ai_res['underwriting_notes'],
+                'follow_up_checks': ai_res['follow_up_checks'],
+                'ai_mode': ai_res['ai_mode'],
+                'kb_doc_id': kb_doc_id,
+                'updated_count': 1,
+                'source_key': source_key,
+                'source_zip_name': source_zip_name[:120],
+                'auto_extracted': True,
+            },
+        )
+        db.add(row)
+        db.flush()
     _sync_member_health_notes(
         db,
         cust,
