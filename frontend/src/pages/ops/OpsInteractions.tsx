@@ -1774,19 +1774,6 @@ export default function OpsInteractions({
           </span>
         }
         subtitle={sessionSubtitle}
-        action={
-          sessionCounts.unreadMessages > 0 ? (
-            <button
-              type="button"
-              className="text-button"
-              disabled={markingReadKind !== null}
-              onClick={() => void markAllInteractionsRead("dm")}
-            >
-              <CheckCheck size={14} />
-              {markingReadKind === "dm" ? "标记中…" : "私信全部已读"}
-            </button>
-          ) : undefined
-        }
       >
         <div className="ops-filter-bar ops-interactions-controls">
           <span
@@ -1807,7 +1794,9 @@ export default function OpsInteractions({
               </option>
             ))}
           </select>
-          <div className="ops-filter-tabs" role="tablist" aria-label="私信会话筛选" style={{ marginBottom: 0 }}>
+        </div>
+        <div className="ops-filter-bar-row">
+          <div className="ops-filter-tabs" role="tablist" aria-label="私信会话筛选">
             <button
               type="button"
               className={`ops-filter-pill ${!unreadOnly ? "active" : ""}`}
@@ -1829,6 +1818,17 @@ export default function OpsInteractions({
               </span>
             </button>
           </div>
+          {sessionCounts.unreadMessages > 0 && (
+            <button
+              type="button"
+              className="text-button"
+              disabled={markingReadKind !== null}
+              onClick={() => void markAllInteractionsRead("dm")}
+            >
+              <CheckCheck size={14} />
+              {markingReadKind === "dm" ? "标记中…" : "私信全部已读"}
+            </button>
+          )}
         </div>
         {loading && !sessions.length ? (
           <CartoonLoading compact text="正在拉取私信会话列表，请稍等…" />
@@ -1839,8 +1839,8 @@ export default function OpsInteractions({
                 <tr>
                   <th>平台 / 账号</th>
                   <th className="ops-col-left">原始帖子内容</th>
-                  <th>对方昵称</th>
                   <th className="ops-col-left">最新消息</th>
+                  <th>对方昵称</th>
                   <th>未读</th>
                   <th>最近互动时间</th>
                   <th>操作</th>
@@ -1875,9 +1875,6 @@ export default function OpsInteractions({
                         </div>
                       </td>
                       <td className="ops-col-left">{renderOriginalPostCell(s, { showMatchHint: true })}</td>
-                      <td>
-                        <span className="ops-peer-name">{s.peerNickname || s.nickname || "—"}</span>
-                      </td>
                       <td className="ops-col-left">
                         <div className="ops-content-cell">
                           <div className="ops-content-main">
@@ -1897,6 +1894,9 @@ export default function OpsInteractions({
                             <span>{s.lastMessage || "—"}</span>
                           </div>
                         </div>
+                      </td>
+                      <td>
+                        <span className="ops-peer-name">{s.peerNickname || s.nickname || "—"}</span>
                       </td>
                       <td>
                         {unread > 0 ? (
