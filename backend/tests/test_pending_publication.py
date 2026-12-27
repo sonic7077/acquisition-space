@@ -273,3 +273,13 @@ def test_draft_origin_material_and_repeated_generation_on_adopted_material(env, 
     legacy_deriv = client.get(f"/api/drafts/{deriv_id}").json()
     assert legacy_deriv['origin_material']['id'] == mat['id']
     assert legacy_deriv['origin_material']['exists'] is True
+
+    # Verify /api/assets/pending-content exposes origin_material on both parent and child
+    pending_list = client.get('/api/assets/pending-content').json()
+    pending_parent = next(item for item in pending_list if item['id'] == job1['draft_id'])
+    assert pending_parent['origin_material']['id'] == mat['id']
+    assert pending_parent['origin_material']['title'] == '老人免费意外险怎么查'
+    assert pending_parent['origin_material']['exists'] is True
+    pending_child = next(c for c in pending_parent['children'] if c['id'] == deriv_id)
+    assert pending_child['origin_material']['id'] == mat['id']
+    assert pending_child['origin_material']['exists'] is True

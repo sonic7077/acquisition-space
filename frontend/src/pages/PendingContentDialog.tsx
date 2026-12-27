@@ -1,8 +1,10 @@
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
+import { ArrowUpRight, FileText } from "lucide-react";
 import { post, type Row } from "../api";
 import FormatCategoryIcon from "../components/FormatCategoryIcon";
 import { Modal, getError } from "../components/ui";
 import type { Ctx } from "../context";
+import { materialJumpTarget, platformBadgeClass, sourcePlatform } from "./materialHelpers";
 import PendingDraftReview from "./PendingDraftReview";
 import { IllustratedBody } from "./ReviewImages";
 import {
@@ -30,6 +32,8 @@ function draftCopy(draft: Row, body?: ReactNode) {
 export default function PendingContentDialog({
   item,
   run,
+  canMaterials = false,
+  onJumpToMaterial,
   onClose,
   onGenerated,
   onUpload,
@@ -38,6 +42,8 @@ export default function PendingContentDialog({
 }: {
   item: Row;
   run: Ctx["run"];
+  canMaterials?: boolean;
+  onJumpToMaterial?: (page: string, materialId: string) => void;
   onClose: () => void;
   onGenerated: () => void;
   onUpload?: () => void;
@@ -46,6 +52,20 @@ export default function PendingContentDialog({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const originMaterialInfo = useMemo(() => {
+    const serverOrigin = item.origin_material as Row | null | undefined;
+    if (!serverOrigin || (!serverOrigin.title && !serverOrigin.id)) return null;
+    const exists = Boolean(serverOrigin.exists && serverOrigin.id);
+    const target = materialJumpTarget(serverOrigin, true);
+    return {
+      id: String(serverOrigin.id || ""),
+      title: String(serverOrigin.title || "原始素材"),
+      platform: sourcePlatform(serverOrigin),
+      canJump: exists && canMaterials && Boolean(onJumpToMaterial),
+      targetPage: target.page,
+      targetLabel: target.sectionLabel,
+    };
+  }, [item.origin_material, canMaterials, onJumpToMaterial]);
   const occupied = new Set(
     [
       ...(item.children || []).filter((child: Row) => child.parent_version === item.version),
@@ -161,6 +181,44 @@ export default function PendingContentDialog({
           </div>
         )}
       </div>
+
+      {originMaterialInfo && (
+        <div className="draft-origin-material" data-testid="pending-origin-material" style={{ margin: "10px 0 6px" }}>
+          <span className="draft-origin-label">
+            <FileText size={13} />
+            原始素材：
+          </span>
+          {originMaterialInfo.canJump ? (
+            <button
+              type="button"
+              className="draft-origin-link"
+              title={`${originMaterialInfo.title}（点击跳转至「${originMaterialInfo.targetLabel}」对应位置）`}
+              onClick={() => onJumpToMaterial?.(originMaterialInfo.targetPage, originMaterialInfo.id)}
+            >
+              {originMaterialInfo.platform && originMaterialInfo.platform !== "其他" && (
+                <span className={platformBadgeClass(originMaterialInfo.platform)}>
+                  {originMaterialInfo.platform}
+                </span>
+              )}
+              <span className="draft-origin-title">{originMaterialInfo.title}</span>
+              <span className="draft-origin-jump">
+                查看原素材（{originMaterialInfo.targetLabel}）
+                <ArrowUpRight size={13} />
+              </span>
+            </button>
+          ) : (
+            <span className="draft-origin-static" title={originMaterialInfo.title}>
+              {originMaterialInfo.platform && originMaterialInfo.platform !== "其他" && (
+                <span className={platformBadgeClass(originMaterialInfo.platform)}>
+                  {originMaterialInfo.platform}
+                </span>
+              )}
+              <span className="draft-origin-title">{originMaterialInfo.title}</span>
+              <small className="muted draft-origin-note">（原素材已移除或暂无访问权限）</small>
+            </span>
+          )}
+        </div>
+      )}
 
       {canReview ? (
         <PendingDraftReview

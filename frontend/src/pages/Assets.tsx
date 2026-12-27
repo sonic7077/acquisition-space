@@ -4,6 +4,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
+  ArrowUpRight,
   ChevronRight,
   FolderOpen,
   HardDrive,
@@ -33,6 +34,7 @@ import Teleprompter from "./Teleprompter";
 import PendingContentDialog from "./PendingContentDialog";
 import PixelMediaPanel from "./PixelMediaPanel";
 import { PERSONAL_SETTINGS_TAB_KEY } from "./PersonalSettingsPage";
+import { materialJumpTarget } from "./materialHelpers";
 import AiCoverPanel from "./AiCoverPanel";
 import SocialCardPanel from "./SocialCardPanel";
 import WechatLayoutPanel from "./WechatLayoutPanel";
@@ -668,7 +670,25 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                           )}
                         </td>
                         <td>
-                          {parent.media_status && <div className="pending-row-actions">{mediaActions(parent)}</div>}
+                          {(parent.media_status || (parent.origin_material?.exists && parent.origin_material?.id && c.can("materials"))) && (
+                            <div className="pending-row-actions">
+                              {parent.origin_material?.exists && parent.origin_material?.id && c.can("materials") && (
+                                <button
+                                  type="button"
+                                  className="text-button"
+                                  title={`原始素材：${parent.origin_material.title || "查看原始素材"}`}
+                                  onClick={() => {
+                                    const target = materialJumpTarget(parent.origin_material, true);
+                                    c.go(target.page, String(parent.origin_material.id));
+                                  }}
+                                >
+                                  原始素材
+                                  <ArrowUpRight size={13} />
+                                </button>
+                              )}
+                              {parent.media_status && mediaActions(parent)}
+                            </div>
+                          )}
                         </td>
                       </tr>
                       {(!hasChildren || open) &&
@@ -1452,6 +1472,11 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
           key={availablePreview.id}
           item={availablePreview}
           run={c.run}
+          canMaterials={c.can("materials")}
+          onJumpToMaterial={(page, materialId) => {
+            setPreview("");
+            c.go(page, materialId);
+          }}
           onClose={closePreview}
           onUpload={
             availablePreview.publish_derivative &&

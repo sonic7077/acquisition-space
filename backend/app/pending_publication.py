@@ -66,14 +66,67 @@ def draft_media_state(db, app, user, row, media_types) -> tuple[str | None, set[
     return status, types
 
 
-def draft_fields(db, app, user, row, media_types):
+def resolve_origin_material(db, user, row, draft_by_id=None, material_cache=None):
+    material_id = None
+    snapshot = None
+    cur = row
+    visited = set()
+    for _ in range(8):
+        if not cur or cur.id in visited:
+            break
+        visited.add(cur.id)
+        payload = cur.payload or {}
+        if not snapshot and isinstance(payload.get('material_snapshot'), dict):
+            snapshot = payload.get('material_snapshot')
+        if payload.get('material_id'):
+            material_id = str(payload.get('material_id'))
+            break
+        next_id = payload.get('parent_draft_id') or payload.get('root_draft_id')
+        if not next_id:
+            break
+        cur = draft_by_id.get(next_id) if draft_by_id is not None and next_id in draft_by_id else db.get(Record, next_id)
+    if material_id:
+        if material_cache is not None and material_id in material_cache:
+            mat = material_cache[material_id]
+        else:
+            mat = db.get(Record, material_id)
+            if material_cache is not None:
+                material_cache[material_id] = mat
+        if live_record(mat, 'materials'):
+            if not can_record(db, user, mat):
+                return None
+            mp = mat.payload or {}
+            return {
+                'id': mat.id,
+                'title': mp.get('title') or '未命名素材',
+                'platform': mp.get('platform') or '',
+                'author': mp.get('author') or '',
+                'status': mp.get('status') or 'new',
+                'source': mp.get('source') or '',
+                'exists': True,
+            }
+    if snapshot and (snapshot.get('title') or snapshot.get('source')):
+        return {
+            'id': material_id or '',
+            'title': snapshot.get('title') or '原始素材',
+            'platform': snapshot.get('platform') or '',
+            'author': snapshot.get('author') or '',
+            'status': 'deleted',
+            'source': snapshot.get('source') or '',
+            'exists': False,
+        }
+    return None
+
+
+def draft_fields(db, app, user, row, media_types, draft_by_id=None, material_cache=None):
     fields = ('title', 'body', 'cover', 'publish_copy', 'skill', 'version', 'status',
               'approved_version', 'approved_at', 'parent_draft_id', 'parent_version',
               'publish_derivative', 'wechat_layout')
     status, types = draft_media_state(db, app, user, row, media_types)
     return {**{key: row.payload.get(key) for key in fields}, 'id': row.id, 'ip_id': row.ip_id,
             'read_only': not can_record(db, user, row, write=True), 'media_status': status,
-            'has_video': status == 'generated' or 'video' in types}
+            'has_video': status == 'generated' or 'video' in types,
+            'origin_material': resolve_origin_material(db, user, row, draft_by_id, material_cache)}
 
 
 def rendition_writer(db, user, draft):
@@ -111,13 +164,16 @@ def register(app, get_db, current, audit, review_image_fields):
                 p = asset.payload
                 if p.get('source_type') != 'ai_generated' and app.state.ops_service._asset_record_available(asset):
                     media_types.setdefault((p.get('draft_id'), p.get('draft_version')), set()).add(p['type'])
-        parents = {row.id: draft_fields(db, app, user, row, media_types) for row in drafts if approved(row)}
+        draft_by_id = {row.id: row for row in drafts}
+        material_cache = {}
+        parents = {row.id: draft_fields(db, app, user, row, media_types, draft_by_id, material_cache)
+                   for row in drafts if approved(row)}
         for row in drafts:
             if not row.payload.get('publish_derivative'):
                 continue
             source = parents.get(row.payload.get('parent_draft_id'))
             if source:
-                child = draft_fields(db, app, user, row, media_types)
+                child = draft_fields(db, app, user, row, media_types, draft_by_id, material_cache)
                 if child['skill'] == 'tietu-writer':
                     child['review_images'] = review_image_fields(db, user, row)
                 source.setdefault('children', []).append(child)
