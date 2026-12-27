@@ -1636,8 +1636,8 @@ export default function OpsInteractions({
               <thead>
                 <tr>
                   <th>平台 / 账号</th>
-                  <th>原始帖子内容</th>
-                  <th>评论内容</th>
+                  <th className="ops-col-left">原始帖子内容</th>
+                  <th className="ops-col-left">评论内容</th>
                   <th>评论者</th>
                   <th>回复状态</th>
                   <th>时间</th>
@@ -1672,8 +1672,8 @@ export default function OpsInteractions({
                           />
                         </div>
                       </td>
-                      <td>{renderOriginalPostCell(cm)}</td>
-                      <td>
+                      <td className="ops-col-left">{renderOriginalPostCell(cm)}</td>
+                      <td className="ops-col-left">
                         <div
                           className={`ops-content-cell${unread ? " is-unread" : ""}`}
                           title={unread ? "点击标为已读" : undefined}
@@ -1838,9 +1838,9 @@ export default function OpsInteractions({
               <thead>
                 <tr>
                   <th>平台 / 账号</th>
-                  <th>原始帖子内容</th>
+                  <th className="ops-col-left">原始帖子内容</th>
                   <th>对方昵称</th>
-                  <th>最新消息</th>
+                  <th className="ops-col-left">最新消息</th>
                   <th>未读</th>
                   <th>最近互动时间</th>
                   <th>操作</th>
@@ -1874,26 +1874,28 @@ export default function OpsInteractions({
                           />
                         </div>
                       </td>
-                      <td>{renderOriginalPostCell(s, { showMatchHint: true })}</td>
+                      <td className="ops-col-left">{renderOriginalPostCell(s, { showMatchHint: true })}</td>
                       <td>
                         <span className="ops-peer-name">{s.peerNickname || s.nickname || "—"}</span>
                       </td>
-                      <td>
-                        <div className="ops-content-main">
-                          {s.lastDirectionVerified === false ? (
-                            <span
-                              className="ops-dir-tag is-pending"
-                              title="正在从对话记录自动校准是我方还是对方发言，稍候自动更新"
-                            >
-                              待校准
-                            </span>
-                          ) : s.lastSelfSend === true || s.lastDirection === "out" ? (
-                            <span className="ops-dir-tag is-self">我方</span>
-                          ) : s.lastSelfSend === false || s.lastDirection === "in" ? (
-                            <span className="ops-dir-tag is-peer">对方</span>
-                          ) : null}
-                          {typeTag && <span className="ops-msg-type-tag">{typeTag}</span>}
-                          <span>{s.lastMessage || "—"}</span>
+                      <td className="ops-col-left">
+                        <div className="ops-content-cell">
+                          <div className="ops-content-main">
+                            {s.lastDirectionVerified === false ? (
+                              <span
+                                className="ops-dir-tag is-pending"
+                                title="正在从对话记录自动校准是我方还是对方发言，稍候自动更新"
+                              >
+                                待校准
+                              </span>
+                            ) : s.lastSelfSend === true || s.lastDirection === "out" ? (
+                              <span className="ops-dir-tag is-self">我方</span>
+                            ) : s.lastSelfSend === false || s.lastDirection === "in" ? (
+                              <span className="ops-dir-tag is-peer">对方</span>
+                            ) : null}
+                            {typeTag && <span className="ops-msg-type-tag">{typeTag}</span>}
+                            <span>{s.lastMessage || "—"}</span>
+                          </div>
                         </div>
                       </td>
                       <td>
