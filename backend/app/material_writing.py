@@ -13,7 +13,8 @@ from .default_writers import PREFIX,builtin
 from .rewrite import writer_context
 from .demand_analysis import labels,attach_demand
 from .career_growth import is_koubo_route_locked
-from .integrations.transcript import progress_view, supported_identity, transcript_key, video_identity
+from .integrations.transcript import manual_transcript_key, progress_view, supported_identity, transcript_key, video_identity
+from .integrations.kepu_caption import MAX_HASHTAGS, extract_source_hashtags, reconcile_hashtags
 from .integrations.writing_skills import apply_writing_skill_strategy
 
 class MaterialInput(BaseModel):
@@ -108,14 +109,15 @@ def register(app,get_db,current,audit):
         effective_reference = data.reference
         if source_kind == 'materials' and not effective_reference.strip():
             identity = supported_identity(mat.payload or {})
-            if identity and allow_auto_transcript:
-                t_row = db.get(Record, transcript_key(mat.id, identity))
-                if (
-                    live_record(t_row, 'material_transcript')
-                    and progress_view(t_row.payload)['status'] == 'completed'
-                    and t_row.payload.get('text')
-                ):
-                    effective_reference = str(t_row.payload['text'])
+            t_row = db.get(Record, transcript_key(mat.id, identity)) if (identity and allow_auto_transcript) else None
+            if t_row is None and allow_auto_transcript:
+                t_row = db.get(Record, manual_transcript_key(mat.id))
+            if (
+                live_record(t_row, 'material_transcript')
+                and progress_view(t_row.payload)['status'] == 'completed'
+                and t_row.payload.get('text')
+            ):
+                effective_reference = str(t_row.payload['text'])
             elif not identity and (mat.payload or {}).get('body'):
                 effective_reference = str((mat.payload or {}).get('body') or '')
         if skill=='viral-rewrite-writer' and not generic and (not effective_reference.strip() or not data.transcript_confirmed):raise HTTPException(422,'复刻口播须补充并确认逐字稿，作品描述不能代替全文')
@@ -142,8 +144,23 @@ def register(app,get_db,current,audit):
             ctx['generic_material'] = True
         ctx['rule_ids'] = []
         source={k:mat.payload.get(k) for k in ('title','body','source','author_id','author','platform')}
+        source_hashtags: list[str] = []
+        if source_kind == 'materials':
+            source_hashtags = extract_source_hashtags(
+                str(mat.payload.get('title') or ''),
+                str(mat.payload.get('body') or ''),
+                mat.payload.get('tags') if isinstance(mat.payload.get('tags'), list) else None,
+                max_count=MAX_HASHTAGS,
+            )
+        elif mat.payload.get('source_hashtags'):
+            source_hashtags = extract_source_hashtags(
+                extra_tags=mat.payload.get('source_hashtags'),
+                max_count=MAX_HASHTAGS,
+            )
         ctx.update(material_id=material_id,author_id=mat.payload.get('author_id'),comments=comments,
                    reference=effective_reference,transcript_confirmed=bool(effective_reference.strip() and data.transcript_confirmed))
+        if source_hashtags:
+            ctx['source_hashtags'] = source_hashtags
         if source_kind=='materials':
             ctx['material_snapshot']=source
         else:
@@ -269,11 +286,25 @@ def register(app,get_db,current,audit):
             raise HTTPException(422, '请填写稿件标题')
         if not body:
             raise HTTPException(422, '请填写稿件正文后再直接保存为稿件')
+        mat_tags = extract_source_hashtags(
+            str(mat.payload.get('title') or ''),
+            str(mat.payload.get('body') or ''),
+            mat.payload.get('tags') if isinstance(mat.payload.get('tags'), list) else None,
+            max_count=MAX_HASHTAGS,
+        )
+        direct_pub_copy, direct_tags = reconcile_hashtags(
+            (data.publish_copy or '').strip(),
+            None,
+            source_hashtags=mat_tags,
+            max_count=MAX_HASHTAGS,
+        ) if (mat_tags or (data.publish_copy or '').strip()) else ('', [])
         payload: dict = {
             'title': title,
             'body': body,
             'cover': (data.cover or '').strip(),
-            'publish_copy': (data.publish_copy or '').strip(),
+            'publish_copy': direct_pub_copy,
+            'tags': direct_tags,
+            'source_hashtags': mat_tags,
             'skill': data.skill,
             'material_id': key,
             'version': 1,

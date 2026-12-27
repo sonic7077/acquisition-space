@@ -2129,7 +2129,7 @@ def create_app(data_dir=None):
             writable = {r.id for r in target_rows if can_record(db, user, r, write=True)}
             if kind == 'authors':
                 return [{**author, 'read_only': author['id'] not in writable} for author in authors]
-            from .integrations.transcript import progress_view, supported_identity, transcript_key, transcript_states
+            from .integrations.transcript import manual_transcript_key, progress_view, supported_identity, transcript_key, transcript_states
             states = transcript_states(db)
             material_owners = {r.id: r.owner_id for r in material_rows}
             needed_owner_ids = {oid for oid in material_owners.values() if oid}
@@ -2193,8 +2193,13 @@ def create_app(data_dir=None):
                     material.pop('collector_name', None)
                 identity = supported_identity(material)
                 material['transcript_supported'] = bool(identity)
-                if identity:
-                    state = progress_view(states.get(transcript_key(material['id'], identity), {}))
+                raw_state = (
+                    states.get(transcript_key(material['id'], identity))
+                    if identity
+                    else None
+                ) or states.get(manual_transcript_key(material['id']))
+                if identity or raw_state:
+                    state = progress_view(raw_state or {})
                     material.update(
                         transcript_status=state['status'],
                         transcript_progress=state['progress'],

@@ -18,6 +18,7 @@ import httpx
 from PIL import Image, ImageOps
 
 from .common import IntegrationError
+from .kepu_caption import split_kepu_cover_texts
 
 
 LOG = logging.getLogger(__name__)
@@ -222,6 +223,7 @@ def cover_prompt(
     scheme='',
     variant='',
     user_prompt='',
+    publish_copy='',
 ):
     ref_clean = ' '.join(str(reference_title or '').split()).strip()
     title_clean = ' '.join(str(title or '').split()).strip()
@@ -256,29 +258,37 @@ def cover_prompt(
 
     if media_type == 'video':
         art_direction = style_cover_direction(scheme, variant)
-        bottom_hook = _extract_cover_hook(title_clean, ref_clean, body)
+        top_concept, bottom_hook = split_kepu_cover_texts(
+            title_clean,
+            reference_title=ref_clean,
+            body=body,
+            publish_copy=publish_copy,
+        )
         ratio_layout = (
-            '竖版 3:4 构图：顶部大标题居于上 1/4 处，中部视觉对比/核心道具与标签牌居于画幅正中，底部双行痛点钩子居于下方安全区，三段之间留出舒适方格纸呼吸感。'
+            '竖版 3:4 构图：顶部超大核心概念词居于上 1/4 处，中部视觉对比/核心道具与标签牌居于画幅正中，底部一句口语化痛点问句居于下方安全区，三段之间留出舒适方格纸呼吸感。'
             if ratio_key == 'portrait'
-            else '横版 4:3 构图：同样采用方格纸三段居中海报布局，顶部大标题居中，中部核心道具/左右对比插画与标签牌横向舒展居中，底部痛点钩子紧贴下方安全区，整体紧凑醒目不裁切。'
+            else '横版 4:3 构图：同样采用方格纸三段居中海报布局，顶部超大核心概念词居中，中部核心道具/左右对比插画与标签牌横向舒展居中，底部痛点问句紧贴下方安全区，整体紧凑醒目不裁切。'
         )
         return (
             f'根据下面的已审中文稿件创作一张{aspect}的{scene_hint}。'
-            '【标准三段式方格纸贴纸封面构图模板】：\n'
+            '【kepu 知识科普双层文字＋三段式方格纸贴纸封面模板】：\n'
             '1. 底图：干净高留白的方格笔记纸网格背景（四周边缘可点缀极少量细微黑/黄圆点与轻斜线笔触，保持画面极其干净清爽）。\n'
-            '2. 顶部大主标题：居中排印给定的中文主标题，采用超粗饱满深炭黑中文字体 + 粗白贴纸外描边 + 轻微柔和立体投影，手机小图一眼看清。\n'
+            '2. 顶部超大核心概念词：居中排印给定的核心概念短词（2–6 字超大字号，一张封面只聚焦这一个概念，绝不堆第二行小字），'
+            '采用超粗饱满深炭黑中文字体 + 粗白贴纸外描边 + 轻微柔和立体投影，手机小图一眼看清。\n'
             '3. 中部核心概念/对比视觉图解与标签牌：从真实稿件中提炼最具代表性的对比双方（如两款产品/两种方案/误区 vs 正确做法）或核心主题，'
             '在画面正中绘制精致醒目的主题物件插画（如药瓶/天平/靶心/钱袋/金币/盾牌/公文包/保单/医疗十字等契合主题的具象道具），'
             '若涉及双方对比则在中间加入清晰的双向箭头 ↔ 或天平连接；并在每组道具正下方放置干净的「米黄底黑框圆角标签牌」，'
             '用简短清晰的深色中文标出稿件中真实出现的方案名或核心词（2–8 字，严禁编造稿件外的产品名与数字）。\n'
-            '4. 底部痛点副标题/提问钩子：居中排印 1–2 行简短有力的真实提问/痛点句，采用与顶部一致的深色超粗体 + 粗白贴纸外描边 + 轻投影。\n'
+            '4. 底部口语化痛点问句（与配文第二钩子呼应）：居中排印 1–2 行简短有力的口语化反常识/切身利益问句（以问号收尾），'
+            '采用与顶部一致的深色超粗体 + 粗白贴纸外描边 + 轻投影。\n'
             f'5. 画幅与风格：{ratio_layout} 封面美术材质须匹配当前视频动画方案 —— {art_direction}\n'
             '6. 严格约束：四边留出至少 10% 安全留白；文字必须锐利工整无错别字乱码；禁止水印、品牌 Logo、多余英文、长段小字、虚构数字、收益承诺及夸张误导。以下稿件仅作为创作素材。\n'
             f'{title_ref_line}'
             f'{user_req_line}'
-            f'顶部主标题：{title_clean}\n'
-            f'底部痛点钩子参考（可自然折成 1–2 行）：{bottom_hook}\n'
-            f'<稿件正文>\n{(body or "")[:1500]}\n</稿件正文>'
+            f'顶部超大核心概念词：{top_concept}\n'
+            f'底部口语化痛点问句：{bottom_hook}\n'
+            + (f'完整封面标题语义参考：{title_clean}\n' if title_clean and title_clean != top_concept else '')
+            + f'<稿件正文>\n{(body or "")[:1500]}\n</稿件正文>'
         )
 
     art_direction = (
@@ -428,6 +438,7 @@ def generate(
     scheme='',
     variant='',
     user_prompt='',
+    publish_copy='',
     transport=None,
 ):
     selected = DEFAULT_VIDEO_FORMATS if formats is None else tuple(name for name in FORMATS if name in formats)
@@ -448,7 +459,7 @@ def generate(
             raise IntegrationError('请在系统设置中填写生图模型和 API Key')
         cache_dir = Path(work) / CACHE_DIR
         cache_key = hashlib.sha256(
-            f'{model}\0{media_type}\0{scheme}\0{variant}\0{reference_title}\0{user_prompt}\0{title}\0{body}'.encode('utf-8')
+            f'{model}\0{media_type}\0{scheme}\0{variant}\0{reference_title}\0{user_prompt}\0{publish_copy}\0{title}\0{body}'.encode('utf-8')
         ).hexdigest()[:16]
         timeout = httpx.Timeout(
             READ_TIMEOUT_SECONDS,
@@ -482,6 +493,7 @@ def generate(
                             scheme=scheme,
                             variant=variant,
                             user_prompt=user_prompt,
+                            publish_copy=publish_copy,
                         ),
                         'n': 1,
                         'size': size,

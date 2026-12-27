@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ExternalLink, FileText, Loader2, MessageSquareText, RefreshCw, Search } from 'lucide-react';
-import { patch, post, type Row } from '../api';
-import { Badge, Card, Empty, fmt } from '../components/ui';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCircle2, ExternalLink, FileText, Loader2, MessageSquareText, RefreshCw, Search, Upload } from 'lucide-react';
+import { api, patch, post, type Row } from '../api';
+import { Badge, Card, Empty, Field, Modal, Notice, fmt, getError } from '../components/ui';
 import CartoonLoading from '../components/CartoonLoading';
 import ImageLightbox, { type LightboxImage } from '../components/ImageLightbox';
 import { Pagination, usePagination } from '../components/Pagination';
@@ -31,6 +31,36 @@ import {
   transcriptSyncTime,
 } from './materialHelpers';
 
+type InlineWriterTask = {
+  phase: 'starting' | 'transcribing' | 'submitting' | 'writing' | 'completed' | 'failed';
+  percent: number;
+  stage: string;
+  jobId?: string;
+  draftId?: string;
+  error?: string;
+  startedAt?: number;
+};
+
+type TranscriptApiResult = {
+  status?: 'idle' | 'queued' | 'running' | 'completed' | 'failed';
+  progress?: number;
+  stage?: string;
+  text?: string;
+  has_text?: boolean;
+  error?: string;
+};
+
+function estimateJobProgress(job: Row, startedFallbackMs: number): { percent: number; stage: string } {
+  const base = Math.max(0, Math.min(100, Math.round(Number(job.progress ?? 0))));
+  if (job.status === 'completed') return { percent: 100, stage: job.stage || '文案已生成' };
+  if (job.status === 'failed') return { percent: base, stage: job.stage || '生成失败' };
+  if (job.status === 'queued') return { percent: Math.max(8, base || 8), stage: job.stage || '写手任务排队中' };
+  const startedMs = job.started_at ? Date.parse(job.started_at) : startedFallbackMs;
+  const elapsedSec = Number.isFinite(startedMs) ? Math.max(0, (Date.now() - startedMs) / 1000) : 0;
+  const estimated = base >= 85 ? base : Math.min(92, Math.max(base || 22, Math.round(22 + (elapsedSec / 45) * 66)));
+  return { percent: estimated, stage: job.stage || '写手正在生成通用母稿' };
+}
+
 export default function PendingMaterials(
   c: Ctx & {
     preferredWriter?: WriterPreference | null;
@@ -53,6 +83,31 @@ export default function PendingMaterials(
   const [rowActionBusy, setRowActionBusy] = useState<{ id: string; action: string; label: string } | null>(null);
   const [pendingJumpId, setPendingJumpId] = useState<string | null>(c.initialMaterialId || null);
   const [highlightedRow, setHighlightedRow] = useState<{ id: string; section: 'pending' | 'generated' } | null>(null);
+  const [inlineTasks, setInlineTasks] = useState<Record<string, InlineWriterTask>>({});
+  const [manualModalMat, setManualModalMat] = useState<Row | null>(null);
+  const [manualTab, setManualTab] = useState<'paste' | 'upload'>('paste');
+  const [manualText, setManualText] = useState('');
+  const [manualFile, setManualFile] = useState<File | null>(null);
+  const [manualBusy, setManualBusy] = useState(false);
+  const [manualError, setManualError] = useState('');
+  const mountedRef = useRef(true);
+  const timersRef = useRef<Map<string, number>>(new Map());
+  const controllersRef = useRef<Map<string, AbortController>>(new Map());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      for (const timer of timersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      timersRef.current.clear();
+      for (const ctrl of controllersRef.current.values()) {
+        ctrl.abort();
+      }
+      controllersRef.current.clear();
+    };
+  }, []);
 
   useEffect(() => {
     if (c.initialMaterialId) {
@@ -81,6 +136,387 @@ export default function PendingMaterials(
   const { rows: materials, loading: materialsLoading, error: materialsError, reload: reloadMaterials } = useRowsState('/records/materials', version);
   const authors = useRows(c.can('authors') ? '/records/authors' : '', version);
   const drafts = useRows(c.can('drafts') ? '/drafts' : '', version);
+  const defaultWriterOptions = useRows(c.can('writers') ? '/default-writers' : '/default-writers/options', c.version);
+
+  const initWriter = useMemo(
+    () => defaultWriterOptions.find((w) => w.id === 'default:ip-writer-skill-builder') || { id: 'default:ip-writer-skill-builder', version: 1 },
+    [defaultWriterOptions],
+  );
+
+  function clearInlineWatch(matId: string) {
+    const existingTimer = timersRef.current.get(matId);
+    if (existingTimer != null) {
+      window.clearTimeout(existingTimer);
+      timersRef.current.delete(matId);
+    }
+    const existingCtrl = controllersRef.current.get(matId);
+    if (existingCtrl) {
+      existingCtrl.abort();
+      controllersRef.current.delete(matId);
+    }
+  }
+
+  function setInlineTask(matId: string, next: InlineWriterTask) {
+    if (!mountedRef.current) return;
+    setInlineTasks((prev) => ({ ...prev, [matId]: next }));
+  }
+
+  function pollInlineWriterJob(matId: string, jobId: string, startedFallbackMs: number) {
+    clearInlineWatch(matId);
+    const ctrl = new AbortController();
+    controllersRef.current.set(matId, ctrl);
+    let pollFailures = 0;
+
+    const tick = async () => {
+      if (!mountedRef.current || ctrl.signal.aborted) return;
+      try {
+        const latest = await api<Row>(`/jobs/${jobId}`, { signal: ctrl.signal, cache: 'no-store' });
+        if (!mountedRef.current || ctrl.signal.aborted) return;
+        pollFailures = 0;
+        const disp = estimateJobProgress(latest, startedFallbackMs);
+        if (latest.status === 'completed') {
+          clearInlineWatch(matId);
+          setInlineTask(matId, {
+            phase: 'completed',
+            percent: 100,
+            stage: '文案已生成',
+            jobId,
+            draftId: latest.draft_id ? String(latest.draft_id) : undefined,
+          });
+          c.notify('写手已生成新文案，可前往「审稿」或下方「已生成文案素材」查看');
+          setPulse((v) => v + 1);
+          return;
+        }
+        if (latest.status === 'failed') {
+          clearInlineWatch(matId);
+          const errText = String(latest.error || '写手生成失败，请重试');
+          setInlineTask(matId, {
+            phase: 'failed',
+            percent: disp.percent,
+            stage: '写手生成失败',
+            jobId,
+            error: errText,
+          });
+          c.notify(errText);
+          setPulse((v) => v + 1);
+          return;
+        }
+        setInlineTask(matId, {
+          phase: 'writing',
+          percent: disp.percent,
+          stage: disp.stage,
+          jobId,
+          startedAt: startedFallbackMs,
+        });
+      } catch {
+        if (!mountedRef.current || ctrl.signal.aborted) return;
+        pollFailures += 1;
+        if (pollFailures >= 5) {
+          clearInlineWatch(matId);
+          setInlineTask(matId, {
+            phase: 'failed',
+            percent: 0,
+            stage: '状态读取失败',
+            jobId,
+            error: '任务仍在后台运行，请稍后刷新查看审稿列表',
+          });
+          return;
+        }
+      }
+      const timer = window.setTimeout(() => void tick(), 2000);
+      timersRef.current.set(matId, timer);
+    };
+
+    const timer = window.setTimeout(() => void tick(), 1200);
+    timersRef.current.set(matId, timer);
+  }
+
+  async function submitInlineWriterJob(r: Row, referenceText: string) {
+    const matId = String(r.id);
+    const refBody = referenceText.trim() || String(r.body || '').trim();
+    if (!refBody) {
+      setInlineTasks((prev) => {
+        const next = { ...prev };
+        delete next[matId];
+        return next;
+      });
+      setWriting({ material: r });
+      return;
+    }
+    setInlineTask(matId, {
+      phase: 'submitting',
+      percent: 12,
+      stage: '正在提交写手任务…',
+    });
+    try {
+      const created = await post(`/materials/${matId}/writing`, {
+        writer_id: String(initWriter.id || 'default:ip-writer-skill-builder'),
+        writer_version: Number(initWriter.version || 1),
+        reference: refBody,
+        need_id: null,
+        allow_any_lead: false,
+        topic_title: '',
+        request_id: crypto.randomUUID(),
+        koubo_route: 'auto',
+        world_name: '',
+        primary_style: null,
+        secondary_style: null,
+      });
+      if (!mountedRef.current) return;
+      const jobId = String(created?.id || '');
+      if (!jobId) {
+        throw new Error('写手任务提交未返回任务编号');
+      }
+      const startedAt = Date.now();
+      setInlineTask(matId, {
+        phase: 'writing',
+        percent: 18,
+        stage: '写手任务已提交，正在生成通用母稿…',
+        jobId,
+        startedAt,
+      });
+      pollInlineWriterJob(matId, jobId, startedAt);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const msg = getError(err);
+      setInlineTask(matId, {
+        phase: 'failed',
+        percent: 0,
+        stage: '提交写手任务失败',
+        error: msg,
+      });
+      c.notify(msg);
+    }
+  }
+
+  async function startInlineWriter(r: Row) {
+    const matId = String(r.id);
+    if (r.transcript_status === 'failed') return;
+    const currentTask = inlineTasks[matId];
+    if (currentTask && ['starting', 'transcribing', 'submitting', 'writing'].includes(currentTask.phase)) {
+      return;
+    }
+
+    const needsTranscript = r.transcript_supported === true;
+    const hasBody = Boolean(String(r.body || '').trim());
+    if (!needsTranscript && !hasBody && r.transcript_status !== 'completed') {
+      // No auto-transcript and no body text yet: open dialog so user can paste text
+      setWriting({ material: r });
+      return;
+    }
+
+    clearInlineWatch(matId);
+    const ctrl = new AbortController();
+    controllersRef.current.set(matId, ctrl);
+    setInlineTask(matId, {
+      phase: 'starting',
+      percent: 5,
+      stage: '正在检查转写与任务状态…',
+    });
+
+    try {
+      // 1. Attach to any active writer job already running for this material
+      try {
+        const latestRes = await api<{ active_job?: Row | null }>(`/materials/${matId}/writing/latest-job`, {
+          signal: ctrl.signal,
+          cache: 'no-store',
+        });
+        if (!mountedRef.current || ctrl.signal.aborted) return;
+        if (latestRes?.active_job?.id) {
+          const activeJob = latestRes.active_job;
+          const startedAt = activeJob.started_at ? Date.parse(activeJob.started_at) : Date.now();
+          const disp = estimateJobProgress(activeJob, startedAt);
+          setInlineTask(matId, {
+            phase: 'writing',
+            percent: disp.percent,
+            stage: disp.stage,
+            jobId: String(activeJob.id),
+            startedAt,
+          });
+          pollInlineWriterJob(matId, String(activeJob.id), startedAt);
+          return;
+        }
+      } catch {
+        // continue even if latest-job check fails
+      }
+
+      // 2. If video supports speech transcription (or already has a manual transcript), check/run transcription inline
+      if (needsTranscript || r.transcript_status === 'completed') {
+        let tr = await api<TranscriptApiResult>(`/materials/${matId}/transcript`, {
+          signal: ctrl.signal,
+          cache: 'no-store',
+        });
+        if (!mountedRef.current || ctrl.signal.aborted) return;
+
+        if (tr.status === 'failed') {
+          clearInlineWatch(matId);
+          setInlineTasks((prev) => {
+            const next = { ...prev };
+            delete next[matId];
+            return next;
+          });
+          setPulse((v) => v + 1);
+          c.notify(tr.error || '该素材逐字稿提取失败，请先点击「重试提取」或「补录逐字稿」');
+          return;
+        }
+
+        if (tr.status === 'completed' && (tr.text || tr.has_text)) {
+          await submitInlineWriterJob(r, String(tr.text || ''));
+          return;
+        }
+
+        if (tr.status === 'idle') {
+          tr = await api<TranscriptApiResult>(`/materials/${matId}/transcript?background=true`, {
+            method: 'POST',
+            body: '{}',
+            signal: ctrl.signal,
+          });
+          if (!mountedRef.current || ctrl.signal.aborted) return;
+        }
+
+        if (tr.status === 'completed' && (tr.text || tr.has_text)) {
+          await submitInlineWriterJob(r, String(tr.text || ''));
+          return;
+        }
+
+        setInlineTask(matId, {
+          phase: 'transcribing',
+          percent: Math.max(5, Number(tr.progress ?? 5)),
+          stage: tr.stage || '正在后台提取逐字稿…',
+        });
+
+        let trFailures = 0;
+        const pollTranscript = async () => {
+          if (!mountedRef.current || ctrl.signal.aborted) return;
+          try {
+            const latestTr = await api<TranscriptApiResult>(`/materials/${matId}/transcript`, {
+              signal: ctrl.signal,
+              cache: 'no-store',
+            });
+            if (!mountedRef.current || ctrl.signal.aborted) return;
+            trFailures = 0;
+            if (latestTr.status === 'completed' && (latestTr.text || latestTr.has_text)) {
+              clearInlineWatch(matId);
+              await submitInlineWriterJob(r, String(latestTr.text || ''));
+              return;
+            }
+            if (latestTr.status === 'failed') {
+              clearInlineWatch(matId);
+              setInlineTasks((prev) => {
+                const next = { ...prev };
+                delete next[matId];
+                return next;
+              });
+              setPulse((v) => v + 1);
+              c.notify(latestTr.error || '逐字稿提取失败，请点击「重试提取」或「补录逐字稿」');
+              return;
+            }
+            if (latestTr.status === 'idle') {
+              clearInlineWatch(matId);
+              setInlineTask(matId, {
+                phase: 'failed',
+                percent: 0,
+                stage: '转写任务已中断',
+                error: '转写任务未启动，请重试',
+              });
+              return;
+            }
+            setInlineTask(matId, {
+              phase: 'transcribing',
+              percent: Math.max(5, Number(latestTr.progress ?? 5)),
+              stage: latestTr.stage || '正在提取逐字稿…',
+            });
+          } catch {
+            if (!mountedRef.current || ctrl.signal.aborted) return;
+            trFailures += 1;
+            if (trFailures >= 4) {
+              clearInlineWatch(matId);
+              setInlineTask(matId, {
+                phase: 'failed',
+                percent: 0,
+                stage: '读取转写进度失败',
+                error: '网络波动，请稍后重试',
+              });
+              return;
+            }
+          }
+          const tmr = window.setTimeout(() => void pollTranscript(), 1300);
+          timersRef.current.set(matId, tmr);
+        };
+        const tmr = window.setTimeout(() => void pollTranscript(), 1100);
+        timersRef.current.set(matId, tmr);
+        return;
+      }
+
+      // 3. Non-video / manual material with body text -> submit writer job directly inline
+      await submitInlineWriterJob(r, String(r.body || ''));
+    } catch (err) {
+      if (!mountedRef.current || ctrl.signal.aborted) return;
+      clearInlineWatch(matId);
+      const msg = getError(err);
+      setInlineTask(matId, {
+        phase: 'failed',
+        percent: 0,
+        stage: '调用写手失败',
+        error: msg,
+      });
+      c.notify(msg);
+    }
+  }
+
+  function openManualTranscriptModal(r: Row) {
+    setManualModalMat(r);
+    setManualTab('paste');
+    setManualText('');
+    setManualFile(null);
+    setManualError('');
+  }
+
+  async function submitManualTranscript() {
+    if (!manualModalMat || manualBusy) return;
+    setManualError('');
+    if (manualTab === 'paste' && !manualText.trim()) {
+      setManualError('请先粘贴原视频逐字稿或字幕内容');
+      return;
+    }
+    if (manualTab === 'upload' && !manualFile) {
+      setManualError('请先选择本地音视频或字幕文件');
+      return;
+    }
+    setManualBusy(true);
+    try {
+      if (manualTab === 'paste') {
+        await post(`/materials/${manualModalMat.id}/transcript/manual`, { text: manualText.trim() });
+      } else if (manualFile) {
+        const fd = new FormData();
+        fd.append('file', manualFile);
+        const resp = await fetch(`/api/materials/${encodeURIComponent(String(manualModalMat.id))}/transcript/manual`, {
+          method: 'POST',
+          body: fd,
+          credentials: 'same-origin',
+        });
+        if (!resp.ok) {
+          let detail = `上传转写失败（HTTP ${resp.status}）`;
+          try {
+            const payload = await resp.json();
+            if (payload?.detail) detail = String(payload.detail);
+          } catch {
+            // ignore
+          }
+          throw new Error(detail);
+        }
+      }
+      c.notify('逐字稿已保存成功，现在可直接点击「调用写手」生成文案');
+      setManualModalMat(null);
+      setManualText('');
+      setManualFile(null);
+      setPulse((v) => v + 1);
+    } catch (err) {
+      setManualError(getError(err));
+    } finally {
+      setManualBusy(false);
+    }
+  }
 
   const draftsByMaterial = useMemo(() => {
     const draftById = new Map<string, Row>();
@@ -522,101 +958,193 @@ export default function PendingMaterials(
           </div>
         </td>
         <td>
-          <div className="topic-actions">
-            <button
-              type="button"
-              className="text-button"
-              onClick={() => setWriting({ material: r })}
-            >
-              调用写手
-            </button>
-            {section === 'generated' && matDrafts[0] && c.can('drafts') && (
-              <button
-                type="button"
-                className="text-button"
-                onClick={() => c.go('drafts', matDrafts[0].id)}
-              >
-                去审稿查看
-              </button>
-            )}
-            {section === 'pending' && !r.read_only && (
-              <button
-                type="button"
-                className="text-button"
-                disabled={Boolean(rowActionBusy)}
-                onClick={() =>
-                  void runRowAction(
-                    r.id,
-                    'restore',
-                    '正在将素材移回「选题库」，请稍等…',
-                    () => patch(`/records/materials/${r.id}`, { status: 'new' }),
-                    '已移回「选题库」',
-                  )
-                }
-              >
-                {isRowBusy && rowActionBusy?.action === 'restore' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '移回选题库'}
-              </button>
-            )}
-            {section === 'generated' && !r.read_only && r.status !== 'pending_rewrite' && (
-              <button
-                type="button"
-                className="text-button"
-                disabled={Boolean(rowActionBusy)}
-                onClick={() =>
-                  void runRowAction(
-                    r.id,
-                    'requeue',
-                    '正在将素材移回「待处理素材」，请稍等…',
-                    () => patch(`/records/materials/${r.id}`, { status: 'pending_rewrite' }),
-                    '已移回「待处理素材」',
-                  )
-                }
-              >
-                {isRowBusy && rowActionBusy?.action === 'requeue' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '移回待处理'}
-              </button>
-            )}
-            {r.read_only && <small>共享 · 只读</small>}
-            {transcript && (
-              <small
-                className={
-                  r.transcript_status === 'failed'
-                    ? 'error-text'
-                    : ['queued', 'running'].includes(r.transcript_status)
-                      ? 'transcript-inline-busy'
-                      : 'muted'
-                }
-                title={r.transcript_status === 'failed' ? r.transcript_error || '逐字稿提取失败' : r.transcript_stage || ''}
-              >
-                {['queued', 'running'].includes(r.transcript_status) && <Loader2 size={12} className="inline-spin" />}
-                {transcript}
-              </small>
-            )}
-            {r.transcript_status === 'failed' && !r.read_only && (
-              <button
-                type="button"
-                className="text-button"
-                disabled={Boolean(rowActionBusy)}
-                onClick={() =>
-                  void runRowAction(
-                    r.id,
-                    'retry_transcript',
-                    '正在重新加入逐字稿提取队列，请稍等…',
-                    () => post(`/materials/${r.id}/transcript?background=true`, {}),
-                    '已重新加入逐字稿提取队列',
-                  )
-                }
-              >
-                {isRowBusy && rowActionBusy?.action === 'retry_transcript'
-                  ? <><Loader2 size={12} className="inline-spin" /> 提交中…</>
-                  : '重试提取'}
-              </button>
-            )}
-            {canOpenMaterialReport(r, a) && c.can('reports') && (
-              <button type="button" className="text-button" onClick={() => c.go('reports', r.id)}>
-                数据复盘
-              </button>
-            )}
-          </div>
+          {(() => {
+            const inlineTask = inlineTasks[r.id];
+            const inlineRunning = Boolean(
+              inlineTask && ['starting', 'transcribing', 'submitting', 'writing'].includes(inlineTask.phase),
+            );
+            const serverTranscriptRunning = ['queued', 'running'].includes(r.transcript_status);
+            const transcriptFailed = r.transcript_status === 'failed';
+            const writerDisabled = transcriptFailed || inlineRunning;
+            const writerDisabledTitle = transcriptFailed
+              ? `逐字稿提取失败${r.transcript_error ? `（${r.transcript_error}）` : ''}，请先点击下方「重试提取」或「补录逐字稿」`
+              : inlineRunning
+                ? (inlineTask?.stage || '正在执行转写与写手任务…')
+                : '直接在此处完成逐字稿转写并调用写手生成文案';
+
+            return (
+              <div className="topic-actions">
+                <button
+                  type="button"
+                  className={`text-button${writerDisabled ? ' is-disabled' : ''}`}
+                  disabled={writerDisabled}
+                  title={writerDisabledTitle}
+                  onClick={() => void startInlineWriter(r)}
+                >
+                  {inlineRunning ? (
+                    <>
+                      <Loader2 size={12} className="inline-spin" />
+                      {inlineTask?.phase === 'transcribing'
+                        ? '转写中…'
+                        : inlineTask?.phase === 'writing' || inlineTask?.phase === 'submitting'
+                          ? '生成中…'
+                          : '准备中…'}
+                    </>
+                  ) : (
+                    '调用写手'
+                  )}
+                </button>
+
+                {inlineRunning && inlineTask && (
+                  <div className="inline-writer-progress" role="status" aria-live="polite">
+                    <div className="inline-writer-progress-head">
+                      <span className="inline-writer-progress-stage" title={inlineTask.stage}>
+                        {inlineTask.stage}
+                      </span>
+                      <strong>{Math.max(0, Math.min(100, Math.round(inlineTask.percent)))}%</strong>
+                    </div>
+                    <progress
+                      className="inline-writer-progress-bar"
+                      max={100}
+                      value={Math.max(0, Math.min(100, Math.round(inlineTask.percent)))}
+                    />
+                  </div>
+                )}
+
+                {!inlineRunning && serverTranscriptRunning && (
+                  <div className="inline-writer-progress is-transcript" role="status">
+                    <div className="inline-writer-progress-head">
+                      <span className="inline-writer-progress-stage" title={r.transcript_stage || '正在后台提取逐字稿'}>
+                        {r.transcript_stage || '逐字稿提取中'}
+                      </span>
+                      <strong>{Math.max(0, Math.min(100, Math.round(Number(r.transcript_progress ?? 0))))}%</strong>
+                    </div>
+                    <progress
+                      className="inline-writer-progress-bar"
+                      max={100}
+                      value={Math.max(0, Math.min(100, Math.round(Number(r.transcript_progress ?? 0))))}
+                    />
+                  </div>
+                )}
+
+                {inlineTask?.phase === 'completed' && (
+                  <div className="inline-writer-done">
+                    <small className="inline-writer-done-label">
+                      <CheckCircle2 size={12} />
+                      文案已生成
+                    </small>
+                    {inlineTask.draftId && c.can('drafts') && (
+                      <button
+                        type="button"
+                        className="text-button"
+                        onClick={() => c.go('drafts', inlineTask.draftId)}
+                      >
+                        去审稿查看
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {inlineTask?.phase === 'failed' && inlineTask.error && (
+                  <small className="error-text inline-writer-err" title={inlineTask.error}>
+                    {inlineTask.error}
+                  </small>
+                )}
+
+                {section === 'generated' && matDrafts[0] && c.can('drafts') && !inlineTask?.draftId && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => c.go('drafts', matDrafts[0].id)}
+                  >
+                    去审稿查看
+                  </button>
+                )}
+                {section === 'pending' && !r.read_only && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    disabled={Boolean(rowActionBusy) || inlineRunning}
+                    onClick={() =>
+                      void runRowAction(
+                        r.id,
+                        'restore',
+                        '正在将素材移回「选题库」，请稍等…',
+                        () => patch(`/records/materials/${r.id}`, { status: 'new' }),
+                        '已移回「选题库」',
+                      )
+                    }
+                  >
+                    {isRowBusy && rowActionBusy?.action === 'restore' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '移回选题库'}
+                  </button>
+                )}
+                {section === 'generated' && !r.read_only && r.status !== 'pending_rewrite' && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    disabled={Boolean(rowActionBusy) || inlineRunning}
+                    onClick={() =>
+                      void runRowAction(
+                        r.id,
+                        'requeue',
+                        '正在将素材移回「待处理素材」，请稍等…',
+                        () => patch(`/records/materials/${r.id}`, { status: 'pending_rewrite' }),
+                        '已移回「待处理素材」',
+                      )
+                    }
+                  >
+                    {isRowBusy && rowActionBusy?.action === 'requeue' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '移回待处理'}
+                  </button>
+                )}
+                {r.read_only && <small>共享 · 只读</small>}
+                {transcript && !inlineRunning && !serverTranscriptRunning && (
+                  <small
+                    className={transcriptFailed ? 'error-text' : 'muted'}
+                    title={transcriptFailed ? r.transcript_error || '逐字稿提取失败' : r.transcript_stage || ''}
+                  >
+                    {transcript}
+                  </small>
+                )}
+                {transcriptFailed && !r.read_only && (
+                  <div className="transcript-recovery-actions">
+                    <button
+                      type="button"
+                      className="text-button"
+                      disabled={Boolean(rowActionBusy)}
+                      onClick={() =>
+                        void runRowAction(
+                          r.id,
+                          'retry_transcript',
+                          '正在使用增强低码率/直连流式提取重新加入队列，请稍等…',
+                          () => post(`/materials/${r.id}/transcript?background=true`, {}),
+                          '已重新加入逐字稿提取队列（已启用长视频直连流式提取）',
+                        )
+                      }
+                    >
+                      {isRowBusy && rowActionBusy?.action === 'retry_transcript'
+                        ? <><Loader2 size={12} className="inline-spin" /> 提交中…</>
+                        : '重试提取'}
+                    </button>
+                    <button
+                      type="button"
+                      className="text-button"
+                      disabled={Boolean(rowActionBusy)}
+                      title="手工粘贴逐字稿，或上传本地视频/音频文件自动转写保存"
+                      onClick={() => openManualTranscriptModal(r)}
+                    >
+                      <Upload size={12} />
+                      补录逐字稿
+                    </button>
+                  </div>
+                )}
+                {canOpenMaterialReport(r, a) && c.can('reports') && (
+                  <button type="button" className="text-button" onClick={() => c.go('reports', r.id)}>
+                    数据复盘
+                  </button>
+                )}
+              </div>
+            );
+          })()}
         </td>
       </tr>
     );
@@ -672,7 +1200,7 @@ export default function PendingMaterials(
           <CartoonLoading compact floating text={rowActionBusy.label} />
         )}
         {processingTranscripts && (
-          <CartoonLoading compact text="部分素材的逐字稿正在后台提取与同步，点击「调用写手」可看详情，请稍等…" />
+          <CartoonLoading compact text="部分素材的逐字稿正在后台提取与同步，行内进度条实时更新状态，请稍等…" />
         )}
         {materialsError && !pendingRows.length && (
           <div className="button-row">
@@ -808,6 +1336,103 @@ export default function PendingMaterials(
             setPulse((v) => v + 1);
           }}
         />
+      )}
+
+      {manualModalMat && (
+        <Modal
+          title="长视频逐字稿补录 / 本地文件转写"
+          onClose={() => {
+            if (!manualBusy) setManualModalMat(null);
+          }}
+        >
+          <p style={{ marginTop: 0 }}>
+            <strong>{manualModalMat.title}</strong>
+            {manualModalMat.source?.startsWith('https://') && (
+              <>
+                {' '}·{' '}
+                <a href={manualModalMat.source} target="_blank" rel="noreferrer">
+                  打开原视频 <ExternalLink size={12} />
+                </a>
+              </>
+            )}
+          </p>
+          {manualModalMat.transcript_error && (
+            <Notice>
+              上次自动提取失败原因：{manualModalMat.transcript_error}。
+              系统已升级「低码率优先 + 直连音轨流式提取 + 自动分段断点续传」；若原视频加密或不可公网读取，可通过下方任一方式快速补录并立即解锁「调用写手」。
+            </Notice>
+          )}
+          <div className="tabs" role="tablist" style={{ marginBottom: 12 }}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={manualTab === 'paste'}
+              className={manualTab === 'paste' ? 'active' : ''}
+              onClick={() => { setManualTab('paste'); setManualError(''); }}
+            >
+              方式一：粘贴逐字稿 / 字幕
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={manualTab === 'upload'}
+              className={manualTab === 'upload' ? 'active' : ''}
+              onClick={() => { setManualTab('upload'); setManualError(''); }}
+            >
+              方式二：上传本地音视频自动转写
+            </button>
+          </div>
+
+          {manualTab === 'paste' ? (
+            <>
+              <Field label="原视频逐字稿全文（支持直接粘贴 SRT/VTT 字幕，系统自动去除时间轴）">
+                <textarea
+                  rows={8}
+                  maxLength={20000}
+                  disabled={manualBusy}
+                  placeholder="可将抖音/视频号分享链接放入剪映、通义听悟或豆包提取逐字稿后直接粘贴于此…"
+                  value={manualText}
+                  onChange={(e) => setManualText(e.target.value)}
+                />
+              </Field>
+            </>
+          ) : (
+            <>
+              <Field label="选择本地音视频或字幕文件（MP4 / MOV / MP3 / M4A / WAV / SRT / TXT，上限 200 MB）">
+                <input
+                  type="file"
+                  disabled={manualBusy}
+                  accept=".mp4,.mov,.webm,.mkv,.mp3,.wav,.m4a,.aac,.ogg,.flac,.txt,.md,.srt,.vtt"
+                  onChange={(e) => setManualFile(e.target.files?.[0] || null)}
+                />
+              </Field>
+              <p className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                上传后系统自动抽离 16kHz 纯音轨并按 2 分钟分段执行本机语音转写；转写完成后自动保存并解锁「调用写手」。
+              </p>
+            </>
+          )}
+
+          {manualBusy && (
+            <CartoonLoading
+              compact
+              text={manualTab === 'upload' ? '正在抽取音轨并分段转写逐字稿，请耐心稍候…' : '正在保存逐字稿…'}
+            />
+          )}
+          {manualError && <p className="error-text" role="alert">{manualError}</p>}
+          <div className="modal-actions">
+            <button type="button" disabled={manualBusy} onClick={() => setManualModalMat(null)}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={manualBusy || (manualTab === 'paste' ? !manualText.trim() : !manualFile)}
+              onClick={() => void submitManualTranscript()}
+            >
+              {manualBusy ? '处理中…' : (manualTab === 'upload' ? '上传并自动转写保存' : '保存逐字稿并解锁写手')}
+            </button>
+          </div>
+        </Modal>
       )}
 
       <ImageLightbox image={zoomCover} onClose={() => setZoomCover(null)} />

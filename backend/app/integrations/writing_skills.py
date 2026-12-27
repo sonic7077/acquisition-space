@@ -9,6 +9,12 @@ from pathlib import Path
 import re
 from typing import Any
 
+from .kepu_caption import (
+    MAX_HASHTAGS,
+    build_kepu_caption_prompt_block,
+    extract_source_hashtags,
+    kepu_skill_meta,
+)
 REPO_ROOT = Path(__file__).resolve().parents[3]
 KOUBO_SKILL_ROOT = REPO_ROOT / 'skills' / 'gameworld-science-koubo'
 WAP_SKILL_ROOT = REPO_ROOT / 'skills' / 'writing-agent-pro'
@@ -1043,6 +1049,26 @@ def apply_writing_skill_strategy(
             ctx['prompt'] += pref_block
             strategy['user_preferences'] = pref_keys
 
+    # Inject `kepu-caption-formula` cover title + publish caption + source hashtag (<= 4) rules
+    if skill in (article_skills | oral_skills):
+        src_tags = extract_source_hashtags(extra_tags=ctx.get('source_hashtags') or (), max_count=MAX_HASHTAGS)
+        if src_tags:
+            ctx['source_hashtags'] = src_tags
+        kepu_block = build_kepu_caption_prompt_block(
+            skill,
+            topic=topic,
+            reference_text=reference_text,
+            source_hashtags=src_tags,
+            is_generic=bool(ctx.get('generic_material')),
+        )
+        if kepu_block:
+            ctx['prompt'] += kepu_block
+            strategy['kepu_caption'] = {
+                'enabled': True,
+                'max_hashtags': MAX_HASHTAGS,
+                'source_hashtags': src_tags,
+            }
+
     if strategy:
         ctx['writing_strategy'] = strategy
     return ctx
@@ -1412,4 +1438,5 @@ def writing_skills_meta(custom_packs: list[dict[str, Any]] | None = None) -> dic
             'packs': packs,
             'mix_matrix': matrix,
         },
+        'kepu_caption_skill': kepu_skill_meta(),
     }

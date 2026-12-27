@@ -411,6 +411,7 @@ def _run_cover_job(
     reference_title: str = '',
     scheme: str = '',
     variant: str = '',
+    publish_copy: str = '',
 ):
     with _media_ai_slot(app, job_id):
         return _execute_cover_job(
@@ -425,6 +426,7 @@ def _run_cover_job(
             reference_title,
             scheme,
             variant,
+            publish_copy,
         )
 
 
@@ -440,6 +442,7 @@ def _execute_cover_job(
     reference_title: str = '',
     scheme: str = '',
     variant: str = '',
+    publish_copy: str = '',
 ):
     work: Path = app.state.data_dir / 'ai-covers' / job_id
     work.mkdir(parents=True, exist_ok=True)
@@ -482,6 +485,7 @@ def _execute_cover_job(
                 reference_title=reference_title,
                 scheme=scheme,
                 variant=variant,
+                publish_copy=publish_copy,
                 transport=transport,
             )
             previews.append({
@@ -1018,10 +1022,11 @@ def register(app, get_db, current, audit):
             )
         db.commit()
         actor_name = user.name or user.username
+        publish_copy = str(draft.payload.get('publish_copy') or '')
         if getattr(app.state, 'ai_cover_sync', False):
             _run_cover_job(
                 app, job_id, dict(cfg), cover_title, body, ratios, actor_name,
-                media_type, generic_title, video_scheme, video_variant,
+                media_type, generic_title, video_scheme, video_variant, publish_copy,
             )
             with app.state.Session() as fresh:
                 return {'job': _cover_job_view(fresh.get(Record, job_id))}
@@ -1029,7 +1034,7 @@ def register(app, get_db, current, audit):
             target=_run_cover_job,
             args=(
                 app, job_id, dict(cfg), cover_title, body, ratios, actor_name,
-                media_type, generic_title, video_scheme, video_variant,
+                media_type, generic_title, video_scheme, video_variant, publish_copy,
             ),
             name=f'ai-cover-{job_id[:8]}',
             daemon=True,

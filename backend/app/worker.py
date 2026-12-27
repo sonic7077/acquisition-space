@@ -18,6 +18,8 @@ from .permissions import has_feature, writing_feature
 from .default_writers import inputs_current as default_inputs_current
 from .material_writing import material_inputs_current
 from .rewrite import rewrite_inputs_current, parse_output
+from .writing import PUBLISH_COPY_LIMIT
+from .integrations.kepu_caption import MAX_HASHTAGS, reconcile_hashtags
 from .writer_profiles import CONTENT_SKILLS
 from .writer_learning import inputs_current as learning_inputs_current
 
@@ -597,6 +599,23 @@ def _execute_writer_job(app, claimed):
                 parsed = parse_output(body, ctx['skill'])
             except ValueError as exc:
                 raise ModelResponseError(str(exc)) from exc
+            src_hashtags = ctx.get('source_hashtags') or ()
+            if (
+                src_hashtags
+                or parsed.get('publish_copy')
+                or parsed.get('tags')
+            ):
+                reconciled_copy, reconciled_tags = reconcile_hashtags(
+                    str(parsed.get('publish_copy') or ''),
+                    parsed.get('tags') if isinstance(parsed.get('tags'), list) else None,
+                    source_hashtags=src_hashtags,
+                    max_count=MAX_HASHTAGS,
+                    copy_limit=PUBLISH_COPY_LIMIT,
+                )
+                if reconciled_copy or 'publish_copy' in parsed:
+                    parsed['publish_copy'] = reconciled_copy
+                if reconciled_tags or 'tags' in parsed:
+                    parsed['tags'] = reconciled_tags
         error = None
     except ModelResponseError as exc:
         error = str(exc)
@@ -690,9 +709,9 @@ def _execute_writer_job(app, claimed):
             draft = Record(kind=result_kind, ip_id=ip_id, owner_id=result_owner_id, payload={'title': ctx['topic'][:16], 'body': body, 'skill': ctx['skill'], 'version': 1, 'approved_version': None, 'status': 'pending', 'fact_status': 'pending', 'history': [], 'sources': ctx['sources'], 'generation_job': job_id})
             if ctx.get('need_id'):
                 draft.payload = {**draft.payload, 'need_id': ctx['need_id'], 'demand_snapshot': ctx['demand_snapshot']}
-            draft.payload = {**draft.payload, **{k:ctx[k] for k in ('writer_snapshot','knowledge_snapshot','material_id','material_snapshot','author_id','comments','evolution_evidence','analysis_draft_snapshot','parent_draft_id','parent_version','generic_material','publish_derivative','reference','transcript_confirmed','writing_strategy','owner_manual_integrated','demand_mining_enabled') if k in ctx}}
+            draft.payload = {**draft.payload, **{k:ctx[k] for k in ('writer_snapshot','knowledge_snapshot','material_id','material_snapshot','author_id','comments','evolution_evidence','analysis_draft_snapshot','parent_draft_id','parent_version','generic_material','publish_derivative','reference','transcript_confirmed','writing_strategy','owner_manual_integrated','demand_mining_enabled','source_hashtags') if k in ctx}}
             if parsed:
-                draft.payload = {**draft.payload, **parsed, **{k:ctx[k] for k in ('writer_snapshot','word_limit','parent_draft_id','parent_version','root_draft_id','material_id','reference','transcript_confirmed','comments','writing_strategy','owner_manual_integrated','demand_mining_enabled') if k in ctx}, 'original_body': ctx.get('original_body','')}
+                draft.payload = {**draft.payload, **parsed, **{k:ctx[k] for k in ('writer_snapshot','word_limit','parent_draft_id','parent_version','root_draft_id','material_id','reference','transcript_confirmed','comments','writing_strategy','owner_manual_integrated','demand_mining_enabled','source_hashtags') if k in ctx}, 'original_body': ctx.get('original_body','')}
             if result_kind == 'drafts' and ctx.get('demand_mining_enabled') and not draft.payload.get('demand_highlights'):
                 from .demand_analysis import extract_demand_highlights_fallback
                 fallback_hl = extract_demand_highlights_fallback(ctx.get('demand_snapshot'), ctx.get('comments'))

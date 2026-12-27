@@ -51,6 +51,17 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     if (c.initialDraftId) setSelected(c.initialDraftId);
   }, [c.initialDraftId]);
 
+  const contentSkills = useMemo(() => {
+    const allowedIds = new Set([
+      "viral-rewrite-writer",
+      "original-video-writer",
+      "gzh-writer",
+      "tietu-writer",
+      "moments-writer",
+    ]);
+    return skills.filter((s) => s.kind === "content" || allowedIds.has(String(s.id || "")));
+  }, [skills]);
+
   const filteredDrafts = useMemo(() => {
     const kw = q.trim().toLowerCase();
     return rows.filter((draft) => {
@@ -344,7 +355,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                     <tr>
                       <th>稿件标题</th>
                       <th>写手文体</th>
-                      <th>来源素材</th>
                       <th>状态</th>
                       <th>更新时间</th>
                       <th>操作</th>
@@ -355,8 +365,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                       const dSkillName =
                         skills.find((s) => s.id === d.skill)?.name ||
                         (d.is_generic_draft ? "通用母稿" : "未指定");
-                      const origMat = d.origin_material as Row | undefined;
-                      const origPlat = origMat ? sourcePlatform(origMat) : "";
                       const wordCount = d.body_length ?? d.body?.length;
                       return (
                         <tr
@@ -384,29 +392,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                           </td>
                           <td>
                             <span className={`draft-skill-tag ${draftSkillToneClass(d.skill)}`}>{dSkillName}</span>
-                          </td>
-                          <td onClick={(e) => {
-                            if (origMat?.exists && origMat?.id && c.can("materials")) {
-                              e.stopPropagation();
-                              const t = materialJumpTarget(origMat, true);
-                              c.go(t.page, String(origMat.id));
-                            }
-                          }}>
-                            {origMat?.title ? (
-                              <div
-                                className={`draft-origin-cell${origMat.exists && origMat.id && c.can("materials") ? " is-clickable" : ""}`}
-                                title={origMat.exists && origMat.id && c.can("materials") ? `${origMat.title}（点击跳转查看原素材）` : origMat.title}
-                              >
-                                {origPlat && origPlat !== "其他" && (
-                                  <span className={platformBadgeClass(origPlat)}>{origPlat}</span>
-                                )}
-                                <span className="draft-origin-cell-title">
-                                  {origMat.title}
-                                </span>
-                              </div>
-                            ) : (
-                              <small className="muted">人工新建 / 无对标素材</small>
-                            )}
                           </td>
                           <td>
                             <Badge value={d.status} />
@@ -785,10 +770,14 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 <select
                   name="skill"
                   aria-label="文体"
-                  value={edit.skill || "original-video-writer"}
+                  value={
+                    contentSkills.some((s) => s.id === edit.skill)
+                      ? edit.skill
+                      : (contentSkills[0]?.id || "original-video-writer")
+                  }
                   onChange={(e) => setEdit({ ...edit, skill: e.target.value })}
                 >
-                  {skills.map((s) => (
+                  {contentSkills.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.name}
                     </option>

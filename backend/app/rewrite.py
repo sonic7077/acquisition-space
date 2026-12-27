@@ -15,6 +15,7 @@ from .writing import DRAFT_LIMITS, ORAL_SKILLS, PUBLISH_COPY_INSTRUCTION, attach
 from .demand_analysis import attach_demand, labels
 from .career_growth import is_koubo_route_locked
 from .writer_learning import attach_learning
+from .integrations.kepu_caption import MAX_HASHTAGS, extract_source_hashtags
 from .integrations.writing_skills import apply_writing_skill_strategy
 
 class RewriteInput(BaseModel):
@@ -228,8 +229,30 @@ def register(app,get_db,current,audit):
         ])
         ctx = build_context(ip, None, topic, data.skill)
         ctx['rule_ids'] = []
+        source_hashtags = extract_source_hashtags(
+            extra_tags=row.payload.get('source_hashtags') or (),
+            max_count=MAX_HASHTAGS,
+        )
+        if not source_hashtags and row.payload.get('material_id'):
+            origin_mat = db.get(Record, row.payload['material_id'])
+            if live_record(origin_mat, 'materials'):
+                source_hashtags = extract_source_hashtags(
+                    str(origin_mat.payload.get('title') or ''),
+                    str(origin_mat.payload.get('body') or ''),
+                    origin_mat.payload.get('tags') if isinstance(origin_mat.payload.get('tags'), list) else None,
+                    max_count=MAX_HASHTAGS,
+                )
+        if not source_hashtags and isinstance(row.payload.get('material_snapshot'), dict):
+            snap = row.payload['material_snapshot']
+            source_hashtags = extract_source_hashtags(
+                str(snap.get('title') or ''),
+                str(snap.get('body') or ''),
+                max_count=MAX_HASHTAGS,
+            )
         ctx.update(parent_draft_id=row.id,parent_version=row.payload['version'],root_draft_id=row.payload.get('root_draft_id') or row.id,material_id=row.payload.get('material_id'),reference=data.reference,
                    transcript_confirmed=bool(data.reference.strip() and data.transcript_confirmed),comments=comments,original_body=row.payload.get('body',''))
+        if source_hashtags:
+            ctx['source_hashtags'] = source_hashtags
         ctx['prompt']+='\n原稿（仅作表达参考，不自动视为事实）：\n'+row.payload.get('body','')
         ctx['prompt']+=reference_context(data.reference,data.transcript_confirmed)
         ctx['prompt']+='\n已选择的评论（只作洞察，不作为事实证据）：\n'+json.dumps(comments,ensure_ascii=False)+'\n改编要求：'+data.instructions

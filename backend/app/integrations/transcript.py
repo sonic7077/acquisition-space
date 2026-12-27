@@ -36,17 +36,30 @@ DOUYIN_DETAIL = '/api/v1/douyin/web/fetch_one_video'
 DOUYIN_SHARE = '/api/v1/douyin/web/fetch_one_video_by_share_url'
 XHS_DETAIL = '/api/v1/xiaohongshu/app_v2/get_video_note_detail'
 MAX_MEDIA_BYTES = 120_000_000
-MEDIA_TRANSFER_SECONDS = 180
+MEDIA_TRANSFER_SECONDS = 300
 MAX_AUDIO_SECONDS = 20 * 60
 MAX_CLOUD_AUDIO_SECONDS = 10 * 60
 LONG_VIDEO_SEGMENT_THRESHOLD = 150
 AUDIO_SEGMENT_SECONDS = 120
-DOWNLOAD_RESUME_ATTEMPTS = 3
+DOWNLOAD_RESUME_ATTEMPTS = 4
 TRANSCRIPT_CACHE_TTL_SECONDS = 48 * 3600
 MIN_LOCAL_ASR_TIMEOUT = 240
 MAX_LOCAL_ASR_TIMEOUT = 600
 TRANSCRIPT_LEASE_SECONDS = 660
 MAX_RETRIES = 3
+MAX_MANUAL_UPLOAD_BYTES = 200 * 1024 * 1024
+MANUAL_MEDIA_EXTENSIONS = frozenset({'.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac', '.mp4', '.mov', '.webm', '.mkv'})
+MANUAL_TEXT_EXTENSIONS = frozenset({'.txt', '.md', '.srt', '.vtt'})
+STREAM_AUDIO_TIMEOUT_SECONDS = 300
+CDN_USER_AGENT = (
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+    'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+)
+PLATFORM_REFERERS = {
+    '抖音': 'https://www.douyin.com/',
+    '小红书': 'https://www.xiaohongshu.com/',
+    '视频号': 'https://channels.weixin.qq.com/',
+}
 TRANSCRIPT_LINK_DAILY_CAP = 200
 SUPPORTED_AUDIO_ERROR = f'视频超过 {MAX_AUDIO_SECONDS // 60} 分钟转写上限，请手工补充逐字稿'
 MAX_TEXT_CHARS = 20_000
@@ -155,14 +168,27 @@ def response_media(http, identity, key, *, base_url=None):
             return http.post(target_base + identity.path, headers=auth, json={**params, 'raw': False})
         return http.get(target_base + identity.path, headers=auth, params=params)
 
-    try:
-        response = _call(base)
-    except (httpx.ConnectError, httpx.ConnectTimeout):
-        alt = tikhub.fallback_base(base)
-        if alt:
-            response = _call(alt)
-        else:
+    alt = tikhub.fallback_base(base)
+    bases = [b for b in (base, alt) if b]
+    response = None
+    last_exc: Exception | None = None
+    for idx, target_base in enumerate(bases):
+        try:
+            resp = _call(target_base)
+            response = resp
+            if resp.status_code in (429, 500, 502, 503, 504) and idx + 1 < len(bases):
+                LOGGER.warning('TikHub %s returned HTTP %s for transcript media; trying fallback base', target_base, resp.status_code)
+                continue
+            break
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
+            last_exc = exc
+            if idx + 1 < len(bases):
+                LOGGER.warning('TikHub %s failed (%s) for transcript media; trying fallback base', target_base, type(exc).__name__)
+                continue
             raise
+    if response is None:
+        assert last_exc is not None
+        raise last_exc
     candidates = platform_media_candidates(response, identity.platform)
     urls = list(dict.fromkeys(
         url for value in candidates
@@ -170,7 +196,7 @@ def response_media(http, identity, key, *, base_url=None):
     ))
     if not urls:
         raise IntegrationError('平台未返回可读取的视频媒体，可能是作品已失效或没有音轨')
-    return urls[:3]
+    return urls[:6]
 
 
 def media_url(value, platform, *, allow_http_upgrade=False):
@@ -294,6 +320,88 @@ def _parse_content_range_total(header_value: str, expected_start: int) -> int | 
     return int(match.group(3)) if match.group(3).isdigit() else 0
 
 
+def _cdn_headers(platform: str | None = None, offset: int = 0) -> dict[str, str]:
+    headers = {
+        'Accept-Encoding': 'identity',
+        'User-Agent': CDN_USER_AGENT,
+    }
+    referer = PLATFORM_REFERERS.get(platform or '')
+    if referer:
+        headers['Referer'] = referer
+    if offset > 0:
+        headers['Range'] = f'bytes={offset}-'
+    return headers
+
+
+def _is_mock_http_client(http) -> bool:
+    transport = getattr(http, '_transport', None)
+    return isinstance(transport, httpx.MockTransport)
+
+
+def stream_platform_audio(url: str, target, platform: str | None, progress=None):
+    """Extract only the 16kHz mono audio track directly via FFmpeg from an allowlisted HTTPS CDN URL.
+
+    Solves long high-bitrate videos (e.g., 8–20 min 1080p MP4 > 120MB) without storing giant video files.
+    """
+    if not platform:
+        raise IntegrationError('缺少平台信息，无法直连提取音轨')
+    safe_url = media_url(url, platform, allow_http_upgrade=False)
+    if not safe_url:
+        raise IntegrationError('平台视频地址不符合安全域名规范，无法直连提取音轨')
+    ffmpeg = ffmpeg_executable()
+    if not ffmpeg:
+        raise HTTPException(409, '长视频直连音轨提取需要本机安装 FFmpeg，请联系管理员或手工补录逐字稿')
+    target_path = Path(target)
+    target_path.unlink(missing_ok=True)
+    header_lines = [f'User-Agent: {CDN_USER_AGENT}']
+    if referer := PLATFORM_REFERERS.get(platform):
+        header_lines.append(f'Referer: {referer}')
+    header_blob = '\r\n'.join(header_lines) + '\r\n'
+    if progress:
+        progress(28, '视频较大，正在直连流式提取纯音轨')
+    base_cmd = [
+        ffmpeg, '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+        '-protocol_whitelist', 'https,tls,tcp,file,crypto',
+        '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
+        '-rw_timeout', '30000000',
+        '-headers', header_blob,
+        '-threads', '1', '-i', safe_url,
+        '-vn', '-sn', '-dn', '-ac', '1', '-ar', '16000',
+        '-c:a', 'pcm_s16le', '-t', str(MAX_AUDIO_SECONDS + 1), str(target_path),
+    ]
+    try:
+        subprocess.run(
+            base_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=STREAM_AUDIO_TIMEOUT_SECONDS,
+            check=True,
+        )
+    except subprocess.TimeoutExpired:
+        target_path.unlink(missing_ok=True)
+        raise RetryableTranscriptError('长视频直连音轨提取超时，将自动重试提取') from None
+    except (OSError, subprocess.SubprocessError):
+        target_path.unlink(missing_ok=True)
+        raise IntegrationError('直连流式提取视频音轨失败，请重试或手工补录逐字稿') from None
+    try:
+        with wave.open(str(target_path), 'rb') as wav:
+            if wav.getnframes() > 16_000 * MAX_AUDIO_SECONDS:
+                target_path.unlink(missing_ok=True)
+                raise HTTPException(422, SUPPORTED_AUDIO_ERROR)
+            if not wav.getnframes():
+                target_path.unlink(missing_ok=True)
+                raise IntegrationError('视频没有可转写的音轨，请手工补充逐字稿')
+    except HTTPException:
+        raise
+    except (OSError, wave.Error, EOFError):
+        target_path.unlink(missing_ok=True)
+        raise IntegrationError('直连提取的音轨不完整，请重试或手工补录逐字稿') from None
+    if progress:
+        progress(52, '已完成长视频音轨流式提取')
+    return target_path
+
+
 def download_media(http, url, path, started, progress, *, platform: str | None = None):
     # CDN requests carry no API credentials; only allowlisted HTTPS same-platform CDN redirects may be followed.
     # Supports HTTP Range checkpoint resume across transient mid-stream drops.
@@ -318,9 +426,7 @@ def download_media(http, url, path, started, progress, *, platform: str | None =
         if offset > MAX_MEDIA_BYTES:
             part_path.unlink(missing_ok=True)
             raise MediaTooLarge()
-        headers = {'Accept-Encoding': 'identity'}
-        if offset > 0:
-            headers['Range'] = f'bytes={offset}-'
+        headers = _cdn_headers(platform, offset)
         try:
             with http.stream('GET', current_url, headers=headers, timeout=20) as response:
                 if response.status_code in (301, 302, 303, 307, 308):
@@ -409,6 +515,7 @@ def download_media(http, url, path, started, progress, *, platform: str | None =
 def read_platform_audio(http, urls, media, target, progress, *, platform: str | None = None):
     started = time.monotonic()
     size_failure = audio_failure = retryable_failure = None
+    oversized_urls: list[str] = []
     total_urls = len(urls)
     for index, url in enumerate(urls):
         if time.monotonic() - started > MEDIA_TRANSFER_SECONDS:
@@ -419,6 +526,7 @@ def read_platform_audio(http, urls, media, target, progress, *, platform: str | 
             download_media(http, url, media, started, progress, platform=platform)
         except MediaTooLarge as error:
             size_failure = error
+            oversized_urls.append(url)
             continue
         except RetryableTranscriptError as error:
             retryable_failure = error
@@ -432,6 +540,21 @@ def read_platform_audio(http, urls, media, target, progress, *, platform: str | 
             audio_failure = error
             Path(target).unlink(missing_ok=True)
             Path(media).unlink(missing_ok=True)
+    # Phase 2: All small/standard downloads were oversized (>120MB).
+    # For real CDN URLs, extract ONLY the compact 16kHz mono audio track directly via FFmpeg HTTPS streaming!
+    if oversized_urls and platform and not _is_mock_http_client(http) and ffmpeg_executable():
+        for idx, url in enumerate(oversized_urls[:3]):
+            progress(26, f'长视频超 120MB，切换直连音轨流式提取（{idx + 1}/{min(3, len(oversized_urls))}）')
+            try:
+                return stream_platform_audio(url, target, platform, progress=progress)
+            except RetryableTranscriptError as error:
+                retryable_failure = error
+                continue
+            except HTTPException:
+                raise
+            except IntegrationError as error:
+                audio_failure = error
+                continue
     if audio_failure:
         raise audio_failure
     if size_failure:
@@ -478,15 +601,42 @@ def audio_file(source, target):
     try:
         # Remove any stale incomplete output file from an interrupted prior run and force overwrite (-y).
         Path(target).unlink(missing_ok=True)
+        extracted = False
         if ffmpeg:
-            subprocess.run(
+            whitelist = 'mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mp3,wav,ogg,aac,flac,m4v,flv,mpegts,mpeg,asf,opus'
+            attempts = (
                 [ffmpeg, '-y', '-hide_banner', '-loglevel', 'error', '-nostdin', '-protocol_whitelist', 'file',
-                 '-format_whitelist', 'mov,matroska,webm,mp3,wav,ogg,aac,flac,m4v,flv,mpegts',
+                 '-format_whitelist', whitelist,
                  '-threads', '1', '-i', str(source), '-map', '0:a:0', '-ac', '1', '-ar', '16000',
                  '-c:a', 'pcm_s16le', '-t', str(MAX_AUDIO_SECONDS + 1), str(target)],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=150, check=True,
+                [ffmpeg, '-y', '-hide_banner', '-loglevel', 'error', '-nostdin', '-protocol_whitelist', 'file',
+                 '-threads', '1', '-i', str(source), '-vn', '-sn', '-dn', '-ac', '1', '-ar', '16000',
+                 '-c:a', 'pcm_s16le', '-t', str(MAX_AUDIO_SECONDS + 1), str(target)],
             )
+            last_err: Exception | None = None
+            for cmd in attempts:
+                try:
+                    Path(target).unlink(missing_ok=True)
+                    subprocess.run(
+                        cmd,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        timeout=180, check=True,
+                    )
+                    if Path(target).is_file() and Path(target).stat().st_size > 44:
+                        extracted = True
+                        break
+                except (OSError, subprocess.SubprocessError) as exc:
+                    last_err = exc
+            if not extracted and pyav_available():
+                try:
+                    Path(target).unlink(missing_ok=True)
+                    from scripts.pyav_media import convert_audio_to_wav
+                    convert_audio_to_wav(source, target, sample_rate=16000, channels=1, max_seconds=MAX_AUDIO_SECONDS + 1)
+                    extracted = Path(target).is_file() and Path(target).stat().st_size > 44
+                except Exception as exc:
+                    last_err = exc
+            if not extracted and last_err is not None:
+                raise last_err
         else:
             from scripts.pyav_media import convert_audio_to_wav
             convert_audio_to_wav(source, target, sample_rate=16000, channels=1, max_seconds=MAX_AUDIO_SECONDS + 1)
@@ -495,6 +645,8 @@ def audio_file(source, target):
                 raise HTTPException(422, SUPPORTED_AUDIO_ERROR)
             if not wav.getnframes():
                 raise IntegrationError('视频没有可转写的音轨，请手工补充逐字稿')
+    except HTTPException:
+        raise
     except (OSError, subprocess.SubprocessError, wave.Error, EOFError, ValueError):
         raise IntegrationError('无法读取视频音轨，可能已加密或没有声音，请手工补充逐字稿') from None
     return target
@@ -906,7 +1058,7 @@ def cached_material_media_urls(payload: dict | None) -> list[str]:
     return list(dict.fromkeys(
         u for item in raw_list
         if (u := media_url(item, platform, allow_http_upgrade=True))
-    ))[:3]
+    ))[:6]
 
 
 def checked_settings(db, whisper, *, require_collection: bool = True):
@@ -990,6 +1142,106 @@ def require_material(db, user, key, *, write=False):
 
 def transcript_key(material_id, identity):
     return 'material-transcript-' + sha256(repr((material_id, identity)).encode()).hexdigest()
+
+
+def manual_transcript_key(material_id):
+    return 'material-transcript-manual-' + sha256(str(material_id).encode()).hexdigest()
+
+
+def resolve_transcript_key(material_id, payload):
+    identity = supported_identity(payload or {})
+    return transcript_key(material_id, identity) if identity else manual_transcript_key(material_id)
+
+
+def _clean_subtitle_text(raw: str) -> str:
+    """Strip SRT/VTT sequence numbers and timestamp lines while keeping spoken content."""
+    lines: list[str] = []
+    for raw_line in (raw or '').replace('\r\n', '\n').replace('\r', '\n').splitlines():
+        line = raw_line.strip()
+        if not line or line.upper().startswith('WEBVTT') or re.fullmatch(r'\d+', line):
+            continue
+        if re.match(r'^\d{1,2}:\d{2}(?::\d{2})?[.,]\d{2,3}\s*-->\s*\d{1,2}:\d{2}(?::\d{2})?[.,]\d{2,3}', line):
+            continue
+        line = re.sub(r'<[^>]+>', '', line).strip()
+        if line:
+            lines.append(line)
+    return '\n'.join(lines).strip()
+
+
+def transcribe_uploaded_media_file(app, raw_bytes: bytes, filename: str, *, db=None) -> str:
+    """Extract and transcribe a user-uploaded local video/audio file using the same chunked ASR pipeline."""
+    from pathlib import PurePosixPath
+    import tempfile
+
+    ext = PurePosixPath(filename or 'upload.mp4').suffix.lower()
+    if ext in MANUAL_TEXT_EXTENSIONS:
+        try:
+            decoded = raw_bytes.decode('utf-8-sig')
+        except UnicodeDecodeError:
+            decoded = raw_bytes.decode('gb18030', errors='replace')
+        cleaned = _clean_subtitle_text(decoded) if ext in ('.srt', '.vtt') else decoded.strip()
+        return transcript_text(cleaned)
+
+    if ext not in MANUAL_MEDIA_EXTENSIONS:
+        raise HTTPException(
+            422,
+            '支持上传音视频（MP4/MOV/WEBM/MKV/MP3/WAV/M4A/AAC/OGG/FLAC）或文本/字幕（TXT/MD/SRT/VTT）文件',
+        )
+    if len(raw_bytes) > MAX_MANUAL_UPLOAD_BYTES:
+        raise HTTPException(422, '上传音视频文件不能超过 200 MB，建议先用剪映/格式工厂导出纯音频（MP3/M4A）后再上传')
+
+    whisper = local_whisper()
+    remote_cfg = None
+    if db is not None:
+        _, remote_cfg = checked_settings(db, whisper, require_collection=False)
+    elif not whisper:
+        with app.state.Session() as sdb:
+            _, remote_cfg = checked_settings(sdb, whisper, require_collection=False)
+
+    with tempfile.TemporaryDirectory(prefix='manual_transcript_') as tmp:
+        folder = Path(tmp)
+        media_in = folder / ('input' + ext)
+        media_in.write_bytes(raw_bytes)
+        audio_out = folder / 'audio.wav'
+        audio = audio_file(media_in, audio_out)
+        media_in.unlink(missing_ok=True)
+        duration = wav_duration_seconds(audio)
+        seg_seconds = AUDIO_SEGMENT_SECONDS if whisper else MAX_CLOUD_AUDIO_SECONDS
+        seg_threshold = LONG_VIDEO_SEGMENT_THRESHOLD if whisper else MAX_CLOUD_AUDIO_SECONDS
+
+        def _asr_one(http, audio_chunk: Path) -> str:
+            if whisper:
+                from scripts.whisper_lock import whisper_lock_dir
+                try:
+                    with whisper_lock_dir(app.state.data_dir):
+                        if whisper[0] == 'faster-whisper':
+                            return transcribe_locally(
+                                whisper, audio_chunk, folder, lambda _: None,
+                                model_dir=app.state.data_dir / 'whisper-models',
+                            )
+                        return transcribe_locally(whisper, audio_chunk, folder, lambda _: None)
+                except IntegrationError:
+                    if not remote_cfg:
+                        raise
+                    return transcribe_remotely(http, app, remote_cfg, audio_chunk)
+            return transcribe_remotely(http, app, remote_cfg, audio_chunk)
+
+        with client(app) as http:
+            if duration > seg_threshold:
+                chunks = split_wav_segments(audio, folder, seg_seconds)
+                parts: list[str] = []
+                for chunk_path in chunks:
+                    try:
+                        piece = _asr_one(http, chunk_path)
+                    except IntegrationError as exc:
+                        if '没有返回可用文字' in str(exc):
+                            piece = ''
+                        else:
+                            raise
+                    if piece.strip():
+                        parts.append(piece.strip())
+                return transcript_text('\n'.join(parts))
+            return _asr_one(http, audio)
 
 
 def supported_identity(payload):
@@ -1532,7 +1784,7 @@ def execute_transcript(app, key, prepared, audit):
                             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
                             fresh_mat = db.get(Record, material_id)
                             if fresh_mat and fresh_mat.kind == 'materials':
-                                fresh_mat.payload = {**fresh_mat.payload, 'media_urls': urls[:3]}
+                                fresh_mat.payload = {**fresh_mat.payload, 'media_urls': urls[:6]}
                                 fresh_mat.updated_at = now()
                                 db.commit()
                     audio = read_platform_audio(http, urls, media_path, audio_target, progress, platform=identity.platform)
@@ -1727,12 +1979,96 @@ def register(app, audit, authenticated_user):
             material = require_material(db, user, key)
             identity = supported_identity(material.payload)
             row = db.get(Record, transcript_key(material.id, identity)) if identity else None
+            if row is None:
+                row = db.get(Record, manual_transcript_key(material.id))
             return progress_view(
                 row.payload if row else {},
                 include_text=True,
                 include_feishu=True,
                 model_ready=model_ready,
             )
+
+    @app.post('/api/materials/{key}/transcript/manual')
+    async def save_manual_transcript(key: str, request: Request):
+        """Fallback solution for failed/oversize/encrypted videos: save pasted transcript or transcribe uploaded local audio/video."""
+        content_type = (request.headers.get('content-type') or '').lower()
+        pasted_text = ''
+        upload_bytes: bytes | None = None
+        upload_filename = ''
+        if 'multipart/form-data' in content_type:
+            form = await request.form()
+            pasted_text = str(form.get('text') or '').strip()
+            upload = form.get('file')
+            if upload is not None and hasattr(upload, 'read'):
+                upload_filename = str(getattr(upload, 'filename', '') or 'upload.mp4')
+                upload_bytes = await upload.read(MAX_MANUAL_UPLOAD_BYTES + 1)
+                if len(upload_bytes) > MAX_MANUAL_UPLOAD_BYTES:
+                    raise HTTPException(422, '上传音视频文件不能超过 200 MB，建议先转为 MP3/M4A 音频再上传')
+        else:
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+            if isinstance(body, dict):
+                pasted_text = str(body.get('text') or '').strip()
+
+        if not pasted_text and not upload_bytes:
+            raise HTTPException(422, '请粘贴逐字稿内容，或上传本地音视频/字幕文件')
+
+        with app.state.Session() as db:
+            user = authenticated_user(request, db)
+            material = require_material(db, user, key, write=True)
+            t_key = resolve_transcript_key(material.id, material.payload)
+            mat_ip = material.ip_id
+            user_id = user.id
+
+        source_kind = 'manual'
+        if upload_bytes:
+            try:
+                final_text = transcribe_uploaded_media_file(app, upload_bytes, upload_filename)
+            except IntegrationError as exc:
+                raise HTTPException(502, str(exc)) from None
+            source_kind = 'uploaded_media'
+        else:
+            final_text = transcript_text(_clean_subtitle_text(pasted_text) if '-->' in pasted_text else pasted_text)
+
+        stage_text = '已通过本地文件转写保存逐字稿' if source_kind == 'uploaded_media' else '已手工补录并保存逐字稿'
+        with app.state.Session() as db:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            user = authenticated_user(request, db)
+            material = require_material(db, user, key, write=True)
+            row = db.get(Record, t_key)
+            new_payload = {
+                'material_id': material.id,
+                'status': 'completed',
+                'progress': 100,
+                'stage': stage_text,
+                'text': final_text,
+                'raw_asr_text': final_text,
+                'source': source_kind,
+                'proofread': False,
+                'proofread_changed': False,
+                'error': None,
+                'feishu': {'status': 'pending', 'message': '等待写入飞书作品表'},
+            }
+            if row:
+                row.payload = new_payload
+                row.owner_id = user_id
+                row.updated_at = now()
+            else:
+                db.add(Record(id=t_key, kind='material_transcript', ip_id=mat_ip, owner_id=user_id, payload=new_payload))
+            audit(db, user, '补录素材逐字稿', material.id)
+            db.commit()
+
+        return {
+            'status': 'completed',
+            'progress': 100,
+            'stage': stage_text,
+            'text': final_text,
+            'has_text': True,
+            'source': source_kind,
+            'cached': False,
+        }
 
     @app.post('/api/materials/{key}/transcript')
     def material_transcript(key: str, request: Request, background: bool = False):

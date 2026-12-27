@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from .db import Record, live_record
+from .integrations.kepu_caption import MAX_HASHTAGS, extract_source_hashtags
 from .pixel_media import SHORT_SKILLS, package_assets, package_for
 from .rewrite import writer_context
 from .security import can_record, require_record
@@ -253,6 +254,28 @@ def register(app, get_db, current, audit, review_image_fields):
                            root_draft_id=source.get('root_draft_id') or key)
                 if source.get('material_id'):
                     ctx['material_id'] = source['material_id']
+                src_tags = extract_source_hashtags(
+                    extra_tags=source.get('source_hashtags') or (),
+                    max_count=MAX_HASHTAGS,
+                )
+                if not src_tags and source.get('material_id'):
+                    origin_mat = db.get(Record, source['material_id'])
+                    if live_record(origin_mat, 'materials'):
+                        src_tags = extract_source_hashtags(
+                            str(origin_mat.payload.get('title') or ''),
+                            str(origin_mat.payload.get('body') or ''),
+                            origin_mat.payload.get('tags') if isinstance(origin_mat.payload.get('tags'), list) else None,
+                            max_count=MAX_HASHTAGS,
+                        )
+                if not src_tags and isinstance(source.get('material_snapshot'), dict):
+                    snap = source['material_snapshot']
+                    src_tags = extract_source_hashtags(
+                        str(snap.get('title') or ''),
+                        str(snap.get('body') or ''),
+                        max_count=MAX_HASHTAGS,
+                    )
+                if src_tags:
+                    ctx['source_hashtags'] = src_tags
                 if ip is None:
                     ctx['generic_material'] = True
                 ctx['prompt'] += ('\n以以下已审稿件为内容依据，按本次文体重新组织。'

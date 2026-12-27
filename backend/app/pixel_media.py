@@ -1811,7 +1811,7 @@ def _resolve_owner_persona_for_draft(db, user: User | None, draft: Record) -> di
 
 
 def _call_video_covers(work, image_settings, secrets, title, body, requested_covers, *,
-                       reference_title='', scheme='', variant='', user_prompt=''):
+                       reference_title='', scheme='', variant='', user_prompt='', publish_copy=''):
     """Invoke video_covers.generate with style/title/prompt kwargs while staying compatible with positional test mocks."""
     fn = video_covers.generate
     kwargs: dict = {
@@ -1819,6 +1819,7 @@ def _call_video_covers(work, image_settings, secrets, title, body, requested_cov
         'scheme': scheme,
         'variant': variant,
         'user_prompt': user_prompt,
+        'publish_copy': publish_copy,
     }
     try:
         sig = inspect.signature(fn)
@@ -2341,7 +2342,9 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
             owner_persona = _resolve_owner_persona_for_draft(db, job_requester, draft)
             payload = {'title': draft.payload['title'], 'generic_title': generic_title,
                        'body': draft.payload['body'],
-                       'cover': draft.payload.get('cover') or '', 'voice': row.payload['voice'],
+                       'cover': draft.payload.get('cover') or '',
+                       'publish_copy': draft.payload.get('publish_copy') or '',
+                       'voice': row.payload['voice'],
                        'scheme': row.payload.get('scheme', 'pixel'), 'variant': row.payload.get('variant', 'arcade'),
                        'aspect_ratio': normalize_aspect_ratio(row.payload.get('scheme', 'pixel'), row.payload.get('aspect_ratio')),
                        'quality': normalize_quality(row.payload.get('quality')),
@@ -2550,6 +2553,7 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                     scheme=payload.get('scheme', ''),
                     variant=payload.get('variant', ''),
                     user_prompt=payload.get('prompt', ''),
+                    publish_copy=payload.get('publish_copy', ''),
                 )
             except IntegrationError as exc:
                 cover_error = str(exc)

@@ -50,17 +50,37 @@ def douyin_urls(data: dict) -> Iterator[str]:
     video = object_value(detail.get('video'))
 
     def playback_urls(entry: dict) -> Iterator[str]:
-        for key in ('play_addr_h264', 'play_addr', 'play_addr_265', 'download_addr'):
+        for key in ('play_addr_lowbr', 'play_addr_h264', 'play_addr', 'play_addr_265', 'download_addr'):
             yield from url_values(object_value(entry.get(key)).get('url_list'))
 
-    def known_bitrate(entry):
+    def known_bitrate(entry: dict) -> int:
         value = str(entry.get('bit_rate') or '')
         return int(value) if value.isascii() and value.isdigit() and len(value) <= 10 else 0
 
+    def known_data_size(entry: dict) -> int:
+        for key in ('play_addr_lowbr', 'play_addr_h264', 'play_addr', 'play_addr_265'):
+            raw = str(object_value(entry.get(key)).get('data_size') or '')
+            if raw.isascii() and raw.isdigit() and len(raw) <= 12 and int(raw) > 0:
+                return int(raw)
+        return 0
+
+    def stream_rank(entry: dict) -> tuple[int, int]:
+        size = known_data_size(entry)
+        rate = known_bitrate(entry)
+        return (size if size > 0 else 10**12, rate if rate > 0 else 10**12)
+
     bitrates = video.get('bit_rate')
     variants = [object_value(entry) for entry in bitrates] if isinstance(bitrates, list) else []
-    low_first = sorted((entry for entry in variants if known_bitrate(entry)), key=known_bitrate)
-    preferred = next((urls for entry in low_first if (urls := list(playback_urls(entry)))), [])
+    ranked_variants = sorted(
+        (entry for entry in variants if known_bitrate(entry) or known_data_size(entry)),
+        key=stream_rank,
+    )
+    preferred: list[str] = []
+    for entry in ranked_variants:
+        urls = list(playback_urls(entry))
+        if urls:
+            preferred = urls
+            break
     # Keep a copy of the original stream among the first candidates. A low
     # bitrate stream can download successfully while containing no usable audio.
     for low, original in zip_longest(preferred, playback_urls(video)):
@@ -68,6 +88,8 @@ def douyin_urls(data: dict) -> Iterator[str]:
             yield low
         if original:
             yield original
+    for entry in ranked_variants[1:]:
+        yield from playback_urls(entry)
     for entry in variants:
         yield from playback_urls(entry)
 

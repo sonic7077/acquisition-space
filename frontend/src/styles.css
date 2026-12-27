@@ -2526,7 +2526,75 @@ footer {
 .topic-cover img { width: 100%; height: 100%; object-fit: cover; }
 .topic-actions { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; white-space:nowrap; }
 .topic-actions .text-button { padding:3px 6px; margin-left:0; justify-content:center; text-align:center; white-space:nowrap; }
+.topic-actions .text-button.is-disabled,
+.topic-actions .text-button:disabled { opacity: 0.45; cursor: not-allowed; color: #94a3b8; }
 .topic-actions small { display:inline-flex; align-items:center; gap:4px; margin:0; white-space:nowrap; line-height:1.5; }
+.inline-writer-progress {
+  width: 156px;
+  max-width: 168px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: #f0f7ff;
+  border: 1px solid #bfdbfe;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: left;
+  white-space: normal;
+}
+.inline-writer-progress.is-transcript {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+}
+.inline-writer-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: #1e3a8a;
+}
+.inline-writer-progress.is-transcript .inline-writer-progress-head {
+  color: #334155;
+}
+.inline-writer-progress-stage {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.inline-writer-progress-bar {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  accent-color: #2563eb;
+}
+.inline-writer-done {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+.inline-writer-done-label {
+  color: #15803d;
+  font-weight: 600;
+}
+.inline-writer-err {
+  max-width: 160px;
+  white-space: normal !important;
+  text-align: center;
+  font-size: 11px;
+  line-height: 1.35;
+}
+.transcript-recovery-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
 .topic-collector { white-space: nowrap; font-size: 13px; color: #334155; }
 .topic-time-cell { min-width: 132px; white-space: nowrap; }
 .topic-collected-time {
