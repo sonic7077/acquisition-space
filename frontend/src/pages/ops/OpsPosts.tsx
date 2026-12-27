@@ -30,6 +30,17 @@ function normalizePlatformKey(raw?: string | null): string {
   return s;
 }
 
+function opsPlatformPillClass(platform?: string, platformName?: string): string {
+  const code = String(platform || "").toLowerCase();
+  const name = String(platformName || "");
+  if (code === "gongzhonghao" || name.includes("公众号")) return "is-wechat";
+  if (code === "xiaohongshu" || name.includes("小红书")) return "is-xhs";
+  if (code === "channels" || name.includes("视频号")) return "is-channels";
+  if (code === "douyin" || name.includes("抖音")) return "is-douyin";
+  if (code === "bili" || name.includes("哔哩") || name.includes("B站")) return "is-bili";
+  return "is-default";
+}
+
 function isLoginInvalid(acc: Row): boolean {
   const st = String(acc.login_status || "").trim().toLowerCase();
   return st.includes("失效") || st.includes("过期") || st.includes("未登录") || st.includes("expired") || st.includes("invalid");
@@ -464,7 +475,11 @@ export default function OpsPosts(c: Ctx) {
                           }}
                         />
                       </td>
-                      <td>{a.platform_name}</td>
+                      <td>
+                        <span className={`ops-platform-pill ${opsPlatformPillClass(a.platform, a.platform_name)}`}>
+                          {a.platform_name}
+                        </span>
+                      </td>
                       <td>{cell(a.stats?.fans_total)}</td>
                       <td>{cell(a.stats?.likes)}</td>
                       <td>{cell(a.stats?.observed_date)}</td>

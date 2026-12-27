@@ -13,7 +13,6 @@ import {
   canOpenMaterialReport,
   canRefreshAuthorProfile,
   collectedTime,
-  commentLabel,
   compareViral,
   count,
   describePublishedAge,
@@ -485,9 +484,6 @@ export default function PendingMaterials(
               </div>
             ) : (
               <div className="topic-comment-sub">
-                <small className={r.comments_status === 'failed' ? 'error-text' : 'muted'} title={r.comments_error || ''}>
-                  已入库评论 {r.collected_comments || 0} 条 · {commentLabel(r)}
-                </small>
                 <button
                   type="button"
                   className="text-button topic-leads-toggle"

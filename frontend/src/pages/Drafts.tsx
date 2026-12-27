@@ -14,6 +14,16 @@ import { materialJumpTarget, platformBadgeClass, sourcePlatform } from "./materi
 
 const PUBLISH_COPY_LIMIT = 500;
 
+function draftSkillToneClass(skill?: string): string {
+  const s = String(skill || "").toLowerCase();
+  if (s === "viral-rewrite-writer") return "is-viral-video";
+  if (s === "original-video-writer") return "is-original-video";
+  if (s === "gzh-writer") return "is-wechat";
+  if (s === "tietu-writer") return "is-tietu";
+  if (s === "moments-writer") return "is-moments";
+  return "is-default";
+}
+
 export default function Drafts(c: Ctx & { initialDraftId?: string }) {
   const { rows, loading: draftsLoading } = useRowsState("/drafts?view=summary", c.version),
     skills = useRows("/skills", c.version),
@@ -373,15 +383,24 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                             </div>
                           </td>
                           <td>
-                            <span className="draft-skill-tag">{dSkillName}</span>
+                            <span className={`draft-skill-tag ${draftSkillToneClass(d.skill)}`}>{dSkillName}</span>
                           </td>
-                          <td>
+                          <td onClick={(e) => {
+                            if (origMat?.exists && origMat?.id && c.can("materials")) {
+                              e.stopPropagation();
+                              const t = materialJumpTarget(origMat, true);
+                              c.go(t.page, String(origMat.id));
+                            }
+                          }}>
                             {origMat?.title ? (
-                              <div className="draft-origin-cell">
+                              <div
+                                className={`draft-origin-cell${origMat.exists && origMat.id && c.can("materials") ? " is-clickable" : ""}`}
+                                title={origMat.exists && origMat.id && c.can("materials") ? `${origMat.title}（点击跳转查看原素材）` : origMat.title}
+                              >
                                 {origPlat && origPlat !== "其他" && (
                                   <span className={platformBadgeClass(origPlat)}>{origPlat}</span>
                                 )}
-                                <span className="draft-origin-cell-title" title={origMat.title}>
+                                <span className="draft-origin-cell-title">
                                   {origMat.title}
                                 </span>
                               </div>

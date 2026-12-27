@@ -1480,85 +1480,7 @@ export default function OpsInteractions({
         }
         subtitle={commentSubtitle}
         action={
-          <div className="button-row ops-interactions-controls">
-            <span
-              className={`dm-hb-status is-${commentHeartbeatSec === "0" ? "paused" : commentHbState}`}
-              title="评论聚合默认每 5 分钟自动静默同步，切走标签页自动暂停，可随时关闭"
-            >
-              <span className="dm-hb-dot" />
-              {commentHbStatusText}
-            </span>
-            <select
-              aria-label="评论心跳频率"
-              value={commentHeartbeatSec}
-              onChange={(e) => updateCommentHeartbeatSec(e.target.value)}
-            >
-              {COMMENT_HEARTBEAT_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-            <select
-              aria-label="获取周期"
-              value={periodDays}
-              disabled={loading}
-              onChange={(e) => setPeriodDays(e.target.value)}
-            >
-              {PERIOD_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  获取周期：{opt.label}
-                </option>
-              ))}
-            </select>
-            <select
-              aria-label="选择互动账号"
-              value={selectedAcc}
-              disabled={loading}
-              onChange={(e) => setSelectedAcc(e.target.value)}
-            >
-              <option value="">
-                {accounts.length ? `全部可同步账号（${accounts.length}）` : "暂无可同步账号"}
-              </option>
-              {accounts.map((a) => {
-                const isWxApi =
-                  a.platform === "GongZhongHao" &&
-                  (a.source === "user_wechat_settings" ||
-                    a.source === "wechat_api" ||
-                    String(a.vendor_uid || "").startsWith("wx"));
-                const tag = isWxApi
-                  ? " · 官方API"
-                  : a.availability_status && a.availability_status !== "ready"
-                    ? " · 离线/待登录"
-                    : "";
-                return (
-                  <option key={a.id} value={a.id}>
-                    {a.platform_name || a.platform} · {a.nickname || "未命名账号"}
-                    {tag}
-                  </option>
-                );
-              })}
-            </select>
-            {selectedAcc && (() => {
-              const sel = accounts.find((a) => a.id === selectedAcc);
-              if (!sel) return null;
-              return (
-                <AccountNameWithLogin
-                  accountId={sel.id}
-                  nickname={sel.nickname}
-                  platform={sel.platform}
-                  platformName={sel.platform_name}
-                  loginStatus={sel.login_status}
-                  availabilityStatus={sel.availability_status}
-                  canOperateNode={sel.can_operate_node}
-                  variant="pill"
-                  onReloginSuccess={() => {
-                    loadAccounts();
-                    load(selectedAcc, periodDays, "live");
-                  }}
-                />
-              );
-            })()}
+          <div className="button-row">
             <button
               type="button"
               className="primary"
@@ -1576,6 +1498,86 @@ export default function OpsInteractions({
           </div>
         }
       >
+        <div className="ops-filter-bar ops-interactions-controls">
+          <span
+            className={`dm-hb-status is-${commentHeartbeatSec === "0" ? "paused" : commentHbState}`}
+            title="评论聚合默认每 5 分钟自动静默同步，切走标签页自动暂停，可随时关闭"
+          >
+            <span className="dm-hb-dot" />
+            {commentHbStatusText}
+          </span>
+          <select
+            aria-label="评论心跳频率"
+            value={commentHeartbeatSec}
+            onChange={(e) => updateCommentHeartbeatSec(e.target.value)}
+          >
+            {COMMENT_HEARTBEAT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="获取周期"
+            value={periodDays}
+            disabled={loading}
+            onChange={(e) => setPeriodDays(e.target.value)}
+          >
+            {PERIOD_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                获取周期：{opt.label}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="选择互动账号"
+            value={selectedAcc}
+            disabled={loading}
+            onChange={(e) => setSelectedAcc(e.target.value)}
+          >
+            <option value="">
+              {accounts.length ? `全部可同步账号（${accounts.length}）` : "暂无可同步账号"}
+            </option>
+            {accounts.map((a) => {
+              const isWxApi =
+                a.platform === "GongZhongHao" &&
+                (a.source === "user_wechat_settings" ||
+                  a.source === "wechat_api" ||
+                  String(a.vendor_uid || "").startsWith("wx"));
+              const tag = isWxApi
+                ? " · 官方API"
+                : a.availability_status && a.availability_status !== "ready"
+                  ? " · 离线/待登录"
+                  : "";
+              return (
+                <option key={a.id} value={a.id}>
+                  {a.platform_name || a.platform} · {a.nickname || "未命名账号"}
+                  {tag}
+                </option>
+              );
+            })}
+          </select>
+          {selectedAcc && (() => {
+            const sel = accounts.find((a) => a.id === selectedAcc);
+            if (!sel) return null;
+            return (
+              <AccountNameWithLogin
+                accountId={sel.id}
+                nickname={sel.nickname}
+                platform={sel.platform}
+                platformName={sel.platform_name}
+                loginStatus={sel.login_status}
+                availabilityStatus={sel.availability_status}
+                canOperateNode={sel.can_operate_node}
+                variant="pill"
+                onReloginSuccess={() => {
+                  loadAccounts();
+                  load(selectedAcc, periodDays, "live");
+                }}
+              />
+            );
+          })()}
+        </div>
         <div className="ops-filter-bar-row">
           <div className="ops-filter-tabs" role="tablist" aria-label="评论状态筛选">
             <button
@@ -1773,61 +1775,61 @@ export default function OpsInteractions({
         }
         subtitle={sessionSubtitle}
         action={
-          <div className="button-row ops-interactions-controls">
-            <span
-              className={`dm-hb-status is-${heartbeatSec === "0" ? "paused" : hbState}`}
-              title="私信会话默认每 30 秒静默同步本地缓存，切走标签页自动暂停，异常自动退避，可随时关闭"
+          sessionCounts.unreadMessages > 0 ? (
+            <button
+              type="button"
+              className="text-button"
+              disabled={markingReadKind !== null}
+              onClick={() => void markAllInteractionsRead("dm")}
             >
-              <span className="dm-hb-dot" />
-              {hbStatusText}
-            </span>
-            <select
-              aria-label="私信心跳频率"
-              value={heartbeatSec}
-              onChange={(e) => updateHeartbeatSec(e.target.value)}
-            >
-              {HEARTBEAT_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-            <div className="ops-filter-tabs" role="tablist" aria-label="私信会话筛选">
-              <button
-                type="button"
-                className={`ops-filter-pill ${!unreadOnly ? "active" : ""}`}
-                onClick={() => setUnreadOnly(false)}
-              >
-                全部会话 <span>{sessionCounts.total}</span>
-              </button>
-              <button
-                type="button"
-                className={`ops-filter-pill ${unreadOnly ? "active" : ""} ${sessionCounts.unreadSessions > 0 ? "has-unread-alert" : ""}`}
-                onClick={() => setUnreadOnly(true)}
-              >
-                仅看未读{" "}
-                <span
-                  className={sessionCounts.unreadSessions > 0 ? "ops-unread-pill-count" : undefined}
-                  data-testid="dm-unread-tab-count"
-                >
-                  {sessionCounts.unreadSessions > 99 ? "99+" : sessionCounts.unreadSessions}
-                </span>
-              </button>
-            </div>
-            {sessionCounts.unreadMessages > 0 && (
-              <button
-                type="button"
-                className="text-button"
-                disabled={markingReadKind !== null}
-                onClick={() => void markAllInteractionsRead("dm")}
-              >
-                <CheckCheck size={14} />
-                {markingReadKind === "dm" ? "标记中…" : "私信全部已读"}
-              </button>
-            )}
-          </div>
+              <CheckCheck size={14} />
+              {markingReadKind === "dm" ? "标记中…" : "私信全部已读"}
+            </button>
+          ) : undefined
         }
       >
+        <div className="ops-filter-bar ops-interactions-controls">
+          <span
+            className={`dm-hb-status is-${heartbeatSec === "0" ? "paused" : hbState}`}
+            title="私信会话默认每 30 秒静默同步本地缓存，切走标签页自动暂停，异常自动退避，可随时关闭"
+          >
+            <span className="dm-hb-dot" />
+            {hbStatusText}
+          </span>
+          <select
+            aria-label="私信心跳频率"
+            value={heartbeatSec}
+            onChange={(e) => updateHeartbeatSec(e.target.value)}
+          >
+            {HEARTBEAT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+          <div className="ops-filter-tabs" role="tablist" aria-label="私信会话筛选" style={{ marginBottom: 0 }}>
+            <button
+              type="button"
+              className={`ops-filter-pill ${!unreadOnly ? "active" : ""}`}
+              onClick={() => setUnreadOnly(false)}
+            >
+              全部会话 <span>{sessionCounts.total}</span>
+            </button>
+            <button
+              type="button"
+              className={`ops-filter-pill ${unreadOnly ? "active" : ""} ${sessionCounts.unreadSessions > 0 ? "has-unread-alert" : ""}`}
+              onClick={() => setUnreadOnly(true)}
+            >
+              仅看未读{" "}
+              <span
+                className={sessionCounts.unreadSessions > 0 ? "ops-unread-pill-count" : undefined}
+                data-testid="dm-unread-tab-count"
+              >
+                {sessionCounts.unreadSessions > 99 ? "99+" : sessionCounts.unreadSessions}
+              </span>
+            </button>
+          </div>
+        </div>
         {loading && !sessions.length ? (
           <CartoonLoading compact text="正在拉取私信会话列表，请稍等…" />
         ) : filteredSessions.length ? (

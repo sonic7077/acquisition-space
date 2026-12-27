@@ -6,6 +6,17 @@ import { Badge, Card, Empty, Modal, Notice, fmt, safeHttpUrl } from "../../compo
 import AccountNameWithLogin from "../../components/AccountNameWithLogin";
 import { type Ctx } from "../../context";
 
+function opsPlatformPillClass(platform?: string, platformName?: string): string {
+  const code = String(platform || "").toLowerCase();
+  const name = String(platformName || "");
+  if (code === "gongzhonghao" || name.includes("公众号")) return "is-wechat";
+  if (code === "xiaohongshu" || name.includes("小红书")) return "is-xhs";
+  if (code === "channels" || name.includes("视频号")) return "is-channels";
+  if (code === "douyin" || name.includes("抖音")) return "is-douyin";
+  if (code === "bili" || name.includes("哔哩") || name.includes("B站")) return "is-bili";
+  return "is-default";
+}
+
 const challengeTypeLabel = (type?: string) =>
   type === "channels_face_verify"
     ? "视频号发布扫脸（仅已登录核验）"
@@ -176,8 +187,12 @@ export default function OpsChallenges(c: Ctx) {
               <tbody>
                 {challengePage.items.map((ch) => (
                   <tr key={ch.id}>
-                    <td>{challengeTypeLabel(ch.challenge_type)}</td>
-                    <td>{ch.platform_name}</td>
+                    <td><strong>{challengeTypeLabel(ch.challenge_type)}</strong></td>
+                    <td>
+                      <span className={`ops-platform-pill ${opsPlatformPillClass(ch.platform, ch.platform_name)}`}>
+                        {ch.platform_name}
+                      </span>
+                    </td>
                     <td>
                       {ch.account_id || ch.account_nickname ? (
                         <AccountNameWithLogin

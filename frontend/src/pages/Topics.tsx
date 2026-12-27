@@ -18,7 +18,6 @@ import {
   canOpenMaterialReport,
   canRefreshAuthorProfile,
   collectedTime,
-  commentLabel,
   compareViral,
   count,
   describePublishedAge,
@@ -1342,9 +1341,6 @@ export default function Topics(
                 </div>
               ) : (
                 <div className="topic-comment-sub">
-                  <small className={r.comments_status === 'failed' ? 'error-text' : 'muted'} title={r.comments_error || ''}>
-                    已入库评论 {r.collected_comments || 0} 条 · {commentLabel(r)}
-                  </small>
                   <div className="button-row" style={{ gap: 8 }}>
                     <button
                       type="button"
@@ -1736,13 +1732,14 @@ export default function Topics(
 
     {usageOpen && <Modal title={isAdmin ? '采集服务调用明细（全员）' : '采集服务调用明细（当前账号）'} onClose={() => setUsageOpen(false)}>
       <div className="button-row" style={{ marginBottom: 12, justifyContent: 'space-between', flexWrap: 'wrap' }}>
-        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
           <span>统计日期（北京时间）：</span>
-          <input type="date" value={usageDate} onChange={(e) => { setUsageDate(e.target.value); void loadUsageLog(e.target.value); }} />
-        </label>
-        <button type="button" onClick={() => void loadUsageLog(usageDate)} disabled={usageLoading}><RefreshCw size={14} />刷新明细</button>
+          <strong style={{ fontVariantNumeric: 'tabular-nums', color: '#0f172a' }}>
+            {usageDate || service.budget_date || '今日'}
+          </strong>
+        </div>
+        <button type="button" onClick={() => void loadUsageLog(usageDate || service.budget_date)} disabled={usageLoading}><RefreshCw size={14} />刷新明细</button>
       </div>
-      <Notice>关键词搜索、评论/博主采集与链接导入计入所属账号当日 100 次采集配额；已入库视频的逐字稿提取与重试优先使用本机转写与视频直链，不占用采集搜索配额。</Notice>
       {usageError && <p className="error-text" role="alert">{usageError}</p>}
       {usageLoading && !usageData ? <CartoonLoading compact text="正在查询调用明细，请稍等…" /> : usageData ? <>
         {usageData.summary?.length ? <div className="table-scroll" style={{ marginTop: 12, marginBottom: 12 }}><table>
@@ -1753,7 +1750,7 @@ export default function Topics(
             <td>{s.first_call_at ? fmt(s.first_call_at) : '—'}</td>
             <td>{s.last_call_at ? fmt(s.last_call_at) : '—'}</td>
           </tr>)}</tbody>
-        </table></div> : <Empty title="该日期暂无调用记录" body="切换上方日期可查看历史调用明细。" />}
+        </table></div> : <Empty title="今日暂无调用记录" body="" />}
         {usageData.items?.length > 0 && <div className="table-scroll"><table>
           <thead><tr><th>时间</th><th>调用人</th><th>接口 / 功能</th><th>关联素材 / 关键词</th><th>次数 / 状态</th></tr></thead>
           <tbody>{usageData.items.map((it: Row, idx: number) => <tr key={`${it.at}-${it.target_id}-${idx}`}>

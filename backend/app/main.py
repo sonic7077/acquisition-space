@@ -2341,50 +2341,7 @@ def create_app(data_dir=None):
         audit(db, user, '归档写手规则', key)
         return public_record(db, user, row)
 
-    def draft_summary(db, user, row):
-        p = row.payload or {}
-        return {
-            'id': row.id,
-            'ip_id': row.ip_id,
-            'owner_id': row.owner_id,
-            'created_at': row.created_at,
-            'updated_at': row.updated_at,
-            'read_only': not can_record(db, user, row, write=True),
-            'title': p.get('title') or '',
-            'status': p.get('status') or 'pending',
-            'version': p.get('version') or 1,
-            'approved_version': p.get('approved_version'),
-            'skill': p.get('skill'),
-            'material_id': p.get('material_id'),
-            'parent_draft_id': p.get('parent_draft_id'),
-            'root_draft_id': p.get('root_draft_id'),
-            'is_generic_draft': is_generic_draft(p),
-            'body_length': len(str(p.get('body') or '')),
-            '_summary_only': True,
-        }
-
-    @app.get('/api/drafts')
-    def drafts(view: str = 'full', user=Depends(current), db=Depends(get_db)):
-        rows = visible(db, user, 'drafts')
-        if view == 'summary':
-            return [draft_summary(db, user, r) for r in rows]
-        config = setting_data(db).get('rules', {})
-        return [draft_review(db, user, r, config) for r in rows]
-
-    def can_review_transcript(db, user, payload):
-        material_id = payload.get('material_id')
-        if not material_id:
-            return True
-        material = db.get(Record, material_id)
-        return material is not None and material.kind == 'materials' and can_record(db, user, material)
-
-    def review_checks(db, payload, config, reference_restricted):
-        result = draft_checks(db, payload, config, include_reference=not reference_restricted)
-        if reference_restricted:
-            result[-1] = {**result[-1], 'state': 'restricted'}
-        return result
-
-    def resolve_origin_material(db, user, row):
+    def resolve_origin_material(db, user, row, draft_by_id=None, material_cache=None):
         material_id = None
         snapshot = None
         cur = row
@@ -2402,9 +2359,14 @@ def create_app(data_dir=None):
             next_id = payload.get('parent_draft_id') or payload.get('root_draft_id')
             if not next_id:
                 break
-            cur = db.get(Record, next_id)
+            cur = draft_by_id.get(next_id) if draft_by_id is not None and next_id in draft_by_id else db.get(Record, next_id)
         if material_id:
-            mat = db.get(Record, material_id)
+            if material_cache is not None and material_id in material_cache:
+                mat = material_cache[material_id]
+            else:
+                mat = db.get(Record, material_id)
+                if material_cache is not None:
+                    material_cache[material_id] = mat
             if live_record(mat, 'materials'):
                 if not can_record(db, user, mat):
                     return None
@@ -2429,6 +2391,53 @@ def create_app(data_dir=None):
                 'exists': False,
             }
         return None
+
+    def draft_summary(db, user, row, draft_by_id=None, material_cache=None):
+        p = row.payload or {}
+        return {
+            'id': row.id,
+            'ip_id': row.ip_id,
+            'owner_id': row.owner_id,
+            'created_at': row.created_at,
+            'updated_at': row.updated_at,
+            'read_only': not can_record(db, user, row, write=True),
+            'title': p.get('title') or '',
+            'cover': p.get('cover') or '',
+            'status': p.get('status') or 'pending',
+            'version': p.get('version') or 1,
+            'approved_version': p.get('approved_version'),
+            'skill': p.get('skill'),
+            'material_id': p.get('material_id'),
+            'parent_draft_id': p.get('parent_draft_id'),
+            'root_draft_id': p.get('root_draft_id'),
+            'is_generic_draft': is_generic_draft(p),
+            'body_length': len(str(p.get('body') or '')),
+            'origin_material': resolve_origin_material(db, user, row, draft_by_id, material_cache),
+            '_summary_only': True,
+        }
+
+    @app.get('/api/drafts')
+    def drafts(view: str = 'full', user=Depends(current), db=Depends(get_db)):
+        rows = visible(db, user, 'drafts')
+        if view == 'summary':
+            draft_by_id = {r.id: r for r in rows}
+            material_cache = {}
+            return [draft_summary(db, user, r, draft_by_id, material_cache) for r in rows]
+        config = setting_data(db).get('rules', {})
+        return [draft_review(db, user, r, config) for r in rows]
+
+    def can_review_transcript(db, user, payload):
+        material_id = payload.get('material_id')
+        if not material_id:
+            return True
+        material = db.get(Record, material_id)
+        return material is not None and material.kind == 'materials' and can_record(db, user, material)
+
+    def review_checks(db, payload, config, reference_restricted):
+        result = draft_checks(db, payload, config, include_reference=not reference_restricted)
+        if reference_restricted:
+            result[-1] = {**result[-1], 'state': 'restricted'}
+        return result
 
     def draft_review(db, user, row, config, *, include_images=False):
         from .integrations.writing_skills import analyze_delivery_pack
