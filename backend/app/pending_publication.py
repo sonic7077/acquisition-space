@@ -7,6 +7,12 @@ from sqlalchemy import select
 
 from .db import Record, live_record
 from .integrations.kepu_caption import MAX_HASHTAGS, extract_source_hashtags
+from .integrations.transcript import (
+    manual_transcript_key,
+    supported_identity,
+    transcript_key,
+    transcript_states,
+)
 from .pixel_media import SHORT_SKILLS, package_assets, package_for
 from .rewrite import writer_context
 from .security import can_record, require_record
@@ -119,6 +125,56 @@ def resolve_origin_material(db, user, row, draft_by_id=None, material_cache=None
     return None
 
 
+def resolve_reference_transcript(
+    db,
+    user,
+    row,
+    draft_by_id=None,
+    material_cache=None,
+    transcript_map=None,
+) -> str:
+    material_id = None
+    reference = ''
+    cur = row
+    visited = set()
+    for _ in range(8):
+        if not cur or cur.id in visited:
+            break
+        visited.add(cur.id)
+        payload = cur.payload or {}
+        if not reference:
+            text = str(payload.get('reference') or '').strip()
+            if text:
+                reference = text
+        if not material_id and payload.get('material_id'):
+            material_id = str(payload.get('material_id'))
+        if material_id and reference:
+            break
+        next_id = payload.get('parent_draft_id') or payload.get('root_draft_id')
+        if not next_id:
+            break
+        cur = draft_by_id.get(next_id) if draft_by_id is not None and next_id in draft_by_id else db.get(Record, next_id)
+    if material_id:
+        if material_cache is not None and material_id in material_cache:
+            mat = material_cache[material_id]
+        else:
+            mat = db.get(Record, material_id)
+            if material_cache is not None:
+                material_cache[material_id] = mat
+        if not live_record(mat, 'materials') or not can_record(db, user, mat):
+            return ''
+        if not reference and transcript_map is not None:
+            identity = supported_identity(mat.payload)
+            state = (
+                transcript_map.get(transcript_key(mat.id, identity))
+                if identity
+                else None
+            ) or transcript_map.get(manual_transcript_key(mat.id))
+            if isinstance(state, dict) and state.get('status') == 'completed':
+                reference = str(state.get('text') or '').strip()
+    return reference
+
+
 PIXEL_ACTIVE_STATUSES = {'queued', 'narrating', 'presenting', 'rendering', 'covering'}
 AI_MEDIA_ACTIVE_STATUSES = {'queued', 'running'}
 MEDIA_JOB_KINDS = ('pixel_media_jobs', 'wechat_image_jobs', 'social_card_jobs', 'ai_cover_jobs')
@@ -171,7 +227,17 @@ def media_job_summary(job: Record) -> dict | None:
     }
 
 
-def draft_fields(db, app, user, row, media_types, draft_by_id=None, material_cache=None, media_jobs=None):
+def draft_fields(
+    db,
+    app,
+    user,
+    row,
+    media_types,
+    draft_by_id=None,
+    material_cache=None,
+    media_jobs=None,
+    transcript_map=None,
+):
     fields = ('title', 'body', 'cover', 'publish_copy', 'skill', 'version', 'status',
               'approved_version', 'approved_at', 'parent_draft_id', 'parent_version',
               'publish_derivative', 'wechat_layout')
@@ -183,7 +249,8 @@ def draft_fields(db, app, user, row, media_types, draft_by_id=None, material_cac
             'read_only': not can_record(db, user, row, write=True), 'media_status': status,
             'has_video': status == 'generated' or 'video' in types,
             'media_job': mjob,
-            'origin_material': resolve_origin_material(db, user, row, draft_by_id, material_cache)}
+            'origin_material': resolve_origin_material(db, user, row, draft_by_id, material_cache),
+            'reference': resolve_reference_transcript(db, user, row, draft_by_id, material_cache, transcript_map)}
 
 
 def rendition_writer(db, user, draft):
@@ -243,14 +310,17 @@ def register(app, get_db, current, audit, review_image_fields):
                 media_jobs[mkey] = summary
         draft_by_id = {row.id: row for row in drafts}
         material_cache = {}
-        parents = {row.id: draft_fields(db, app, user, row, media_types, draft_by_id, material_cache, media_jobs)
-                   for row in drafts if approved(row)}
+        transcript_map = transcript_states(db)
+        parents = {
+            row.id: draft_fields(db, app, user, row, media_types, draft_by_id, material_cache, media_jobs, transcript_map)
+            for row in drafts if approved(row)
+        }
         for row in drafts:
             if not row.payload.get('publish_derivative'):
                 continue
             source = parents.get(row.payload.get('parent_draft_id'))
             if source:
-                child = draft_fields(db, app, user, row, media_types, draft_by_id, material_cache, media_jobs)
+                child = draft_fields(db, app, user, row, media_types, draft_by_id, material_cache, media_jobs, transcript_map)
                 if child['skill'] == 'tietu-writer':
                     child['review_images'] = review_image_fields(db, user, row)
                 source.setdefault('children', []).append(child)

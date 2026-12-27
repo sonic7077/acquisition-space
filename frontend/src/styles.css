@@ -11683,3 +11683,115 @@ td .topic-publish-meta {
   border: 1px solid #a7f3d0;
   color: #064e3b;
 }
+
+/* Pending generic draft side-by-side transcript comparison */
+.modal.modal-wide.pending-content-modal.is-comparing {
+  width: min(1220px, 95vw);
+  max-width: 1220px;
+}
+.pending-compare-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 5px 12px;
+  min-height: 32px;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.pending-compare-toggle:hover {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+.pending-compare-toggle.is-active {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+.pending-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 12px;
+  align-items: stretch;
+}
+.pending-compare-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: 12px;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+  overflow: hidden;
+}
+.pending-compare-pane.is-transcript {
+  background: #f8fafc;
+  border-color: #dbeafe;
+}
+.pending-compare-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+.pending-compare-pane.is-draft .pending-compare-head {
+  background: #f8fafc;
+}
+.pending-compare-pane.is-transcript .pending-compare-head {
+  background: #eff6ff;
+  border-bottom-color: #dbeafe;
+}
+.pending-compare-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+}
+.pending-compare-pane.is-transcript .pending-compare-title {
+  color: #1e40af;
+}
+.pending-compare-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: #64748b;
+  background: rgba(255, 255, 255, 0.85);
+  border: 1px solid #e2e8f0;
+  border-radius: 999px;
+  padding: 2px 9px;
+  white-space: nowrap;
+}
+.pending-compare-body {
+  padding: 14px 16px;
+  max-height: 58vh;
+  overflow-y: auto;
+  min-width: 0;
+}
+.pending-compare-body .pending-cover {
+  margin: 0 0 10px;
+}
+.pending-compare-body .pending-script {
+  padding: 4px 0 10px;
+}
+.pending-transcript-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 14px;
+  line-height: 1.85;
+  color: #334155;
+}
+@media (max-width: 860px) {
+  .pending-compare-grid {
+    grid-template-columns: 1fr;
+  }
+  .pending-compare-body {
+    max-height: 44vh;
+  }
+}

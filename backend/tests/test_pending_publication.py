@@ -281,12 +281,34 @@ def test_draft_origin_material_and_repeated_generation_on_adopted_material(env, 
         assert summary_map[did]['origin_material']['title'] == '老人免费意外险怎么查'
         assert summary_map[did]['origin_material']['exists'] is True
 
-    # Verify /api/assets/pending-content exposes origin_material on both parent and child
+    # Verify /api/assets/pending-content exposes origin_material and reference transcript on both parent and child
     pending_list = client.get('/api/assets/pending-content').json()
     pending_parent = next(item for item in pending_list if item['id'] == job1['draft_id'])
     assert pending_parent['origin_material']['id'] == mat['id']
     assert pending_parent['origin_material']['title'] == '老人免费意外险怎么查'
     assert pending_parent['origin_material']['exists'] is True
+    assert pending_parent['reference'] == '对标逐字稿内容：先去社区确认是否纳入政府免费意外险名单。'
     pending_child = next(c for c in pending_parent['children'] if c['id'] == deriv_id)
     assert pending_child['origin_material']['id'] == mat['id']
     assert pending_child['origin_material']['exists'] is True
+    assert pending_child['reference'] == '对标逐字稿内容：先去社区确认是否纳入政府免费意外险名单。'
+
+    # Also verify fallback to completed material_transcript when draft payload omits reference
+    from backend.app.integrations.transcript import manual_transcript_key
+    with app.state.Session.begin() as db:
+        parent_row = db.get(Record, job1['draft_id'])
+        stripped_parent = dict(parent_row.payload)
+        stripped_parent.pop('reference', None)
+        parent_row.payload = stripped_parent
+        db.merge(Record(
+            id=manual_transcript_key(mat['id']),
+            kind='material_transcript',
+            ip_id=None,
+            owner_id=parent_row.owner_id,
+            payload={'status': 'completed', 'text': '这是来自逐字稿缓存记录的兜底口播原文。'},
+        ))
+    pending_fallback = next(
+        item for item in client.get('/api/assets/pending-content').json() if item['id'] == job1['draft_id']
+    )
+    assert pending_fallback['reference'] == '这是来自逐字稿缓存记录的兜底口播原文。'
+    assert pending_fallback['children'][0]['reference'] == '这是来自逐字稿缓存记录的兜底口播原文。'

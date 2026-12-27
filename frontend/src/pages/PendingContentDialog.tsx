@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { ArrowUpRight, FileText } from "lucide-react";
+import { ArrowUpRight, Columns2, FileText } from "lucide-react";
 import { post, type Row } from "../api";
 import FormatCategoryIcon from "../components/FormatCategoryIcon";
 import { Modal, getError } from "../components/ui";
@@ -52,6 +52,12 @@ export default function PendingContentDialog({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const referenceText = String(item.reference || "").trim();
+  const hasReference = Boolean(referenceText);
+  const [showCompare, setShowCompare] = useState(() => !item.publish_derivative && hasReference);
+  const draftCharCount = String(item.body || "").trim().length;
+  const referenceCharCount = referenceText.length;
+  const compareActive = showCompare && hasReference;
   const originMaterialInfo = useMemo(() => {
     const serverOrigin = item.origin_material as Row | null | undefined;
     if (!serverOrigin || (!serverOrigin.title && !serverOrigin.id)) return null;
@@ -108,7 +114,7 @@ export default function PendingContentDialog({
 
   return (
     <Modal
-      className="modal-wide pending-content-modal"
+      className={`modal-wide pending-content-modal${compareActive ? " is-comparing" : ""}`}
       title={item.title}
       onClose={() => {
         if (!busy) onClose();
@@ -166,20 +172,29 @@ export default function PendingContentDialog({
           {item.publish_derivative && <FormatCategoryIcon skill={item.skill} />}
           <strong>{item.publish_derivative ? formatName(item.skill) : "已审批稿件"}</strong>
         </div>
-        {item.publish_derivative && (onTeleprompter || onUpload) && (
-          <div className="button-row">
-            {onTeleprompter && (
-              <button type="button" disabled={busy} onClick={onTeleprompter}>
-                提词器
-              </button>
-            )}
-            {onUpload && (
-              <button type="button" className="primary" aria-haspopup="dialog" disabled={busy} onClick={onUpload}>
-                {formatGenerateButtonLabel(item.skill)}
-              </button>
-            )}
-          </div>
-        )}
+        <div className="button-row">
+          {hasReference && (
+            <button
+              type="button"
+              className={`pending-compare-toggle${compareActive ? " is-active" : ""}`}
+              aria-pressed={compareActive}
+              onClick={() => setShowCompare((prev) => !prev)}
+            >
+              <Columns2 size={14} />
+              <span>{compareActive ? "收起逐字稿对比" : "对照原始逐字稿"}</span>
+            </button>
+          )}
+          {item.publish_derivative && onTeleprompter && (
+            <button type="button" disabled={busy} onClick={onTeleprompter}>
+              提词器
+            </button>
+          )}
+          {item.publish_derivative && onUpload && (
+            <button type="button" className="primary" aria-haspopup="dialog" disabled={busy} onClick={onUpload}>
+              {formatGenerateButtonLabel(item.skill)}
+            </button>
+          )}
+        </div>
       </div>
 
       {originMaterialInfo && (
@@ -220,7 +235,39 @@ export default function PendingContentDialog({
         </div>
       )}
 
-      {canReview ? (
+      {compareActive ? (
+        <div className="pending-compare-grid" data-testid="pending-transcript-compare">
+          <section className="pending-compare-pane is-draft" aria-label="当前稿件正文">
+            <header className="pending-compare-head">
+              <span className="pending-compare-title">
+                {item.publish_derivative ? `${formatName(item.skill)}正文` : "当前通用稿件"}
+              </span>
+              <span className="pending-compare-count">{draftCharCount} 字</span>
+            </header>
+            <div className="pending-compare-body">
+              {canReview ? (
+                <PendingDraftReview
+                  item={item}
+                  run={run}
+                  busy={busy}
+                  setBusy={setBusy}
+                  renderCopy={draftCopy}
+                  onApproved={onClose}
+                />
+              ) : (
+                draftCopy(item)
+              )}
+            </div>
+          </section>
+          <section className="pending-compare-pane is-transcript" aria-label="原始逐字稿对标参照">
+            <header className="pending-compare-head">
+              <span className="pending-compare-title">原始逐字稿（对标参照）</span>
+              <span className="pending-compare-count">{referenceCharCount} 字</span>
+            </header>
+            <div className="pending-compare-body pending-transcript-text">{referenceText}</div>
+          </section>
+        </div>
+      ) : canReview ? (
         <PendingDraftReview
           item={item}
           run={run}
