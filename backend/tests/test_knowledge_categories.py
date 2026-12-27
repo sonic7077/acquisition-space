@@ -245,3 +245,36 @@ def test_restored_folders_and_in_flight_import_survive_migration(env):
     assert documents['existing-property']['category_path'] == '2-产品库/财产险'
     confirm = restarted.post('/api/knowledge/confirm', json={'batch_id': batch['id']})
     assert confirm.is_success and confirm.json()['items'][0]['category_path'] == '2-产品库/财产险'
+
+
+def test_export_zip_deduplicates_redundant_leading_category_segments(env):
+    import io, zipfile
+    app, client, _, _, _ = env
+    with app.state.Session.begin() as db:
+        owner = db.scalar(select(User)).id
+        db.add(Record(id='boss-manual-dup', kind='knowledge', owner_id=owner, payload={
+            'title': '张总·老板说明书',
+            'path': '1-老板说明书/张总-老板说明书.md',
+            'text': '# 老板说明书',
+            'hash': 'boss-manual-dup-hash',
+            'status': 'verified',
+            'category_id': 'owner-manual',
+            'category_path': '1-老板说明书/老板说明书',
+        }))
+        db.add(Record(id='cust-sub-path', kind='knowledge', owner_id=owner, payload={
+            'title': '体检报告摘要',
+            'path': 'files/体检与医疗/体检报告摘要.md',
+            'text': '# 体检摘要',
+            'hash': 'cust-sub-path-hash',
+            'status': 'verified',
+            'category_id': 'customers-unassigned',
+            'category_path': '7-客户档案/未分类客户',
+        }))
+
+    res = client.get('/api/knowledge/export-zip?category_id=all')
+    assert res.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
+        names = set(zf.namelist())
+    assert '1-老板说明书/老板说明书/张总·老板说明书.md' in names
+    assert '1-老板说明书/老板说明书/1-老板说明书/张总·老板说明书.md' not in names
+    assert '7-客户档案/未分类客户/files/体检与医疗/体检报告摘要.md' in names

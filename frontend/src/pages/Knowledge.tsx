@@ -1,8 +1,8 @@
 import { Pagination, usePagination, PaginatedList } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
 import { useState, useRef, useEffect } from "react";
-import { Search, Upload, FolderOpen, FolderInput, Download, RefreshCw } from "lucide-react";
-import { api, post, patch, pickLocalDirectoryForKbSync, syncLocalCustomerFilesToKb, type Row } from "../api";
+import { Search, Upload, FolderOpen, FolderInput, Download } from "lucide-react";
+import { api, post, patch, type Row } from "../api";
 import { Badge, Empty, Card, Modal, Field, Notice, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import ImageLightbox, { type LightboxImage } from "../components/ImageLightbox";
@@ -33,13 +33,9 @@ export default function Knowledge(
     [selectedDocIds, setSelectedDocIds] = useState<string[]>([]),
     [customerFileCat, setCustomerFileCat] = useState<string>("all"),
     [dirBusy, setDirBusy] = useState(false),
-    [localSyncDir, setLocalSyncDir] = useState<string>(""),
-    [localBrowserFiles, setLocalBrowserFiles] = useState<File[]>([]),
-    [syncingLocalKb, setSyncingLocalKb] = useState<boolean>(false),
     [zoomImg, setZoomImg] = useState<LightboxImage | null>(null);
   const normal = useRef<HTMLInputElement>(null),
-    directory = useRef<HTMLInputElement>(null),
-    localSyncDirInput = useRef<HTMLInputElement>(null);
+    directory = useRef<HTMLInputElement>(null);
   function loadCategories() {
     return api<Row>('/knowledge/categories')
       .then((d) => {
@@ -62,56 +58,7 @@ export default function Knowledge(
   useEffect(() => {
     void loadCategories();
     void loadKbImages();
-    api<Row>("/crm/wechat-sync/config")
-      .then((cfg) => {
-        if (cfg?.local_kb_sync_dir) setLocalSyncDir(String(cfg.local_kb_sync_dir));
-      })
-      .catch(() => {});
   }, [c.version]);
-
-  async function handlePickLocalSyncDir() {
-    try {
-      const res = await pickLocalDirectoryForKbSync({
-        prompt: "请选择需要智能匹配到客户知识库的本地文件夹",
-        initial_dir: localSyncDir,
-      });
-      if (res.fallback_browser) {
-        localSyncDirInput.current?.click();
-        return;
-      }
-      if (!res.cancelled && res.path) {
-        setLocalSyncDir(res.path);
-        setLocalBrowserFiles([]);
-        c.notify(`已选择本地文件夹：${res.path}，点击「智能同步到客户知识库」即可自动归入对应客户目录`);
-      }
-    } catch (e) {
-      c.notify(getError(e));
-    }
-  }
-
-  async function handleRunLocalKbSmartSync(filesOverride?: File[]) {
-    const bFiles = filesOverride ?? localBrowserFiles;
-    if (!localSyncDir.trim() && bFiles.length === 0) {
-      c.notify("请先点击「选择本地文件位置」指定客户资料文件夹");
-      return;
-    }
-    setSyncingLocalKb(true);
-    try {
-      const res = await c.run(() =>
-        syncLocalCustomerFilesToKb({
-          dir_path: localSyncDir.trim(),
-          browser_files: bFiles.length > 0 ? bFiles : null,
-          dir_label: localSyncDir.trim() || "本地所选目录",
-        }),
-      );
-      if (res) {
-        c.notify(res.message || "本地文件智能匹配同步完成");
-        void loadCategories();
-      }
-    } finally {
-      setSyncingLocalKb(false);
-    }
-  }
   useEffect(() => {
     if (c.initialCategoryId && categories.length) {
       const target = categories.find((x) => x.id === c.initialCategoryId);
@@ -367,75 +314,6 @@ export default function Knowledge(
         />
       ) : (
       <>
-      {isCustomerDirectorySelected && (
-        <div className="kb-crm-shared-banner">
-          <div style={{ flex: "1 1 360px" }}>
-            <strong>7-客户档案 · 用户与客户往来文件及图片共享目录（CRM 联动）</strong>
-            <p>
-              专门沉淀您与每位微信客户之间互发的文件（PDF / Word / Excel 等）、聊天图片、体检报告、保单及方案附件；日常微信文字沟通纪要独立保存在 CRM「跟进与沟通纪要」，不再重复入库。该目录默认启用隐私隔离，不会被公域获客 AI 写手自动引用。
-            </p>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 10 }}>
-              <input
-                value={localSyncDir}
-                onChange={(e) => {
-                  setLocalSyncDir(e.target.value);
-                  setLocalBrowserFiles([]);
-                }}
-                placeholder="选择或输入客户本地资料文件夹路径，按客户名智能匹配拉取…"
-                style={{ flex: "1 1 240px", maxWidth: 420 }}
-              />
-              <button type="button" onClick={() => void handlePickLocalSyncDir()} disabled={syncingLocalKb}>
-                <FolderOpen size={14} /> 选择本地文件位置
-              </button>
-              <button
-                type="button"
-                className="primary"
-                onClick={() => void handleRunLocalKbSmartSync()}
-                disabled={syncingLocalKb || (!localSyncDir.trim() && localBrowserFiles.length === 0)}
-                data-testid="kb-smart-sync-local-btn"
-              >
-                <RefreshCw size={14} /> {syncingLocalKb ? "智能匹配同步中…" : "同步本地文件到客户知识库"}
-              </button>
-              <input
-                hidden
-                multiple
-                ref={localSyncDirInput}
-                type="file"
-                {...({ webkitdirectory: "", directory: "" } as any)}
-                onChange={(e) => {
-                  const arr = e.target.files ? Array.from(e.target.files) : [];
-                  if (arr.length > 0) {
-                    const firstRel = String((arr[0] as any).webkitRelativePath || arr[0].name);
-                    const folderName = firstRel.includes("/") ? firstRel.split("/")[0] : "本地所选文件夹";
-                    setLocalSyncDir(`${folderName}（已选 ${arr.length} 个文件）`);
-                    setLocalBrowserFiles(arr);
-                  }
-                  e.target.value = "";
-                }}
-              />
-            </div>
-          </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-start" }}>
-            <a
-              className="crm-btn-link"
-              href={`/api/knowledge/export-zip?category_id=${encodeURIComponent(selected || "customers")}`}
-              download
-            >
-              <Download size={14} /> 打包下载目录及文件 (.zip)
-            </a>
-            {c.can("crm-customers") && (
-              <button className="primary" onClick={() => c.go("crm-customers")}>
-                进入 CRM 客户档案
-              </button>
-            )}
-            {c.can("crm-wechat-sync") && (
-              <button onClick={() => c.go("crm-wechat-sync")}>
-                微信 / WorkBuddy 同步
-              </button>
-            )}
-          </div>
-        </div>
-      )}
       <Card
         title="接入已有知识库"
         subtitle="选择共享知识库的末级目录，再上传文件或文件夹。"

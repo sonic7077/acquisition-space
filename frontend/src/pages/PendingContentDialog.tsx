@@ -96,12 +96,12 @@ export default function PendingContentDialog({
     >
       {canGenerate && (
         <div className="pending-generation pending-generation-sticky" data-testid="pending-generation-top">
+          <div className="pending-generation-head">选择继续生成的内容</div>
           <div className="pending-generation-top-bar">
-            <fieldset className="field pending-formats" style={{ margin: 0, flex: 1 }}>
-              <legend>选择继续生成的内容</legend>
-              <div className="pending-format-options">
-                {(Object.keys(FORMAT_NAMES) as Format[]).map((skill) => (
-                  <label className="pending-format-option" key={skill}>
+            <div className="pending-format-options" role="group" aria-label="选择继续生成的内容">
+              {(Object.keys(FORMAT_NAMES) as Format[]).map((skill) => (
+                <label className="pending-format-option" key={skill}>
+                  <span className="pending-format-option-main">
                     <input
                       type="checkbox"
                       checked={selected.includes(skill)}
@@ -115,17 +115,15 @@ export default function PendingContentDialog({
                         )
                       }
                     />
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <FormatCategoryIcon skill={skill} size={12} />
-                      {FORMAT_NAMES[skill]}
-                    </span>
-                    {occupied.has(skill) && (
-                      <small id={`pending-format-${skill}`}>已提交或已生成</small>
-                    )}
-                  </label>
-                ))}
-              </div>
-            </fieldset>
+                    <FormatCategoryIcon skill={skill} size={13} />
+                    <span className="pending-format-option-name">{FORMAT_NAMES[skill]}</span>
+                  </span>
+                  {occupied.has(skill) && (
+                    <small id={`pending-format-${skill}`}>已提交或已生成</small>
+                  )}
+                </label>
+              ))}
+            </div>
             <button
               type="button"
               className="primary pending-generate-top-btn"

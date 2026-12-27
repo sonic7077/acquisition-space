@@ -448,13 +448,20 @@ def build_knowledge_export_zip(app, db, user, category_id: str = 'all') -> tuple
                     raw_bytes = disk_p.read_bytes() if disk_p.is_file() else None
                 out_name = _sanitize_zip_seg(p.get('file_name') or f'{p.get("title") or "image"}{Path(kb_fid).suffix}')
 
-            # Preserve category sub-path (e.g. `files/体检与医疗/...`) if stored inside `7-客户档案/<客户>`
+            # Preserve genuine relative sub-paths (e.g. `files/体检与医疗/...`) while stripping
+            # any leading directory segments that duplicate `category_path` (e.g. `1-老板说明书/...`
+            # stored inside `1-老板说明书/老板说明书`), preventing redundant nested folders in the zip.
             sub_dir = ''
             raw_rel = str(p.get('path') or '').replace('\\', '/').strip('/')
             if raw_rel and '/' in raw_rel:
                 rel_parent = str(PurePosixPath(raw_rel).parent)
                 if rel_parent and rel_parent != '.':
-                    sub_segs = [_sanitize_zip_seg(s) for s in rel_parent.split('/') if s.strip() and s != cpath.split('/')[-1]]
+                    cpath_segs = [_sanitize_zip_seg(s) for s in str(cpath or '').split('/') if s.strip()]
+                    cpath_seg_set = set(cpath_segs)
+                    raw_rel_segs = [s.strip() for s in rel_parent.split('/') if s.strip()]
+                    while raw_rel_segs and _sanitize_zip_seg(raw_rel_segs[0]) in cpath_seg_set:
+                        raw_rel_segs.pop(0)
+                    sub_segs = [_sanitize_zip_seg(s) for s in raw_rel_segs if s]
                     if sub_segs:
                         sub_dir = '/'.join(sub_segs)
 
