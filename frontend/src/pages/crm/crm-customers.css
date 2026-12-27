@@ -234,13 +234,195 @@
   color: #1d4ed8;
 }
 
-/* Ensure Stacked Member Medical Popup & Sub-modals Layer Cleanly Above 360° Modal */
-.modal-backdrop:has(.crm-med-member-modal) {
+/* Ensure Stacked Member Medical Popup, Chat Transcript Popup & Sub-modals Layer Cleanly Above 360° Modal */
+.modal-backdrop:has(.crm-med-member-modal),
+.modal-backdrop:has(.crm-chat-record-modal) {
   z-index: 60;
 }
 
 .modal-backdrop:has(.crm-topmost-modal) {
-  z-index: 70;
+  z-index: 75;
+}
+
+/* Clickable Trigger Pill for Opening Full Chat Record / Raw Minutes in Popup Modal */
+button.crm-chat-popup-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 29px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: #f0fdfa;
+  color: #0f766e;
+  border: 1px solid #99f6e4;
+  box-shadow: none;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
+}
+
+button.crm-chat-popup-trigger:hover:not(:disabled) {
+  background: #ccfbf1;
+  border-color: #2dd4bf;
+  color: #115e59;
+  transform: translateY(-0.5px);
+}
+
+/* Popup Chat Transcript Modal Layout & WeChat-Style Conversation Stream */
+.crm-chat-modal-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+}
+
+.crm-chat-day-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.crm-chat-stream {
+  background: #f1f5f9;
+  border: 1px solid #dbe3ef;
+  border-radius: 12px;
+  padding: 16px;
+  max-height: 62vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.crm-chat-msg {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  max-width: 86%;
+}
+
+.crm-chat-msg.is-self {
+  align-self: flex-end;
+  flex-direction: row-reverse;
+}
+
+.crm-chat-msg.is-peer {
+  align-self: flex-start;
+}
+
+.crm-chat-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+  background: #e0f2fe;
+  color: #0369a1;
+  border: 1px solid #bae6fd;
+}
+
+.crm-chat-msg.is-self .crm-chat-avatar {
+  background: #0f766e;
+  color: #ffffff;
+  border-color: #0f766e;
+}
+
+.crm-chat-content-col {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.crm-chat-msg.is-self .crm-chat-content-col {
+  align-items: flex-end;
+}
+
+.crm-chat-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: #64748b;
+}
+
+.crm-chat-msg.is-self .crm-chat-meta {
+  flex-direction: row-reverse;
+}
+
+.crm-chat-bubble {
+  padding: 9px 13px;
+  border-radius: 10px;
+  font-size: 13.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  text-align: left;
+  background: #ffffff;
+  color: #0f172a;
+  border: 1px solid #e2e8f0;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.crm-chat-msg.is-self .crm-chat-bubble {
+  background: #d1fae5;
+  color: #064e3b;
+  border-color: #a7f3d0;
+}
+
+.crm-chat-voice-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+  vertical-align: baseline;
+}
+
+.crm-chat-media-card {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 240px;
+}
+
+.crm-chat-media-card img {
+  max-width: 220px;
+  max-height: 180px;
+  border-radius: 7px;
+  object-fit: cover;
+  border: 1px solid #cbd5e1;
+  display: block;
+}
+
+.crm-chat-file-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #1e293b;
 }
 
 /* Source Channel Highlights */

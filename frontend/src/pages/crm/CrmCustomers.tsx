@@ -19,6 +19,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  MessageSquare,
 } from "lucide-react";
 import {
   api,
@@ -732,6 +733,102 @@ function doesMedicalDocBelongToMember(doc: Row, member: Row, allMembers: Row[]):
   return !matchedOtherNonSelf;
 }
 
+interface ParsedChatMessage {
+  sender: string;
+  time: string;
+  body: string;
+  isSelf: boolean;
+  voiceLabel: string;
+  imageFileName: string;
+  fileTitle: string;
+  fileCategory: string;
+  fileRelName: string;
+}
+
+function parseFollowupChatTranscript(rawContent: string): ParsedChatMessage[] {
+  const lines = String(rawContent || "").replace(/\r\n/g, "\n").split("\n");
+  const out: Array<{ sender: string; time: string; rawBodyLines: string[] }> = [];
+
+  for (const rawLn of lines) {
+    const ln = rawLn.trimEnd();
+    const trimmed = ln.trim();
+    if (!trimmed) {
+      if (out.length > 0) out[out.length - 1].rawBodyLines.push("");
+      continue;
+    }
+    if (/^#{1,4}\s*20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\s*$/.test(trimmed)) {
+      continue;
+    }
+    // Format 1: `**sender** \`12:15:19\`  message` (`wechat-4x-decrypt`)
+    const mDecrypt = /^\*\*(.+?)\*\*\s+`(\d{1,2}:\d{2}(?::\d{2})?)`\s*(.*)$/.exec(trimmed);
+    if (mDecrypt) {
+      out.push({
+        sender: mDecrypt[1].trim(),
+        time: mDecrypt[2].trim(),
+        rawBodyLines: mDecrypt[3] ? [mDecrypt[3]] : [],
+      });
+      continue;
+    }
+    // Format 2: `[2026-12-18 10:05] sender: message` (`wx4-chat-reader`)
+    const mBracket = /^\[(?:20\d{2}[-/]\d{1,2}[-/]\d{1,2}\s+)?(\d{1,2}:\d{2}(?::\d{2})?)\]\s*([^:：]{1,30})[：:]\s*(.*)$/.exec(
+      trimmed,
+    );
+    if (mBracket) {
+      out.push({
+        sender: mBracket[2].trim(),
+        time: mBracket[1].trim(),
+        rawBodyLines: mBracket[3] ? [mBracket[3]] : [],
+      });
+      continue;
+    }
+    if (out.length > 0) {
+      out[out.length - 1].rawBodyLines.push(ln);
+    }
+  }
+
+  return out.map((item) => {
+    const rawBody = item.rawBodyLines.join("\n").trim();
+    const sLow = item.sender.toLowerCase();
+    const isSelf = item.sender === "我" || item.sender === "本人" || sLow === "me";
+
+    let body = rawBody;
+    let voiceLabel = "";
+    const mVoice = /^\[语音\s*([^\]]*)\]\s*(?:转写[：:]\s*)?([\s\S]*)$/.exec(body);
+    if (mVoice) {
+      voiceLabel = mVoice[1] ? `语音 ${mVoice[1].trim()}` : "语音转写";
+      body = mVoice[2].trim() || "（语音消息）";
+    }
+
+    let imageFileName = "";
+    const mImg = /^!\[[^\]]*\]\(((?:images|files)\/[^)]+)\)\s*$/.exec(body);
+    if (mImg) {
+      imageFileName = mImg[1].replace(/\\/g, "/").split("/").pop() || mImg[1];
+    }
+
+    let fileTitle = "";
+    let fileCategory = "";
+    let fileRelName = "";
+    const mFile = /^\[(?:文件|视频)(?:·([^:\]：]+))?[：:]\s*([^\]]+)\]\(((?:files|images)\/[^)]+)\)\s*$/.exec(body);
+    if (mFile) {
+      fileCategory = (mFile[1] || "").trim();
+      fileTitle = mFile[2].trim();
+      fileRelName = mFile[3].replace(/\\/g, "/").split("/").pop() || mFile[3];
+    }
+
+    return {
+      sender: item.sender,
+      time: item.time,
+      body,
+      isSelf,
+      voiceLabel,
+      imageFileName,
+      fileTitle,
+      fileCategory,
+      fileRelName,
+    };
+  });
+}
+
 function buildEmptyCustomerForm(): Row {
   return {
     name: "",
@@ -793,8 +890,11 @@ export default function CrmCustomers(
   // Duplicate name warnings returned from WorkBuddy chat sync
   const [syncDupWarnings, setSyncDupWarnings] = useState<string[]>([]);
 
-  // Followup form & default-collapsed state
+  // Followup form, default-collapsed state & popup chat transcript modal
   const [followupsExpanded, setFollowupsExpanded] = useState(false);
+  const [chatModalFuId, setChatModalFuId] = useState<string>("");
+  const [chatViewMode, setChatViewMode] = useState<"bubbles" | "raw">("bubbles");
+  const [chatSearchQuery, setChatSearchQuery] = useState<string>("");
   const [fuType, setFuType] = useState("manual");
   const [fuSummary, setFuSummary] = useState("");
   const [fuRaw, setFuRaw] = useState("");
@@ -905,6 +1005,8 @@ export default function CrmCustomers(
   useEffect(() => {
     setFollowupsExpanded(false);
     setActiveMedMemberId("");
+    setChatModalFuId("");
+    setChatSearchQuery("");
   }, [selectedId]);
 
   useEffect(() => {
@@ -2364,14 +2466,26 @@ export default function CrmCustomers(
                               )}
                               {fu.next_action && <p className="crm-row-sub">下一步建议：{fu.next_action}</p>}
                               {fu.raw_content && (
-                                <details>
-                                  <summary className="crm-details-summary">
-                                    {fu.record_type === "wechat_daily"
-                                      ? `展开 ${fu.contact_date || "当日"} 完整微信聊天记录（含语音转写）`
-                                      : "展开原始纪要 / 聊天节选"}
-                                  </summary>
-                                  <pre className="crm-code-pre">{fu.raw_content}</pre>
-                                </details>
+                                <div style={{ marginTop: 6 }}>
+                                  <button
+                                    type="button"
+                                    className="crm-chat-popup-trigger"
+                                    data-testid={`crm-open-chat-modal-${fu.id}`}
+                                    onClick={() => {
+                                      setChatModalFuId(String(fu.id));
+                                      setChatSearchQuery("");
+                                      setChatViewMode("bubbles");
+                                    }}
+                                  >
+                                    <MessageSquare size={13} />
+                                    <span>
+                                      {fu.record_type === "wechat_daily"
+                                        ? `查看 ${fu.contact_date || "当日"} 完整微信聊天记录（含语音转写）`
+                                        : "查看原始沟通纪要 / 聊天记录"}
+                                    </span>
+                                    <ChevronRight size={13} />
+                                  </button>
+                                </div>
                               )}
                             </div>
                           );
@@ -3676,6 +3790,243 @@ export default function CrmCustomers(
         </Modal>
       )}
 
+
+      {/* POPUP MODAL: Daily WeChat Chat Transcript / Raw Follow-up Minutes (Opened on click) */}
+      {chatModalFuId && customer && (() => {
+        const followupsWithRaw = followups.filter((f) => Boolean(String(f.raw_content || "").trim()));
+        const activeFu = followups.find((f) => String(f.id) === chatModalFuId) || null;
+        if (!activeFu) return null;
+
+        const rawText = String(activeFu.raw_content || "").trim();
+        const parsedMsgs = parseFollowupChatTranscript(rawText);
+        const hasStructuredChat = parsedMsgs.length > 0;
+        const effectiveMode = hasStructuredChat ? chatViewMode : "raw";
+        const qTrim = chatSearchQuery.trim().toLowerCase();
+        const visibleMsgs = qTrim
+          ? parsedMsgs.filter(
+              (m) =>
+                m.body.toLowerCase().includes(qTrim) ||
+                m.sender.toLowerCase().includes(qTrim) ||
+                m.fileTitle.toLowerCase().includes(qTrim),
+            )
+          : parsedMsgs;
+
+        const findMatchedKbDoc = (targetName: string): Row | null => {
+          const clean = String(targetName || "").trim().toLowerCase();
+          if (!clean) return null;
+          return (
+            kbDocs.find((d) => {
+              const fn = String(d.file_name || "").trim().toLowerCase();
+              const pth = String(d.path || "").trim().toLowerCase();
+              return fn === clean || pth.endsWith(`/${clean}`) || (fn && clean.endsWith(fn));
+            }) || null
+          );
+        };
+
+        const modalTitle =
+          activeFu.record_type === "wechat_daily"
+            ? `${customer.name || customer.wechat_name} — ${activeFu.contact_date || "当日"} 完整微信聊天记录（含语音转写）`
+            : `${customer.name || customer.wechat_name} — ${activeFu.contact_date || fmt(activeFu.created_at)} 原始沟通纪要`;
+
+        return (
+          <Modal
+            title={modalTitle}
+            onClose={() => setChatModalFuId("")}
+            closeOnBackdrop={true}
+            className="crm-customer-detail-modal crm-chat-record-modal"
+          >
+            <div style={{ display: "grid", gap: 12 }} data-testid="crm-chat-transcript-modal">
+              {followupsWithRaw.length > 1 && (
+                <div className="crm-chat-day-pills" role="tablist" aria-label="切换日期聊天记录">
+                  <span className="crm-row-sub" style={{ margin: 0 }}>
+                    切换日期：
+                  </span>
+                  {followupsWithRaw.slice(0, 12).map((f) => {
+                    const isCur = String(f.id) === String(activeFu.id);
+                    return (
+                      <button
+                        key={f.id}
+                        type="button"
+                        className={`crm-med-member-pill ${isCur ? "is-active" : ""}`}
+                        onClick={() => setChatModalFuId(String(f.id))}
+                      >
+                        {f.contact_date || fmt(f.created_at)}
+                        {f.message_count ? `（${f.message_count}条）` : ""}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="crm-chat-modal-toolbar">
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", flex: "1 1 240px" }}>
+                  <span className="crm-chip teal">
+                    {activeFu.contact_date || fmt(activeFu.created_at)}
+                    {hasStructuredChat ? ` · 共 ${parsedMsgs.length} 条消息` : ""}
+                  </span>
+                  {hasStructuredChat && effectiveMode === "bubbles" && (
+                    <div className="crm-search-box" style={{ minWidth: 200, flex: "1 1 180px", maxWidth: 300 }}>
+                      <Search size={13} />
+                      <input
+                        placeholder="搜索聊天内容 / 关键词…"
+                        value={chatSearchQuery}
+                        onChange={(e) => setChatSearchQuery(e.target.value)}
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  {hasStructuredChat && (
+                    <div className="crm-med-view-switch" role="group" aria-label="聊天记录展示视图">
+                      <button
+                        type="button"
+                        className={effectiveMode === "bubbles" ? "is-active" : ""}
+                        onClick={() => setChatViewMode("bubbles")}
+                      >
+                        对话视图
+                      </button>
+                      <button
+                        type="button"
+                        className={effectiveMode === "raw" ? "is-active" : ""}
+                        onClick={() => setChatViewMode("raw")}
+                      >
+                        原始文本
+                      </button>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(rawText);
+                      c.notify(`已复制 ${activeFu.contact_date || "该次"} 完整记录`);
+                    }}
+                  >
+                    <Copy size={12} /> 复制全文
+                  </button>
+                </div>
+              </div>
+
+              {activeFu.summary && (
+                <div
+                  style={{
+                    fontSize: 12.5,
+                    background: "#f0fdfa",
+                    border: "1px solid #ccfbf1",
+                    borderRadius: 8,
+                    padding: "8px 12px",
+                    color: "#0f766e",
+                  }}
+                >
+                  <strong>当日沟通摘要：</strong>
+                  {activeFu.summary}
+                </div>
+              )}
+
+              {effectiveMode === "bubbles" && hasStructuredChat ? (
+                visibleMsgs.length > 0 ? (
+                  <div className="crm-chat-stream" data-testid="crm-chat-bubble-stream">
+                    {visibleMsgs.map((msg, mIdx) => {
+                      const matchedImgDoc = msg.imageFileName ? findMatchedKbDoc(msg.imageFileName) : null;
+                      const matchedFileDoc = msg.fileRelName
+                        ? findMatchedKbDoc(msg.fileRelName) || findMatchedKbDoc(msg.fileTitle)
+                        : null;
+                      const avatarChar = msg.isSelf ? "我" : Array.from(msg.sender || "客")[0] || "客";
+
+                      return (
+                        <div className={`crm-chat-msg ${msg.isSelf ? "is-self" : "is-peer"}`} key={mIdx}>
+                          <div className="crm-chat-avatar" title={msg.sender}>
+                            {avatarChar}
+                          </div>
+                          <div className="crm-chat-content-col">
+                            <div className="crm-chat-meta">
+                              <strong>{msg.sender}</strong>
+                              <span>{msg.time}</span>
+                            </div>
+                            <div className="crm-chat-bubble">
+                              {msg.imageFileName ? (
+                                matchedImgDoc?.crm_file_id ? (
+                                  <div className="crm-chat-media-card">
+                                    <button
+                                      type="button"
+                                      onClick={() => void openKbDocPreview(matchedImgDoc.id)}
+                                      style={{ padding: 0, border: 0, background: "transparent", boxShadow: "none" }}
+                                      title="点击查看大图与 OCR 识别文字"
+                                    >
+                                      <img
+                                        src={`/api/crm/files/${encodeURIComponent(matchedImgDoc.crm_file_id)}?inline=1`}
+                                        alt={msg.imageFileName}
+                                        loading="lazy"
+                                      />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="text-button"
+                                      style={{ padding: 0, fontSize: 11.5, alignSelf: "flex-start" }}
+                                      onClick={() => void openKbDocPreview(matchedImgDoc.id)}
+                                    >
+                                      查看原图 / OCR 识别
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span className="crm-chat-file-pill">[图片] {msg.imageFileName}</span>
+                                )
+                              ) : msg.fileTitle ? (
+                                <div className="crm-chat-media-card">
+                                  <div className="crm-chat-file-pill">
+                                    <FileText size={14} />
+                                    <span>
+                                      {msg.fileCategory ? `[${msg.fileCategory}] ` : ""}
+                                      {msg.fileTitle}
+                                    </span>
+                                  </div>
+                                  {matchedFileDoc && (
+                                    <div style={{ display: "flex", gap: 8, fontSize: 11.5 }}>
+                                      <button
+                                        type="button"
+                                        className="text-button"
+                                        style={{ padding: 0, fontSize: 11.5 }}
+                                        onClick={() => void openKbDocPreview(matchedFileDoc.id)}
+                                      >
+                                        查看内容
+                                      </button>
+                                      {matchedFileDoc.crm_file_id && (
+                                        <a
+                                          className="crm-med-src-link"
+                                          href={`/api/crm/files/${encodeURIComponent(matchedFileDoc.crm_file_id)}`}
+                                          download
+                                        >
+                                          下载文件
+                                        </a>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <>
+                                  {msg.voiceLabel && <span className="crm-chat-voice-badge">{msg.voiceLabel}</span>}
+                                  {msg.body}
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <Empty title="未找到匹配的聊天内容" body="请尝试更换搜索关键词，或清空搜索框查看当日全部消息。" />
+                )
+              ) : (
+                <pre className="crm-code-pre" style={{ maxHeight: "62vh", overflowY: "auto", margin: 0 }}>
+                  {rawText}
+                </pre>
+              )}
+            </div>
+          </Modal>
+        );
+      })()}
 
       {/* Modal: Preview KB Doc / Medical Original Image or File */}
       {kbPreview && (
