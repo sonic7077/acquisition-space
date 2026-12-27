@@ -312,3 +312,122 @@ def test_draft_origin_material_and_repeated_generation_on_adopted_material(env, 
     )
     assert pending_fallback['reference'] == '这是来自逐字稿缓存记录的兜底口播原文。'
     assert pending_fallback['children'][0]['reference'] == '这是来自逐字稿缓存记录的兜底口播原文。'
+
+
+def test_generic_and_short_video_derivative_preserve_length_without_600_cap(env, monkeypatch):
+    from backend.app import video_director
+    from backend.app.writing import body_length_check, relative_length_ranges
+    from scripts.video_schemes import NARRATION_SPEED
+
+    app, client, ip, _ = env
+    assert NARRATION_SPEED == 1.1
+    assert client.put('/api/settings', json={'model': {
+        'enabled': True, 'base_url': 'https://example.org/v1', 'model': 'test', 'api_key': 'test',
+    }}).is_success
+
+    long_transcript = ('爸妈有糖尿病买医疗险要分三档看核保结果和并发症清单。' * 60).strip()
+    assert len(long_transcript) == 1560
+    assert relative_length_ranges(long_transcript) == [(1326, 1794)]
+    same_len_chk = body_length_check(
+        {'skill': 'viral-rewrite-writer', 'generic_material': True, 'reference': long_transcript},
+        long_transcript,
+    )
+    assert same_len_chk['passed'] is True
+
+    mat = client.post('/api/records/materials', json={
+        'title': '爸妈有糖尿病怎么买医疗险',
+        'body': '视频简介',
+        'platform': '抖音',
+        'author': '医疗险顾问',
+    }).json()
+    assert client.patch(f"/api/records/materials/{mat['id']}", json={'status': 'pending_rewrite'}).is_success
+
+    seen_requests = []
+
+    class CaptureClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def post(self, url, **kwargs):
+            req_json = kwargs['json']
+            seen_requests.append(req_json)
+            if req_json.get('max_tokens', 0) <= 400:
+                content = json.dumps({'route': 'C', 'reason': '体况核保问答', 'audience_angle': '按三档拆解'}, ensure_ascii=False)
+            else:
+                body_out = ('父母血糖偏高挑选保障方案时，先把近期体检单与门诊诊断逐项分类整理清楚。' * 45).strip()
+                content = json.dumps({'title': '父母血糖高怎么选保障', 'body': body_out}, ensure_ascii=False)
+            return httpx.Response(200, json={'choices': [{'message': {'content': content}}]}, request=httpx.Request('POST', url))
+
+    monkeypatch.setattr(worker.httpx, 'Client', CaptureClient)
+
+    # Stage 2: Generic draft from long transcript
+    gen_resp = client.post(f"/api/materials/{mat['id']}/writing", json={
+        'writer_id': 'default:ip-writer-skill-builder',
+        'writer_version': 1,
+        'reference': long_transcript,
+        'request_id': 'req-long-generic',
+    })
+    assert gen_resp.is_success, gen_resp.text
+    assert worker.run_once(app)
+    gen_job = client.get('/api/jobs/' + gen_resp.json()['id']).json()
+    assert gen_job['status'] == 'completed' and gen_job.get('draft_id')
+
+    generic_req = next(r for r in seen_requests if r.get('max_tokens', 0) > 1000)
+    generic_prompt = generic_req['messages'][1]['content']
+    assert generic_req['max_tokens'] >= 6400
+    assert '篇幅与信息密度硬要求' in generic_prompt
+    assert '85%–115%' in generic_prompt
+    assert '正文硬上限600字' not in generic_prompt
+    assert '相对占比' in generic_prompt
+
+    # Stage 3: Approve generic draft and derive original-video-writer (short video)
+    assert client.post(f"/api/drafts/{gen_job['draft_id']}/approve", json={'version': 1}).is_success
+    seen_requests.clear()
+    deriv_resp = client.post(f"/api/assets/pending-content/{gen_job['draft_id']}/generate", json={
+        'version': 1,
+        'skills': ['original-video-writer'],
+    })
+    assert deriv_resp.is_success, deriv_resp.text
+    assert worker.run_once(app)
+    deriv_job = client.get('/api/jobs/' + deriv_resp.json()['jobs'][0]['id']).json()
+    assert deriv_job['status'] == 'completed' and deriv_job.get('draft_id')
+
+    short_req = next(r for r in seen_requests if r.get('max_tokens', 0) > 1000)
+    short_prompt = short_req['messages'][1]['content']
+    assert short_req['max_tokens'] >= 6400
+    assert '正文硬上限600字' not in short_prompt
+    assert '严禁大幅删减母稿' in short_prompt
+    assert '85%–115%' in short_prompt
+
+    short_draft = client.get(f"/api/drafts/{deriv_job['draft_id']}").json()
+    assert short_draft['word_limit'] >= 2000
+
+    # Stage 4: Video script director supports >1500 chars up to 3000 chars and rejects >28% truncation
+    long_video_body = ('这是一段完整的保险科普口播说明，讲清楚免赔额、等待期、既往症和续保条件。' * 55).strip()
+    assert 1800 < len(long_video_body) < 2500
+
+    monkeypatch.setattr(
+        video_director,
+        '_call_director_llm',
+        lambda *a, **kw: json.dumps({'polished_body': long_video_body, 'issues_fixed': ['顺句']}, ensure_ascii=False),
+    )
+    ok_res = video_director.orchestrate_video_script(app, title='长口播测试', body=long_video_body)
+    assert ok_res['applied'] is True
+    assert len(ok_res['body']) > 1800
+
+    # Over-compressed output (<72% length) must be rejected so full script is preserved
+    over_compressed = long_video_body[:int(len(long_video_body) * 0.6)]
+    monkeypatch.setattr(
+        video_director,
+        '_call_director_llm',
+        lambda *a, **kw: json.dumps({'polished_body': over_compressed, 'issues_fixed': ['删减']}, ensure_ascii=False),
+    )
+    guard_res = video_director.orchestrate_video_script(app, title='过度压缩拦截', body=long_video_body)
+    assert guard_res['applied'] is False
+    assert guard_res['body'] == long_video_body

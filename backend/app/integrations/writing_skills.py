@@ -247,7 +247,10 @@ def build_koubo_prompt_block(
         '2. 标点与读音硬禁令：正文分号（；）必须为 0（改用句号或逗号）；正文禁用「核」字（如「核保」统一改为「看身体状况 / 能不能过」，「核心」改为「关键」，「核对」改为「对一下」）；不加小标题、不加内联注音。\n'
         '3. 价格与合规红线：决策类费用只给量级（一年几百/几千）+ 合计上限 + 摊到每月换算，不虚构精确到十位的保费；严禁「一定赔/保证收益/绝对不会倒/肯定过」等绝对化承诺，不混用拒保/拒赔、中止/终止、保费/保额、报销/给付、等待期/犹豫期/宽限期。\n'
         '4. 去 AI 指纹密度约束：全篇「不是 X，是 Y」翻转句式最多 1–2 次，「很多人/有人/大家」当台阶最多 1–2 次，「本质上/归根结底/说到底」最多 1 次，禁用「你值得」式收尾与「看到这里会愣一下」式假反应描写。\n'
-        '5. 严禁出现他人品牌词（如「地球Online」「地球OL」「生产力Online」），拿不准的数字不编造，改用保守范围或标注〔核〕待人工核实。'
+        '5. 严禁出现他人品牌词（如「地球Online」「地球OL」「生产力Online」），拿不准的数字不编造，改用保守范围或标注〔核〕待人工核实。\n'
+        '6. 篇幅比例与实操干货保留：上方骨架中各段标注的参考字数（如 200–300 字等）仅代表段落间的「相对占比」，绝不是正文总字数上限！'
+        '凡提供原始逐字稿或通用母稿的，须按原稿实际体量等比例展开各段（保持原稿 85%–115% 篇幅），严禁把 3–6 分钟深度内容压成 1 分钟简短提纲；'
+        '禁止冒用原博主个人或家庭经历，但原稿中涉及的行业通用机制、产品/条件分档对比与实操避坑逻辑必须脱敏客观地完整保留。'
     )
     block = f'\n【口播题材分流与骨架指导（{resolved["name"]}）】\n{route_guide}{hard_rules}\n'
     return block, {**resolved, 'world_name': clean_world if rid in ('A', 'E') else ''}
@@ -851,7 +854,7 @@ def enrich_writing_strategy_with_llm(
                         reason = str(data.get('reason') or '').strip()[:160]
                         angle = str(data.get('audience_angle') or '').strip()[:200]
                         wl = ctx.get('word_limit')
-                        short_mode = bool(wl and int(wl) <= 1200)
+                        short_mode = bool(wl and int(wl) <= 800 and len((ref_text or '').strip()) <= 900)
                         block, meta = build_koubo_prompt_block(
                             rid,
                             topic,
@@ -925,7 +928,7 @@ def apply_writing_skill_strategy(
     # Track A: Video oral scripts ALWAYS use `gameworld-science-koubo`
     if skill in oral_skills:
         wl = ctx.get('word_limit')
-        short_mode = bool(wl and int(wl) <= 1200)
+        short_mode = bool(wl and int(wl) <= 800 and len((reference_text or '').strip()) <= 900)
         req_route = (koubo_route or 'auto').strip() or 'auto'
         block, meta = build_koubo_prompt_block(
             req_route,

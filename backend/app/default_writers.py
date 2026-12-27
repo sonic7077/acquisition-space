@@ -23,12 +23,12 @@ from .knowledge import (
     writer_knowledge_documents,
 )
 from .security import can_access_owner, can_record, require_ip, require_record, approver
-from .writing import SKILLS, ROOT, PUBLISH_COPY_INSTRUCTION, length_instruction
+from .writing import SKILLS, ROOT, PUBLISH_COPY_INSTRUCTION, length_instruction, spoken_length
 from .writer_profiles import CONTENT_SKILLS
 from .anti_ai_style import BUILTIN_STYLE_RULES, format_anti_ai_skill_markdown
 
 PREFIX = 'default:'
-LIMITS = {'original-video-writer': 600, 'gzh-writer': 2500, 'tietu-writer': 500, 'moments-writer': 150}
+LIMITS = {'original-video-writer': 2000, 'gzh-writer': 2500, 'tietu-writer': 500, 'moments-writer': 150}
 ORAL_MEDIA_EXTENSIONS = {'.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac', '.mp4', '.mov', '.webm'}
 MAX_ORAL_MEDIA_FILE = 80 * 1024 * 1024
 OWNER_MANUAL_RULE_ID = 'owner-manual-default'
@@ -268,8 +268,9 @@ def apply_context(db, user, ctx, key, version, *, generic=False):
         ctx['prompt'] += (
             '\n【初始化写手（ip-writer-skill-builder）爆款素材通用初改规范】\n'
             '1. 本次任务以当前爆款素材的逐字稿结构为参考骨架，输出一篇贴合上方《老板说明书》定位、受众与表达口吻的初始化通用母稿。\n'
-            '2. 保留原爆款的痛点切入、段落功能与信息推进节奏，全部用自己的语言重写以规避文本重合；同时确保该通用母稿后续可直接派生为短视频、公众号、图文贴、朋友圈多渠道成稿。\n'
-            '3. 《老板说明书》中已明确记载的定位、服务范围、称呼和禁用红线优先应用；未记载的具体资质、成交案例或产品费率一律不编造。\n'
+            '2. 保留原爆款的痛点切入、段落功能与信息推进节奏，全部用自己的语言重写以规避文本重合；同时保持与原逐字稿相近的信息密度与篇幅（约原稿的 85%–115%），'
+            '完整承接原视频中的分档对比、险种/方案差异与实操避坑要点，严禁压成简短摘要，并确保该通用母稿后续可直接派生为短视频、公众号、图文贴、朋友圈多渠道成稿。\n'
+            '3. 《老板说明书》中已明确记载的定位、服务范围、称呼和禁用红线优先应用；未记载的个人资质、私密家庭经历或具体公司费率一律不编造，但行业通用的险种边界与实操对比逻辑须脱敏客观地保留。\n'
         )
     ctx['prompt'] += '\n当前写手已审核的增强规则（事实仍需对应知识引用）：\n' + json.dumps(compact_rules, ensure_ascii=False)
     ctx['prompt'] += '\n规则支持的当前知识证据：\n' + json.dumps(ctx['sources'], ensure_ascii=False)
@@ -278,9 +279,21 @@ def apply_context(db, user, ctx, key, version, *, generic=False):
         ctx['structured_output'] = True
         if ctx['skill'] == 'viral-rewrite-writer' or w['skill'] == 'viral-rewrite-writer':
             ctx['prompt'] += length_instruction(ctx)
+        elif ctx['skill'] == 'original-video-writer' and (
+            ctx.get('publish_derivative') or ctx.get('original_body') or ctx.get('reference')
+        ):
+            source_len = spoken_length(str(ctx.get('original_body') or ctx.get('reference') or ''))
+            dynamic_limit = max(2000, min(3000, int(source_len * 1.25) + 120)) if source_len else LIMITS['original-video-writer']
+            ctx['word_limit'] = dynamic_limit
+            ctx['prompt'] += length_instruction(ctx)
+            ctx['prompt'] += (
+                f'\n本次短视频口播上限放宽至 {dynamic_limit} 字（含标点），'
+                '请优先按原稿/母稿完整信息量自然讲透，严禁压成 1 分钟简短摘要。'
+            )
         else:
             ctx['word_limit'] = w['word_limit']
-            ctx['prompt'] += f'\n正文硬上限{w["word_limit"]}字，含标点。'
+            if w['word_limit']:
+                ctx['prompt'] += f'\n正文硬上限{w["word_limit"]}字，含标点。'
         demand_hl_hint = (
             '、demand_highlights（字符串数组，3–6 条由客户需求挖掘写手提炼的核心需求要点）'
             if ctx.get('demand_mining_enabled')

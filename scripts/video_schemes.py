@@ -1,7 +1,7 @@
 """Video options shared by the API and the local renderers."""
 import re
 
-NARRATION_SPEED = 1.2
+NARRATION_SPEED = 1.1
 
 # Local adaptations of the two upstream skills. Stable variant names are API identifiers.
 PIXEL_STYLES = {

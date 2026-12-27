@@ -45,7 +45,7 @@ PUBLISH_COPY_INSTRUCTION = (
     '不要把整篇正文复制到简述。口播稿的 body 只放拍摄时可直接朗读的正文，不包含话题标签。'
     + DRAFT_TEXT_INSTRUCTION
 )
-DRAFT_LIMITS = {'original-video-writer': 600,
+DRAFT_LIMITS = {'original-video-writer': 2500,
                 'gzh-writer': 2500, 'tietu-writer': 500, 'moments-writer': 150}
 TRAFFIC_PHRASES = re.compile(
     r'打.{0,16}?关键词|(?:扣|扣个)[1一]|私(?:信|聊).{0,8}?(?:领|发你|发给你)|'
@@ -77,7 +77,7 @@ def reference_context(text, confirmed):
 
 def review_word_limit(skill, writer_limit=None):
     maximum = writer_limit or DRAFT_LIMITS.get(skill, 1000)
-    return min(maximum, 1500) if skill in ORAL_SKILLS else maximum
+    return min(maximum, 3000) if skill in ORAL_SKILLS else maximum
 
 
 def spoken_length(text):
@@ -87,14 +87,44 @@ def spoken_length(text):
 
 def relative_length_ranges(reference):
     count = spoken_length(reference)
-    return [(low, high) for low, high in (
-        ((80 * count + 99) // 100, 90 * count // 100),
-        ((110 * count + 99) // 100, 120 * count // 100),
-    ) if count and low <= high]
+    if not count:
+        return []
+    low = max(1, (85 * count + 99) // 100)
+    high = max(low, (115 * count) // 100)
+    return [(low, high)]
 
 
 def length_instruction(ctx):
-    return ''
+    if not isinstance(ctx, dict):
+        return ''
+    if ctx.get('publish_derivative') and str(ctx.get('original_body') or '').strip():
+        anchor = str(ctx.get('original_body') or '')
+        label = '已批准通用母稿'
+    elif str(ctx.get('reference') or '').strip():
+        anchor = str(ctx.get('reference') or '')
+        label = '原始对标逐字稿'
+    elif str(ctx.get('original_body') or '').strip():
+        anchor = str(ctx.get('original_body') or '')
+        label = '原始母稿'
+    else:
+        return ''
+    ref_count = spoken_length(anchor)
+    if ref_count < 60:
+        return ''
+    low = max(60, (85 * ref_count + 99) // 100)
+    high = max(low + 60, (115 * ref_count) // 100)
+    explicit_limit = ctx.get('word_limit')
+    if isinstance(explicit_limit, int) and explicit_limit > 0 and explicit_limit < high:
+        high = explicit_limit
+        if low > high:
+            low = max(60, int(high * 0.8))
+    return (
+        f'\n【篇幅与信息密度硬要求（严禁过度压缩）】\n'
+        f'本次{label}正文约 {ref_count} 字，你的改写正文（body）目标字数须落在 {low}–{high} 字之间（约原稿的 85%–115%）。\n'
+        '严禁为了精简或求稳把原稿压缩成简短提纲：必须完整保留并口语化重讲原稿中的每一个核心痛点、分档/分类条件、'
+        '产品与方案对比维度、避坑细节及关键判断句；不得冒用原博主个人身份或家庭经历，但必须将其中涉及的行业通用规则、'
+        '条款差异与实操避坑逻辑脱敏客观地完整展开，不可一律删空成泛泛提醒。'
+    )
 
 
 def body_length_check(payload, text):

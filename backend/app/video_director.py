@@ -186,10 +186,10 @@ def orchestrate_video_script(
     sys_prompt = (
         '你是专业短视频口播总编审与导演。在视频配音与分镜生成前，请通读全篇口播文案并进行整体编排与质量校对。\n'
         '核心目标：\n'
-        '1. 【杜绝错乱句】理顺语序颠倒、缺主语、断句别扭、重复啰嗦、口误残句与错误标点，使每句话自然顺畅、适合 1.2 倍速口播朗读。\n'
+        '1. 【杜绝错乱句】理顺语序颠倒、缺主语、断句别扭、重复啰嗦、口误残句与错误标点，使每句话自然顺畅、适合自然紧凑的科普口播朗读。\n'
         '2. 【消除有异议表达】修正前后逻辑矛盾、歧义指代，将绝对化/夸大/易引发争议的说法（如“百分百赔”“稳赚”“绝对没问题”“一定能买”）调整为客观、准确、严谨、经得起核查的口播表达。\n'
         '3. 【整体结构编排】保持「开场切入 → 核心要点/对比/步骤 → 清晰收尾」的流畅节奏，合理分段分句（每句 10–28 字为宜），方便后续配音断句与分镜呈现。\n'
-        '4. 【严守事实底线】必须保留原文全部真实数字、年龄、金额、险种逻辑与核心观点，严禁编造原文未出现的产品、价格、案例、政策或承诺；总字数控制在原文的 80%–120% 之间（且不超过 1500 字）。\n'
+        '4. 【严守事实底线】必须保留原文全部真实数字、年龄、金额、险种逻辑与核心观点，严禁编造原文未出现的产品、价格、案例、政策或承诺；总字数控制在原文的 85%–115% 之间（且不超过 3000 字），严禁大幅删减或概括压缩原稿要点。\n'
         '5. 【纯口播格式】仅输出纯口播正文，禁止 Markdown 符号（#、*、-）、破折号、括号舞台指示（如（笑）[镜头]）及导流词（评论区、私信、加微信等）。\n'
         '6. 【老板说明书身份】如提供了 owner_persona（来自《老板说明书》的名称与角色简介），可据此提炼 6–14 字的精炼视频角色称谓输出到 persona_role（严禁虚构原简介没有的头衔），并让口播口吻自然贴合其身份。\n'
         '7. 【遵循导演要求】如 `user_prompt` 指定了重点词（如“重点突出等待期和免赔额”）或节奏要求（如“节奏紧凑”），校对时必须原样保留这些重点词不被改写替换，并按要求优化断句节奏。\n'
@@ -220,9 +220,9 @@ def orchestrate_video_script(
         app,
         system_prompt=sys_prompt,
         user_payload=user_payload,
-        max_tokens=2400,
+        max_tokens=max(2800, min(6000, int(len(raw_body) * 2.2) + 1000)),
         temperature=0.2,
-        timeout=45,
+        timeout=55,
     )
     if not raw:
         return fallback
@@ -237,8 +237,8 @@ def orchestrate_video_script(
     pol_len = len(polished)
     if (
         not polished
-        or pol_len > 1500
-        or (orig_len >= 30 and not (orig_len * 0.58 <= pol_len <= max(1500, orig_len * 1.45)))
+        or pol_len > 3000
+        or (orig_len >= 30 and not (orig_len * 0.72 <= pol_len <= max(3000, orig_len * 1.35)))
         or _REFUSAL_RE.search(polished)
     ):
         LOG.warning('Video script orchestration failed guardrails (orig=%d, polished=%d); keeping original body', orig_len, pol_len)

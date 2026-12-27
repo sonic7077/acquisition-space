@@ -424,9 +424,18 @@ def register(app, get_db, current, audit, review_image_fields):
                     ctx['source_hashtags'] = src_tags
                 if ip is None:
                     ctx['generic_material'] = True
-                ctx['prompt'] += ('\n以以下已审稿件为内容依据，按本次文体重新组织。'
-                                  '保留原稿中的事实边界，不添加未经证实的产品、数字、案例或承诺。'
-                                  '\n已批准原稿正文：\n' + source['body'])
+                if skill == 'original-video-writer':
+                    ctx['prompt'] += (
+                        '\n以以下已审通用母稿为内容依据，适配为可直接拍摄朗读的短视频口播稿。'
+                        '严禁大幅删减母稿或把多分钟深度内容压缩成 1 分钟简短摘要；'
+                        '必须完整保留母稿的全部核心判断、分档/步骤拆解、产品与方案对比维度、数字边界与避坑细节，'
+                        '篇幅贴近原母稿体量（约母稿的 85%–115%），不添加未经证实的产品、数字、案例或承诺。'
+                        '\n已批准原稿正文：\n' + source['body']
+                    )
+                else:
+                    ctx['prompt'] += ('\n以以下已审稿件为内容依据，按本次文体重新组织。'
+                                      '保留原稿中的事实边界，不添加未经证实的产品、数字、案例或承诺。'
+                                      '\n已批准原稿正文：\n' + source['body'])
                 ctx = writer_context(db, user, ctx, writer.id if writer else 'default:' + skill,
                                      writer.payload['version'] if writer else 1,
                                      knowledge_query=source['body'][:5000], generic=ip is None)

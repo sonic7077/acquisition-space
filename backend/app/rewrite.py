@@ -115,6 +115,8 @@ def writer_context(db,user,ctx,writer_id,writer_version,*,knowledge_query='', ge
             ctx['prompt'] += f'\n本次正文字数硬上限：{limit}字，含标点。此处覆盖模板默认字数。\n'
         elif ctx['skill'] in ORAL_SKILLS:
             ctx['prompt'] += '\n本次口播正文字数不限制，根据原始文案改写生成，不强制固定字数上限。\n'
+        if ctx['skill'] in ORAL_SKILLS and (ctx.get('publish_derivative') or ctx.get('original_body') or ctx.get('reference')):
+            ctx['prompt'] += length_instruction(ctx)
     demand_field_hint = (
         '、demand_highlights（字符串数组，3–6 条由客户需求挖掘写手提炼的核心需求要点，用于稿件高亮特别展示）'
         if ctx.get('demand_mining_enabled')
