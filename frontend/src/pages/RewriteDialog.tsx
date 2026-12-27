@@ -3,8 +3,6 @@ import { api, post, saveText, type Row } from '../api';
 import { Field, Modal, Notice, Badge, STATE } from '../components/ui';
 import CartoonLoading from '../components/CartoonLoading';
 import { type Ctx, useRows } from '../context';
-import LeadDemandSelect, { effectiveLeads } from './LeadDemandSelect';
-import WorkCommentPicker from './WorkCommentPicker';
 import WritingStrategyPicker, { emptyWritingStrategy, type WritingStrategyValue } from '../components/WritingStrategyPicker';
 import './MaterialWriterDialog.css';
 import './RewriteDialog.css';
@@ -132,26 +130,12 @@ export default function RewriteDialog({
   onClose: () => void;
   onCandidate: (id: string) => void;
 }) {
-  const generic = draft.is_generic_draft;
   const personal = useRows(c.can('writers') ? '/writers' : '/writers/options', c.version)
     .filter((w) => w.status === 'active' && w.kind !== 'assistant');
   const defaults = useRows(c.can('writers') ? '/default-writers' : '/default-writers/options', c.version)
     .filter((w) => w.kind === 'content');
   const writers = [...personal, ...defaults];
-  const leads = useRows((c.can('materials') || c.can('drafts')) ? '/records/leads' : '', c.version);
-  const demands = effectiveLeads(leads);
   const snapshot = draft.demand_snapshot;
-  const previous = !generic && draft.need_id ? {
-    id: draft.need_id,
-    label: snapshot?.evidence_restricted
-      ? '已关联需求 · 来源受限'
-      : snapshot?.source_kind === 'leads'
-        ? '已关联线索 · 待核验'
-        : ['历史关联需求', snapshot?.title].filter(Boolean).join(' · '),
-  } : undefined;
-
-  const [needId, setNeedId] = useState(generic ? '' : draft.need_id || '');
-  const selectedNeedId = needId === previous?.id || demands.some((lead) => lead.id === needId) ? needId : '';
   const initialSkill = snapshot?.source_kind === 'leads' && !draft.reference?.trim()
     ? 'original-video-writer'
     : 'viral-rewrite-writer';
@@ -159,9 +143,7 @@ export default function RewriteDialog({
   const [writerId, setWriterId] = useState('');
   const [personalSkill, setPersonalSkill] = useState(initialSkill);
   const [reference, setReference] = useState(draft.reference || '');
-  const [confirmed, setConfirmed] = useState(() => initialSkill === 'viral-rewrite-writer');
   const [instructions, setInstructions] = useState('');
-  const [commentIds, setCommentIds] = useState<string[]>([]);
   const [strategy, setStrategy] = useState<WritingStrategyValue>(() => emptyWritingStrategy(initialSkill));
   const [context, setContext] = useState<Row | null>(null);
   const [busy, setBusy] = useState(false);
@@ -177,12 +159,6 @@ export default function RewriteDialog({
   const skill = chosen?.is_system ? chosen.skill : personalSkill;
   const fallbackId = (personal.find((w) => w.is_default) || personal[0] || defaults.find((w) => w.skill === initialSkill) || defaults[0])?.id;
   const kouboLocked = false;
-
-  useEffect(() => {
-    if (skill === 'viral-rewrite-writer') {
-      setConfirmed(true);
-    }
-  }, [skill]);
 
   useEffect(() => {
     if (!writerId && fallbackId) setWriterId(fallbackId);
@@ -259,7 +235,7 @@ export default function RewriteDialog({
     };
   }, [jobId, generating]);
 
-  const valid = !!chosen && (skill !== 'viral-rewrite-writer' || (!!reference.trim() && confirmed));
+  const valid = !!chosen && (skill !== 'viral-rewrite-writer' || !!reference.trim());
 
   async function submit(generate: boolean) {
     if (!chosen) return;
@@ -272,9 +248,9 @@ export default function RewriteDialog({
           version: draft.version,
           skill,
           reference,
-          transcript_confirmed: confirmed,
-          comment_ids: commentIds,
-          need_id: selectedNeedId || null,
+          transcript_confirmed: true,
+          comment_ids: [],
+          need_id: null,
           instructions,
           request_id: requestId,
           koubo_route: kouboLocked ? 'auto' : (strategy.koubo_route || null),
@@ -361,20 +337,10 @@ export default function RewriteDialog({
           maxLength={20000}
           disabled={!!job}
           value={reference}
-          onChange={(e) => { setReference(e.target.value); if (skill !== 'viral-rewrite-writer') setConfirmed(false); invalidate(); }}
+          onChange={(e) => { setReference(e.target.value); invalidate(); }}
           placeholder="粘贴或核对原始口播全文；视频标题、描述不能代替逐字稿。"
         />
       </Field>
-      <label className="check-row">
-        <input
-          aria-label="我确认这是已核对的逐字稿"
-          type="checkbox"
-          disabled={!!job}
-          checked={confirmed}
-          onChange={(e) => { setConfirmed(e.target.checked); invalidate(); }}
-        />
-        我确认这是已核对的逐字稿（复刻口播必选）
-      </label>
       <Field label="改编要求">
         <textarea
           aria-label="改编要求"
@@ -395,24 +361,7 @@ export default function RewriteDialog({
         kouboLocked={kouboLocked}
         onChange={(next) => { setStrategy(next); invalidate(); }}
       />
-      <LeadDemandSelect
-        leads={demands}
-        previous={previous}
-        disabled={!!job}
-        value={selectedNeedId}
-        onChange={(id) => { setNeedId(id); invalidate(); }}
-      />
-      <WorkCommentPicker
-        materialId={draft.material_id}
-        sourceRestricted={draft.reference_restricted}
-        version={c.version}
-        leads={leads}
-        selected={commentIds}
-        disabled={!!job}
-        initiallyOpen
-        onChange={(ids) => { setCommentIds(ids); invalidate(); }}
-      />
-      <Notice>改编使用所选写手版本、评论和共享库里相关的已核验资料。审稿时请核查事实并批准候选稿。</Notice>
+      <Notice>改编使用所选写手版本和共享库里相关的已核验资料。审稿时请核查事实并批准候选稿。</Notice>
       {!job && (
         <div className="modal-actions">
           <button disabled={!valid || busy} onClick={() => submit(false)}>预览改编上下文</button>
@@ -424,7 +373,7 @@ export default function RewriteDialog({
       {context && (
         <div className="rewrite-preview">
           <p>
-            {context.writer_snapshot.name} · 知识 {context.sources.length} 条 · 所选评论 {context.comments.length} 条 · 需求 {context.demand_snapshot?.title || '未关联'}
+            {context.writer_snapshot.name} · 知识 {context.sources.length} 条
             {skill !== 'viral-rewrite-writer' && context.word_limit ? ` · 正文上限 ${context.word_limit} 字` : ''}
           </p>
           <textarea className="context-text" aria-label="改编提示包" readOnly value={context.prompt} />

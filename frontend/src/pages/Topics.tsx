@@ -77,8 +77,8 @@ const LIMIT_FIELDS = [
     label: '每平台最多采集作品数',
     min: 1,
     max: 20,
-    initial: 20,
-    tip: '控制本次在每个平台总共最多入库的作品数量（1–20 条）。输入多个关键词时，系统自动均分名额并跨词去重。',
+    initial: 5,
+    tip: '控制本次在每个平台总共最多入库的作品数量（1–20 条，默认 5 条）。输入多个关键词时，系统自动均分名额并跨词去重。',
   },
   {
     key: 'comment_limit',
@@ -1382,7 +1382,11 @@ export default function Topics(
                 {Array.isArray(r.v3_tags) && r.v3_tags.map((tag: string) => (
                   <span key={tag} className="badge good">{tag}</span>
                 ))}
-                {d.excluded_reason && <span className="badge">{d.excluded_reason}</span>}
+                {d.excluded_reason && (
+                  <span className={d.excluded_reason === '博主已停用' ? 'badge badge-author-disabled' : 'badge'}>
+                    {d.excluded_reason}
+                  </span>
+                )}
               </div>
               <div className="viral-reasons">
                 {viral.reasons.length > 0 ? viral.reasons.map((item) => (

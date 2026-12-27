@@ -505,7 +505,11 @@ export default function PendingMaterials(
           <div className="viral-cell">
             <div className="viral-head">
               <span className={`viral-verdict tone-${viral.tone}`}>{viral.verdict}</span>
-              {d.excluded_reason && <span className="badge">{d.excluded_reason}</span>}
+              {d.excluded_reason && (
+                <span className={d.excluded_reason === '博主已停用' ? 'badge badge-author-disabled' : 'badge'}>
+                  {d.excluded_reason}
+                </span>
+              )}
             </div>
             <div className="viral-reasons">
               {viral.reasons.length > 0 ? (

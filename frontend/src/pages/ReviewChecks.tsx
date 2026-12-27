@@ -328,13 +328,10 @@ export function ReviewChecks({
           </div>
         ))}
       </section>
-      {deliveryPack && (deliveryPack.detected_route || (deliveryPack.verify_items?.length ?? 0) > 0 || (deliveryPack.pronunciation_glossary?.length ?? 0) > 0) && (
+      {deliveryPack && ((deliveryPack.verify_items?.length ?? 0) > 0 || (deliveryPack.pronunciation_glossary?.length ?? 0) > 0) && (
         <section className="draft-output-details" aria-label="录制与交付辅助清单" style={{ marginTop: 12 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
-            <strong style={{ fontSize: 13 }}>录制与交付辅助清单（五关复审）</strong>
-            {deliveryPack.detected_route && (
-              <span className="badge">{deliveryPack.detected_route.name}</span>
-            )}
+            <strong style={{ fontSize: 13 }}>录制与交付辅助清单</strong>
           </div>
           {(deliveryPack.verify_items?.length ?? 0) > 0 && (
             <details open={!live} style={{ marginBottom: 6 }}>

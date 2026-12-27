@@ -1173,13 +1173,6 @@ export default function App() {
         <main>
           <div className="page-title">
             <div>
-              {page !== "writers" && (
-                <p className="eyebrow">
-                  {activeSystem === "crm"
-                    ? "CUSTOMER RELATIONSHIP MANAGEMENT · SHARED KNOWLEDGE BASE"
-                    : "YOUR CONTENT GROWTH WORKSPACE"}
-                </p>
-              )}
               <h1>{pageHeading}</h1>
               <p>
                 {(

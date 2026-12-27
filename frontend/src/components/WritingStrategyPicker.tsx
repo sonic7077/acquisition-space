@@ -132,7 +132,7 @@ export default function WritingStrategyPicker({
           </strong>
           {kouboLocked && (
             <span className="badge" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-              <Lock size={11} /> 系统自动判定（Lv.2 起可手动修改）
+              <Lock size={11} /> 系统自动判定
             </span>
           )}
         </div>
@@ -164,8 +164,8 @@ export default function WritingStrategyPicker({
         </div>
         <p className="muted" style={{ margin: 0, fontSize: 12, lineHeight: 1.5 }}>
           {kouboLocked
-            ? (kouboLockReason || "当前处于 Lv.2 之前的资历阶段，口播骨架分型默认锁定并由系统结合标题与正文自动判定；升至 Lv.2 渐入佳境后可手动调整。")
-            : `${activeRoute?.description || ""} 视频口播统一执行口播规范（五分法骨架、0 分号、避「核」字、价格量级+摊月、5 道门控与配音易错词）；未指定分型时将由大模型结合标题与正文自动匹配最契合路线。`}
+            ? (kouboLockReason || "口播骨架分型由系统结合标题与正文自动判定。")
+            : `${activeRoute?.description ? `${activeRoute.description} ` : ""}视频口播统一执行口播规范（0 分号、避「核」字、价格量级+摊月与配音易错词）；未指定分型时将由大模型结合标题与正文自动匹配最契合路线。`}
         </p>
       </div>
     );
