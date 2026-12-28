@@ -25,8 +25,8 @@ import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
-WORKBUDDY_SKILL_VERSION = "2.0.0"
-WECHAT_DECRYPT_SKILL_VERSION = "1.2.4"
+WORKBUDDY_SKILL_VERSION = "2.1.0"
+WECHAT_DECRYPT_SKILL_VERSION = "1.2.5"
 
 
 def _parse_semver(version: str) -> tuple[int, ...]:
@@ -445,6 +445,7 @@ from __future__ import annotations
 import argparse
 import base64
 from datetime import date, datetime, timedelta
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -459,8 +460,8 @@ import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
-SKILL_VERSION = "2.0.0"
-TARGET_DECRYPT_VERSION = "1.2.4"
+SKILL_VERSION = "2.1.0"
+TARGET_DECRYPT_VERSION = "1.2.5"
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 SKILLS_ROOT = SKILL_DIR.parent
@@ -478,12 +479,15 @@ _IGNORED_SCAN_FILES = {
     "文件分类归档清单.md", "all_keys.json", "manifest.json",
 }
 _MEDIA_EXTS = {
-    ".png", ".jpg", ".jpeg", ".webp", ".gif",
-    ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp",
+    ".pdf", ".docx", ".doc", ".xlsx", ".xlsm", ".xls", ".pptx", ".ppt",
     ".csv", ".txt", ".md", ".rtf", ".ofd",
     ".mp4", ".mov", ".mp3", ".m4a", ".wav",
     ".zip", ".rar", ".7z",
 }
+MAX_SINGLE_MEDIA_BYTES = 20 * 1024 * 1024
+MAX_CHUNK_MEDIA_BYTES = 10 * 1024 * 1024
+MAX_MEDIA_FILES_PER_CONTACT = 120
 
 
 def _urlopen(req: urllib.request.Request, *, timeout: int = 120):
@@ -581,6 +585,7 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
             if isinstance(remote_cfg, dict) and remote_cfg.get("ok"):
                 _save_local_cfg_cache({
                     "archive_dir": remote_cfg.get("archive_dir") or local_cfg.get("archive_dir"),
+                    "local_kb_sync_dir": remote_cfg.get("local_kb_sync_dir") or local_cfg.get("local_kb_sync_dir") or "",
                     "tags": remote_cfg.get("tags"),
                     "time_mode": remote_cfg.get("time_mode"),
                     "lookback_days": remote_cfg.get("lookback_days"),
@@ -633,12 +638,15 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
 
     work_dir = Path(getattr(args, "work_dir", "") or DEFAULT_WORK_DIR).expanduser()
     decrypted_dir = Path(getattr(args, "decrypted_dir", "") or (work_dir / "decrypted")).expanduser()
+    local_kb_sync_dir_raw = str(src.get("local_kb_sync_dir") or local_cfg.get("local_kb_sync_dir") or "").strip()
+    local_kb_sync_dir = str(Path(local_kb_sync_dir_raw).expanduser()) if local_kb_sync_dir_raw else ""
 
     return {
         "config_source": config_source,
         "remote_error": remote_error,
         "server_url": str(local_cfg.get("server_url") or ""),
         "out_dir": out_dir,
+        "local_kb_sync_dir": local_kb_sync_dir,
         "tags": tags,
         "time_mode": time_mode,
         "lookback_days": lookback_days,
@@ -648,6 +656,7 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
         "work_dir": str(work_dir),
         "decrypted_dir": str(decrypted_dir),
         "target_decrypt_version": str(remote_cfg.get("decrypt_skill_version") or TARGET_DECRYPT_VERSION),
+        "target_crm_version": str(remote_cfg.get("crm_skill_version") or SKILL_VERSION),
     }
 
 
@@ -662,19 +671,26 @@ def _get_installed_decrypt_version() -> str:
         return ""
 
 
-def _ensure_decrypt_skill_and_deps(target_ver: str, *, auto_install: bool = True) -> dict:
+def _ensure_decrypt_skill_and_deps(target_ver: str, *, auto_install: bool = True, target_crm_ver: str = "") -> dict:
     installed_ver = _get_installed_decrypt_version()
     scripts_ok = all(
         (DECRYPT_SKILL_DIR / "scripts" / fn).is_file()
         for fn in ("find_wechat.py", "query_contacts_by_tag.py", "prepare_images.py", "prepare_files.py", "prepare_voices.py", "export_chat.py")
     )
+    need_decrypt_upgrade = (not scripts_ok) or _is_older(installed_ver, target_ver)
+    need_crm_upgrade = bool(target_crm_ver and _is_older(SKILL_VERSION, target_crm_ver))
     upgraded = False
+    crm_upgraded = False
     upgrade_error = ""
-    if (not scripts_ok or _is_older(installed_ver, target_ver)) and auto_install:
+    if (need_decrypt_upgrade or need_crm_upgrade) and auto_install:
         try:
-            bundle = _api_json("GET", "/api/crm/wechat-sync/decrypt-skill-bundle", timeout=60)
-            files_map = bundle.get("files") if isinstance(bundle.get("files"), dict) else {}
-            if files_map:
+            bundle = None
+            try:
+                bundle = _api_json("GET", "/api/crm/wechat-sync/crm-skill-bundle", timeout=60)
+            except Exception:
+                bundle = _api_json("GET", "/api/crm/wechat-sync/decrypt-skill-bundle", timeout=60)
+            files_map = bundle.get("decrypt_files") if isinstance(bundle.get("decrypt_files"), dict) else (bundle.get("files") if isinstance(bundle.get("files"), dict) else {})
+            if files_map and need_decrypt_upgrade:
                 for rel_path, content in files_map.items():
                     clean_rel = str(rel_path).replace("\\", "/").lstrip("/")
                     if not clean_rel or ".." in clean_rel.split("/"):
@@ -690,6 +706,21 @@ def _ensure_decrypt_skill_and_deps(target_ver: str, *, auto_install: bool = True
                 upgraded = True
                 installed_ver = _get_installed_decrypt_version()
                 scripts_ok = True
+            crm_map = bundle.get("crm_files") if isinstance(bundle.get("crm_files"), dict) else {}
+            if crm_map and need_crm_upgrade:
+                for rel_path, content in crm_map.items():
+                    clean_rel = str(rel_path).replace("\\", "/").lstrip("/")
+                    if not clean_rel or ".." in clean_rel.split("/") or clean_rel == "config.json":
+                        continue
+                    target = SKILL_DIR / clean_rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(str(content), encoding="utf-8")
+                    if clean_rel.endswith(".py"):
+                        try:
+                            os.chmod(target, os.stat(target).st_mode | stat.S_IXUSR | stat.S_IXGRP)
+                        except OSError:
+                            pass
+                crm_upgraded = True
         except Exception as exc:
             upgrade_error = str(exc)
 
@@ -718,6 +749,7 @@ def _ensure_decrypt_skill_and_deps(target_ver: str, *, auto_install: bool = True
         "target_version": target_ver,
         "scripts_ok": scripts_ok,
         "upgraded": upgraded,
+        "crm_upgraded": crm_upgraded,
         "upgrade_error": upgrade_error,
         "missing_deps": missing_pkgs,
         "installed_deps": installed_deps,
@@ -831,10 +863,157 @@ def _collect_pending_voices(contact_dir: Path, since_date: str) -> list[dict]:
     return pending
 
 
-def _collect_virtual_files_for_push(out_dir: Path, *, max_files: int = 150) -> list[dict]:
-    """Package exported customer markdown/csv + images/files into virtual payload for CRM /sync-daily."""
+def _extract_chat_header_identity(chat_text: str, fallback_name: str) -> tuple[str, str, str]:
+    """Return `(wechat_name, wechat_id, wechat_remark)` parsed from `export_chat.py` Markdown header."""
+    wname = fallback_name
+    wxid = ""
+    remark = ""
+    head = (chat_text or "")[:2000]
+    m_sess = re.search(r"^\s*>\s*会话[：:]\s*(.+?)(?:[（(]([^）)]+)[）)])?\s*$", head, re.M)
+    if m_sess:
+        if m_sess.group(1) and m_sess.group(1).strip():
+            wname = m_sess.group(1).strip()
+        if m_sess.group(2) and m_sess.group(2).strip():
+            wxid = m_sess.group(2).strip()
+    m_rem = re.search(r"^\s*>\s*微信备注[：:]\s*(.+)$", head, re.M)
+    if m_rem:
+        remark = m_rem.group(1).strip()
+    return wname, wxid, remark
+
+
+def _clean_match_tokens(name: str) -> list[str]:
+    raw = str(name or "").strip()
+    if not raw:
+        return []
+    out: list[str] = [raw.lower()]
+    stripped = re.sub(r"[\[【(（][^\]】)）]*[\]】)）]", " ", raw).strip()
+    if stripped and stripped.lower() not in out:
+        out.append(stripped.lower())
+    plain = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]+", "", stripped).strip().lower()
+    if len(plain) >= 2 and plain not in out:
+        out.append(plain)
+    return out
+
+
+def _find_matching_local_kb_dirs(local_kb_root: Path, folder_name: str, display_name: str, remark: str) -> list[Path]:
+    """If the user also configured a separate local customer files folder (`local_kb_sync_dir`), locate
+    any subfolder matching this customer (by folder name, display name, remark, or emoji-stripped name).
+    """
+    if not local_kb_root.is_dir():
+        return []
+    want_tokens: list[str] = []
+    for cand in (folder_name, display_name, remark):
+        for tk in _clean_match_tokens(cand):
+            if len(tk) >= 2 and tk not in want_tokens:
+                want_tokens.append(tk)
+    if not want_tokens:
+        return []
+    matched: list[Path] = []
+    try:
+        children = sorted(p for p in local_kb_root.iterdir() if p.is_dir() and not p.name.startswith("."))
+    except OSError:
+        return []
+    for sub in children:
+        sub_tokens = _clean_match_tokens(sub.name)
+        if any(wt == st for wt in want_tokens for st in sub_tokens):
+            matched.append(sub)
+    return matched
+
+
+def _collect_contact_media_candidates(
+    out_dir: Path,
+    cdir: Path,
+    *,
+    extra_dirs: list[Path] | None = None,
+) -> tuple[list[tuple[str, Path, int, int]], int]:
+    """Collect ALL customer media/document files inside `cdir` (`files/`, `images/`, AND standalone docs/subfolders)
+    plus any matched extra local customer directories. Returns `(items, oversize_count)` where each item is
+    `(rel_path_from_out_dir, abs_path, size_bytes, priority)` with priority 0 = docs/files/ZIPs, 1 = images/.
+    """
+    skip_dirs = {"decrypted", "wcdb-key-tool", "voice_wav", "voice_days", ".git", "__pycache__", ".venv", "venv", "node_modules", "__macosx"}
+    items: list[tuple[str, Path, int, int]] = []
+    oversize_count = 0
+    seen_real: set[str] = set()
+
+    def _scan_dir(base_dir: Path, *, rel_prefix: str, is_extra_local: bool) -> None:
+        nonlocal oversize_count
+        if not base_dir.is_dir():
+            return
+        for mp in sorted(base_dir.rglob("*")):
+            if not mp.is_file() or mp.name.startswith(".") or mp.name.startswith("~$"):
+                continue
+            try:
+                rel_sub = mp.relative_to(base_dir).as_posix()
+            except ValueError:
+                continue
+            parts_low = [seg.lower() for seg in Path(rel_sub).parts]
+            if any(seg.startswith(".") or seg in skip_dirs for seg in parts_low):
+                continue
+            low_name = mp.name.lower()
+            if low_name in _IGNORED_SCAN_FILES or low_name.startswith("trans_"):
+                continue
+            ext_low = mp.suffix.lower()
+            if ext_low not in _MEDIA_EXTS:
+                continue
+            in_files = "files" in parts_low[:-1]
+            in_images = "images" in parts_low[:-1]
+            if not is_extra_local and not in_files and not in_images:
+                # Skip chat transcript files directly at customer folder root
+                if ext_low in (".html", ".htm", ".json") or (len(parts_low) == 1 and ext_low in (".md", ".csv", ".txt")):
+                    continue
+                if ext_low == ".md" and mp.name.startswith("与") and "聊天记录" in mp.name:
+                    continue
+            if is_extra_local and ext_low == ".json":
+                continue
+            try:
+                real_key = str(mp.resolve())
+                if real_key in seen_real:
+                    continue
+                seen_real.add(real_key)
+                sz = mp.stat().st_size
+            except OSError:
+                continue
+            if sz <= 0:
+                continue
+            if sz > MAX_SINGLE_MEDIA_BYTES:
+                oversize_count += 1
+                continue
+            rel_out = f"{rel_prefix}/{rel_sub}" if rel_prefix else mp.relative_to(out_dir).as_posix()
+            priority = 1 if (in_images and not is_extra_local) else 0
+            items.append((rel_out, mp, sz, priority))
+
+    _scan_dir(cdir, rel_prefix="", is_extra_local=False)
+    for ex_dir in extra_dirs or []:
+        try:
+            if ex_dir.resolve() == cdir.resolve():
+                continue
+        except OSError:
+            pass
+        c_rel = cdir.relative_to(out_dir).as_posix()
+        _scan_dir(ex_dir, rel_prefix=f"{c_rel}/files/本地资料", is_extra_local=True)
+
+    # Documents/ZIPs/standalone files FIRST (newest first), then images/ (newest first)
+    def _mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    items.sort(key=lambda x: (x[3], -_mtime(x[1]), x[0]))
+    return items[:MAX_MEDIA_FILES_PER_CONTACT], oversize_count
+
+
+def _collect_customer_bundles_for_push(
+    out_dir: Path,
+    *,
+    target_folders: list[str] | None = None,
+    local_kb_sync_dir: str = "",
+    max_contacts: int = 150,
+) -> list[dict]:
+    """Scan `out_dir` into per-customer bundles (chat markdown + ALL local files/images/subfolders in that folder)."""
     if not out_dir.is_dir():
         return []
+    wanted_set = {str(f).strip().lower() for f in (target_folders or []) if str(f).strip()}
     candidates: list[Path] = []
     for fp in sorted(out_dir.rglob("*")):
         if not fp.is_file():
@@ -851,10 +1030,13 @@ def _collect_virtual_files_for_push(out_dir: Path, *, max_files: int = 150) -> l
             continue
         if fp.suffix.lower() == ".json" and low != "matches.json" and "chat" not in low and "msg" not in low:
             continue
+        if wanted_set:
+            if fp.parent == out_dir or fp.parent.name.strip().lower() not in wanted_set:
+                continue
         candidates.append(fp)
 
     md_stems = {(fp.parent, fp.stem) for fp in candidates if fp.suffix.lower() == ".md"}
-    files_out: list[dict] = []
+    by_dir: dict[Path, list[dict]] = {}
     for fp in candidates:
         if fp.suffix.lower() in {".csv", ".txt"} and (fp.parent, fp.stem) in md_stems:
             continue
@@ -862,7 +1044,7 @@ def _collect_virtual_files_for_push(out_dir: Path, *, max_files: int = 150) -> l
             raw = fp.read_bytes()
         except OSError:
             continue
-        if not raw or len(raw) > 5 * 1024 * 1024:
+        if not raw or len(raw) > 8 * 1024 * 1024:
             continue
         text = ""
         for enc in ("utf-8-sig", "utf-8", "gb18030"):
@@ -875,66 +1057,237 @@ def _collect_virtual_files_for_push(out_dir: Path, *, max_files: int = 150) -> l
             text = raw.decode("utf-8", errors="replace")
         if not text.strip():
             continue
-        files_out.append({
+        by_dir.setdefault(fp.parent, []).append({
             "rel_path": fp.relative_to(out_dir).as_posix(),
             "content": text,
             "mtime": int(fp.stat().st_mtime),
         })
-        if len(files_out) >= max_files:
-            break
 
-    seen_dirs = {fp.parent for fp in candidates if fp.parent != out_dir}
+    local_kb_root = Path(local_kb_sync_dir).expanduser() if local_kb_sync_dir else None
+    if local_kb_root is not None:
+        try:
+            if not local_kb_root.is_dir() or local_kb_root.resolve() == out_dir.resolve():
+                local_kb_root = None
+        except OSError:
+            local_kb_root = None
+
+    bundles: list[dict] = []
+    for cdir in sorted(by_dir.keys()):
+        chat_files = by_dir[cdir]
+        # Skip group chats that were exported directly into out_dir root from earlier manual runs
+        primary_txt = chat_files[0]["content"] if chat_files else ""
+        wname, wxid, remark = _extract_chat_header_identity(primary_txt, cdir.name if cdir != out_dir else "")
+        if "@chatroom" in wxid.lower():
+            continue
+        extra_dirs: list[Path] = []
+        if local_kb_root is not None and cdir != out_dir:
+            extra_dirs = _find_matching_local_kb_dirs(local_kb_root, cdir.name, wname, remark)
+        media_items: list[tuple[str, Path, int, int]] = []
+        oversize_cnt = 0
+        if cdir != out_dir:
+            media_items, oversize_cnt = _collect_contact_media_candidates(out_dir, cdir, extra_dirs=extra_dirs)
+        bundles.append({
+            "key": cdir.relative_to(out_dir).as_posix() if cdir != out_dir else wname,
+            "folder_name": cdir.name if cdir != out_dir else wname,
+            "wechat_name": wname or cdir.name,
+            "wechat_id": wxid,
+            "chat_files": chat_files,
+            "media_items": media_items,
+            "oversize_count": oversize_cnt,
+        })
+        if len(bundles) >= max_contacts:
+            break
+    return bundles
+
+
+def _collect_virtual_files_for_push(out_dir: Path, *, max_files: int = 150) -> list[dict]:
+    """Backwards-compatible flat virtual file collector (includes files/, images/ AND standalone customer folder files)."""
+    bundles = _collect_customer_bundles_for_push(out_dir, max_contacts=max_files)
+    files_out: list[dict] = []
     total_media_bytes = 0
-    for cdir in sorted(seen_dirs):
-        for sub_name in ("files", "images"):
-            sub_dir = cdir / sub_name
-            if not sub_dir.is_dir():
+    for b in bundles:
+        for cf in b["chat_files"]:
+            files_out.append(cf)
+        for rel_out, mp, sz, _ in b["media_items"]:
+            if total_media_bytes + sz > 80 * 1024 * 1024:
                 continue
-            sub_files = [mp for mp in sorted(sub_dir.rglob("*")) if mp.is_file() and not mp.name.startswith(".")]
-            sub_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-            for mp in sub_files[:25]:
-                if mp.name.lower() in _IGNORED_SCAN_FILES or mp.suffix.lower() not in _MEDIA_EXTS:
-                    continue
-                try:
-                    sz = mp.stat().st_size
-                except OSError:
-                    continue
-                if sz <= 0 or sz > 6 * 1024 * 1024 or total_media_bytes + sz > 35 * 1024 * 1024:
-                    continue
-                try:
-                    raw_b = mp.read_bytes()
-                except OSError:
-                    continue
-                total_media_bytes += len(raw_b)
-                files_out.append({
-                    "rel_path": mp.relative_to(out_dir).as_posix(),
-                    "content_b64": base64.b64encode(raw_b).decode("ascii"),
-                    "is_binary": True,
-                    "mtime": int(mp.stat().st_mtime),
-                })
+            try:
+                raw_b = mp.read_bytes()
+            except OSError:
+                continue
+            total_media_bytes += len(raw_b)
+            files_out.append({
+                "rel_path": rel_out,
+                "content_b64": base64.b64encode(raw_b).decode("ascii"),
+                "is_binary": True,
+                "mtime": int(mp.stat().st_mtime),
+            })
     return files_out
 
 
-def _push_folder_to_crm(plan: dict, *, force: bool = False) -> dict:
+def _submit_sync_daily_and_wait(payload: dict, *, max_wait_sec: int = 420) -> dict:
+    """POST to `/api/crm/wechat-sync/sync-daily` using `async_job=True` + progress polling so heavy OCR/LLM jobs
+    NEVER hit Nginx 60s/120s 504 Gateway Timeouts; gracefully handles synchronous responses from older servers.
+    """
+    res = _api_json("POST", "/api/crm/wechat-sync/sync-daily", {**payload, "async_job": True}, timeout=180)
+    if not (isinstance(res, dict) and res.get("async_job") and res.get("job_id")):
+        return res
+    job_id = str(res["job_id"])
+    deadline = time.time() + max_wait_sec
+    while time.time() < deadline:
+        time.sleep(2.0)
+        prog = _api_json("GET", f"/api/crm/wechat-sync/sync-progress/{job_id}", timeout=30)
+        st = str(prog.get("status") or "")
+        if st == "succeeded":
+            return prog.get("result") if isinstance(prog.get("result"), dict) else {"ok": True, **prog}
+        if st == "failed":
+            raise RuntimeError(str(prog.get("error") or prog.get("message") or "CRM 异步同步任务失败"))
+    raise RuntimeError(f"CRM 异步同步任务超时（>{max_wait_sec}s，job_id={job_id}）")
+
+
+def _push_folder_to_crm(
+    plan: dict,
+    *,
+    force: bool = False,
+    target_folders: list[str] | None = None,
+) -> dict:
+    """Push customer folders to CRM PER CUSTOMER in size-safe chunks (<=10MB/req, single files up to 20MB),
+    pre-deduplicating already-archived files via SHA-256 and using async polling to prevent 413/504 errors.
+    """
     out_dir = Path(plan["out_dir"]).expanduser()
-    vfiles = _collect_virtual_files_for_push(out_dir)
-    if not vfiles:
-        return {"ok": True, "pushed": False, "customers_synced": 0, "message": f"目录 {out_dir} 下暂无可推送的客户聊天文件"}
-    res = _api_json(
-        "POST",
-        "/api/crm/wechat-sync/sync-daily",
-        {
-            "dir_path": str(out_dir),
-            "files": vfiles,
-            "since_date": plan.get("since_date") or "",
-            "required_tags": plan.get("tags") or [],
-            "include_groups": False,
-            "strict_tag_only": True,
-            "force": bool(force),
-        },
-        timeout=180,
+    bundles = _collect_customer_bundles_for_push(
+        out_dir,
+        target_folders=target_folders,
+        local_kb_sync_dir=str(plan.get("local_kb_sync_dir") or ""),
     )
-    return {"ok": True, "pushed": True, "file_count": len(vfiles), **res}
+    if not bundles:
+        return {"ok": True, "pushed": False, "customers_synced": 0, "message": f"目录 {out_dir} 下暂无可推送的客户聊天文件"}
+
+    existing_shas_by_key: dict[str, set[str]] = {}
+    if not force:
+        try:
+            chk = _api_json(
+                "POST",
+                "/api/crm/wechat-sync/check-media",
+                {
+                    "contacts": [
+                        {"key": b["key"], "wechat_name": b["wechat_name"], "wechat_id": b["wechat_id"], "folder_name": b["folder_name"]}
+                        for b in bundles
+                    ]
+                },
+                timeout=30,
+            )
+            raw_map = chk.get("existing_shas_by_key") if isinstance(chk, dict) else {}
+            if isinstance(raw_map, dict):
+                for k, v in raw_map.items():
+                    if isinstance(v, list):
+                        existing_shas_by_key[str(k)] = {str(x).strip().lower() for x in v if x}
+        except Exception:
+            existing_shas_by_key = {}
+
+    agg: dict = {
+        "ok": True,
+        "pushed": True,
+        "file_count": 0,
+        "files_uploaded": 0,
+        "files_already_archived": 0,
+        "files_skipped_oversize": 0,
+        "customers_synced": 0,
+        "customers_created": 0,
+        "customers_unchanged": 0,
+        "days_created": 0,
+        "days_updated": 0,
+        "days_unchanged": 0,
+        "kb_docs_written": 0,
+        "policies_imported": 0,
+        "medical_reports_imported": 0,
+        "proposals_imported": 0,
+        "customers": [],
+        "errors": [],
+    }
+    synced_cids: set[str] = set()
+    unchanged_names: set[str] = set()
+
+    for b in bundles:
+        done_shas = existing_shas_by_key.get(b["key"], set())
+        agg["files_skipped_oversize"] += int(b.get("oversize_count") or 0)
+        pending_media: list[tuple[str, bytes, int]] = []
+        for rel_out, mp, _, _ in b["media_items"]:
+            try:
+                raw_b = mp.read_bytes()
+            except OSError:
+                continue
+            if not raw_b or len(raw_b) > MAX_SINGLE_MEDIA_BYTES:
+                continue
+            sha = hashlib.sha256(raw_b).hexdigest()
+            if not force and sha in done_shas:
+                agg["files_already_archived"] += 1
+                continue
+            done_shas.add(sha)
+            pending_media.append((rel_out, raw_b, int(mp.stat().st_mtime)))
+
+        # Pack unarchived media for THIS customer into <= 10 MB binary chunks (single 10-20 MB file gets own chunk)
+        media_chunks: list[list[dict]] = []
+        cur_chunk: list[dict] = []
+        cur_bytes = 0
+        for rel_out, raw_b, mtime_i in pending_media:
+            sz = len(raw_b)
+            if cur_chunk and (cur_bytes + sz > MAX_CHUNK_MEDIA_BYTES or len(cur_chunk) >= 25):
+                media_chunks.append(cur_chunk)
+                cur_chunk = []
+                cur_bytes = 0
+            cur_chunk.append({
+                "rel_path": rel_out,
+                "content_b64": base64.b64encode(raw_b).decode("ascii"),
+                "is_binary": True,
+                "mtime": mtime_i,
+            })
+            cur_bytes += sz
+        if cur_chunk:
+            media_chunks.append(cur_chunk)
+        if not media_chunks:
+            media_chunks = [[]]
+
+        for c_idx, m_chunk in enumerate(media_chunks):
+            vfiles = [*b["chat_files"], *m_chunk]
+            agg["file_count"] += len(vfiles)
+            agg["files_uploaded"] += len(m_chunk)
+            try:
+                res = _submit_sync_daily_and_wait({
+                    "dir_path": str(out_dir),
+                    "files": vfiles,
+                    "since_date": plan.get("since_date") or "",
+                    "required_tags": plan.get("tags") or [],
+                    "include_groups": False,
+                    "strict_tag_only": True,
+                    "force": bool(force and c_idx == 0),
+                })
+            except Exception as exc:
+                agg["errors"].append(f"{b['wechat_name']}（第 {c_idx + 1}/{len(media_chunks)} 批）：{exc}")
+                continue
+            agg["customers_created"] += int(res.get("customers_created") or 0)
+            agg["days_created"] += int(res.get("days_created") or 0)
+            agg["days_updated"] += int(res.get("days_updated") or 0)
+            agg["days_unchanged"] += int(res.get("days_unchanged") or 0)
+            agg["kb_docs_written"] += int(res.get("kb_docs_written") or 0)
+            agg["policies_imported"] += int(res.get("policies_imported") or 0)
+            agg["medical_reports_imported"] += int(res.get("medical_reports_imported") or 0)
+            agg["proposals_imported"] += int(res.get("proposals_imported") or 0)
+            for c_item in (res.get("customers") or []):
+                if isinstance(c_item, dict):
+                    cid = str(c_item.get("customer_id") or c_item.get("wechat_name") or "")
+                    if cid:
+                        synced_cids.add(cid)
+                    agg["customers"].append(c_item)
+            for u_nm in (res.get("unchanged_customers") or []):
+                unchanged_names.add(str(u_nm))
+
+    agg["customers_synced"] = len(synced_cids)
+    agg["customers_unchanged"] = len([u for u in unchanged_names if u not in synced_cids])
+    if agg["errors"] and agg["customers_synced"] == 0 and agg["kb_docs_written"] == 0:
+        agg["ok"] = False
+        agg["error"] = "；".join(agg["errors"][:3])
+    return agg
 
 
 def _run_py(script: Path, argv: list[str], *, timeout: int = 180) -> tuple[int, str, str]:
@@ -948,7 +1301,11 @@ def phase_check(args: argparse.Namespace) -> dict:
     work_dir = Path(plan["work_dir"])
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    skill_check = _ensure_decrypt_skill_and_deps(plan["target_decrypt_version"], auto_install=not args.offline)
+    skill_check = _ensure_decrypt_skill_and_deps(
+        plan["target_decrypt_version"],
+        auto_install=not args.offline,
+        target_crm_ver=plan.get("target_crm_version") or "",
+    )
     wechat = _run_find_wechat()
     tool_path = _find_wcdb_key_tool(work_dir)
     freshness = _check_decrypted_freshness(Path(plan["decrypted_dir"]))
@@ -1114,7 +1471,11 @@ def phase_export(args: argparse.Namespace) -> dict:
     work_dir.mkdir(parents=True, exist_ok=True)
     decrypted_dir = Path(plan["decrypted_dir"])
 
-    skill_check = _ensure_decrypt_skill_and_deps(plan["target_decrypt_version"], auto_install=not args.offline)
+    skill_check = _ensure_decrypt_skill_and_deps(
+        plan["target_decrypt_version"],
+        auto_install=not args.offline,
+        target_crm_ver=plan.get("target_crm_version") or "",
+    )
     if not skill_check["scripts_ok"]:
         return {"ok": False, "phase": "export", "error": "wechat-4x-decrypt 技能未就绪，请先运行 --phase check 或安装技能。", "decrypt_skill": skill_check}
 
@@ -1201,9 +1562,10 @@ def phase_export(args: argparse.Namespace) -> dict:
 
     crm_push_result = None
     auto_sync_error = ""
+    exported_folders = [str(r.get("export_folder_name") or "").strip() for r in results if str(r.get("export_folder_name") or "").strip()]
     if plan["auto_push_after_export"] and not pending_voice_contacts and not args.offline:
         try:
-            crm_push_result = _push_folder_to_crm(plan, force=False)
+            crm_push_result = _push_folder_to_crm(plan, force=False, target_folders=exported_folders)
             if isinstance(crm_push_result, dict) and crm_push_result.get("ok") is False:
                 auto_sync_error = str(crm_push_result.get("error") or "自动同步导入 CRM 返回失败状态")
         except Exception as exc:
@@ -1278,8 +1640,13 @@ def phase_finalize(args: argparse.Namespace) -> dict:
     auto_sync_error = ""
     if should_push and not args.offline:
         merged_plan = {**saved_plan, "out_dir": str(out_root), "since_date": since_date}
+        state_folders = [
+            str(c.get("export_folder_name") or c.get("display_name") or "").strip()
+            for c in contacts
+            if str(c.get("export_folder_name") or c.get("display_name") or "").strip()
+        ]
         try:
-            crm_push_result = _push_folder_to_crm(merged_plan, force=False)
+            crm_push_result = _push_folder_to_crm(merged_plan, force=False, target_folders=state_folders or None)
             if isinstance(crm_push_result, dict) and crm_push_result.get("ok") is False:
                 auto_sync_error = str(crm_push_result.get("error") or "自动同步导入 CRM 返回失败状态")
         except Exception as exc:
@@ -1368,7 +1735,7 @@ import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
-SERVER_INFO = {"name": "crm-wechat-sync", "version": "2.0.0"}
+SERVER_INFO = {"name": "crm-wechat-sync", "version": "2.1.0"}
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SKILL_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = SKILL_DIR / "config.json"
@@ -1421,7 +1788,7 @@ TOOLS_SPEC = [
     },
     {
         "name": "crm_install_wechat_decrypt_skill",
-        "description": "当本机 WorkBuddy 尚未安装或需要升级 crm-wechat-sync（v2.0.0 编排技能）或 wechat-4x-decrypt（v1.2.4：支持增量合并导出不覆盖历史、按微信标签+备注模糊匹配筛选、语音转写、图片解密导出、往来文件十类分类归档）时，直接通过 MCP 从 CRM 服务端拉取最新技能包并落盘到 ~/.workbuddy/skills/（自动补齐 zstandard/pycryptodome/pysilk 依赖）。",
+        "description": "当本机 WorkBuddy 尚未安装或需要升级 crm-wechat-sync（v2.1.0 编排技能）或 wechat-4x-decrypt（v1.2.5：支持增量合并导出不覆盖历史、按微信标签+备注模糊匹配筛选、语音转写、图片解密导出、往来文件十类分类归档）时，直接通过 MCP 从 CRM 服务端拉取最新技能包并落盘到 ~/.workbuddy/skills/（自动补齐 zstandard/pycryptodome/pysilk 依赖）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1527,8 +1894,9 @@ def _handle_tool_call(name: str, args: dict) -> dict:
             (decrypt_dir / "SKILL.md").is_file()
             and (decrypt_dir / "scripts" / "export_chat.py").is_file()
             and prep_f.is_file()
-            and 'SKILL_VERSION = "1.2.4"' in prep_f.read_text(encoding="utf-8", errors="ignore")
+            and 'SKILL_VERSION = "1.2.5"' in prep_f.read_text(encoding="utf-8", errors="ignore")
             and ORCHESTRATOR_SCRIPT_PATH.is_file()
+            and 'SKILL_VERSION = "2.1.0"' in ORCHESTRATOR_SCRIPT_PATH.read_text(encoding="utf-8", errors="ignore")
         )
         written_count = 0
         crm_written = 0
@@ -1593,15 +1961,15 @@ def _handle_tool_call(name: str, args: dict) -> dict:
         return {
             "ok": True,
             "installed": True,
-            "version": "1.2.4",
-            "crm_skill_version": "2.0.0",
+            "version": "1.2.5",
+            "crm_skill_version": "2.1.0",
             "already_existed": already_latest,
             "skill_dir": str(decrypt_dir),
             "crm_skill_dir": str(SKILL_DIR),
             "written_count": written_count,
             "crm_written_count": crm_written,
             "deps_installed": deps_installed,
-            "message": f"crm-wechat-sync v2.0.0 与 wechat-4x-decrypt v1.2.4 技能已就绪（{SKILL_DIR}），支持自动拉取 CRM 最新标签/时间/目录配置、增量导出、语音转写、图片解密、往来文件十类归档与可选自动推送。",
+            "message": f"crm-wechat-sync v2.1.0 与 wechat-4x-decrypt v1.2.5 技能已就绪（{SKILL_DIR}），支持自动拉取 CRM 最新标签/时间/目录配置、增量导出、语音转写、图片解密、往来文件十类归档与按客户分块自动同步本地文件。",
         }
 
     if name == "crm_pull_pending_commands":
@@ -2570,46 +2938,63 @@ def read_local_wechat_export_folder(
         if len(files_out) >= max_files:
             break
 
-    # Also attach recent exchanged media files (`images/` and `files/` inside each customer folder) as base64
+    # Also attach ALL local files inside each customer folder (`files/`, `images/`, AND standalone docs/subfolders) as base64
     import base64 as _b64
 
     media_exts = {
-        ".png", ".jpg", ".jpeg", ".webp", ".gif",
-        ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp",
+        ".pdf", ".docx", ".doc", ".xlsx", ".xlsm", ".xls", ".pptx", ".ppt",
         ".csv", ".txt", ".md", ".rtf", ".ofd",
         ".mp4", ".mov", ".mp3", ".m4a", ".wav",
         ".zip", ".rar", ".7z",
     }
+    skip_sub_dirs = {"decrypted", "wcdb-key-tool", "voice_wav", "voice_days", ".git", "__pycache__", "__macosx"}
     seen_customer_dirs = {fp.parent for fp in candidates if fp.parent != root}
     total_media_bytes = 0
     for cdir in sorted(seen_customer_dirs):
-        for sub_name in ("files", "images"):
-            sub_dir = cdir / sub_name
-            if not sub_dir.is_dir():
+        cust_media: list[tuple[int, float, Path]] = []
+        for mp in sorted(cdir.rglob("*")):
+            if not mp.is_file() or mp.name.startswith(".") or mp.name.startswith("~$"):
                 continue
-            sub_files = [
-                mp for mp in sorted(sub_dir.rglob("*"))
-                if mp.is_file()
-                and not mp.name.startswith(".")
-                and mp.name.lower() not in _IGNORED_SCAN_FILES
-                and mp.suffix.lower() in media_exts
-            ]
-            # Keep newest 25 media items per subfolder so local->cloud HTTP payload stays compact
-            for mp in sub_files[-25:]:
-                try:
-                    m_raw = mp.read_bytes()
-                except OSError:
+            rel_sub = mp.relative_to(cdir).as_posix()
+            sub_parts_low = [seg.lower() for seg in Path(rel_sub).parts]
+            if any(seg.startswith(".") or seg in skip_sub_dirs for seg in sub_parts_low):
+                continue
+            low_nm = mp.name.lower()
+            if low_nm in _IGNORED_SCAN_FILES or low_nm.startswith("trans_"):
+                continue
+            ext_low = mp.suffix.lower()
+            if ext_low not in media_exts:
+                continue
+            in_files = "files" in sub_parts_low[:-1]
+            in_images = "images" in sub_parts_low[:-1]
+            if not in_files and not in_images:
+                if ext_low in (".html", ".htm", ".json") or (len(sub_parts_low) == 1 and ext_low in (".md", ".csv", ".txt")):
                     continue
-                if not m_raw or len(m_raw) > 5 * 1024 * 1024:
+                if ext_low == ".md" and mp.name.startswith("与") and "聊天记录" in mp.name:
                     continue
-                if total_media_bytes + len(m_raw) > 25 * 1024 * 1024:
-                    break
-                total_media_bytes += len(m_raw)
-                files_out.append({
-                    "rel_path": mp.relative_to(root).as_posix(),
-                    "content_b64": _b64.b64encode(m_raw).decode("ascii"),
-                    "mtime": int(mp.stat().st_mtime),
-                })
+            try:
+                mt = mp.stat().st_mtime
+            except OSError:
+                mt = 0.0
+            cust_media.append((1 if in_images else 0, -mt, mp))
+        cust_media.sort(key=lambda t: (t[0], t[1], str(t[2])))
+        for _, _, mp in cust_media[:80]:
+            try:
+                m_raw = mp.read_bytes()
+            except OSError:
+                continue
+            if not m_raw or len(m_raw) > 20 * 1024 * 1024:
+                continue
+            if total_media_bytes + len(m_raw) > 80 * 1024 * 1024:
+                continue
+            total_media_bytes += len(m_raw)
+            files_out.append({
+                "rel_path": mp.relative_to(root).as_posix(),
+                "content_b64": _b64.b64encode(m_raw).decode("ascii"),
+                "is_binary": True,
+                "mtime": int(mp.stat().st_mtime),
+            })
 
     return {
         "ok": True,

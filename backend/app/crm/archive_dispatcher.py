@@ -38,10 +38,12 @@ MAX_DISPATCH_ZIP_OCR_IMAGES = 35
 _STRONG_BUSINESS_CATEGORIES = frozenset({'medical', 'policy', 'proposal', 'identity_cert', 'contract_finance'})
 
 _MEMBER_FOLDER_MAP: list[tuple[tuple[str, ...], str]] = [
-    (('本人', '自己', '我的'), '本人'),
     (('配偶', '老公', '丈夫', '先生', '老婆', '妻子', '太太', '爱人'), '配偶'),
     (('儿子', '女儿', '孩子', '小孩', '宝宝', '大宝', '二宝', '子女'), '子女'),
-    (('父亲', '爸爸', '老爸', '母亲', '妈妈', '老妈', '父母', '老人', '岳父', '岳母', '公公', '婆婆'), '父母'),
+    (('母亲', '妈妈', '老妈', '婆婆', '岳母'), '母亲'),
+    (('父亲', '爸爸', '老爸', '公公', '岳父'), '父亲'),
+    (('父母', '老人'), '父母'),
+    (('本人', '自己', '我的'), '本人'),
 ]
 
 _POLICY_CATEGORY_RULES: list[tuple[str, tuple[str, ...]]] = [
@@ -57,9 +59,9 @@ _POLICY_CATEGORY_RULES: list[tuple[str, tuple[str, ...]]] = [
 
 
 def infer_member_hint_from_path(rel_path: str, file_name: str = '') -> tuple[str, str]:
-    """Return `(member_label_hint, relation)` inferred from ZIP folder names or filename."""
+    """Return `(member_label_hint, relation)` inferred from ZIP folder names or filename (innermost segment wins)."""
     parts = [p.strip() for p in PurePosixPath(rel_path.replace('\\', '/')).parts[:-1] if p.strip()]
-    hay_parts = parts + [PurePosixPath(file_name or rel_path).stem]
+    hay_parts = [PurePosixPath(file_name or rel_path).stem, *reversed(parts)]
     for seg in hay_parts:
         for kws, relation in _MEMBER_FOLDER_MAP:
             for kw in kws:
@@ -67,6 +69,115 @@ def infer_member_hint_from_path(rel_path: str, file_name: str = '') -> tuple[str
                     label = seg if len(seg) <= 10 and relation != '本人' else relation
                     return label, relation
     return '本人', '本人'
+
+
+def resolve_member_hint_for_file(
+    cust: Record,
+    *,
+    rel_path: str = '',
+    file_name: str = '',
+    extracted_text: str = '',
+    context_note: str = '',
+) -> tuple[str, str, str | None]:
+    """Resolve `(member_name, relation, matched_member_id)` for a synced/unpacked customer file using:
+    1) Existing `cust.payload['family_members']` names/aliases matched in path/filename;
+    2) Real examinee name extracted from OCR/PDF `extracted_text` matched against `family_members`;
+    3) Kinship hints in path/filename/context (`母亲`/`父亲`/`父母`/`配偶`/`子女`), bound to unique matching member;
+    4) Standalone examinee real name from OCR text when clearly distinct from customer's own name;
+    5) Fallback to primary `本人`.
+    """
+    from .medical_pdf import extract_examinee_name_from_medical_text, is_generic_member_name
+
+    cp = cust.payload or {}
+    cust_name = str(cp.get('name') or cp.get('wechat_name') or '本人').strip()
+    members = [m for m in (cp.get('family_members') or []) if isinstance(m, dict)]
+    self_member = next((m for m in members if str(m.get('relation') or '').strip() == '本人'), None)
+    self_mid = str(self_member.get('id') or '') if self_member else None
+
+    def _member_tokens(m: dict[str, Any]) -> list[str]:
+        toks: list[str] = []
+        nm = str(m.get('name') or '').strip()
+        if nm and len(nm) >= 2 and not is_generic_member_name(nm):
+            toks.append(nm)
+        for al in (m.get('alias_names') or []):
+            s = str(al or '').strip()
+            if s and len(s) >= 2 and not is_generic_member_name(s) and s not in toks:
+                toks.append(s)
+        return toks
+
+    non_self_members = [m for m in members if str(m.get('relation') or '').strip() != '本人']
+    ordered_members = [*non_self_members, *([self_member] if self_member else [])]
+
+    # 1. Exact existing family member name/alias in rel_path or file_name (prefer non-self first!)
+    path_hay = f'{rel_path} {file_name}'.lower()
+    for m in ordered_members:
+        for tok in _member_tokens(m):
+            if tok.lower() in path_hay:
+                return (
+                    str(m.get('name') or tok).strip(),
+                    str(m.get('relation') or '本人').strip() or '本人',
+                    str(m.get('id') or '') or None,
+                )
+
+    # 2. Extract real examinee name from OCR/PDF text (`姓名：周安乐`) and match existing family_members
+    ex_name = extract_examinee_name_from_medical_text(extracted_text) if extracted_text else ''
+    if ex_name:
+        for m in ordered_members:
+            if ex_name in _member_tokens(m) or str(m.get('name') or '').strip() == ex_name:
+                return (
+                    str(m.get('name') or ex_name).strip(),
+                    str(m.get('relation') or '本人').strip() or '本人',
+                    str(m.get('id') or '') or None,
+                )
+
+    # 3. Also check if any existing non-self member name appears directly in `extracted_text` or `context_note`
+    body_hay = f'{context_note}\n{(extracted_text or "")[:3000]}'.lower()
+    for m in non_self_members:
+        for tok in _member_tokens(m):
+            if tok.lower() in body_hay:
+                return (
+                    str(m.get('name') or tok).strip(),
+                    str(m.get('relation') or '家人').strip() or '家人',
+                    str(m.get('id') or '') or None,
+                )
+
+    # 4. Kinship keywords in path / filename / context note
+    kin_label, kin_rel = infer_member_hint_from_path(rel_path or file_name, file_name)
+    if kin_rel == '本人' and context_note:
+        kin_label, kin_rel = infer_member_hint_from_path('', context_note[:160])
+
+    if kin_rel != '本人':
+        # Bind to unique matching family member (including matching 母亲/父亲 -> 父母 when only 1 parent exists!)
+        rel_cands = [m for m in non_self_members if str(m.get('relation') or '').strip() == kin_rel]
+        if not rel_cands and kin_rel in ('母亲', '父亲'):
+            rel_cands = [m for m in non_self_members if str(m.get('relation') or '').strip() == '父母']
+        if not rel_cands and kin_rel == '父母':
+            rel_cands = [m for m in non_self_members if str(m.get('relation') or '').strip() in ('母亲', '父亲', '父母')]
+        if len(rel_cands) == 1:
+            m = rel_cands[0]
+            m_nm = str(m.get('name') or '').strip()
+            eff_nm = ex_name if (ex_name and is_generic_member_name(m_nm)) else (m_nm or ex_name or kin_label)
+            eff_rel = kin_rel if str(m.get('relation') or '').strip() in ('父母', '家人', '') else str(m.get('relation') or kin_rel).strip()
+            return eff_nm, eff_rel, str(m.get('id') or '') or None
+        return (ex_name or kin_label), kin_rel, None
+
+    # 5. Examinee real name clearly differs from customer's own name -> keep real name instead of filing on 本人
+    if ex_name:
+        clean_cust = re.sub(r'[^\u4e00-\u9fffA-Za-z0-9]+', '', cust_name).lower()
+        if clean_cust and ex_name.lower() in clean_cust:
+            return ex_name, '本人', self_mid
+        if self_member and str(self_member.get('name') or '').strip() == ex_name:
+            return ex_name, '本人', self_mid
+        # If customer name is a nickname (e.g. `花花💋[CCC]`) and there's no kin hint, keep `ex_name` if a non-self member
+        # wasn't matched; only create separate member if customer already has a different real self name.
+        if self_member and not is_generic_member_name(str(self_member.get('name') or '')) and (
+            re.fullmatch(r'[\u4e00-\u9fff·]{2,4}', str(self_member.get('name') or '').strip())
+            and str(self_member.get('name') or '').strip() != ex_name
+        ):
+            return ex_name, '家人', None
+        return ex_name, '本人', self_mid
+
+    return cust_name or '本人', '本人', self_mid
 
 
 def _infer_policy_category(text: str) -> str:
@@ -824,12 +935,16 @@ def upsert_auto_medical_report_record(
 
     if file_id and file_id not in merged_fids:
         merged_fids.append(file_id)
+    for sf in (source_files or []):
+        if isinstance(sf, dict):
+            sf_fid = str(sf.get('file_id') or '').strip()
+            if sf_fid and sf_fid not in merged_fids:
+                merged_fids.append(sf_fid)
+            if sf not in merged_src_files:
+                merged_src_files.append(sf)
     for fn in src_file_list:
         if fn and fn not in merged_fnames:
             merged_fnames.append(fn)
-    for sf in (source_files or []):
-        if isinstance(sf, dict) and sf not in merged_src_files:
-            merged_src_files.append(sf)
 
     tagged_new = f"--- 检查记录（{eff_date}｜{'、'.join(src_file_list[:2]) or file_name or eff_date}）---\n{clean_text}"
     full_raw = '\n\n'.join([*hist_blocks, tagged_new]).strip()
@@ -1040,6 +1155,119 @@ def _classify_unpacked_entry(
     return cat_key, cat_label
 
 
+def stamp_kb_doc_member_context(db, kb_doc_id: str | None, *, member_name: str, relation: str) -> None:
+    """Stamp `受检成员：<member_name>（<relation>）` onto an archived medical KB doc so member filters always match."""
+    if not kb_doc_id or not member_name:
+        return
+    row = db.get(Record, str(kb_doc_id))
+    if not row or getattr(row, 'deleted_at', None):
+        return
+    p = dict(row.payload or {})
+    tag = f'受检成员：{member_name}（{relation or "本人"}）'
+    old_ctx = str(p.get('context_note') or '').strip()
+    if member_name not in old_ctx:
+        p['context_note'] = (f'{tag}；{old_ctx}' if old_ctx else tag)[:200]
+        row.payload = p
+        row.updated_at = now()
+
+
+def batch_dispatch_medical_files_to_crm(
+    app,
+    db,
+    user,
+    cust: Record,
+    *,
+    medical_items: list[dict[str, Any]],
+    visible_crm_fn,
+) -> int:
+    """Group multiple archived medical files/images by resolved family member and create/update 1 comprehensive
+    longitudinal timeline summary per member (instead of N redundant single-file LLM calls).
+    """
+    if not medical_items:
+        return 0
+    cp = cust.payload or {}
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for item in medical_items:
+        fname = str(item.get('file_name') or '体检报告')
+        rel_p = str(item.get('rel_path') or fname)
+        ex_txt = str(item.get('extracted_text') or '')
+        ctx_n = str(item.get('context_note') or '')
+        m_name, m_rel, m_id = resolve_member_hint_for_file(
+            cust,
+            rel_path=rel_p,
+            file_name=fname,
+            extracted_text=ex_txt,
+            context_note=ctx_n,
+        )
+        stamp_kb_doc_member_context(db, item.get('kb_doc_id'), member_name=m_name, relation=m_rel)
+        gkey = (m_id or '', m_rel, m_name)
+        groups.setdefault(gkey, []).append({**item, '_m_name': m_name, '_m_rel': m_rel, '_m_id': m_id})
+
+    created_count = 0
+    for (_, rel_hint, mem_name), items in groups.items():
+        items.sort(key=lambda x: str(x.get('rel_path') or x.get('file_name') or ''))
+        default_member = mem_name or (str(cp.get('name') or '本人') if rel_hint == '本人' else rel_hint)
+        sections: list[str] = []
+        detected_dates: list[str] = []
+        shas: list[str] = []
+        attached_files: list[dict[str, Any]] = []
+        for idx_it, it in enumerate(items, start=1):
+            fmeta = it.get('file_meta') or {}
+            fname = str(it.get('file_name') or '体检报告')
+            rel_p = str(it.get('rel_path') or fname)
+            ex_txt = str(it.get('extracted_text') or '').strip()
+            dt = _normalize_date_str(fname) or _normalize_date_str(ex_txt[:300]) or _normalize_date_str(str(it.get('sent_at') or ''))
+            if dt:
+                detected_dates.append(dt)
+            sha = str(fmeta.get('sha256') or hashlib.sha256(fname.encode('utf-8')).hexdigest())
+            shas.append(sha)
+            if len(items) == 1:
+                sections.append(ex_txt or f'已自动归档体检/医疗资料：{fname}')
+            else:
+                sections.append(
+                    f"### 第 {idx_it}/{len(items)} 份原件：{fname}\n{ex_txt[:36000]}"
+                    if ex_txt
+                    else f"### 第 {idx_it}/{len(items)} 份原件：{fname}\n（图片/附件已归档，文字较少）"
+                )
+            attached_files.append({
+                'file_id': fmeta.get('file_id'),
+                'file_name': fname,
+                'inner_path': rel_p,
+                'kb_doc_id': it.get('kb_doc_id'),
+                'media_kind': 'image' if PurePosixPath(fname).suffix.lower() in MEDIA_IMAGE_EXTENSIONS else 'file',
+            })
+        newest_date = max(detected_dates) if detected_dates else business_today()
+        batch_sha = shas[0] if len(shas) == 1 else hashlib.sha256('|'.join(sorted(shas)).encode('utf-8')).hexdigest()[:24]
+        src_key = f'file:{batch_sha}' if len(items) == 1 else f'batch:{batch_sha}:{rel_hint}:{default_member}'
+        primary_fname = str(items[0].get('file_name') or '体检报告')
+        primary_fid = (items[0].get('file_meta') or {}).get('file_id')
+        med_title = (
+            f'{default_member}体检/医疗报告（{PurePosixPath(primary_fname).stem}）'
+            if len(items) == 1
+            else f'{default_member}体检与医疗记录（共 {len(items)} 份）'
+        )
+        _, created = upsert_auto_medical_report_record(
+            app,
+            db,
+            user,
+            cust,
+            source_key=src_key,
+            title=med_title,
+            member_name=default_member,
+            relation=rel_hint,
+            report_date=newest_date,
+            combined_text='\n\n'.join(sections)[:180000],
+            file_id=primary_fid,
+            file_name=primary_fname,
+            kb_doc_id=items[0].get('kb_doc_id'),
+            source_files=attached_files,
+            visible_crm_fn=visible_crm_fn,
+        )
+        if created:
+            created_count += 1
+    return created_count
+
+
 def dispatch_single_file_to_crm_modules(
     app,
     db,
@@ -1054,6 +1282,8 @@ def dispatch_single_file_to_crm_modules(
     sent_at: str = '',
     member_hint: str = '本人',
     relation_hint: str = '本人',
+    rel_path_hint: str = '',
+    context_note: str = '',
     source_zip_name: str = '',
     visible_crm_fn,
     upsert_customer_kb_doc_fn,
@@ -1064,7 +1294,18 @@ def dispatch_single_file_to_crm_modules(
         return counts
     sha = str(file_meta.get('sha256') or hashlib.sha256(file_name.encode('utf-8')).hexdigest())
     cp = cust.payload or {}
-    default_member = str(cp.get('name') or '本人') if relation_hint == '本人' else member_hint
+    if relation_hint == '本人' and member_hint in ('本人', '', str(cp.get('name') or '')):
+        resolved_nm, resolved_rel, _ = resolve_member_hint_for_file(
+            cust,
+            rel_path=rel_path_hint or file_name,
+            file_name=file_name,
+            extracted_text=extracted_text,
+            context_note=context_note,
+        )
+        default_member = resolved_nm or str(cp.get('name') or '本人')
+        relation_hint = resolved_rel or '本人'
+    else:
+        default_member = str(cp.get('name') or '本人') if relation_hint == '本人' else member_hint
 
     if file_category == 'policy':
         policies = extract_policies_from_document(
@@ -1091,7 +1332,8 @@ def dispatch_single_file_to_crm_modules(
                 counts['policies'] += 1
 
     elif file_category == 'medical':
-        med_date = _normalize_date_str(file_name) or _normalize_date_str(sent_at) or business_today()
+        stamp_kb_doc_member_context(db, kb_doc_id, member_name=default_member, relation=relation_hint)
+        med_date = _normalize_date_str(file_name) or _normalize_date_str(extracted_text[:300]) or _normalize_date_str(sent_at) or business_today()
         _, created = upsert_auto_medical_report_record(
             app,
             db,
@@ -1109,7 +1351,7 @@ def dispatch_single_file_to_crm_modules(
             source_files=[{
                 'file_id': file_meta.get('file_id'),
                 'file_name': file_name,
-                'inner_path': file_name,
+                'inner_path': rel_path_hint or file_name,
                 'kb_doc_id': kb_doc_id,
                 'media_kind': 'image' if PurePosixPath(file_name).suffix.lower() in MEDIA_IMAGE_EXTENSIONS else 'file',
             }],
@@ -1310,7 +1552,24 @@ def unpack_and_dispatch_zip_archive(
 
         # Dispatch into structured Customer 360 modules
         if cat_key == 'medical':
-            m_key = (entry['relation_hint'], entry['member_hint'])
+            res_nm, res_rel, _ = resolve_member_hint_for_file(
+                cust,
+                rel_path=inner_path,
+                file_name=inner_fname,
+                extracted_text=inner_text,
+                context_note=context_note,
+            )
+            if entry['relation_hint'] != '本人':
+                eff_rel = entry['relation_hint']
+                if res_rel == eff_rel and res_nm:
+                    eff_nm = res_nm
+                else:
+                    eff_nm = entry['member_hint']
+            else:
+                eff_rel = res_rel
+                eff_nm = res_nm or entry['member_hint']
+            stamp_kb_doc_member_context(db, inner_kb_doc.id, member_name=eff_nm, relation=eff_rel)
+            m_key = (eff_rel, eff_nm)
             medical_groups.setdefault(m_key, []).append({
                 'inner_path': inner_path,
                 'file_name': inner_fname,

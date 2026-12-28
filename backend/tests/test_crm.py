@@ -1293,7 +1293,7 @@ def test_wechat_decrypt_skill_v12_categorized_file_archiving_and_crm_classificat
     with TestClient(app) as admin:
         _login(admin)
         b_info = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
-        assert b_info['decrypt_skill_version'] == '1.2.4'
+        assert b_info['decrypt_skill_version'] == '1.2.5'
 
         sync_res = admin.post('/api/crm/wechat-sync/sync-daily', json={'files': bridged['files'], 'required_tags': ['抖音']})
         assert sync_res.status_code == 200, sync_res.text
@@ -2104,7 +2104,7 @@ def test_incremental_sync_watermark_merge_and_skill_incremental_export(tmp_path)
     spec2 = importlib.util.spec_from_file_location('prepare_files_mod', scripts_dir / 'prepare_files.py')
     pf = importlib.util.module_from_spec(spec2)
     spec2.loader.exec_module(pf)
-    assert pf.SKILL_VERSION == '1.2.4'
+    assert pf.SKILL_VERSION == '1.2.5'
     from datetime import datetime as _dt
     t_from = int(_dt(2026, 12, 21).timestamp())
     assert pf._in_window({'time': '2026-12-21 09:00:00'}, t_from, None) is True
@@ -3090,8 +3090,8 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
 
         bundle = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
         token = bundle['sync_token']
-        assert bundle['crm_skill_version'] == '2.0.0'
-        assert bundle['decrypt_skill_version'] == '1.2.4'
+        assert bundle['crm_skill_version'] == '2.1.0'
+        assert bundle['decrypt_skill_version'] == '1.2.5'
         assert 'scripts/run_crm_export.py' in bundle['files']
         assert 'crm-wechat-sync' in bundle['skill_trigger_prompt']
         assert token not in bundle['skill_trigger_prompt']
@@ -3113,7 +3113,7 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
             assert cfg_json['tags'] == ['抖音', '保险顾问']
             assert cfg_json['lookback_days'] == 3
             assert cfg_json['auto_push_after_export'] is True
-            assert cfg_json['crm_skill_version'] == '2.0.0'
+            assert cfg_json['crm_skill_version'] == '2.1.0'
 
             dual_r = bot.get('/api/crm/wechat-sync/crm-skill-bundle', headers={'X-CRM-Sync-Token': token})
             assert dual_r.status_code == 200, dual_r.text
@@ -3189,7 +3189,7 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
     assert inst['mcp_verified'] is True
     assert 'crm_get_export_config' in inst['mcp_tool_names']
     st = workbuddy_bridge.get_workbuddy_local_status()
-    assert st['crm_skill_version'] == '2.0.0'
+    assert st['crm_skill_version'] == '2.1.0'
     assert st['crm_orchestrator_ready'] is True
     assert st['crm_skill_needs_update'] is False
 
@@ -3213,7 +3213,7 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
         encoding='utf-8',
     )
     (dec_scripts / 'prepare_files.py').write_text(
-        'SKILL_VERSION = "1.2.4"\n'
+        'SKILL_VERSION = "1.2.5"\n'
         f'import json, sys\nopen({str(inv_log)!r}, "a").write(json.dumps(["files", sys.argv[1:]]) + "\\n")\nprint("[OK] files=2")\n',
         encoding='utf-8',
     )
@@ -3635,6 +3635,231 @@ def test_medical_summary_excludes_normal_and_ocr_meta_noise_and_clears_deep_bann
     assert '异常问题分项时间线' not in pdf_html
     assert '<h3 class="issue-h2' not in pdf_html
     assert '<h2 class="sec-h2">总体判断</h2>' in pdf_html
+
+
+def test_workbuddy_auto_pulls_customer_folder_files_images_and_member_attribution(tmp_path, monkeypatch):
+    """End-to-end regression for WorkBuddy auto-pulling ALL customer folder files (files/, images/,
+    standalone files/subfolders, >6MB files, and matching local_kb_sync_dir customer folder),
+    incremental media-only sync when chat text didn't change, OCR medical image classification,
+    exact family-member attribution (e.g. `花花💋[CCC]` -> `周安乐 (父母)`), and `/check-media` + async progress token auth.
+    """
+    import base64
+    import importlib.util
+    import time as _time
+    from executor import workbuddy_bridge
+
+    tiny_png = base64.b64decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    )
+
+    out_dir = tmp_path / 'wx_archive'
+    # Include an earlier unrelated group folder to verify target-aware per-customer push never drops personal customers
+    grp_dir = out_dir / '000_无关测试群'
+    (grp_dir / 'images').mkdir(parents=True)
+    (grp_dir / '与000_无关测试群聊天记录.md').write_text('# 与 000_无关测试群 的聊天记录\n> 会话：测试群（999@chatroom）\n## 2026-12-27\n**路人** `10:00` 闲聊\n', encoding='utf-8')
+    (grp_dir / 'images' / '20261227_100000_对方.png').write_bytes(tiny_png + b'grp')
+
+    # Customer folder with emoji & brackets (`花花💋[CCC]`)
+    cdir = out_dir / '花花💋[CCC]'
+    (cdir / 'files' / '体检与医疗').mkdir(parents=True)
+    (cdir / 'images').mkdir(parents=True)
+    (cdir / '周安乐').mkdir(parents=True)
+
+    chat_md = (
+        '# 与 花花💋[CCC] 的聊天记录\n\n'
+        '> 会话：花花💋[CCC]（wxid_huahua_ccc）\n'
+        '> 微信标签：抖音客户\n'
+        '> 微信备注：花花-父母配置\n\n'
+        '## 2026-12-27\n\n'
+        '**花花💋[CCC]** `10:00:00`  这是我爸周安乐的体检单，你帮我看看。\n'
+        '**花花💋[CCC]** `10:01:00`  ![图片](images/20261227_100100_对方.png)\n'
+    )
+    (cdir / '与花花💋[CCC]聊天记录.md').write_text(chat_md, encoding='utf-8')
+
+    # 1) Separate local_kb_sync_dir with plain-name customer folder `花花/` (without emoji/brackets!)
+    local_kb_dir = tmp_path / 'local_customer_files'
+    (local_kb_dir / '花花').mkdir(parents=True)
+    (local_kb_dir / '花花' / '周安乐2025年住院小结.txt').write_text(
+        '医院出院小结\n姓名：周安乐 性别：男 年龄：62岁\n出院诊断：双侧甲状腺结节 TI-RADS 3级，糖化血红蛋白 6.6% ↑。\n',
+        encoding='utf-8',
+    )
+
+    # 2) Run 1: sync chat ONLY first (simulating customer synced before files arrived locally!)
+    app = create_app(tmp_path / 'wb_pull_data')
+    with TestClient(app) as admin:
+        _login(admin)
+        admin.put(
+            '/api/crm/wechat-sync/config',
+            json={
+                'local_export_dir': str(out_dir),
+                'whitelist_tags': ['抖音'],
+                'auto_push_after_export': True,
+            },
+        )
+        # First sync with only the chat md (no media yet)
+        r1 = admin.post(
+            '/api/crm/wechat-sync/sync-daily',
+            json={
+                'dir_path': str(out_dir),
+                'strict_tag_only': True,
+                'required_tags': ['抖音'],
+                'files': [{'rel_path': '花花💋[CCC]/与花花💋[CCC]聊天记录.md', 'content': chat_md}],
+            },
+        )
+        assert r1.status_code == 200, r1.text
+        assert r1.json()['customers_synced'] == 1
+        cust_id = r1.json()['customers'][0]['customer_id']
+
+        # Add family members matching user's screenshot: 本人 + 周安乐 (父母) + 傅志长 (配偶)
+        cust_before = admin.get(f'/api/crm/customers/{cust_id}').json()['customer']
+        self_m = (cust_before.get('family_members') or [])[0]
+        upd_r = admin.patch(
+            f'/api/crm/customers/{cust_id}',
+            json={
+                'family_members': [
+                    self_m,
+                    {'id': 'mem_zhou_anle', 'name': '周安乐', 'relation': '父母', 'age': '62', 'occupation': '', 'health_notes': ''},
+                    {'id': 'mem_fu_zhichang', 'name': '傅志长', 'relation': '配偶', 'age': '35', 'occupation': '', 'health_notes': ''},
+                ],
+            },
+        )
+        assert upd_r.status_code == 200, upd_r.text
+
+        # Now place files into `花花💋[CCC]/` AFTER first sync (chat text UNCHANGED, watermark already 2026-12-27!):
+        # a) Standalone medical file in custom subfolder `周安乐/`
+        (cdir / '周安乐' / '2024-05-12_血脂检查报告.txt').write_text(
+            '检验报告\n姓名：周安乐 性别：男 年龄：61岁\n甘油三酯 2.85 mmol/L ↑，总胆固醇偏高，脂肪肝。\n',
+            encoding='utf-8',
+        )
+        # b) >6MB file in `files/体检与医疗/` (previously silently dropped by 6MB cap!)
+        big_pdf_like = b'%PDF-1.4\n' + (b'0' * (7 * 1024 * 1024))
+        (cdir / 'files' / '体检与医疗' / '20261226_120000_对方_周安乐体检原件.pdf').write_bytes(big_pdf_like)
+        # c) WeChat medical image in `images/` (mock OCR text so we verify image -> medical -> 周安乐!)
+        img_bytes = tiny_png + b'med_img_zhou'
+        (cdir / 'images' / '20261227_100100_对方.png').write_bytes(img_bytes)
+
+        # Verify `run_crm_export.py` bundle collector picks up ALL 4 local files (including >6MB PDF, `周安乐/` subfolder, `images/`, AND `local_kb_sync_dir/花花/`)!
+        run_script_path = tmp_path / 'run_crm_export.py'
+        run_script_path.write_text(workbuddy_bridge.RUN_CRM_EXPORT_SCRIPT, encoding='utf-8')
+        spec = importlib.util.spec_from_file_location('run_crm_export_test_mod', run_script_path)
+        rcm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rcm)
+
+        bundles = rcm._collect_customer_bundles_for_push(
+            out_dir,
+            target_folders=['花花💋[CCC]'],
+            local_kb_sync_dir=str(local_kb_dir),
+        )
+        assert len(bundles) == 1
+        rel_collected = {item[0] for item in bundles[0]['media_items']}
+        assert '花花💋[CCC]/周安乐/2024-05-12_血脂检查报告.txt' in rel_collected
+        assert '花花💋[CCC]/files/体检与医疗/20261226_120000_对方_周安乐体检原件.pdf' in rel_collected
+        assert '花花💋[CCC]/images/20261227_100100_对方.png' in rel_collected
+        assert '花花💋[CCC]/files/本地资料/周安乐2025年住院小结.txt' in rel_collected
+        assert bundles[0]['oversize_count'] == 0
+
+        # Mock attachment OCR for the WeChat checkup screenshot + large synthetic PDF
+        from backend.app.crm import service as crm_service
+
+        orig_extract = crm_service.extract_attachment_text
+
+        def _fake_extract(app_arg, db_arg, *, filename, raw_bytes, **kwargs):
+            if filename.endswith('.png'):
+                return {
+                    'text': '检验报告 mp.mhealth100.com\n姓名：周安乐 性别：男 年龄：62岁\n尿酸 485 umol/L ↑（参考范围 208-428）\n',
+                    'method': 'vision_llm',
+                    'inner_files': [],
+                }
+            if filename.endswith('.pdf'):
+                return {
+                    'text': '中心医院健康管理中心体检报告\n姓名：周安乐 性别：男 年龄：62岁\n超声提示：右叶甲状腺结节 0.6x0.4cm TI-RADS 3级，脂肪肝。\n',
+                    'method': 'pdf_vision',
+                    'inner_files': [],
+                }
+            return orig_extract(app_arg, db_arg, filename=filename, raw_bytes=raw_bytes, **kwargs)
+
+        monkeypatch.setattr(crm_service, 'extract_attachment_text', _fake_extract)
+
+        # Build virtual payload for `花花💋[CCC]` (chat UNCHANGED, 4 brand-new files!) and push via token + async_job=True!
+        bundle_info = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
+        sync_token = bundle_info['sync_token']
+        vfiles = [
+            *bundles[0]['chat_files'],
+            *[
+                {
+                    'rel_path': rel_out,
+                    'content_b64': base64.b64encode(mp.read_bytes()).decode('ascii'),
+                    'is_binary': True,
+                }
+                for rel_out, mp, _, _ in bundles[0]['media_items']
+            ],
+        ]
+
+        with TestClient(app) as bot:
+            # Verify `/check-media` initially returns empty SHA list
+            chk1 = bot.post(
+                '/api/crm/wechat-sync/check-media',
+                headers={'X-CRM-Sync-Token': sync_token},
+                json={'contacts': [{'key': '花花💋[CCC]', 'wechat_name': '花花💋[CCC]', 'wechat_id': 'wxid_huahua_ccc'}]},
+            )
+            assert chk1.status_code == 200, chk1.text
+            assert chk1.json()['existing_shas_by_key']['花花💋[CCC]'] == []
+
+            # Push with async_job=True and poll token-authenticated `/sync-progress/{job_id}`!
+            r2 = bot.post(
+                '/api/crm/wechat-sync/sync-daily',
+                headers={'X-CRM-Sync-Token': sync_token},
+                json={
+                    'dir_path': str(out_dir),
+                    'files': vfiles,
+                    'since_date': '2026-12-27',
+                    'required_tags': ['抖音'],
+                    'strict_tag_only': True,
+                    'async_job': True,
+                },
+            )
+            assert r2.status_code == 200, r2.text
+            job_id = r2.json()['job_id']
+            final_res = None
+            for _ in range(60):
+                pr = bot.get(f'/api/crm/wechat-sync/sync-progress/{job_id}', headers={'X-CRM-Sync-Token': sync_token})
+                assert pr.status_code == 200, pr.text
+                pj = pr.json()
+                if pj['status'] in ('succeeded', 'failed'):
+                    assert pj['status'] == 'succeeded', pj
+                    final_res = pj['result']
+                    break
+                _time.sleep(0.1)
+            assert final_res is not None
+            # Even though chat text did NOT change, ALL 4 files were archived & batched into 1 medical report for 周安乐!
+            assert final_res['customers_synced'] == 1
+            assert final_res['kb_docs_written'] == 4
+            assert final_res['medical_reports_imported'] == 1
+
+            # Verify `/check-media` now reports all 4 SHA-256 digests so next run skips re-uploading them!
+            chk2 = bot.post(
+                '/api/crm/wechat-sync/check-media',
+                headers={'X-CRM-Sync-Token': sync_token},
+                json={'contacts': [{'key': '花花💋[CCC]', 'wechat_name': '花花💋[CCC]', 'wechat_id': 'wxid_huahua_ccc'}]},
+            )
+            assert chk2.status_code == 200, chk2.text
+            assert len(chk2.json()['existing_shas_by_key']['花花💋[CCC]']) == 4
+
+        # Verify Customer 360: 周安乐 (父母) now has the unified medical timeline + ALL 4 original files linked!
+        detail = admin.get(f'/api/crm/customers/{cust_id}').json()
+        meds = detail['medical_reports']
+        assert len(meds) == 1
+        zhou_med = meds[0]
+        assert zhou_med['member_id'] == 'mem_zhou_anle'
+        assert zhou_med['member_name'] == '周安乐'
+        assert len(zhou_med.get('file_ids') or []) == 4
+        assert len(zhou_med.get('source_files') or []) == 4
+
+        # Verify all 4 KB docs are classified as `medical` and stamped with `周安乐` context
+        med_kb_docs = [d for d in detail['kb_docs'] if d.get('file_category') == 'medical']
+        assert len(med_kb_docs) == 4
+        assert all('周安乐' in (str(d.get('context_note') or '') + str(d.get('file_name') or '')) for d in med_kb_docs)
+
 
 
 

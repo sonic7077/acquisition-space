@@ -801,16 +801,21 @@ function doesReportBelongToMember(rep: Row, member: Row, allMembers: Row[], cust
   return false;
 }
 
-function memberDocMatchTokens(member: Row): string[] {
+function memberDocMatchTokens(member: Row, allMembers?: Row[]): string[] {
   const mName = String(member.name || "").trim();
   const mRel = String(member.relation || "").trim();
   const aliases: string[] = Array.isArray(member.alias_names)
     ? member.alias_names.map((x: any) => String(x || "").trim()).filter(Boolean)
     : [];
+  const onlyOneParent =
+    mRel === "父母" &&
+    Array.isArray(allMembers) &&
+    allMembers.filter((om) => ["父母", "母亲", "父亲"].includes(String(om.relation || "").trim())).length === 1;
   const rawTokens = [
     mName,
     ...aliases,
     mRel !== "本人" && mRel !== "父母" && mRel !== "家人" && mRel !== "其他" ? mRel : "",
+    onlyOneParent ? "父母" : "",
     isMotherLike(mName, mRel) || aliases.some((a) => isMotherLike(a, mRel)) ? "妈妈" : "",
     isMotherLike(mName, mRel) || aliases.some((a) => isMotherLike(a, mRel)) ? "母亲" : "",
     isFatherLike(mName, mRel) || aliases.some((a) => isFatherLike(a, mRel)) ? "爸爸" : "",
@@ -841,12 +846,12 @@ function doesMedicalDocBelongToMember(
     (!allMembers.some((om) => String(om.relation || "").trim() === "本人") && allMembers[0]?.id === member.id);
 
   if (!isPrimarySelf) {
-    const tokens = memberDocMatchTokens(member);
+    const tokens = memberDocMatchTokens(member, allMembers);
     return tokens.some((tk) => hay.includes(tk));
   }
   const matchedOtherNonSelf = allMembers
     .filter((om) => om.id !== member.id && String(om.relation || "").trim() !== "本人")
-    .some((om) => memberDocMatchTokens(om).some((tk) => hay.includes(tk)));
+    .some((om) => memberDocMatchTokens(om, allMembers).some((tk) => hay.includes(tk)));
   return !matchedOtherNonSelf;
 }
 

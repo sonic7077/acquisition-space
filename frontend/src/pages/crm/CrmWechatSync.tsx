@@ -99,8 +99,8 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   return false;
 }
 
-const CRM_SKILL_VERSION = "2.0.0";
-const DECRYPT_SKILL_VERSION = "1.2.4";
+const CRM_SKILL_VERSION = "2.1.0";
+const DECRYPT_SKILL_VERSION = "1.2.5";
 const SKILL_TRIGGER_PROMPT =
   "请使用 crm-wechat-sync 技能执行今天的 CRM 客户微信导出任务（自动同步 CRM 最新保存的标签关键字、时间范围与导出目录，完整处理语音转写、图片解密与十类文件分类归档，并自动同步导入 CRM 客户档案；若自动同步失败请明确报错提示）。";
 

@@ -75,6 +75,7 @@ from .service import (
     build_customer_import_template_xlsx,
     cache_crm_file_extraction,
     cancel_wb_command,
+    collect_customer_archived_media_shas,
     create_customer,
     create_followup,
     create_wb_command,
@@ -914,6 +915,17 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                         progress_cb=_on_progress,
                     )
                     res['ignored'] = ignored[:30]
+                    bg_cfg = get_sync_config_row(bg_db, bg_user)
+                    bg_cfg.payload = {
+                        **(bg_cfg.payload or {}),
+                        'last_auto_sync_status': 'succeeded',
+                        'last_auto_sync_error': '',
+                        'last_auto_sync_summary': (
+                            f"同步客户 {res.get('customers_synced', 0)} 位 · 新增跟进 {res.get('days_created', 0)} 天 / 更新 {res.get('days_updated', 0)} 天 · 归档 {res.get('kb_docs_written', 0)} 份资料"
+                        ),
+                        'last_auto_sync_at': now(),
+                    }
+                    bg_cfg.updated_at = now()
                     bg_db.commit()
                 with sync_jobs_lock:
                     cur = sync_jobs.get(job_id)
@@ -925,6 +937,21 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                         cur['finished_ts'] = time.time()
                         cur['result'] = res
             except Exception as exc:
+                try:
+                    with app.state.Session() as err_db:
+                        err_user = err_db.get(User, user_id)
+                        if err_user:
+                            err_cfg = get_sync_config_row(err_db, err_user)
+                            err_cfg.payload = {
+                                **(err_cfg.payload or {}),
+                                'last_auto_sync_status': 'failed',
+                                'last_auto_sync_error': str(exc)[:500],
+                                'last_auto_sync_at': now(),
+                            }
+                            err_cfg.updated_at = now()
+                            err_db.commit()
+                except Exception:
+                    pass
                 with sync_jobs_lock:
                     cur = sync_jobs.get(job_id)
                     if cur:
@@ -3445,6 +3472,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         return {
             'ok': True,
             'archive_dir': str(p.get('local_export_dir') or '').strip(),
+            'local_kb_sync_dir': str(p.get('local_kb_sync_dir') or '').strip(),
             'tags': tags,
             'time_mode': time_mode,
             'lookback_days': lookback_days,
@@ -3453,8 +3481,8 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             'include_groups': False,
             # Manual Step-3 import was removed: Step-2 automatic CRM push is now always enabled by default.
             'auto_push_after_export': True,
-            'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.0.0'),
-            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.4'),
+            'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.1.0'),
+            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.5'),
             'skill_trigger_prompt': workbuddy_bridge.build_skill_trigger_prompt(),
         }
 
@@ -3612,8 +3640,8 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             'archive_dir': archive_dir,
             'bootstrap_url': f"{base_url}/api/crm/wechat-sync/bootstrap.py?token={tok['sync_token']}",
             'remote_mcp_url': f"{base_url}/api/crm/mcp?token={tok['sync_token']}",
-            'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.0.0'),
-            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.4'),
+            'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.1.0'),
+            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.5'),
             'skill_trigger_prompt': workbuddy_bridge.build_skill_trigger_prompt(),
             'files': files,
             'decrypt_files': decrypt_files,
@@ -3621,7 +3649,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
 
     @app.get('/api/crm/wechat-sync/crm-skill-bundle')
     def get_crm_and_decrypt_skill_bundle(request: Request, db=Depends(get_db)):
-        """Transmit BOTH `crm-wechat-sync` (v2.0) and `wechat-4x-decrypt` (v1.2.4) skill files via token/cookie."""
+        """Transmit BOTH `crm-wechat-sync` (v2.1) and `wechat-4x-decrypt` (v1.2.5) skill files via token/cookie."""
         user, _ = _auth_cookie_or_sync_token(request, db)
         cfg_row = get_sync_config_row(db, user)
         export_defaults = _build_export_config_payload(cfg_row.payload or {})
@@ -3634,8 +3662,8 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         decrypt_files = workbuddy_bridge.load_bundled_decrypt_skill_files()
         return {
             'ok': True,
-            'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.0.0'),
-            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.4'),
+            'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.1.0'),
+            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.5'),
             'crm_files': crm_files,
             'decrypt_files': decrypt_files,
             'files': decrypt_files,
@@ -3649,7 +3677,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         return {
             'ok': True,
             'skill_name': 'wechat-4x-decrypt',
-            'version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.4'),
+            'version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.5'),
             'target_dir': '~/.workbuddy/skills/wechat-4x-decrypt',
             'pip_packages': ['zstandard', 'pycryptodome', 'pysilk'],
             'file_count': len(decrypt_files),
@@ -4024,8 +4052,34 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         res['ignored'] = ignored[:30]
         return res
 
+    @app.post('/api/crm/wechat-sync/check-media')
+    def check_customer_archived_media(request: Request, data: dict, db=Depends(get_db)):
+        """Return already-archived binary SHA-256 digests per contact so WorkBuddy only uploads new/unarchived files."""
+        user, _ = _auth_cookie_or_sync_token(request, db)
+        contacts = data.get('contacts') if isinstance(data, dict) else None
+        if not isinstance(contacts, list):
+            contacts = []
+        shas_by_key: dict[str, list[str]] = {}
+        for item in contacts[:200]:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get('key') or item.get('wechat_name') or item.get('folder_name') or '').strip()
+            wname = str(item.get('wechat_name') or key).strip()
+            wxid = str(item.get('wechat_id') or '').strip()
+            if not key:
+                continue
+            cust = find_customer_by_wechat(db, user, wname, wxid) if (wname or wxid) else None
+            if cust is None and key != wname:
+                cust = find_customer_by_wechat(db, user, key, wxid)
+            if cust is None:
+                shas_by_key[key] = []
+            else:
+                shas_by_key[key] = sorted(collect_customer_archived_media_shas(db, user, cust))
+        return {'ok': True, 'existing_shas_by_key': shas_by_key}
+
     @app.get('/api/crm/wechat-sync/sync-progress/{job_id}')
-    def get_wechat_daily_sync_progress(job_id: str, user=Depends(current)):
+    def get_wechat_daily_sync_progress(job_id: str, request: Request, db=Depends(get_db)):
+        user, _ = _auth_cookie_or_sync_token(request, db)
         with sync_jobs_lock:
             job = dict(sync_jobs.get(job_id) or {})
         if not job or job.get('owner_id') != user.id:
@@ -4329,7 +4383,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         },
         {
             'name': 'crm_install_wechat_decrypt_skill',
-            'description': '当客户本机 WorkBuddy 尚未安装或需要升级 crm-wechat-sync（v2.0.0 编排技能）或 wechat-4x-decrypt（v1.2.4：含增量合并导出不覆盖历史、微信标签+备注模糊匹配筛选、语音转写、图片解密导出、往来文件十类分类归档）时，通过 MCP 传输完整技能包与一键自装命令，自动落盘安装到 ~/.workbuddy/skills/。',
+            'description': '当客户本机 WorkBuddy 尚未安装或需要升级 crm-wechat-sync（v2.1.0 编排技能）或 wechat-4x-decrypt（v1.2.5：含增量合并导出不覆盖历史、微信标签+备注模糊匹配筛选、语音转写、图片解密导出、往来文件十类分类归档）时，通过 MCP 传输完整技能包与一键自装命令，自动落盘安装到 ~/.workbuddy/skills/。',
             'inputSchema': {
                 'type': 'object',
                 'properties': {
@@ -4416,7 +4470,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 'result': {
                     'protocolVersion': client_ver,
                     'capabilities': {'tools': {'listChanged': False}},
-                    'serverInfo': {'name': 'crm-wechat-remote-mcp', 'version': '2.0.0'},
+                    'serverInfo': {'name': 'crm-wechat-remote-mcp', 'version': '2.1.0'},
                 },
             }
 
@@ -4449,9 +4503,9 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     payload = {
                         'ok': True,
                         'skill_name': 'wechat-4x-decrypt',
-                        'version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.4'),
+                        'version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.5'),
                         'crm_skill_name': 'crm-wechat-sync',
-                        'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.0.0'),
+                        'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.1.0'),
                         'target_dir': '~/.workbuddy/skills/wechat-4x-decrypt',
                         'crm_target_dir': '~/.workbuddy/skills/crm-wechat-sync',
                         'configured_export_dir': export_defaults['archive_dir'] or '~/wx_archive',
@@ -4461,7 +4515,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                             'windows': f'curl.exe -fsSL "{b_url}" -o "%USERPROFILE%\\.workbuddy\\crm_bootstrap.py" && python "%USERPROFILE%\\.workbuddy\\crm_bootstrap.py"',
                         },
                         'agent_instruction': (
-                            '请优先在本机执行 recommended_one_line_install 中的一条命令（3秒内自动将 crm-wechat-sync v2.0.0、wechat-4x-decrypt v1.2.4 与本地 MCP 完整落盘并安装依赖），'
+                            '请优先在本机执行 recommended_one_line_install 中的一条命令（3秒内自动将 crm-wechat-sync v2.1.0、wechat-4x-decrypt v1.2.5 与本地 MCP 完整落盘并安装依赖），'
                             '完成后即可通过一句话触发 crm-wechat-sync 技能执行全流程导出与同步。'
                         ),
                         'file_count': len(decrypt_files),

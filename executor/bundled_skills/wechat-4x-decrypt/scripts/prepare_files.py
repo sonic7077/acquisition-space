@@ -40,7 +40,7 @@ import shutil
 import sqlite3
 import sys
 
-SKILL_VERSION = "1.2.4"
+SKILL_VERSION = "1.2.5"
 
 try:
     import zstandard
@@ -298,39 +298,65 @@ def find_media_cache_dirs(
     clean_self = _clean_wxid(self_wxid) if self_wxid else ""
     sess_md5 = hashlib.md5(session.encode()).hexdigest() if session else ""
 
-    file_dirs: list[tuple[str, str]] = []
-    video_dirs: list[tuple[str, str]] = []
-    seen_f: set[str] = set()
-    seen_v: set[str] = set()
+    def _collect(filter_self: bool) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+        file_dirs: list[tuple[str, str]] = []
+        video_dirs: list[tuple[str, str]] = []
+        seen_f: set[str] = set()
+        seen_v: set[str] = set()
+        seen_acc: set[str] = set()
 
-    for r in roots:
-        for acc in sorted(glob.glob(os.path.join(r, "xwechat_files", "*"))):
-            acc_wxid = _clean_wxid(os.path.basename(acc))
-            if clean_self and acc_wxid != clean_self:
-                continue
-            f_cands = [
-                os.path.join(acc, "msg", "file"),
-                os.path.join(acc, "FileStorage", "File"),
-            ]
-            v_cands = [
-                os.path.join(acc, "msg", "video"),
-                os.path.join(acc, "FileStorage", "Video"),
-            ]
-            if sess_md5:
-                att_base = os.path.join(acc, "msg", "attach", sess_md5)
-                if os.path.isdir(att_base):
-                    for sub_f in glob.glob(os.path.join(att_base, "*", "File")):
-                        f_cands.append(sub_f)
-                    for sub_v in glob.glob(os.path.join(att_base, "*", "Video")):
-                        v_cands.append(sub_v)
-            for cand in f_cands:
-                if os.path.isdir(cand) and cand not in seen_f:
-                    seen_f.add(cand)
-                    file_dirs.append((cand, acc_wxid))
-            for cand in v_cands:
-                if os.path.isdir(cand) and cand not in seen_v:
-                    seen_v.add(cand)
-                    video_dirs.append((cand, acc_wxid))
+        for r in roots:
+            # Handle both `<root>/xwechat_files/<account>` AND `<root>` already pointing directly to `xwechat_files`
+            acc_candidates: list[str] = []
+            if os.path.basename(r.rstrip("/\\")).lower() == "xwechat_files":
+                acc_candidates.extend(sorted(glob.glob(os.path.join(r, "*"))))
+            else:
+                acc_candidates.extend(sorted(glob.glob(os.path.join(r, "xwechat_files", "*"))))
+                acc_candidates.extend(sorted(glob.glob(os.path.join(r, "WeChat Files", "*"))))
+
+            for acc in acc_candidates:
+                if not os.path.isdir(acc) or acc in seen_acc:
+                    continue
+                seen_acc.add(acc)
+                acc_wxid = _clean_wxid(os.path.basename(acc))
+                if filter_self and clean_self and acc_wxid != clean_self:
+                    continue
+                f_cands = [
+                    os.path.join(acc, "msg", "file"),
+                    os.path.join(acc, "FileStorage", "File"),
+                ]
+                v_cands = [
+                    os.path.join(acc, "msg", "video"),
+                    os.path.join(acc, "FileStorage", "Video"),
+                ]
+                if sess_md5:
+                    att_base = os.path.join(acc, "msg", "attach", sess_md5)
+                    if os.path.isdir(att_base):
+                        for sub_f in (
+                            glob.glob(os.path.join(att_base, "*", "File"))
+                            + glob.glob(os.path.join(att_base, "*", "file"))
+                            + glob.glob(os.path.join(att_base, "*", "Rec"))
+                        ):
+                            f_cands.append(sub_f)
+                        for sub_v in (
+                            glob.glob(os.path.join(att_base, "*", "Video"))
+                            + glob.glob(os.path.join(att_base, "*", "video"))
+                        ):
+                            v_cands.append(sub_v)
+                for cand in f_cands:
+                    if os.path.isdir(cand) and cand not in seen_f:
+                        seen_f.add(cand)
+                        file_dirs.append((cand, acc_wxid))
+                for cand in v_cands:
+                    if os.path.isdir(cand) and cand not in seen_v:
+                        seen_v.add(cand)
+                        video_dirs.append((cand, acc_wxid))
+        return file_dirs, video_dirs
+
+    file_dirs, video_dirs = _collect(filter_self=bool(clean_self))
+    # Fallback: if explicit `--self-wxid` didn't match any account folder name, scan all local accounts
+    if clean_self and not file_dirs and not video_dirs:
+        file_dirs, video_dirs = _collect(filter_self=False)
     return file_dirs, video_dirs
 
 
@@ -656,6 +682,24 @@ def main() -> int:
                 matched = next((c for c in cands if _get_md5(c) == want_md5), None)
             if not matched:
                 matched = cands[-1]
+
+        if not matched and title:
+            # Handle WeChat auto-suffixed duplicate filenames such as `体检报告(1).pdf` or `体检报告 (2).pdf`
+            stem_low, ext_low = os.path.splitext(title.lower())
+            if stem_low and ext_low:
+                dup_pat = re.compile(rf"^{re.escape(stem_low)}\s*(?:\(\d+\)|_\d+)\s*{re.escape(ext_low)}$")
+                dup_cands = [
+                    c for nm_k, paths in by_nm.items()
+                    if dup_pat.match(nm_k)
+                    for c in paths
+                ]
+                if dup_cands:
+                    if want_md5:
+                        matched = next((c for c in dup_cands if _get_md5(c) == want_md5), None)
+                    if not matched and want_len > 0:
+                        matched = next((c for c in dup_cands if os.path.getsize(c) == want_len), None)
+                    if not matched:
+                        matched = dup_cands[-1]
 
         if not matched and want_md5:
             # Also try `<md5>.mp4` direct filename match before full scan

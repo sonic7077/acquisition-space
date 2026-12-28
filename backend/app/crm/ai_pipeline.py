@@ -175,12 +175,64 @@ def classify_customer_exchange_file(
 
     ext = PurePosixPath(str(file_name or '').replace('\\', '/')).suffix.lower()
     is_img = media_kind == 'image' or dtype == 'wechat_image' or (ext in MEDIA_IMAGE_EXTENSIONS and 'files/' not in rel_path.replace('\\', '/'))
-    if is_img:
-        return 'image', EXCHANGE_FILE_CATEGORY_MAP['image']
 
     fname_low = str(file_name or '').lower()
-    text_low = (extracted_text or '')[:2200].lower()
+    rel_low = str(rel_path or '').replace('\\', '/').lower()
+    text_low = (extracted_text or '')[:3200].lower()
     ctx_hay = (context_note or '').lower()
+
+    if is_img:
+        # Even for WeChat `images/` screenshots or local photos, inspect filename/folder + OCR text so genuine
+        # checkup/lab/ultrasound photos, electronic policy screenshots & proposal charts auto-classify & dispatch!
+        img_path_hay = f'{fname_low} {rel_low}'
+        kw_by_cat = dict(_EXCHANGE_BUSINESS_KEYWORDS)
+        for cat_key in ('proposal', 'policy', 'medical', 'identity_cert'):
+            if any(kw in img_path_hay for kw in kw_by_cat[cat_key]):
+                return cat_key, EXCHANGE_FILE_CATEGORY_MAP[cat_key]
+        if text_low:
+            strong_policy_img_markers = (
+                '电子保单', '保险单', '保险合同', '保单号码', '保险合同编号', '保单资料',
+                '基本保险金额', '承保公司', '年缴保费', '被保险人姓名', '投保人姓名', '险种名称', '保险品种',
+            )
+            if any(m in text_low for m in strong_policy_img_markers) or (
+                '投保人' in text_low and ('被保险人' in text_low or '保险费' in text_low or '基本保额' in text_low)
+            ):
+                return 'policy', EXCHANGE_FILE_CATEGORY_MAP['policy']
+
+            strong_medical_img_markers = (
+                '体检报告', '检验报告', '检查报告', '超声检查', '超声诊断', '彩超报告', '影像报告', '影像诊断',
+                '病理报告', '病理诊断', '出院小结', '出院记录', '入院记录', '门诊病历', '住院病历', '诊断证明',
+                '心电图报告', '心电图单', '化验单', '检验科', '体检中心', '健康管理中心', 'mp.mhealth100.com',
+                '检查所见', '超声提示', '影像表现', '临床诊断', '住院号', '体检号', '就诊流水号',
+            )
+            if any(m in text_low for m in strong_medical_img_markers):
+                return 'medical', EXCHANGE_FILE_CATEGORY_MAP['medical']
+            # Secondary medical check: patient header (`姓名` + `性别/年龄`) + clinical lab/imaging indicators
+            if '姓名' in text_low and ('性别' in text_low or '年龄' in text_low or '岁' in text_low):
+                med_hits = sum(
+                    1
+                    for kw in (
+                        '体检', '检验', '化验', '病历', '超声', '彩超', 'b超', '核磁', 'mri', '病理',
+                        '结节', '囊肿', '息肉', '肌瘤', '脂肪肝', '血压', '血糖', '糖化', '尿酸',
+                        '甘油三酯', '胆固醇', '血常规', '尿常规', '肝功', '肾功', '甲功', '甲状腺',
+                        '乳腺', '参考范围', '参考值', '阴性', '阳性', '异常', '诊断', '医院', '门诊', '住院',
+                    )
+                    if kw in text_low
+                )
+                if med_hits >= 2:
+                    return 'medical', EXCHANGE_FILE_CATEGORY_MAP['medical']
+
+            strong_proposal_img_markers = (
+                '保障方案', '家庭保障规划', '保险计划书', '产品计划书', '保障计划书', '建议书', '保费测算', '保障配置方案',
+            )
+            if any(m in text_low for m in strong_proposal_img_markers):
+                return 'proposal', EXCHANGE_FILE_CATEGORY_MAP['proposal']
+
+            strong_id_img_markers = ('居民身份证', '中华人民共和国居民身份证', '户口簿', '出生医学证明', '营业执照', '在职证明', '收入证明')
+            if any(m in text_low for m in strong_id_img_markers):
+                return 'identity_cert', EXCHANGE_FILE_CATEGORY_MAP['identity_cert']
+
+        return 'image', EXCHANGE_FILE_CATEGORY_MAP['image']
 
     # Pass 1: Explicit filename keywords take top precedence so health-disclosure clauses inside policy PDFs
     # (which routinely mention 住院/门诊/结节) never override an explicit policy/proposal/certificate filename!
@@ -800,6 +852,9 @@ def _parse_single_chat_entry(rel_path: str, raw_bytes: bytes, *, include_groups:
     ]
 
 
+_ARCHIVE_WRAPPER_DIRS = frozenset({'个人', '群聊', '微信聊天记录_按人分类', 'wx_archive'})
+
+
 def _is_exchange_media_subpath(rel_norm: str) -> bool:
     p = PurePosixPath(rel_norm.replace('\\', '/'))
     parts_low = [seg.lower() for seg in p.parts]
@@ -812,8 +867,16 @@ def _is_exchange_media_subpath(rel_norm: str) -> bool:
         return True
     if 'files' in parts_low and ext in MEDIA_ALL_EXTENSIONS:
         return True
-    # Also accept standalone binary attachments (PDF/Office/Images) placed inside a customer subfolder
-    if ext in (MEDIA_IMAGE_EXTENSIONS | {'.pdf', '.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt'}):
+    # Also accept standalone binary attachments (PDF/Office/Images/ZIPs) placed inside a customer folder or custom subfolder
+    if ext in (
+        MEDIA_IMAGE_EXTENSIONS
+        | {'.pdf', '.docx', '.doc', '.xlsx', '.xlsm', '.xls', '.pptx', '.ppt', '.rtf', '.ofd', '.zip', '.rar', '.7z'}
+    ):
+        return True
+    # Accept text/spreadsheet documents (`.txt`/`.csv`/`.md`) placed inside a custom customer subfolder (e.g. `<客户名>/周安乐/报告.txt`)
+    if len(parts_low) >= 3 and ext in {'.txt', '.csv', '.md'} and not (
+        p.name.startswith('与') and '聊天记录' in p.name
+    ):
         return True
     return False
 
@@ -824,9 +887,33 @@ def _contact_folder_key_for_rel(rel_norm: str) -> str:
     for idx, seg in enumerate(parts):
         if seg.lower() in ('images', 'files') and idx >= 1:
             return parts[idx - 1].strip().lower()
+    if len(parts) >= 3 and parts[0].strip().lower() in _ARCHIVE_WRAPPER_DIRS:
+        return parts[1].strip().lower()
     if len(parts) >= 2:
         return parts[0].strip().lower()
     return ''
+
+
+def _sanitize_folder_match_key(name: str) -> str:
+    return re.sub(r'[\\/:*?"<>|\s]+', '_', str(name or '').strip()).strip('_').lower()
+
+
+def _strip_contact_folder_prefix(rel_norm: str, folder_key: str) -> str:
+    """Convert `花花💋[CCC]/files/体检与医疗/a.pdf` -> `files/体检与医疗/a.pdf` to align with `scan_local_wechat_export_dir`."""
+    clean = rel_norm.replace('\\', '/').lstrip('/')
+    parts = [seg for seg in PurePosixPath(clean).parts if seg and seg not in ('.', '..')]
+    if len(parts) < 2:
+        return clean
+    fkey_low = (folder_key or '').strip().lower()
+    for idx, seg in enumerate(parts[:-1]):
+        if fkey_low and (seg.strip().lower() == fkey_low or _sanitize_folder_match_key(seg) == _sanitize_folder_match_key(fkey_low)):
+            tail = parts[idx + 1:]
+            if tail:
+                return '/'.join(tail)
+    for idx, seg in enumerate(parts[:-1]):
+        if seg.lower() in ('images', 'files'):
+            return '/'.join(parts[idx:])
+    return clean
 
 
 def parse_media_filename_meta(file_name: str) -> dict[str, str]:
@@ -1094,7 +1181,8 @@ def scan_local_wechat_export_dir(
         if len(conversations) >= max_contacts * 2:
             break
     merged = _merge_same_contact_conversations(conversations)[:max_contacts]
-    # Attach local `images/` & `files/` media paths located inside each customer's export folder
+    # Attach ALL local files inside each customer's export folder (`files/`, `images/`, AND standalone docs/subfolders)
+    _ignored_local_dirs = {'decrypted', 'wcdb-key-tool', 'voice_wav', 'voice_days', '__pycache__', '.git', '__macosx'}
     for conv in merged:
         rel_chat = str(conv.get('file_name') or '').replace('\\', '/')
         chat_parent = (root / PurePosixPath(rel_chat).parent).resolve()
@@ -1105,27 +1193,53 @@ def scan_local_wechat_export_dir(
         if is_root_flat:
             continue
         media_items: list[dict[str, Any]] = []
-        for sub_name in ('files', 'images'):
-            sub_dir = chat_parent / sub_name
-            if not sub_dir.is_dir():
+        for mp in sorted(chat_parent.rglob('*')):
+            if not mp.is_file() or mp.name.startswith('.') or mp.name.startswith('~$'):
                 continue
-            allowed_exts = MEDIA_ALL_EXTENSIONS if sub_name == 'files' else MEDIA_IMAGE_EXTENSIONS
-            for mp in sorted(sub_dir.rglob('*')):
-                if not mp.is_file() or mp.name.startswith('.') or mp.name.lower() in IGNORED_EXPORT_FILENAMES:
+            rel_sub = mp.relative_to(chat_parent).as_posix()
+            sub_parts_low = [seg.lower() for seg in PurePosixPath(rel_sub).parts]
+            if any(seg.startswith('.') or seg in _ignored_local_dirs for seg in sub_parts_low):
+                continue
+            if mp.name.lower() in IGNORED_EXPORT_FILENAMES or mp.name.lower().startswith('trans_'):
+                continue
+            ext_low = mp.suffix.lower()
+            in_files = 'files' in sub_parts_low[:-1]
+            in_images = 'images' in sub_parts_low[:-1]
+            if in_images:
+                if ext_low not in MEDIA_IMAGE_EXTENSIONS:
                     continue
-                if mp.suffix.lower() not in allowed_exts:
+            elif in_files:
+                if ext_low not in MEDIA_ALL_EXTENSIONS:
                     continue
-                try:
-                    sz = mp.stat().st_size
-                except OSError:
+            else:
+                # Standalone files in customer root or custom subfolders (e.g. `<客户名>/周安乐/体检报告.pdf`, `<客户名>/资料.zip`):
+                # exclude chat export text files (`.md`/`.csv`/`.txt`/`.html`/`.json`) directly at customer folder root
+                if ext_low in ('.html', '.htm', '.json') or (
+                    len(sub_parts_low) == 1 and ext_low in ('.md', '.csv', '.txt')
+                ):
                     continue
-                if 0 < sz <= MAX_FILE:
-                    media_items.append({
-                        'rel_path': mp.relative_to(chat_parent).as_posix(),
-                        'file_name': mp.name,
-                        'abs_path': str(mp),
-                        'bytes': sz,
-                    })
+                if ext_low == '.md' and mp.name.startswith('与') and '聊天记录' in mp.name:
+                    continue
+                if ext_low not in MEDIA_ALL_EXTENSIONS:
+                    continue
+            try:
+                sz = mp.stat().st_size
+            except OSError:
+                continue
+            if 0 < sz <= MAX_FILE:
+                media_items.append({
+                    'rel_path': rel_sub,
+                    'file_name': mp.name,
+                    'abs_path': str(mp),
+                    'bytes': sz,
+                })
+        # Prioritize non-image documents/archives & `files/` before raw `images/`
+        media_items.sort(
+            key=lambda x: (
+                0 if (x['rel_path'].startswith('files/') or not x['rel_path'].startswith('images/')) else 1,
+                x['rel_path'],
+            )
+        )
         conv['media_files'] = media_items
     return merged, ignored
 
@@ -1141,9 +1255,10 @@ def parse_virtual_export_files(
 
     conversations: list[dict[str, Any]] = []
     media_by_folder: dict[str, list[dict[str, Any]]] = {}
+    media_by_sanitized: dict[str, list[dict[str, Any]]] = {}
     loose_media: list[dict[str, Any]] = []
     ignored: list[dict[str, str]] = []
-    for entry in file_entries[: max_contacts * 10]:
+    for entry in file_entries[: max_contacts * 50]:
         if not isinstance(entry, dict):
             continue
         rel = str(entry.get('rel_path') or entry.get('path') or '').strip()
@@ -1157,14 +1272,19 @@ def parse_virtual_export_files(
                 continue
             if not raw_b or len(raw_b) > MAX_FILE:
                 continue
+            fkey = _contact_folder_key_for_rel(rel)
+            rel_clean = _strip_contact_folder_prefix(rel, fkey) if fkey else rel.replace('\\', '/')
             m_item = {
-                'rel_path': rel.replace('\\', '/'),
+                'rel_path': rel_clean,
+                'full_rel_path': rel.replace('\\', '/'),
                 'file_name': PurePosixPath(rel.replace('\\', '/')).name,
                 'raw_bytes': raw_b,
             }
-            fkey = _contact_folder_key_for_rel(rel)
             if fkey:
                 media_by_folder.setdefault(fkey, []).append(m_item)
+                s_key = _sanitize_folder_match_key(fkey)
+                if s_key and s_key != fkey:
+                    media_by_sanitized.setdefault(s_key, []).append(m_item)
             else:
                 loose_media.append(m_item)
             continue
@@ -1179,10 +1299,24 @@ def parse_virtual_export_files(
     merged = _merge_same_contact_conversations(conversations)[:max_contacts]
     for conv in merged:
         c_folder = _contact_folder_key_for_rel(conv.get('file_name') or '') or conv['wechat_name'].strip().lower()
-        matched_media = list(media_by_folder.get(c_folder) or media_by_folder.get(conv['wechat_name'].strip().lower()) or [])
+        w_low = conv['wechat_name'].strip().lower()
+        matched_media = list(
+            media_by_folder.get(c_folder)
+            or media_by_folder.get(w_low)
+            or media_by_sanitized.get(_sanitize_folder_match_key(c_folder))
+            or media_by_sanitized.get(_sanitize_folder_match_key(w_low))
+            or []
+        )
         if len(merged) == 1 and loose_media:
             matched_media.extend(loose_media)
-        conv['media_files'] = matched_media[:80]
+        # Prioritize `files/` & standalone customer-folder documents/ZIPs before raw `images/`
+        matched_media.sort(
+            key=lambda x: (
+                0 if (str(x.get('rel_path') or '').startswith('files/') or not str(x.get('rel_path') or '').startswith('images/')) else 1,
+                str(x.get('rel_path') or ''),
+            )
+        )
+        conv['media_files'] = matched_media[:200]
     return merged, ignored
 
 

@@ -49,8 +49,10 @@ from .file_extractor import (
     extract_attachment_text,
 )
 from .archive_dispatcher import (
+    batch_dispatch_medical_files_to_crm,
     dispatch_single_file_to_crm_modules,
     infer_member_hint_from_path,
+    resolve_member_hint_for_file,
     unpack_and_dispatch_zip_archive,
 )
 
@@ -1183,6 +1185,70 @@ def archive_customer_exchange_media(
     }
 
 
+def collect_customer_archived_media_shas(db, user, cust: Record) -> set[str]:
+    """Return SHA-256 digests of binary files ALREADY archived in this customer's Shared KB
+    (excluding legacy misclassified medical/policy screenshots stuck as `image` so they can be re-dispatched once).
+    """
+    cp = cust.payload or {}
+    cat_id = str(cp.get('kb_category_id') or '')
+    file_ids_to_sha: dict[str, str] = {}
+    for frow in visible_crm(db, user, 'crm_file'):
+        fp = frow.payload or {}
+        if fp.get('customer_id') == cust.id and fp.get('sha256'):
+            file_ids_to_sha[frow.id] = str(fp['sha256']).strip().lower()
+    if not file_ids_to_sha:
+        return set()
+
+    linked_report_fids: set[str] = set()
+    for rrow in visible_crm(db, user, 'crm_medical_report'):
+        rp = rrow.payload or {}
+        if rp.get('customer_id') != cust.id:
+            continue
+        if rp.get('file_id'):
+            linked_report_fids.add(str(rp['file_id']))
+        for fid in (rp.get('file_ids') or []):
+            if fid:
+                linked_report_fids.add(str(fid))
+        for sf in (rp.get('source_files') or []):
+            if isinstance(sf, dict) and sf.get('file_id'):
+                linked_report_fids.add(str(sf['file_id']))
+    for prow in visible_crm(db, user, 'crm_policy'):
+        pp = prow.payload or {}
+        if pp.get('customer_id') == cust.id and pp.get('file_id'):
+            linked_report_fids.add(str(pp['file_id']))
+    for rrow in visible_crm(db, user, 'crm_proposal'):
+        rp = rrow.payload or {}
+        if rp.get('customer_id') == cust.id and rp.get('file_id'):
+            linked_report_fids.add(str(rp['file_id']))
+
+    done_shas: set[str] = set()
+    for d in shared_documents(db, user):
+        dp = d.payload or {}
+        if dp.get('crm_customer_id') != cust.id and (not cat_id or dp.get('category_id') != cat_id):
+            continue
+        fid = str(dp.get('crm_file_id') or '').strip()
+        sha = file_ids_to_sha.get(fid)
+        if not sha:
+            continue
+        # If an image was archived earlier as plain `image` BEFORE OCR-based medical/policy classification existed,
+        # re-check whether its cached OCR text now classifies as medical/policy/proposal so it can be auto-dispatched!
+        stored_cat = str(dp.get('file_category') or '')
+        if stored_cat == 'image' and fid not in linked_report_fids:
+            excerpt = str(dp.get('extracted_excerpt') or dp.get('text') or '')[:2400]
+            re_cat, _ = classify_customer_exchange_file(
+                str(dp.get('file_name') or dp.get('title') or ''),
+                crm_doc_type='wechat_image',
+                media_kind='image',
+                rel_path=str(dp.get('path') or ''),
+                extracted_text=excerpt,
+                context_note=str(dp.get('context_note') or ''),
+            )
+            if re_cat in ('medical', 'policy', 'proposal'):
+                continue
+        done_shas.add(sha)
+    return done_shas
+
+
 def archive_and_dispatch_exchange_media(
     app,
     db,
@@ -1198,6 +1264,7 @@ def archive_and_dispatch_exchange_media(
     context_note: str = '',
     category_hint: str = '',
     rel_path_hint: str = '',
+    defer_medical_dispatch: bool = False,
 ) -> tuple[Record, dict[str, Any], dict[str, Any]]:
     """Archive an exchanged file/image into Shared KB, unpack ZIP archives into per-category inner files,
     and automatically dispatch policies, medical reports & proposals into the customer's structured CRM modules.
@@ -1318,27 +1385,46 @@ def archive_and_dispatch_exchange_media(
         rel_path_hint=rel_path_hint,
     )
     cat_key = str(arch_dest.get('file_category') or '')
-    if raw_bytes and cat_key in ('policy', 'medical', 'proposal') and doc_type == 'wechat_file':
-        mem_hint, rel_hint = infer_member_hint_from_path(rel_path_hint or safe_fname, safe_fname)
-        sub = dispatch_single_file_to_crm_modules(
-            app,
-            db,
-            user,
-            cust,
-            file_name=safe_fname,
-            file_category=cat_key,
-            extracted_text=str(arch_dest.get('extracted_excerpt') or ''),
-            file_meta=arch_dest.get('file_meta'),
-            kb_doc_id=kb_doc.id,
-            sent_at=sent_at,
-            member_hint=mem_hint,
-            relation_hint=rel_hint,
-            visible_crm_fn=visible_crm,
-            upsert_customer_kb_doc_fn=upsert_customer_kb_doc,
-        )
-        dispatch_stats['policies_created'] = sub['policies']
-        dispatch_stats['medical_reports_created'] = sub['medical_reports']
-        dispatch_stats['proposals_created'] = sub['proposals']
+    if raw_bytes and cat_key in ('policy', 'medical', 'proposal') and doc_type in ('wechat_file', 'wechat_image'):
+        if cat_key == 'medical' and defer_medical_dispatch:
+            dispatch_stats['deferred_medical'] = {
+                'file_name': safe_fname,
+                'rel_path': rel_path_hint or safe_fname,
+                'extracted_text': str(arch_dest.get('extracted_excerpt') or ''),
+                'file_meta': arch_dest.get('file_meta'),
+                'kb_doc_id': kb_doc.id,
+                'sent_at': sent_at,
+                'context_note': context_note,
+            }
+        else:
+            mem_hint, rel_hint, _ = resolve_member_hint_for_file(
+                cust,
+                rel_path=rel_path_hint or safe_fname,
+                file_name=safe_fname,
+                extracted_text=str(arch_dest.get('extracted_excerpt') or ''),
+                context_note=context_note,
+            )
+            sub = dispatch_single_file_to_crm_modules(
+                app,
+                db,
+                user,
+                cust,
+                file_name=safe_fname,
+                file_category=cat_key,
+                extracted_text=str(arch_dest.get('extracted_excerpt') or ''),
+                file_meta=arch_dest.get('file_meta'),
+                kb_doc_id=kb_doc.id,
+                sent_at=sent_at,
+                member_hint=mem_hint,
+                relation_hint=rel_hint,
+                rel_path_hint=rel_path_hint or safe_fname,
+                context_note=context_note,
+                visible_crm_fn=visible_crm,
+                upsert_customer_kb_doc_fn=upsert_customer_kb_doc,
+            )
+            dispatch_stats['policies_created'] = sub['policies']
+            dispatch_stats['medical_reports_created'] = sub['medical_reports']
+            dispatch_stats['proposals_created'] = sub['proposals']
     return kb_doc, arch_dest, dispatch_stats
 
 
@@ -2174,8 +2260,67 @@ def ingest_wechat_daily_to_followups(
                 day_plan.append((bucket, None))
 
         sync_clock = local_now_seconds()
-        if not day_plan:
-            # Nothing new since the last synced message -> skip media unpacking & AI analysis entirely (no repeated fetching)
+
+        # Pre-scan unarchived customer media files (deduplicating by actual SHA-256 in CRM instead of dropping
+        # unarchived files solely because chat text didn't change or `item_date < wm_date`!).
+        earliest_day = daily_buckets[0]['date']
+        eff_min_date = max(earliest_day, since_date) if (since_date and re.fullmatch(r'20\d{2}-\d{2}-\d{2}', since_date)) else earliest_day
+        media_refs = extract_chat_media_references(conv['raw_text'])
+        ref_by_rel = media_refs['by_rel']
+        existing_archived_shas = set() if (force or is_new_customer) else collect_customer_archived_media_shas(db, user, cust)
+
+        raw_media_list = list(conv.get('media_files') or [])
+        selected_media: list[tuple[dict[str, Any], dict[str, str], bytes]] = []
+        seen_batch_shas: set[str] = set()
+        for m_entry in raw_media_list:
+            rel_p = str(m_entry.get('rel_path') or '').replace('\\', '/')
+            fname = str(m_entry.get('file_name') or PurePosixPath(rel_p).name)
+            ref_hit = ref_by_rel.get(rel_p) or ref_by_rel.get(fname)
+            fn_meta = parse_media_filename_meta(fname)
+            disp_name = (ref_hit.get('file_name') if ref_hit and (rel_p.startswith('files/') or '/files/' in rel_p) else '') or fn_meta['display_name']
+            ext_low = PurePosixPath(disp_name).suffix.lower()
+            if ext_low not in ALLOWED_CRM_FILE_EXTS:
+                continue
+            item_date = (ref_hit.get('day') if ref_hit else '') or fn_meta['date']
+            is_in_images_dir = rel_p.startswith('images/') or '/images/' in rel_p
+            is_doc_or_files_dir = not is_in_images_dir
+
+            # For `images/` (where `prepare_images.py` exports ALL historical images), skip ancient unreferenced chat images
+            # outside `eff_min_date`; NEVER drop unarchived docs/ZIPs/PDFs in `files/` or customer root/subfolders,
+            # and NEVER drop unarchived files solely because `item_date < wm_date`!
+            if is_in_images_dir and ref_hit is None:
+                if item_date and item_date < eff_min_date:
+                    continue
+
+            raw_b = m_entry.get('raw_bytes')
+            if raw_b is None and m_entry.get('abs_path'):
+                try:
+                    raw_b = Path(str(m_entry['abs_path'])).read_bytes()
+                except OSError:
+                    continue
+            if not raw_b or len(raw_b) > MAX_CRM_FILE_BYTES:
+                continue
+            sha = hashlib.sha256(raw_b).hexdigest()
+            if sha in existing_archived_shas or sha in seen_batch_shas:
+                continue
+            seen_batch_shas.add(sha)
+
+            merged_meta = {
+                'display_name': disp_name,
+                'category_label': (ref_hit.get('category_label') if ref_hit else '') or '',
+                'sent_at': (ref_hit.get('sent_at') if ref_hit else '') or fn_meta['sent_at'],
+                'sender_role': (ref_hit.get('sender_role') if ref_hit else '') or fn_meta['sender_role'],
+                'sender_label': (ref_hit.get('sender_label') if ref_hit else '') or fn_meta['sender_label'],
+                'context_note': (ref_hit.get('context_note') if ref_hit else '') or '',
+                'is_doc_priority': '0' if is_doc_or_files_dir else '1',
+            }
+            selected_media.append((m_entry, merged_meta, raw_b))
+
+        # Prioritize `files/` & standalone customer-folder documents/ZIPs before `images/`
+        selected_media.sort(key=lambda pair: (pair[1]['is_doc_priority'], str(pair[0].get('rel_path') or '')))
+
+        if not day_plan and not selected_media:
+            # Nothing new in chats AND no unarchived files/images -> skip cleanly
             cust.payload = {**prev_cp, 'last_chat_sync_at': sync_clock}
             cust.updated_at = now()
             stats['customers_unchanged'] += 1
@@ -2185,7 +2330,7 @@ def ingest_wechat_daily_to_followups(
                 'percent': slice_end,
                 'target_percent': min(98, slice_end + 2),
                 'stage': 'customer_done',
-                'message': f'「{wname}」自上次同步以来没有新聊天，已跳过（{idx}/{total_customers}）',
+                'message': f'「{wname}」自上次同步以来没有新聊天与新文件，已跳过（{idx}/{total_customers}）',
                 'current_customer': wname,
                 'current_index': idx,
                 'total_customers': total_customers,
@@ -2226,7 +2371,7 @@ def ingest_wechat_daily_to_followups(
             'percent': max(10, slice_start + 1),
             'target_percent': max(slice_start + 2, media_pct),
             'stage': 'extracting_media',
-            'message': f'正在归档并识别第 {idx}/{total_customers} 位「{wname}」的往来文件正文与图片 OCR…',
+            'message': f'正在归档并识别第 {idx}/{total_customers} 位「{wname}」的 {len(selected_media)} 份往来文件与图片…',
             'current_customer': wname,
             'current_index': idx,
             'total_customers': total_customers,
@@ -2235,58 +2380,18 @@ def ingest_wechat_daily_to_followups(
         })
 
         # Step 1: Archive exchanged images & files (with multi-format extraction + OCR/Vision) BEFORE intent analysis!
-        earliest_day = daily_buckets[0]['date']
-        eff_min_date = max(earliest_day, since_date) if (since_date and re.fullmatch(r'20\d{2}-\d{2}-\d{2}', since_date)) else earliest_day
-        media_refs = extract_chat_media_references(conv['raw_text'])
-        ref_by_rel = media_refs['by_rel']
         archived_filenames: set[str] = set()
         cust_media_archived = 0
-
-        raw_media_list = list(conv.get('media_files') or [])
-        selected_media: list[tuple[dict[str, Any], dict[str, str]]] = []
-        for m_entry in raw_media_list:
-            rel_p = str(m_entry.get('rel_path') or '').replace('\\', '/')
-            fname = str(m_entry.get('file_name') or PurePosixPath(rel_p).name)
-            ref_hit = ref_by_rel.get(rel_p) or ref_by_rel.get(fname)
-            fn_meta = parse_media_filename_meta(fname)
-            item_date = (ref_hit.get('day') if ref_hit else '') or fn_meta['date']
-            is_in_files_dir = rel_p.startswith('files/') or '/files/' in rel_p
-            if wm_date and item_date and item_date < wm_date:
-                # Already archived during an earlier sync (before the last synced message) -> don't re-unpack/re-archive
-                continue
-            # Include if explicitly referenced in the exported chat window, in `files/`, or dated within active chat window
-            if ref_hit is None and not is_in_files_dir:
-                if item_date and item_date < eff_min_date:
-                    continue
-            merged_meta = {
-                'display_name': (ref_hit.get('file_name') if ref_hit and is_in_files_dir else '') or fn_meta['display_name'],
-                'category_label': (ref_hit.get('category_label') if ref_hit else '') or '',
-                'sent_at': (ref_hit.get('sent_at') if ref_hit else '') or fn_meta['sent_at'],
-                'sender_role': (ref_hit.get('sender_role') if ref_hit else '') or fn_meta['sender_role'],
-                'sender_label': (ref_hit.get('sender_label') if ref_hit else '') or fn_meta['sender_label'],
-                'context_note': (ref_hit.get('context_note') if ref_hit else '') or '',
-            }
-            selected_media.append((m_entry, merged_meta))
-
         cust_file_categories: dict[str, int] = {}
         cust_zip_unpacked = 0
         cust_policies_imported = 0
         cust_medical_imported = 0
         cust_proposals_imported = 0
-        # Keep up to 60 newest exchanged media items per customer sync so large folders sync briskly
-        for m_entry, m_meta in selected_media[-60:]:
-            raw_b = m_entry.get('raw_bytes')
-            if raw_b is None and m_entry.get('abs_path'):
-                try:
-                    raw_b = Path(str(m_entry['abs_path'])).read_bytes()
-                except OSError:
-                    continue
-            if not raw_b or len(raw_b) > MAX_CRM_FILE_BYTES:
-                continue
+        deferred_medical_items: list[dict[str, Any]] = []
+
+        for m_entry, m_meta, raw_b in selected_media[:120]:
             disp_name = m_meta['display_name']
             ext_low = PurePosixPath(disp_name).suffix.lower()
-            if ext_low not in ALLOWED_CRM_FILE_EXTS:
-                continue
             rel_key = str(m_entry.get('rel_path') or disp_name).replace('\\', '/')
             is_in_files = rel_key.startswith('files/') or '/files/' in rel_key
             dtype = 'wechat_image' if (ext_low in MEDIA_IMAGE_EXTENSIONS and not is_in_files) else 'wechat_file'
@@ -2316,7 +2421,10 @@ def ingest_wechat_daily_to_followups(
                 context_note=m_meta['context_note'],
                 category_hint=m_meta.get('category_label') or '',
                 rel_path_hint=rel_key,
+                defer_medical_dispatch=True,
             )
+            if isinstance(disp_stats.get('deferred_medical'), dict):
+                deferred_medical_items.append(disp_stats['deferred_medical'])
             cat_lbl = arch_dest.get('file_category_label') or '往来资料'
             cust_file_categories[cat_lbl] = cust_file_categories.get(cat_lbl, 0) + 1
             stats['file_categories'][cat_lbl] = stats['file_categories'].get(cat_lbl, 0) + 1
@@ -2340,38 +2448,145 @@ def ingest_wechat_daily_to_followups(
             archived_filenames.add(PurePosixPath(rel_key).name.lower())
             cust_media_archived += 1 + unpacked_n
 
-        # Also record `[文件] xxx.pdf` mentions from chat text if WeChat hadn't cached the raw file on disk yet
-        for f_mention in media_refs['file_mentions'][-30:]:
-            if since_date and f_mention.get('day') and f_mention['day'] < since_date:
-                continue
-            if wm_date and f_mention.get('day') and f_mention['day'] < wm_date:
-                continue
-            fm_name = f_mention['file_name']
-            if fm_name.lower() in archived_filenames:
-                continue
-            fm_ext = PurePosixPath(fm_name).suffix.lower()
-            if fm_ext and fm_ext not in ALLOWED_CRM_FILE_EXTS:
-                continue
-            _, arch_dest = archive_customer_exchange_media(
+        # Batch-dispatch all archived medical files/images grouped by family member (1 consolidated timeline per member!)
+        if deferred_medical_items:
+            _emit({
+                'percent': max(10, slice_start + 2),
+                'target_percent': max(slice_start + 3, media_pct),
+                'stage': 'extracting_media',
+                'message': f'正在为「{wname}」汇总 {len(deferred_medical_items)} 份体检/病历原件并生成家庭成员异常时间线…',
+                'current_customer': wname,
+                'current_index': idx,
+                'total_customers': total_customers,
+                'completed_customers': idx - 1,
+                'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
+            })
+            batched_med_n = batch_dispatch_medical_files_to_crm(
                 app,
                 db,
                 user,
                 cust,
-                file_name=fm_name,
-                raw_bytes=None,
-                doc_type='wechat_file',
-                sender_role=f_mention['sender_role'],
-                sender_label=f_mention['sender_label'],
-                sent_at=f_mention['sent_at'],
-                context_note=f_mention['context_note'],
-                category_hint=f_mention.get('category_label') or '',
+                medical_items=deferred_medical_items,
+                visible_crm_fn=visible_crm,
             )
-            cat_lbl = arch_dest.get('file_category_label') or '往来资料'
-            cust_file_categories[cat_lbl] = cust_file_categories.get(cat_lbl, 0) + 1
-            stats['file_categories'][cat_lbl] = stats['file_categories'].get(cat_lbl, 0) + 1
-            archived_filenames.add(fm_name.lower())
-            cust_media_archived += 1
-            stats['kb_docs_written'] += 1
+            cust_medical_imported += batched_med_n
+            stats['medical_reports_imported'] += batched_med_n
+
+        # Also record `[文件] xxx.pdf` mentions from chat text if WeChat hadn't cached the raw file on disk yet
+        if day_plan:
+            for f_mention in media_refs['file_mentions'][-30:]:
+                if since_date and f_mention.get('day') and f_mention['day'] < since_date:
+                    continue
+                if wm_date and f_mention.get('day') and f_mention['day'] < wm_date:
+                    continue
+                fm_name = f_mention['file_name']
+                if fm_name.lower() in archived_filenames:
+                    continue
+                fm_ext = PurePosixPath(fm_name).suffix.lower()
+                if fm_ext and fm_ext not in ALLOWED_CRM_FILE_EXTS:
+                    continue
+                _, arch_dest = archive_customer_exchange_media(
+                    app,
+                    db,
+                    user,
+                    cust,
+                    file_name=fm_name,
+                    raw_bytes=None,
+                    doc_type='wechat_file',
+                    sender_role=f_mention['sender_role'],
+                    sender_label=f_mention['sender_label'],
+                    sent_at=f_mention['sent_at'],
+                    context_note=f_mention['context_note'],
+                    category_hint=f_mention.get('category_label') or '',
+                )
+                cat_lbl = arch_dest.get('file_category_label') or '往来资料'
+                cust_file_categories[cat_lbl] = cust_file_categories.get(cat_lbl, 0) + 1
+                stats['file_categories'][cat_lbl] = stats['file_categories'].get(cat_lbl, 0) + 1
+                archived_filenames.add(fm_name.lower())
+                cust_media_archived += 1
+                stats['kb_docs_written'] += 1
+
+        # Media-only incremental sync (chat messages didn't change, only new files/images were archived!)
+        if not day_plan:
+            should_refresh_ai = bool(
+                (cust_medical_imported or cust_policies_imported or cust_proposals_imported)
+                or not (cust.payload or {}).get('ai_insight')
+            )
+            insight_obj = dict((cust.payload or {}).get('ai_insight') or {})
+            if should_refresh_ai and analysis_buckets:
+                media_excerpts = collect_customer_kb_media_excerpts(
+                    db,
+                    user,
+                    customer_id=cust.id,
+                    category_id=dest['category_id'],
+                )
+                analysis = analyze_customer_mindset_and_daily_logs(
+                    app,
+                    db,
+                    user,
+                    wechat_name=wname,
+                    daily_buckets=analysis_buckets,
+                    config=cfg,
+                    owner_manual_text=owner_manual,
+                    existing_customer=cust.payload if not is_new_customer else None,
+                    wechat_tags=conv.get('wechat_tags') or [],
+                    media_excerpts=media_excerpts,
+                )
+                insight_obj = {
+                    'ai_mode': analysis.get('ai_mode') or 'heuristic',
+                    'thought_process': analysis['thought_process'],
+                    'intent_level': analysis['intent_level'],
+                    'intent_signals': analysis['intent_signals'],
+                    'key_concerns': analysis['key_concerns'],
+                    'recommended_strategy': analysis['recommended_strategy'],
+                    'customer_needs': analysis.get('customer_needs') or '',
+                    'health_mentions': analysis.get('health_mentions') or '',
+                    'family_mentions': analysis.get('family_mentions') or '',
+                    'total_days': len(analysis_buckets),
+                    'total_messages': total_msgs,
+                    'analyzed_media_count': int(analysis.get('analyzed_media_count') or 0),
+                    'date_range': f"{analysis_buckets[0]['date']} ~ {latest_day}" if len(analysis_buckets) > 1 else latest_day,
+                    'analyzed_at': ts_now,
+                }
+            cp_now = dict(cust.payload or {})
+            if insight_obj:
+                cp_now['ai_insight'] = insight_obj
+            cp_now['last_chat_sync_at'] = sync_clock
+            cust.payload = cp_now
+            cust.updated_at = now()
+            db.flush()
+            stats['days_unchanged'] += cust_days_unchanged
+            stats['customers_synced'] += 1
+            stats['customers'].append({
+                'customer_id': cust.id,
+                'wechat_name': wname,
+                'is_new': is_new_customer,
+                'kb_category_path': cp_now.get('kb_category_path') or dest['category_path'],
+                'days': [],
+                'days_created': 0,
+                'days_updated': 0,
+                'days_unchanged': cust_days_unchanged,
+                'media_archived': cust_media_archived,
+                'zip_unpacked_files': cust_zip_unpacked,
+                'policies_imported': cust_policies_imported,
+                'medical_reports_imported': cust_medical_imported,
+                'proposals_imported': cust_proposals_imported,
+                'file_categories': cust_file_categories,
+                'message_count': total_msgs,
+                'ai_insight': insight_obj,
+            })
+            _emit({
+                'percent': slice_end,
+                'target_percent': min(98, slice_end + 2),
+                'stage': 'customer_done',
+                'message': f'已完成 {idx}/{total_customers}：「{wname}」（补同步归档 {cust_media_archived} 份文件/图片）',
+                'current_customer': wname,
+                'current_index': idx,
+                'total_customers': total_customers,
+                'completed_customers': idx,
+                'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
+            })
+            continue
 
         media_excerpts = collect_customer_kb_media_excerpts(
             db,
@@ -3364,6 +3579,12 @@ def _customer_match_aliases(cust: Record) -> list[tuple[str, int]]:
             t_low = tok.strip().lower()
             if len(t_low) >= 2 and t_low not in _GENERIC_CUSTOMER_TOKENS and not t_low.isdigit():
                 aliases[t_low] = max(aliases.get(t_low, 0), base_w - 10 + min(16, len(t_low) * 2))
+        # Also strip emoji / symbols (e.g. `花花💋[CCC]` -> `花花`) so plain-name folders match cleanly
+        plain_stripped = re.sub(r'[^\u4e00-\u9fffA-Za-z0-9]+', ' ', stripped).strip()
+        for tok in plain_stripped.split():
+            t_low = tok.strip().lower()
+            if len(t_low) >= 2 and t_low not in _GENERIC_CUSTOMER_TOKENS and not t_low.isdigit():
+                aliases[t_low] = max(aliases.get(t_low, 0), base_w - 18 + min(14, len(t_low) * 2))
     phone = re.sub(r'\D+', '', str(p.get('phone') or ''))
     if len(phone) >= 7:
         aliases[phone] = 110
@@ -3501,6 +3722,7 @@ def smart_sync_local_files_to_customer_kb(
     folder_hint_cust = _match_best_customer_for_text(PurePosixPath((dir_label or dir_path).replace('\\', '/')).name, customer_index)
 
     per_cust: dict[str, dict[str, Any]] = {}
+    deferred_med_by_cust: dict[str, tuple[Record, list[dict[str, Any]]]] = {}
     unmatched_files: list[str] = []
     matched_files = 0
     total_unpacked = 0
@@ -3559,7 +3781,10 @@ def smart_sync_local_files_to_customer_kb(
             sent_at=business_today(),
             context_note=f'本地目录智能匹配同步（{rel_norm}）',
             rel_path_hint=rel_norm,
+            defer_medical_dispatch=True,
         )
+        if isinstance(disp_stats.get('deferred_medical'), dict):
+            deferred_med_by_cust.setdefault(chosen_cust.id, (chosen_cust, []))[1].append(disp_stats['deferred_medical'])
         matched_files += 1
         unpacked_n = int(disp_stats.get('unpacked_files') or 0)
         pol_n = int(disp_stats.get('policies_created') or 0)
@@ -3583,6 +3808,16 @@ def smart_sync_local_files_to_customer_kb(
         bucket['unpacked_files'] += unpacked_n
         cat_lbl = str(arch_dest.get('file_category_label') or '往来资料')
         bucket['categories'][cat_lbl] = bucket['categories'].get(cat_lbl, 0) + 1
+
+    for _, (mcust, m_items) in deferred_med_by_cust.items():
+        total_medical += batch_dispatch_medical_files_to_crm(
+            app,
+            db,
+            user,
+            mcust,
+            medical_items=m_items,
+            visible_crm_fn=visible_crm,
+        )
 
     db.flush()
     if audit_fn and matched_files:
