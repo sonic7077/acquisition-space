@@ -910,96 +910,139 @@ button.primary.crm-solid-danger-btn:active:not(:disabled) {
 
 /* Clean Continuous PDF-Structured Writing-Block Paper Typography */
 .crm-med-doc-paper {
-  padding: 26px 30px 28px;
+  padding: 28px 34px 32px;
   background: #ffffff;
   color: #1e293b;
-  font-size: 13.5px;
-  line-height: 1.78;
+  font-size: 14px;
+  line-height: 1.82;
   text-align: left;
 }
 
 @media (max-width: 640px) {
   .crm-med-doc-paper {
-    padding: 16px 15px 18px;
+    padding: 18px 16px 20px;
   }
 }
 
+/* L1 Main Document Title */
 .crm-med-pdf-doctitle {
-  margin: 0 0 10px;
-  font-size: 20px;
+  margin: 0 0 6px;
+  font-size: 24px;
   font-weight: 800;
   color: #0f172a;
-  line-height: 1.35;
+  line-height: 1.32;
+  letter-spacing: -0.25px;
 }
 
+/* L1 Subtitle / Headline */
 .crm-med-doc-h1 {
-  margin: 0 0 14px;
-  font-size: 22px;
-  font-weight: 800;
-  color: #0f172a;
-  line-height: 1.38;
-  letter-spacing: -0.2px;
+  margin: 0 0 16px;
+  padding-bottom: 12px;
+  border-bottom: 1.5px solid #e2e8f0;
+  font-size: 15.5px;
+  font-weight: 600;
+  color: #475569;
+  line-height: 1.45;
 }
 
+/* Scope & Disclaimer Metadata Callout */
 .crm-med-doc-intro {
-  margin: 0 0 22px;
-  font-size: 13.5px;
-  color: #334155;
+  margin: 0 0 24px;
+  padding: 10px 14px;
+  background: #f8fafc;
+  border-left: 3px solid #94a3b8;
+  border-radius: 0 6px 6px 0;
+  font-size: 13px;
+  color: #475569;
   line-height: 1.78;
 }
 
 .crm-med-doc-section {
-  margin-top: 22px;
+  margin-top: 26px;
 }
 
+/* L2 Major Chapter Heading (总体判断 / 异常问题分项时间线 / 建议优先顺序 / 需要尽快就医的情况 / 资料来源) */
 .crm-med-doc-h2 {
-  margin: 0 0 10px;
-  font-size: 17.5px;
-  font-weight: 800;
+  margin: 0 0 12px;
+  padding: 0 0 6px 10px;
+  border-left: 3.5px solid #0f766e;
+  border-bottom: 1px solid #f1f5f9;
+  font-size: 18px;
+  font-weight: 700;
+  color: #0f172a;
+  line-height: 1.4;
+}
+
+/* L3 Individual Abnormality Subsection */
+.crm-med-issue-block {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid #f1f5f9;
+}
+
+.crm-med-issue-block.is-first {
+  margin-top: 10px;
+  padding-top: 0;
+  border-top: 0;
+}
+
+.crm-med-issue-h2 {
+  margin: 0 0 8px;
+  font-size: 15.5px;
+  font-weight: 700;
   color: #0f172a;
   line-height: 1.42;
 }
 
+/* L4.5 Subsection Focus Heading (目前重点) */
 .crm-med-doc-h3 {
-  margin: 14px 0 8px;
-  font-size: 14px;
-  font-weight: 800;
-  color: #0f172a;
+  margin: 12px 0 6px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #0f766e;
   line-height: 1.45;
 }
 
+/* L4 Conclusion Callout Strip (项目结论) */
 .crm-med-pdf-conclusion {
   margin: 0 0 12px;
-  font-size: 13.6px;
-  font-weight: 700;
+  padding: 8px 12px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  font-size: 14px;
+  font-weight: 600;
   color: #0f172a;
-  line-height: 1.74;
+  line-height: 1.72;
 }
 
 .crm-med-doc-p {
   margin: 0 0 10px;
+  font-size: 14px;
   color: #1e293b;
-  line-height: 1.76;
+  line-height: 1.82;
 }
 
 .crm-med-doc-ul,
 .crm-med-doc-ol {
-  margin: 6px 0 12px;
+  margin: 6px 0 14px;
   padding-left: 22px;
+  font-size: 14px;
   color: #1e293b;
   display: grid;
-  gap: 5px;
+  gap: 6px;
 }
 
 .crm-med-doc-ul li,
 .crm-med-doc-ol li {
-  line-height: 1.74;
+  line-height: 1.8;
 }
 
 .crm-med-src-group-title {
-  margin: 12px 0 6px;
-  color: #1e293b;
-  font-size: 13.5px;
+  margin: 14px 0 6px;
+  color: #334155;
+  font-size: 14px;
+  font-weight: 600;
 }
 
 button.crm-med-src-link,
@@ -1013,6 +1056,7 @@ a.crm-med-src-link {
   background: transparent;
   box-shadow: none;
   font: inherit;
+  font-size: 13.5px;
   color: #1d4ed8;
   text-decoration: underline;
   cursor: pointer;
@@ -1050,14 +1094,14 @@ a.crm-btn-link.crm-med-export-pdf-btn:hover {
 table.crm-med-doc-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: 13.5px;
 }
 
 table.crm-med-doc-table th {
   background: #f8fafc;
-  color: #0f172a;
-  font-weight: 700;
-  font-size: 12.8px;
+  color: #334155;
+  font-weight: 600;
+  font-size: 13px;
   padding: 9px 12px;
   text-align: left !important;
   border-bottom: 1.5px solid #cbd5e1;
@@ -1068,7 +1112,7 @@ table.crm-med-doc-table td {
   text-align: left !important;
   vertical-align: top;
   color: #1e293b;
-  line-height: 1.66;
+  line-height: 1.7;
   border-bottom: 1px solid #e2e8f0;
 }
 

@@ -2893,6 +2893,36 @@ def test_medical_report_replaces_mother_and_appellations_with_examinee_real_name
         assert '张秀兰既往子宫肌瘤术后' in jg0
         assert '母亲自述' not in up_rep['ai_summary']
 
+    # 4) Verify typography cleanup helpers: no `1. 1.` double numbering, no stray `**`, no duplicate intro prefix
+    from backend.app.crm.medical_pdf import (
+        clean_overall_judgment_item,
+        clean_priority_order_item,
+        format_inline_md_to_html,
+        render_medical_timeline_pdf_html,
+    )
+
+    assert clean_priority_order_item('**1. 双侧甲状腺结节｜报告依据：**第2页') == '**双侧甲状腺结节｜报告依据：**第2页'
+    assert clean_priority_order_item('2. 2. 血压增高｜报告依据：144/94') == '血压增高｜报告依据：144/94'
+    assert clean_overall_judgment_item('资料明确记载的主要问题包括：腰椎退行性改变') == '腰椎退行性改变'
+    rendered_inline = format_inline_md_to_html('**超体重｜报告依据：**BMI 26.9，并**注意监测肝功能”')
+    assert '<strong>超体重｜报告依据：</strong>' in rendered_inline
+    assert '**' not in rendered_inline
+    pdf_html = render_medical_timeline_pdf_html({
+        'doc_title': '宁乐容的异常分析总结',
+        'headline': '宁乐容｜异常问题时间线总结',
+        'scope_paragraph': '资料时间为2022年2月8日。',
+        'overall_judgments': ['资料明确记载的主要问题包括：腰椎退行性改变。'],
+        'issue_sections': [{'issue_name': '双侧甲状腺结节', 'conclusion': 'TI-RADS 3级', 'records': [], 'focus_points': ['定期复查']}],
+        'priority_order': ['**1. 双侧甲状腺结节｜报告依据：**TI-RADS 3级，并**注意监测”'],
+        'urgent_notice': '现有报告未提供紧急就医提示',
+        'source_groups': [],
+    })
+    assert '1. 1.' not in pdf_html
+    assert '**' not in pdf_html
+    assert '<li>腰椎退行性改变。</li>' in pdf_html
+    assert '异常问题分项时间线' in pdf_html
+
+
 
 
 

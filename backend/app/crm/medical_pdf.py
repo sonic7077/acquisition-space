@@ -282,15 +282,16 @@ def replace_report_appellations_with_real_name(
 
 
 def strip_md_bold(text: str) -> str:
-    """Strip inline Markdown `**...**` (including tolerant spaces like `**需复查： **`) to plain text."""
+    """Strip inline Markdown `**...**` (including tolerant spaces & unmatched stray `**`) to plain text."""
     s = str(text or '').strip()
-    s = re.sub(r'\*\*\s*(.+?)\s*\*\*', r'\1', s)
-    s = re.sub(r'__\s*(.+?)\s*__', r'\1', s)
+    s = re.sub(r'\*\*\s*([^*]+?)\s*\*\*', r'\1', s)
+    s = re.sub(r'__\s*([^_]+?)\s*__', r'\1', s)
+    s = s.replace('**', '')
     return s.strip()
 
 
 def format_inline_md_to_html(text: str) -> str:
-    """Escape HTML and convert Markdown `**...**` (including `**需复查： **`) into `<strong>...</strong>`."""
+    """Escape HTML and convert Markdown `**...**` into `<strong>...</strong>`, stripping any stray unclosed `**`."""
     raw = str(text or '').strip()
     if not raw:
         return ''
@@ -298,12 +299,34 @@ def format_inline_md_to_html(text: str) -> str:
     last = 0
     for m in re.finditer(r'\*\*\s*([^*]+?)\s*\*\*', raw):
         if m.start() > last:
-            tokens.append(html.escape(raw[last:m.start()]))
+            tokens.append(html.escape(raw[last:m.start()].replace('**', '')))
         tokens.append(f'<strong>{html.escape(m.group(1))}</strong>')
         last = m.end()
     if last < len(raw):
-        tokens.append(html.escape(raw[last:]))
+        tokens.append(html.escape(raw[last:].replace('**', '')))
     return ''.join(tokens)
+
+
+def clean_priority_order_item(raw: str) -> str:
+    """Strip redundant leading list numbering (`1. `, `1. 1. `, `**1. ...**`) so `<ol>` never prints `1. 1.`."""
+    s = str(raw or '').strip()
+    if not s:
+        return ''
+    # Repeatedly strip both plain and bold-wrapped leading numeric prefixes
+    for _ in range(3):
+        prev = s
+        s = re.sub(r'^\s*(?:\d+\s*[\.\、\)\）]\s*)+', '', s)
+        s = re.sub(r'^\*\*\s*(?:\d+\s*[\.\、\)\）]\s*)+', '**', s)
+        if s == prev:
+            break
+    return s.strip()
+
+
+def clean_overall_judgment_item(raw: str) -> str:
+    """Strip duplicated intro prefix (`资料明确记载的主要问题包括：`) from bullet items."""
+    s = strip_md_bold(raw)
+    s = re.sub(r'^(?:资料明确记载的主要问题包括|报告明确记载的主要问题包括|主要问题包括|总体判断)\s*[：:]\s*', '', s).strip()
+    return s
 
 
 def clean_conclusion_text(raw: str) -> str:
@@ -527,7 +550,8 @@ def build_priority_order_items(
 ) -> list[str]:
     """Build the numbered `建议优先顺序` items strictly following original report advice boundaries."""
     if isinstance(explicit_priority_order, list) and explicit_priority_order:
-        cleaned = [str(x).strip() for x in explicit_priority_order if str(x).strip()]
+        cleaned = [clean_priority_order_item(str(x)) for x in explicit_priority_order]
+        cleaned = [c for c in cleaned if c]
         if cleaned:
             return cleaned
 
@@ -590,9 +614,9 @@ def render_pdf_structured_markdown(td: dict[str, Any]) -> str:
     doc_title = str(td.get('doc_title') or '本人的异常分析总结').strip()
     headline = str(td.get('headline') or '受检人｜异常问题时间线总结').strip()
     scope_p = str(td.get('scope_paragraph') or '').strip()
-    judgments = [str(x).strip() for x in (td.get('overall_judgments') or []) if str(x).strip()]
+    judgments = [clean_overall_judgment_item(str(x)) for x in (td.get('overall_judgments') or []) if clean_overall_judgment_item(str(x))]
     sections = [s for s in (td.get('issue_sections') or []) if isinstance(s, dict)]
-    priorities = [str(x).strip() for x in (td.get('priority_order') or []) if str(x).strip()]
+    priorities = [clean_priority_order_item(str(x)) for x in (td.get('priority_order') or []) if clean_priority_order_item(str(x))]
     urgent = str(td.get('urgent_notice') or '现有报告未提供紧急就医提示').strip().rstrip('。') + '。'
     source_groups = [g for g in (td.get('source_groups') or []) if isinstance(g, dict)]
 
@@ -874,7 +898,11 @@ def normalize_or_upgrade_medical_timeline(
         scope_paragraph = f'{range_prefix}，均为历史医疗资料，不能代表当前状态。{dedup_tail.rstrip("。")}。{gap_extra}'.strip()
 
     scope_paragraph = _sub_name(scope_paragraph)
-    overall_judgments = [_sub_name(strip_md_bold(str(x).strip())) for x in (td.get('overall_judgments') or []) if str(x).strip()]
+    overall_judgments = [
+        _sub_name(clean_overall_judgment_item(str(x)))
+        for x in (td.get('overall_judgments') or [])
+        if clean_overall_judgment_item(str(x))
+    ]
     if not overall_judgments and norm_sections:
         for sec in norm_sections:
             c_txt = sec['conclusion'].rstrip('。') + '。'
@@ -948,9 +976,9 @@ def render_medical_timeline_pdf_html(
     doc_title = html.escape(str(td.get('doc_title') or '本人的异常分析总结'))
     headline = html.escape(str(td.get('headline') or '受检人｜异常问题时间线总结'))
     scope_p = format_inline_md_to_html(str(td.get('scope_paragraph') or ''))
-    judgments = [str(x).strip() for x in (td.get('overall_judgments') or []) if str(x).strip()]
+    judgments = [clean_overall_judgment_item(str(x)) for x in (td.get('overall_judgments') or []) if clean_overall_judgment_item(str(x))]
     sections = [s for s in (td.get('issue_sections') or []) if isinstance(s, dict)]
-    priorities = [str(x).strip() for x in (td.get('priority_order') or []) if str(x).strip()]
+    priorities = [clean_priority_order_item(str(x)) for x in (td.get('priority_order') or []) if clean_priority_order_item(str(x))]
     urgent = format_inline_md_to_html(str(td.get('urgent_notice') or '现有报告未提供紧急就医提示').rstrip('。') + '。')
     source_groups = [g for g in (td.get('source_groups') or []) if isinstance(g, dict)]
     clean_base = base_url.rstrip('/')
@@ -974,26 +1002,29 @@ def render_medical_timeline_pdf_html(
         '  color: #1e293b;',
         '  background: #ffffff;',
         '  font-size: 13.5px;',
-        '  line-height: 1.76;',
+        '  line-height: 1.8;',
         '  -webkit-print-color-adjust: exact;',
         '  print-color-adjust: exact;',
         '}',
         '.pdf-container { max-width: 760px; margin: 0 auto; }',
-        '.doc-role-title { font-size: 22px; font-weight: 800; color: #0f172a; margin: 0 0 12px; line-height: 1.35; }',
-        'h1.main-headline { font-size: 24px; font-weight: 800; color: #0f172a; margin: 0 0 16px; line-height: 1.36; letter-spacing: -0.2px; }',
-        'p.scope-intro { margin: 0 0 22px; color: #334155; font-size: 13.5px; line-height: 1.78; }',
-        'h2.sec-h2 { font-size: 18px; font-weight: 800; color: #0f172a; margin: 24px 0 10px; line-height: 1.4; break-after: avoid; page-break-after: avoid; }',
-        'h3.sec-h3 { font-size: 14.2px; font-weight: 800; color: #0f172a; margin: 14px 0 8px; line-height: 1.45; break-after: avoid; page-break-after: avoid; }',
-        'p.body-p { margin: 0 0 10px; color: #1e293b; }',
-        'p.item-conclusion { margin: 0 0 12px; font-weight: 700; color: #0f172a; font-size: 13.6px; line-height: 1.72; break-after: avoid; page-break-after: avoid; }',
-        'ul.bullet-list, ol.num-list { margin: 6px 0 14px; padding-left: 22px; color: #1e293b; }',
-        'ul.bullet-list li, ol.num-list li { margin-bottom: 5px; line-height: 1.74; }',
-        'table.timeline-table { width: 100%; border-collapse: collapse; margin: 10px 0 16px; font-size: 12.6px; }',
+        '.doc-role-title { font-size: 22px; font-weight: 800; color: #0f172a; margin: 0 0 6px; line-height: 1.32; letter-spacing: -0.2px; }',
+        'h1.main-headline { font-size: 15px; font-weight: 600; color: #475569; margin: 0 0 16px; padding-bottom: 12px; border-bottom: 1.5px solid #e2e8f0; line-height: 1.45; }',
+        'p.scope-intro { margin: 0 0 22px; padding: 10px 14px; background: #f8fafc; border-left: 3px solid #94a3b8; border-radius: 0 6px 6px 0; color: #475569; font-size: 12.5px; line-height: 1.78; }',
+        'h2.sec-h2 { font-size: 17px; font-weight: 700; color: #0f172a; margin: 26px 0 12px; padding: 0 0 6px 10px; border-left: 3.5px solid #0f766e; border-bottom: 1px solid #f1f5f9; line-height: 1.4; break-after: avoid; page-break-after: avoid; }',
+        'h3.issue-h2 { font-size: 15px; font-weight: 700; color: #0f172a; margin: 18px 0 8px; padding-top: 12px; border-top: 1px solid #f1f5f9; line-height: 1.42; break-after: avoid; page-break-after: avoid; }',
+        'h3.issue-h2.is-first { margin-top: 12px; padding-top: 0; border-top: 0; }',
+        'h4.sec-h3 { font-size: 13px; font-weight: 700; color: #0f766e; margin: 12px 0 6px; line-height: 1.45; break-after: avoid; page-break-after: avoid; }',
+        'p.body-p { margin: 0 0 10px; color: #1e293b; font-size: 13.5px; line-height: 1.8; }',
+        'p.item-conclusion { margin: 0 0 12px; padding: 8px 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; font-weight: 600; color: #0f172a; font-size: 13.5px; line-height: 1.72; break-after: avoid; page-break-after: avoid; }',
+        'ul.bullet-list, ol.num-list { margin: 6px 0 14px; padding-left: 22px; color: #1e293b; font-size: 13.5px; }',
+        'ul.bullet-list li, ol.num-list li { margin-bottom: 6px; line-height: 1.78; }',
+        'table.timeline-table { width: 100%; border-collapse: collapse; margin: 10px 0 16px; font-size: 13px; }',
         'table.timeline-table thead { display: table-header-group; }',
         'table.timeline-table th {',
         '  background: #f8fafc;',
-        '  color: #0f172a;',
-        '  font-weight: 700;',
+        '  color: #334155;',
+        '  font-weight: 600;',
+        '  font-size: 12.5px;',
         '  text-align: left;',
         '  padding: 9px 11px;',
         '  border-bottom: 1.5px solid #cbd5e1;',
@@ -1003,14 +1034,14 @@ def render_medical_timeline_pdf_html(
         '  vertical-align: top;',
         '  text-align: left;',
         '  color: #1e293b;',
-        '  line-height: 1.66;',
+        '  line-height: 1.7;',
         '  border-bottom: 1px solid #e2e8f0;',
         '}',
         'table.timeline-table tr { break-inside: avoid; page-break-inside: avoid; }',
-        'table.timeline-table td.col-date { width: 84px; color: #334155; font-variant-numeric: tabular-nums; }',
+        'table.timeline-table td.col-date { width: 88px; color: #475569; font-variant-numeric: tabular-nums; }',
         'table.timeline-table td.col-finding { width: 57%; }',
-        'p.src-group-title { margin: 12px 0 6px; color: #1e293b; font-weight: 500; break-after: avoid; page-break-after: avoid; }',
-        'a.src-link { color: #1d4ed8; text-decoration: underline; }',
+        'p.src-group-title { margin: 14px 0 6px; color: #334155; font-size: 13.5px; font-weight: 600; break-after: avoid; page-break-after: avoid; }',
+        'a.src-link { color: #1d4ed8; font-size: 13px; text-decoration: underline; }',
         '</style>',
         '</head>',
         '<body>',
@@ -1030,13 +1061,17 @@ def render_medical_timeline_pdf_html(
     else:
         parts.append(f'<p class="body-p">{format_inline_md_to_html(str(td.get("overview") or ""))}</p>')
 
-    for sec in sections:
+    if sections:
+        parts.append('<h2 class="sec-h2">异常问题分项时间线</h2>')
+
+    for s_idx, sec in enumerate(sections, start=1):
         iname = html.escape(strip_md_bold(str(sec.get('issue_name') or '异常关注项')))
         concl = clean_conclusion_text(str(sec.get('conclusion') or ''))
         recs = [r for r in (sec.get('records') or []) if isinstance(r, dict)]
         recs.sort(key=lambda r: str(r.get('date') or ''))
 
-        parts.append(f'<h2 class="sec-h2">{iname}</h2>')
+        first_cls = ' is-first' if s_idx == 1 else ''
+        parts.append(f'<h3 class="issue-h2{first_cls}">{s_idx}. {iname}</h3>')
         if concl:
             parts.append(f'<p class="item-conclusion">项目结论：{html.escape(concl)}</p>')
 
@@ -1071,7 +1106,7 @@ def render_medical_timeline_pdf_html(
             if s_note:
                 parts.append(f'<p class="body-p">{format_inline_md_to_html(s_note)}</p>')
 
-        parts.append('<h3 class="sec-h3">目前重点</h3>')
+        parts.append('<h4 class="sec-h3">目前重点</h4>')
         f_pts = [str(x).strip() for x in (sec.get('focus_points') or []) if str(x).strip()]
         if not f_pts:
             f_pts = [str(sec.get('current_focus') or '报告未提供进一步检查或复查建议，建议携原报告向医生确认。')]

@@ -242,6 +242,23 @@ function formatCnDateRangeFront(dateRange: string): { text: string; isMulti: boo
   return { text: formatCnDateFront(parts[0]), isMulti: false };
 }
 
+function cleanPriorityItemFront(raw: string): string {
+  let s = String(raw || "").trim();
+  for (let i = 0; i < 3; i += 1) {
+    const prev = s;
+    s = s.replace(/^\s*(?:\d+\s*[.、)）]\s*)+/, "");
+    s = s.replace(/^\*\*\s*(?:\d+\s*[.、)）]\s*)+/, "**");
+    if (s === prev) break;
+  }
+  return s.trim();
+}
+
+function cleanOverallJudgmentFront(raw: string): string {
+  return stripInlineMd(String(raw || ""))
+    .replace(/^(?:资料明确记载的主要问题包括|报告明确记载的主要问题包括|主要问题包括|总体判断)\s*[：:]\s*/, "")
+    .trim();
+}
+
 function renderInlineMdNodes(raw: string): ReactNode {
   const text = String(raw || "").trim();
   if (!text) return null;
@@ -252,15 +269,15 @@ function renderInlineMdNodes(raw: string): ReactNode {
   let keyIdx = 0;
   while ((match = regex.exec(text)) !== null) {
     if (match.index > lastIdx) {
-      nodes.push(text.slice(lastIdx, match.index));
+      nodes.push(text.slice(lastIdx, match.index).replace(/\*\*/g, ""));
     }
     nodes.push(<strong key={`b-${keyIdx++}`}>{match[1]}</strong>);
     lastIdx = regex.lastIndex;
   }
   if (lastIdx < text.length) {
-    nodes.push(text.slice(lastIdx));
+    nodes.push(text.slice(lastIdx).replace(/\*\*/g, ""));
   }
-  return nodes.length > 0 ? nodes : text;
+  return nodes.length > 0 ? nodes : text.replace(/\*\*/g, "");
 }
 
 const GENERIC_MEMBER_NAMES_FRONT = new Set([
@@ -608,7 +625,7 @@ function buildMedicalTimelineView(rep: Row, customerName?: string, memberMedDocs
 
   const overallJudgments: string[] =
     Array.isArray(td.overall_judgments) && td.overall_judgments.length > 0
-      ? td.overall_judgments.map((x: any) => stripInlineMd(String(x || ""))).filter(Boolean)
+      ? td.overall_judgments.map((x: any) => cleanOverallJudgmentFront(String(x || ""))).filter(Boolean)
       : issueSections.map((s) =>
           s.conclusion.includes(s.issueName)
             ? `${s.conclusion.replace(/[。]+$/, "")}。`
@@ -621,7 +638,7 @@ function buildMedicalTimelineView(rep: Row, customerName?: string, memberMedDocs
 
   let priorityOrder: string[] =
     Array.isArray(td.priority_order) && td.priority_order.length > 0
-      ? td.priority_order.map((x: any) => String(x || "").trim()).filter(Boolean)
+      ? td.priority_order.map((x: any) => cleanPriorityItemFront(String(x || ""))).filter(Boolean)
       : [];
   if (priorityOrder.length === 0) {
     const ranked: string[] = [];
@@ -3115,60 +3132,70 @@ export default function CrmCustomers(
                               )}
                             </section>
 
-                            {view.issueSections.map((sec, sIdx) => (
-                              <section className="crm-med-doc-section" key={sIdx}>
-                                <h4 className="crm-med-doc-h2">{sec.issueName}</h4>
-                                {sec.conclusion && (
-                                  <p className="crm-med-pdf-conclusion">项目结论：{sec.conclusion}</p>
-                                )}
+                            {view.issueSections.length > 0 && (
+                              <section className="crm-med-doc-section">
+                                <h4 className="crm-med-doc-h2">异常问题分项时间线</h4>
+                                {view.issueSections.map((sec, sIdx) => (
+                                  <div
+                                    className={`crm-med-issue-block ${sIdx === 0 ? "is-first" : ""}`}
+                                    key={sIdx}
+                                  >
+                                    <h5 className="crm-med-issue-h2">
+                                      {sIdx + 1}. {sec.issueName}
+                                    </h5>
+                                    {sec.conclusion && (
+                                      <p className="crm-med-pdf-conclusion">项目结论：{sec.conclusion}</p>
+                                    )}
 
-                                {sec.records.length >= 2 ? (
-                                  <div className="crm-med-doc-table-wrap">
-                                    <table className="crm-med-doc-table">
-                                      <thead>
-                                        <tr>
-                                          <th>时间</th>
-                                          <th>检查及发现</th>
-                                          <th>变化与解读</th>
-                                        </tr>
-                                      </thead>
-                                      <tbody>
-                                        {sec.records.map((rec, rIdx) => (
-                                          <tr key={rIdx}>
-                                            <td>{rec.date}</td>
-                                            <td>{renderInlineMdNodes(rec.finding)}</td>
-                                            <td>{renderInlineMdNodes(rec.changeInterpretation)}</td>
-                                          </tr>
-                                        ))}
-                                      </tbody>
-                                    </table>
+                                    {sec.records.length >= 2 ? (
+                                      <div className="crm-med-doc-table-wrap">
+                                        <table className="crm-med-doc-table">
+                                          <thead>
+                                            <tr>
+                                              <th>时间</th>
+                                              <th>检查及发现</th>
+                                              <th>变化与解读</th>
+                                            </tr>
+                                          </thead>
+                                          <tbody>
+                                            {sec.records.map((rec, rIdx) => (
+                                              <tr key={rIdx}>
+                                                <td>{rec.date}</td>
+                                                <td>{renderInlineMdNodes(rec.finding)}</td>
+                                                <td>{renderInlineMdNodes(rec.changeInterpretation)}</td>
+                                              </tr>
+                                            ))}
+                                          </tbody>
+                                        </table>
+                                      </div>
+                                    ) : (
+                                      <>
+                                        {sec.singleNarrative && (
+                                          <p className="crm-med-doc-p">{renderInlineMdNodes(sec.singleNarrative)}</p>
+                                        )}
+                                        {sec.singleBullets.length > 0 && (
+                                          <ul className="crm-med-doc-ul">
+                                            {sec.singleBullets.map((b, bIdx) => (
+                                              <li key={bIdx}>{renderInlineMdNodes(b)}</li>
+                                            ))}
+                                          </ul>
+                                        )}
+                                        {sec.singleNote && (
+                                          <p className="crm-med-doc-p">{renderInlineMdNodes(sec.singleNote)}</p>
+                                        )}
+                                      </>
+                                    )}
+
+                                    <h6 className="crm-med-doc-h3">目前重点</h6>
+                                    <ul className="crm-med-doc-ul">
+                                      {sec.focusPoints.map((fp, fIdx) => (
+                                        <li key={fIdx}>{renderInlineMdNodes(fp)}</li>
+                                      ))}
+                                    </ul>
                                   </div>
-                                ) : (
-                                  <>
-                                    {sec.singleNarrative && (
-                                      <p className="crm-med-doc-p">{renderInlineMdNodes(sec.singleNarrative)}</p>
-                                    )}
-                                    {sec.singleBullets.length > 0 && (
-                                      <ul className="crm-med-doc-ul">
-                                        {sec.singleBullets.map((b, bIdx) => (
-                                          <li key={bIdx}>{renderInlineMdNodes(b)}</li>
-                                        ))}
-                                      </ul>
-                                    )}
-                                    {sec.singleNote && (
-                                      <p className="crm-med-doc-p">{renderInlineMdNodes(sec.singleNote)}</p>
-                                    )}
-                                  </>
-                                )}
-
-                                <h5 className="crm-med-doc-h3">目前重点</h5>
-                                <ul className="crm-med-doc-ul">
-                                  {sec.focusPoints.map((fp, fIdx) => (
-                                    <li key={fIdx}>{renderInlineMdNodes(fp)}</li>
-                                  ))}
-                                </ul>
+                                ))}
                               </section>
-                            ))}
+                            )}
 
                             <section className="crm-med-doc-section">
                               <h4 className="crm-med-doc-h2">建议优先顺序</h4>
