@@ -8,7 +8,6 @@ import {
   Copy,
   CheckCircle2,
   Sparkles,
-  BookOpen,
   MessageSquarePlus,
   RefreshCw,
   Save,
@@ -18,7 +17,6 @@ import {
   Wand2,
   ExternalLink,
   Rocket,
-  Brain,
   Clock,
   X,
 } from "lucide-react";
@@ -577,38 +575,9 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
     }
   }
 
-  async function handleOpenSaveDir() {
-    const dir = saveDir.trim();
-    if (!dir) {
-      c.notify("请先选择或输入保存目录");
-      return;
-    }
-    try {
-      if (bridgeSource === "agent") {
-        await callLocalAgent("/local/open-dir", { path: dir });
-      } else if (bridgeSource === "local_host") {
-        await post("/crm/wechat-sync/local-host/open-dir", { path: dir });
-      } else {
-        c.notify("请先连接本机执行端以直接打开本地文件夹");
-      }
-    } catch (e) {
-      c.notify(getError(e));
-    }
-  }
-
   function flashCopiedBadge() {
     setCopiedPrompt(true);
     window.setTimeout(() => setCopiedPrompt(false), 2500);
-  }
-
-  async function handleCopyPromptOnly() {
-    const ok = await copyTextToClipboard(schedulePrompt);
-    if (ok) {
-      flashCopiedBadge();
-      c.notify("已复制定时任务指令到剪贴板");
-    } else {
-      c.notify("当前页面无法自动写入剪贴板，请直接选中下方指令框复制");
-    }
   }
 
   async function handleCopyAndOpenWorkbuddy() {
@@ -640,7 +609,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         c.notify(
           okCopy
             ? `已复制定时指令到剪贴板并打开 WorkBuddy，请直接按 ${shortcut} 粘贴到 WorkBuddy「定时任务」保存`
-            : "已打开 WorkBuddy，但自动复制未生效，请点击「仅复制指令」或手动选中下方文案复制",
+            : "已打开 WorkBuddy，但自动复制未生效，请手动选中下方文案复制",
         );
         return;
       }
@@ -653,7 +622,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         c.notify(
           okCopy
             ? `已复制定时指令到剪贴板并打开 WorkBuddy，请直接按 ${shortcut} 粘贴到 WorkBuddy「定时任务」保存`
-            : "已打开 WorkBuddy，但自动复制未生效，请点击「仅复制指令」或手动选中下方文案复制",
+            : "已打开 WorkBuddy，但自动复制未生效，请手动选中下方文案复制",
         );
         return;
       }
@@ -675,38 +644,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
     const next = selectedTags.includes(tag) ? selectedTags.filter((x) => x !== tag) : [...selectedTags, tag];
     setSelectedTags(next);
     void persistExportRules({ whitelist_tags: next, custom_tags: customTags });
-  }
-
-  async function addCustomTag() {
-    const t = customTagInput.trim();
-    if (!t) return;
-    setCustomTagInput("");
-    if (QUICK_TAGS.includes(t)) {
-      const nextSelected = selectedTags.includes(t) ? selectedTags : [...selectedTags, t];
-      setSelectedTags(nextSelected);
-      await persistExportRules(
-        { whitelist_tags: nextSelected, custom_tags: customTags },
-        `「${t}」为系统默认分组，已为你选中`,
-      );
-      return;
-    }
-    if (customTags.includes(t)) {
-      const nextSelected = selectedTags.includes(t) ? selectedTags : [...selectedTags, t];
-      setSelectedTags(nextSelected);
-      await persistExportRules(
-        { whitelist_tags: nextSelected, custom_tags: customTags },
-        `自定义分组「${t}」已存在，已为你选中`,
-      );
-      return;
-    }
-    const nextCustom = [...customTags, t];
-    const nextSelected = selectedTags.includes(t) ? selectedTags : [...selectedTags, t];
-    setCustomTags(nextCustom);
-    setSelectedTags(nextSelected);
-    await persistExportRules(
-      { custom_tags: nextCustom, whitelist_tags: nextSelected },
-      `已添加并保存自定义分组「${t}」`,
-    );
   }
 
   async function handleSaveCustomGroups() {
@@ -873,16 +810,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             <button onClick={() => void detectBridgeAndStatus()}>
               <RefreshCw size={14} /> 重新检测状态
             </button>
-            {c.can("crm-customers") && (
-              <button className="primary" onClick={() => c.go("crm-customers")}>
-                <Brain size={14} /> 查看客户档案与按天跟进
-              </button>
-            )}
-            {c.can("knowledge") && (
-              <button onClick={() => c.go("knowledge", "customers")}>
-                <BookOpen size={14} /> 客户档案知识库
-              </button>
-            )}
           </div>
         }
       >
@@ -1013,9 +940,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
               >
                 <FolderPlus size={15} /> {pickingDir ? "正在打开弹窗…" : "弹窗选择 / 新建目录"}
               </button>
-              <button type="button" onClick={() => void handleOpenSaveDir()} disabled={!saveDir.trim()}>
-                <ExternalLink size={14} /> 打开文件夹
-              </button>
             </div>
           </div>
 
@@ -1141,26 +1065,18 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                   );
                 })}
               </div>
-              <div className="wb-inline-add" style={{ marginTop: 6, maxWidth: 580, flexWrap: "wrap" }}>
+              <div className="wb-inline-add" style={{ marginTop: 6, maxWidth: 520, flexWrap: "wrap" }}>
                 <input
-                  placeholder="输入自定义分组 / 微信标签关键字（如：系统测试组、重疾客户），回车添加并保存…"
+                  placeholder="输入自定义分组 / 微信标签关键字（如：系统测试组、重疾客户），回车或点击保存…"
                   value={customTagInput}
                   onChange={(e) => setCustomTagInput(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
                       e.preventDefault();
-                      void addCustomTag();
+                      void handleSaveCustomGroups();
                     }
                   }}
                 />
-                <button
-                  type="button"
-                  onClick={() => void addCustomTag()}
-                  disabled={savingExportRule || !customTagInput.trim()}
-                  data-testid="wb-add-custom-tag-btn"
-                >
-                  添加分组
-                </button>
                 <button
                   type="button"
                   className="primary"
@@ -1198,14 +1114,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                 </span>
               </div>
               <div style={{ display: "flex", gap: 8 }}>
-                <button
-                  type="button"
-                  onClick={() => void handleCopyPromptOnly()}
-                  data-testid="wb-copy-prompt-only-btn"
-                >
-                  {copiedPrompt ? <CheckCircle2 size={13} /> : <Copy size={13} />}{" "}
-                  {copiedPrompt ? "已复制指令" : "仅复制指令"}
-                </button>
                 <button
                   type="button"
                   className="primary"

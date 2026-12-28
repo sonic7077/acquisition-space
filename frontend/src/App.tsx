@@ -1339,9 +1339,11 @@ export default function App() {
           )}
           </Fragment>
           <footer>
-            {activeSystem === "crm"
-              ? "客户关系管理 CRM · 与获客空间共享知识库底座"
-              : "获客空间 · 让知识持续转化为内容价值"}{" "}
+            <span>
+              {activeSystem === "crm"
+                ? ""
+                : "获客空间 · 让知识持续转化为内容价值"}
+            </span>
             <span>本地工作空间</span>
           </footer>
         </main>

@@ -468,11 +468,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
 
   const body = (
     <div className="exec-panel-body">
-      <div className="exec-live-bar">
-        <div className="exec-live-left">
-          <span className="exec-live-dot" />
-          <span>用户多节点 · 实时操作走当前本机 · 服务端最新 Agent v{latestVersion} · 每 1 分钟自动刷新</span>
-        </div>
+      <div className="exec-live-bar" style={{ justifyContent: "flex-end" }}>
         <div className="button-row" style={{ flexWrap: "wrap" }}>
           {hasOtherUsersNodes && (
             <div className="mode-switcher" role="group" aria-label="设备筛选">
@@ -1043,7 +1039,6 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
   return (
     <Card
       title={`本机执行端状态 · 在线 ${fullyOnlineCount}/${nodes.length}`}
-      subtitle={`每位操作者 1:1 绑定当前电脑的轻量发布执行端（最新 Agent v${latestVersion}），支持零上传本机选片与自动发布`}
       action={<Radio size={16} className="muted" />}
     >
       {body}
