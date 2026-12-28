@@ -307,6 +307,28 @@ export default function WechatLayoutPanel({
     savedCfg.custom_palette && typeof savedCfg.custom_palette === "object" ? savedCfg.custom_palette : null,
   );
 
+  // Auto-inherit personal default brand color when draft has no saved custom_primary
+  useEffect(() => {
+    if (savedCfg.custom_primary) return;
+    let active = true;
+    api<Row>("/me/brand-visual")
+      .then((bv) => {
+        if (!active || !bv?.enabled || !bv?.primary_color) return;
+        const hex = String(bv.primary_color);
+        setCustomPrimary((prev) => prev || hex);
+        post("/wechat/layout/derive-palette", { primary: hex })
+          .then((pRes) => {
+            if (active && pRes?.palette) setCustomPalette((prev) => prev || pRes.palette);
+          })
+          .catch(() => {});
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft.id]);
+
   // Title suggestion state (inspired by md2wechat title suggest --hook-level)
   const [titleOpen, setTitleOpen] = useState(false);
   const [hookLevel, setHookLevel] = useState<1 | 2 | 3>(2);

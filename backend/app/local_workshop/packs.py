@@ -25,7 +25,7 @@ import urllib.request
 from urllib.parse import urlparse
 import zipfile
 
-from .demo_storage import get_workshop_cos_client
+from .demo_storage import get_workshop_cos_client, workshop_cos_prefix
 from ..operations.agent_installer import CURRENT_AGENT_VERSION, GUI_INSTALLER_SPECS, find_local_gui_installer
 
 LOG = logging.getLogger("acquisition.local_workshop.packs")
@@ -36,6 +36,18 @@ SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 PACK_DOWNLOAD_SEMAPHORE = threading.BoundedSemaphore(4)
 
 COS_PACK_CATALOG_KEY = "workshop-plugin-packs/catalog.json"
+
+
+def _cos_pack_prefix() -> str:
+    return workshop_cos_prefix("plugin-packs")
+
+
+def _cos_pack_catalog_key() -> str:
+    return f"{_cos_pack_prefix()}/catalog.json"
+
+
+def _cos_installer_prefix() -> str:
+    return workshop_cos_prefix("agent-installers")
 
 DEFAULT_CLIENT_PLATFORMS: tuple[str, ...] = ("macos_arm64", "macos_x64", "windows_x64")
 SUPPORTED_PACK_PLATFORMS: tuple[str, ...] = (
@@ -403,7 +415,7 @@ def hydrate_catalog_from_cos(
 
     changed = False
     # 1. Try remote catalog.json first (zero large-file downloads!)
-    remote_raw = cos.get_object_bytes(COS_PACK_CATALOG_KEY, timeout=15, max_bytes=2 * 1024 * 1024)
+    remote_raw = cos.get_object_bytes(_cos_pack_catalog_key(), timeout=15, max_bytes=2 * 1024 * 1024)
     if remote_raw:
         try:
             remote_doc = json.loads(remote_raw.decode("utf-8"))
@@ -443,7 +455,7 @@ def hydrate_catalog_from_cos(
         if eff_plat not in (pack_entry.get("artifacts") or {}):
             fname = f"{pack_id}-{ver}-{eff_plat}.tar.gz"
             rel = f"{pack_id}/{ver}/{fname}"
-            obj_key = f"workshop-plugin-packs/{pack_id}/{ver}/{eff_plat}/{fname}"
+            obj_key = f"{_cos_pack_prefix()}/{pack_id}/{ver}/{eff_plat}/{fname}"
             head = cos.head_object(obj_key)
             if head and int(head.get("size_bytes") or 0) > 0:
                 local_dest = packs_root(data_dir) / rel
@@ -1179,7 +1191,7 @@ def bootstrap_host_packs(
 
 def _upload_catalog_json_to_cos(cos, catalog: dict[str, Any]) -> None:
     payload = json.dumps(catalog, ensure_ascii=False, indent=2).encode("utf-8")
-    cos.put_object(COS_PACK_CATALOG_KEY, payload, content_type="application/json")
+    cos.put_object(_cos_pack_catalog_key(), payload, content_type="application/json")
 
 
 def sync_packs_to_cos(data_dir: Path, *, force: bool = False) -> dict[str, Any]:
@@ -1201,7 +1213,7 @@ def sync_packs_to_cos(data_dir: Path, *, force: bool = False) -> dict[str, Any]:
             if not fpath.is_file():
                 continue
             ver = str(art.get("version") or pack.get("latest_version") or "1.0.0")
-            obj_key = f"workshop-plugin-packs/{pack_id}/{ver}/{plat_key}/{fpath.name}"
+            obj_key = f"{_cos_pack_prefix()}/{pack_id}/{ver}/{plat_key}/{fpath.name}"
             size_bytes = fpath.stat().st_size
             head = None if force else cos.head_object(obj_key)
             if head and head.get("size_bytes") == size_bytes:
@@ -1255,7 +1267,7 @@ def resolve_cos_agent_installer_redirect(
     if cos is None or not spec:
         return None
     fname = spec["filename"]
-    obj_key = f"workshop-agent-installers/{fname}"
+    obj_key = f"{_cos_installer_prefix()}/{fname}"
 
     meta_path = _agent_installer_cos_meta_path(data_dir)
     saved_item: dict[str, Any] = {}
@@ -1308,7 +1320,7 @@ def sync_agent_installers_to_cos(data_dir: Path, *, force: bool = False) -> dict
 
     for os_key, spec in GUI_INSTALLER_SPECS.items():
         fname = spec["filename"]
-        obj_key = f"workshop-agent-installers/{fname}"
+        obj_key = f"{_cos_installer_prefix()}/{fname}"
         fpath = _find_workshop_agent_installer_file(data_dir, os_key)
         if fpath is not None:
             size_bytes = fpath.stat().st_size
@@ -1382,7 +1394,7 @@ def get_workshop_downloads_catalog(data_dir: Path) -> dict[str, Any]:
         local_file = _find_workshop_agent_installer_file(data_dir, os_key)
         cos_key = str(meta.get("cos_object_key") or "")
         if cos is not None and not cos_key:
-            probe_key = f"workshop-agent-installers/{fname}"
+            probe_key = f"{_cos_installer_prefix()}/{fname}"
             head = cos.head_object(probe_key)
             if head:
                 cos_key = probe_key

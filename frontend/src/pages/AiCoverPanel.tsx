@@ -122,6 +122,19 @@ export default function AiCoverPanel({
   const [attaching, setAttaching] = useState(false);
   const [error, setError] = useState("");
   const [zoomCover, setZoomCover] = useState<LightboxImage | null>(null);
+  const [brandVisual, setBrandVisual] = useState<Row | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    api<Row>("/me/brand-visual")
+      .then((bv) => {
+        if (active && bv?.enabled) setBrandVisual(bv);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     setCoverTitle(String(draft.cover || draft.title || ""));
@@ -196,6 +209,12 @@ export default function AiCoverPanel({
         ratios,
         cover_title: coverTitle.trim(),
         media_type: resolvedMedia,
+        ...(brandVisual?.primary_color
+          ? {
+              brand_primary_color: String(brandVisual.primary_color),
+              brand_surface_mode: String(brandVisual.surface_mode || "light"),
+            }
+          : {}),
       }) as Row;
       if (res?.job) {
         setJob(res.job);

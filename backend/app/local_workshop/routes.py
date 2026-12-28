@@ -29,6 +29,7 @@ from .demo_storage import (
     compress_demo_video_bytes,
     get_demo_storage,
     get_workshop_cos_client,
+    register_platform_storage_manager,
 )
 from .demos import (
     commit_presigned_demo,
@@ -360,6 +361,7 @@ def _stream_file_with_range(path: Path, request: Request) -> Response:
 
 
 def register_local_workshop(app, get_db, current, audit):
+    register_platform_storage_manager(getattr(app.state, "storage", None))
     def require_admin(user: User = Depends(current)) -> User:
         admin_only(user)
         return user
@@ -544,7 +546,7 @@ def register_local_workshop(app, get_db, current, audit):
     ):
         """Server-hosted target for presigned PUT: compresses images->WebP & videos->360p MP4, then writes to local disk or Tencent COS."""
         storage = get_demo_storage(app.state.data_dir)
-        if isinstance(storage, S3CompatibleOssDemoStorage) and storage.browser_direct_upload:
+        if getattr(storage, "storage_mode", "") == "oss" and getattr(storage, "browser_direct_upload", False):
             raise HTTPException(409, "当前已开启浏览器直传 COS，请直接 PUT 到预签名 COS 地址")
         claims = storage.verify_upload_token(upload_token)
         raw = await request.body()
@@ -1767,3 +1769,6 @@ def register_local_workshop(app, get_db, current, audit):
         audit(db, user, f"workshop.studio.{data.action}", skill_id)
         db.commit()
         return p
+
+    from .media_tree import register_media_tree_routes
+    register_media_tree_routes(app, get_db, current, audit)

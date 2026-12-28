@@ -4,6 +4,7 @@ import { api, post, type Row } from "../api";
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import ImageLightbox from "../components/ImageLightbox";
+import UnifiedMediaStudioPanel from "../components/UnifiedMediaStudioPanel";
 import type { Ctx } from "../context";
 
 type PresetStyle = { id: "editorial" | "grid"; name: string; description: string };
@@ -52,6 +53,7 @@ export default function SocialCardPanel({
   const [attaching, setAttaching] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [studioMode, setStudioMode] = useState<"unified" | "classic">("unified");
 
   useEffect(() => {
     let active = true;
@@ -199,15 +201,45 @@ export default function SocialCardPanel({
 
   return (
     <section className="ai-media-box" aria-label={headingText}>
-      <div className="ai-media-head">
+      <div className="ai-media-head" style={{ flexWrap: "wrap", gap: 8 }}>
         <strong><LayoutTemplate size={15} /> {headingText}</strong>
-        <span className="badge good">零成本 · 秒级出图</span>
+        <div className="ums-seg-group" role="tablist" aria-label="制作模式切换">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={studioMode === "unified"}
+            className={`ums-seg-btn${studioMode === "unified" ? " is-active" : ""}`}
+            onClick={() => setStudioMode("unified")}
+          >
+            ⚡ 统一工作台（版本树 · 0 AI 换肤）
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={studioMode === "classic"}
+            className={`ums-seg-btn${studioMode === "classic" ? " is-active" : ""}`}
+            onClick={() => setStudioMode("classic")}
+          >
+            经典快捷排版
+          </button>
+        </div>
       </div>
-      <p className="muted" style={{ margin: "2px 0 8px", fontSize: 12, lineHeight: 1.6 }}>
-        {introText}
-      </p>
 
-      {loadingInit ? (
+      {studioMode === "unified" ? (
+        <UnifiedMediaStudioPanel
+          draftId={String(draft.id)}
+          version={Number(draft.version || 1)}
+          modality="card"
+          run={run}
+          onAttached={onAttached}
+        />
+      ) : (
+        <>
+          <p className="muted" style={{ margin: "2px 0 8px", fontSize: 12, lineHeight: 1.6 }}>
+            {introText}
+          </p>
+
+          {loadingInit ? (
         <CartoonLoading compact text="正在加载排版模板与配色方案，请稍等…" />
       ) : (
         <div className="ai-media-controls">
@@ -543,6 +575,8 @@ export default function SocialCardPanel({
         }
         onClose={() => setZoomItem(null)}
       />
+        </>
+      )}
     </section>
   );
 }

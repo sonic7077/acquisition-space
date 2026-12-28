@@ -1516,6 +1516,8 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
         return {
             "job_id": j.get("job_id"),
             "title": j.get("title") or j.get("skill_name") or "未命名任务",
+            "draft_id": j.get("draft_id") or "",
+            "tree_node_id": j.get("tree_node_id") or "",
             "skill_id": j.get("skill_id") or "",
             "skill_name": j.get("skill_name") or "",
             "execution_mode": j.get("execution_mode") or "client_hybrid",

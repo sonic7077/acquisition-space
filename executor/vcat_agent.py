@@ -40,14 +40,48 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.7.1"
+AGENT_VERSION = "3.8.0"
 
 _EMBEDDED_WORKBUDDY_BRIDGE_B64: str = ""  # __EMBED_WORKBUDDY_BRIDGE__
 _EMBEDDED_SKILL_RUNTIME_B64: str = ""  # __EMBED_SKILL_RUNTIME__
 
 
+def _ensure_pillow_available() -> bool:
+    """Best-effort silent Pillow installation for upgraded CLI venv agents (never blocks frozen GUI or tests)."""
+    try:
+        import PIL  # noqa: F401
+        return True
+    except Exception:
+        pass
+    if getattr(sys, "frozen", False) or os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("ACQ_SKIP_AUTO_PIP") == "1":
+        return False
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "Pillow>=10.0.0"],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        if proc.returncode == 0:
+            import PIL  # noqa: F401
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _load_skill_runtime() -> Any | None:
-    """Load skill_runtime from bundle, sibling file, or embedded single-file hot-upgrade payload."""
+    """Load skill_runtime from embedded hot-upgrade payload (highest priority), bundle, or sibling file."""
+    if _EMBEDDED_SKILL_RUNTIME_B64:
+        try:
+            _src = base64.b64decode(_EMBEDDED_SKILL_RUNTIME_B64.encode("ascii")).decode("utf-8")
+            _mod = types.ModuleType("skill_runtime")
+            _mod.__file__ = str(Path(__file__).resolve().parent / "skill_runtime.py")
+            sys.modules["skill_runtime"] = _mod
+            exec(compile(_src, "<embedded:skill_runtime.py>", "exec"), _mod.__dict__)
+            return _mod
+        except Exception:
+            pass
     try:
         import skill_runtime as _sr  # type: ignore
         return _sr
@@ -69,16 +103,6 @@ def _load_skill_runtime() -> Any | None:
                 return _mod
     except Exception:
         pass
-    if _EMBEDDED_SKILL_RUNTIME_B64:
-        try:
-            _src = base64.b64decode(_EMBEDDED_SKILL_RUNTIME_B64.encode("ascii")).decode("utf-8")
-            _mod = types.ModuleType("skill_runtime")
-            _mod.__file__ = str(Path(__file__).resolve().parent / "skill_runtime.py")
-            sys.modules["skill_runtime"] = _mod
-            exec(compile(_src, "<embedded:skill_runtime.py>", "exec"), _mod.__dict__)
-            return _mod
-        except Exception:
-            pass
     return None
 
 
@@ -4020,6 +4044,125 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                     self._send_json(500, {"detail": str(exc)}, origin=origin)
                 return
 
+            if self.path == "/local/media/extract-audio":
+                try:
+                    raw_path = str(payload.get("file_path") or "").strip()
+                    if not raw_path and bool(payload.get("pick_file", True)):
+                        cancelled, paths = open_native_file_picker(kind="video", multiple=False)
+                        if cancelled or not paths:
+                            self._send_json(200, {"ok": True, "cancelled": True, "node_id": runner.node_id}, origin=origin)
+                            return
+                        raw_path = str(paths[0])
+                    if not raw_path:
+                        self._send_json(422, {"detail": "请先选择本机视频或音频文件"}, origin=origin)
+                        return
+                    src_file = Path(raw_path).expanduser().resolve()
+                    if not src_file.is_file():
+                        self._send_json(404, {"detail": f"本机文件不存在: {raw_path}"}, origin=origin)
+                        return
+                    orig_size = int(src_file.stat().st_size)
+                    ffmpeg_bin: Path | None = None
+                    if runner.plugin_manager is not None:
+                        resolved = runner.plugin_manager.resolve_entry("pack-media-core", "ffmpeg")
+                        if resolved:
+                            _, ffmpeg_bin = resolved
+                    if ffmpeg_bin is None:
+                        host_ff = shutil.which("ffmpeg")
+                        if host_ff:
+                            ffmpeg_bin = Path(host_ff)
+                    if ffmpeg_bin is None:
+                        self._send_json(
+                            503,
+                            {"detail": "本机尚未就绪 FFmpeg（pack-media-core），请先安装插件包或使用普通上传回退"},
+                            origin=origin,
+                        )
+                        return
+                    sample_rate = max(8000, min(48000, int(payload.get("sample_rate") or 16000)))
+                    bitrate_kbps = max(16, min(128, int(payload.get("bitrate_kbps") or 32)))
+                    out_dir = (runner.state_dir / "workspace" / "extracted-audio").resolve()
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    out_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", src_file.stem)[:48] or "audio"
+                    out_name = f"{out_stem}_{secrets.token_hex(4)}.mp3"
+                    out_path = out_dir / out_name
+                    cmd = [
+                        str(ffmpeg_bin),
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        str(src_file),
+                        "-vn",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        str(sample_rate),
+                        "-b:a",
+                        f"{bitrate_kbps}k",
+                        str(out_path),
+                    ]
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+                    if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+                        # Fallback to AAC M4A if libmp3lame unavailable
+                        out_name = f"{out_stem}_{secrets.token_hex(4)}.m4a"
+                        out_path = out_dir / out_name
+                        cmd_m4a = [
+                            str(ffmpeg_bin),
+                            "-y",
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-i",
+                            str(src_file),
+                            "-vn",
+                            "-ac",
+                            "1",
+                            "-ar",
+                            str(sample_rate),
+                            "-c:a",
+                            "aac",
+                            "-b:a",
+                            f"{bitrate_kbps}k",
+                            str(out_path),
+                        ]
+                        proc2 = subprocess.run(cmd_m4a, capture_output=True, text=True, timeout=300)
+                        if proc2.returncode != 0 or not out_path.is_file():
+                            err_msg = (proc2.stderr or proc.stderr or "FFmpeg 抽轨失败")[-240:]
+                            self._send_json(500, {"detail": f"本机音频抽轨失败: {err_msg}"}, origin=origin)
+                            return
+
+                    audio_size = int(out_path.stat().st_size)
+                    saved_pct = round(max(0.0, (1.0 - audio_size / max(1, orig_size)) * 100.0), 1)
+                    if runner.local_assets is None:
+                        self._send_json(501, {"detail": "当前执行端缺少 skill_runtime 本地资产注册模块"}, origin=origin)
+                        return
+                    rec = runner.local_assets.register(
+                        out_path,
+                        modality="audio",
+                        job_id="local-extract-audio",
+                        role="audio",
+                        title=f"{src_file.name}（本机抽离音频）",
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "cancelled": False,
+                            "node_id": runner.node_id,
+                            "source_filename": src_file.name,
+                            "original_size_bytes": orig_size,
+                            "audio_asset_id": rec["local_asset_id"],
+                            "audio_filename": out_path.name,
+                            "audio_size_bytes": audio_size,
+                            "saved_percent": saved_pct,
+                            "preview_path": f"/local/workshop/preview/{rec['local_asset_id']}",
+                        },
+                        origin=origin,
+                    )
+                except Exception as exc:
+                    self._send_json(500, {"detail": f"本机抽轨异常: {exc}"}, origin=origin)
+                return
+
             if self.path == "/local/inspect-path":
                 kind = str(payload.get("kind") or "any").strip().lower()
                 raw_paths = payload.get("paths")
@@ -4190,6 +4333,9 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                 return
 
             self._send_json(404, {"detail": "unknown endpoint"}, origin=origin)
+
+    if not os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("ACQ_SKIP_AUTO_PIP") != "1":
+        threading.Thread(target=_ensure_pillow_available, daemon=True, name="agent-pillow-ensure").start()
 
     if workbuddy_bridge is not None:
         workbuddy_bridge.ensure_bundled_skill_on_startup(runner.server_url or "")
