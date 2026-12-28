@@ -297,6 +297,12 @@ def _heuristic_extract_policies_from_text(
 
     m_ins = re.search(r'([\u4e00-\u9fff]{2,18}(?:人寿|健康|财产|联合|平安|太保|太平洋|泰康|新华|人保|友邦|弘康|信泰|同方全球|众安)[\u4e00-\u9fff]{0,10}保险(?:股份)?有限公司|中国人民健康保险[^\s，。]{0,8})', head)
     insurer = m_ins.group(1).strip() if m_ins else ''
+    if not insurer:
+        m_ins2 = re.search(
+            r'([\u4e00-\u9fff]{2,10}(?:人寿|健康|财产|养老|财险|寿险|联合|平安|太保|太平洋|泰康|新华|人保|友邦|弘康|信泰|同方全球|众安)[\u4e00-\u9fff]{0,6}保险(?:股份)?(?:有限公司)?)',
+            f'{head[:3000]}\n{file_name}',
+        )
+        insurer = m_ins2.group(1).strip() if m_ins2 else ''
 
     m_mem = re.search(r'被\s*保\s*险\s*人(?:姓名)?\s*[：:]\s*([\u4e00-\u9fff]{2,6})', head)
     member_name = m_mem.group(1).strip() if m_mem else default_member_name
@@ -313,9 +319,15 @@ def _heuristic_extract_policies_from_text(
     m_eff = re.search(r'(?:合同生效日(?:期)?|保险期间自|生效日期)\s*[：:]?\s*(20\d{2}[年\-/.]\d{1,2}[月\-/.]\d{1,2})', head)
     eff_date = _normalize_date_str(m_eff.group(1)) if m_eff else _normalize_date_str(head[:1500])
 
-    m_cov = re.search(r'(?:基本保险金额|保险金额|保额)\s*[：:]?\s*([\d,]+(?:\.\d+)?\s*(?:万元|万|元)?)', head)
+    m_ren = re.search(
+        r'(?:保险期间[^\n]{0,40}至|到期日(?:期)?|满期日(?:期)?|终止日(?:期)?|续保日(?:期)?|保险期满日)\s*[：:]?\s*(20\d{2}[年\-/.]\d{1,2}[月\-/.]\d{1,2})',
+        head,
+    )
+    ren_date = _normalize_date_str(m_ren.group(1)) if m_ren else ''
+
+    m_cov = re.search(r'(?:基本保险金额|保险金额|基本保额|年度保额|一般医疗保险金|保额)\s*[：:]?\s*([\d,]+(?:\.\d+)?\s*(?:万元|万|元)?)', head)
     coverage = m_cov.group(1).strip() if m_cov else ''
-    m_prem = re.search(r'(?:保险费(?:合计)?|首期保险费|年交保费|保费)\s*[：:]?\s*(?:人民币|￥|¥)?\s*([\d,]+(?:\.\d{1,2})?)', head)
+    m_prem = re.search(r'(?:保险费(?:合计|总计|小计)?|首期保险费|应交保费|实交保费|年交保费|总保费|保费)\s*[：:]?\s*(?:人民币|￥|¥)?\s*([\d,]+(?:\.\d{1,2})?)', head)
     premium = _parse_float_amount(m_prem.group(1)) if m_prem else 0.0
     m_pay = re.search(r'(?:交费期间|缴费年期|缴费期间)\s*[：:]?\s*([0-9一二三四五六七八九十]+年|一次缴清|趸交|终身)', head)
     pay_years = m_pay.group(1).strip() if m_pay else ''
@@ -332,7 +344,7 @@ def _heuristic_extract_policies_from_text(
         'annual_premium': premium,
         'payment_years': pay_years[:30],
         'effective_date': eff_date,
-        'renewal_date': _compute_next_renewal_date(eff_date, cat) if eff_date else '',
+        'renewal_date': ren_date or (_compute_next_renewal_date(eff_date, cat) if eff_date else ''),
         'status': '生效中',
         'notes': f'自动解析自文件：{file_name}',
     }]

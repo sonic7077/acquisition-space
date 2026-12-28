@@ -34,7 +34,13 @@ from .ai_pipeline import (
     scan_local_wechat_export_dir,
     summarize_medical_report,
 )
-from .archive_dispatcher import _sync_member_health_notes, sync_family_member_real_name
+from .archive_dispatcher import (
+    _ensure_family_member_on_customer,
+    _parse_float_amount,
+    _sync_member_health_notes,
+    extract_policies_from_document,
+    sync_family_member_real_name,
+)
 from .auto_import import (
     auto_import_settings,
     claim_auto_import,
@@ -87,6 +93,7 @@ from .service import (
     is_tag_sourced_customer,
     list_wb_commands,
     list_wb_schedules,
+    normalize_custom_wechat_tags,
     normalize_follow_grade,
     public_sync_config,
     pull_wb_commands_for_bot,
@@ -2276,6 +2283,179 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         }
 
     # --- Family Policies & Renewal Tracking ---
+    def _extract_policy_entries_from_upload(
+        db,
+        *,
+        file_name: str,
+        raw_bytes: bytes | None,
+        file_id: str | None,
+        extracted_text: str,
+        default_member_name: str,
+        relation_hint: str,
+        force_extract: bool = False,
+    ) -> tuple[list[dict[str, Any]], str]:
+        text = str(extracted_text or '').strip()
+        if (force_extract or not text) and raw_bytes:
+            try:
+                ex_res = extract_attachment_text(
+                    app,
+                    db,
+                    filename=file_name,
+                    raw_bytes=raw_bytes,
+                    enable_vision=True,
+                    max_chars=16000,
+                )
+                text = str(ex_res.get('text') or '').strip()
+                ex_method = str(ex_res.get('method') or '').strip()
+                if file_id and ex_method and text:
+                    cache_crm_file_extraction(
+                        db,
+                        file_id,
+                        text=text,
+                        method=ex_method,
+                        inner_files=list(ex_res.get('inner_files') or []),
+                    )
+            except Exception:
+                pass
+        if not text:
+            try:
+                parsed_items = extract_policies_from_document(
+                    app,
+                    db,
+                    file_name=file_name,
+                    extracted_text='',
+                    default_member_name=default_member_name,
+                    relation_hint=relation_hint,
+                )
+                return list(parsed_items or []), ''
+            except Exception:
+                return [], ''
+        try:
+            parsed_items = extract_policies_from_document(
+                app,
+                db,
+                file_name=file_name,
+                extracted_text=text,
+                default_member_name=default_member_name,
+                relation_hint=relation_hint,
+            )
+            return list(parsed_items or []), text
+        except Exception:
+            return [], text
+
+    def _has_recognized_policy_fields(parsed: dict[str, Any] | None) -> bool:
+        if not isinstance(parsed, dict):
+            return False
+        return bool(
+            str(parsed.get('insurer') or '').strip()
+            or str(parsed.get('policy_no') or '').strip()
+            or str(parsed.get('coverage_amount') or '').strip()
+            or _parse_float_amount(parsed.get('annual_premium')) > 0
+            or str(parsed.get('renewal_date') or '').strip()
+            or str(parsed.get('effective_date') or '').strip()
+        )
+
+    def _merge_policy_payload(
+        db,
+        cust: Record,
+        *,
+        customer_id: str,
+        user_member_id: str,
+        resolved_member: str,
+        user_relation: str,
+        user_category: str,
+        user_product_name: str,
+        user_insurer: str,
+        user_policy_no: str,
+        user_coverage: str,
+        user_premium: float,
+        user_payment_years: str,
+        user_effective_date: str,
+        user_renewal_date: str,
+        user_status: str,
+        user_notes: str,
+        parsed: dict[str, Any] | None,
+        file_meta: dict[str, Any] | None,
+        fallback_excerpt: str,
+        apply_user_single_fields: bool,
+    ) -> tuple[dict[str, Any], bool]:
+        p_item = parsed if isinstance(parsed, dict) else {}
+        recognized = _has_recognized_policy_fields(p_item)
+        user_prod = user_product_name.strip()
+        parsed_prod = str(p_item.get('product_name') or '').strip()
+        final_prod = (
+            user_prod
+            or parsed_prod
+            or (PurePosixPath(file_meta['file_name']).stem if file_meta else '')
+        )[:120]
+
+        parsed_cat = str(p_item.get('category') or '').strip()
+        if not user_prod and parsed_cat in POLICY_CATEGORIES and parsed_cat != '其他':
+            final_cat = parsed_cat
+        else:
+            final_cat = user_category.strip() or (parsed_cat if parsed_cat in POLICY_CATEGORIES else '医疗险')
+
+        parsed_member = str(p_item.get('member_name') or '').strip()
+        parsed_rel = str(p_item.get('relation') or '').strip()
+        if not user_prod and parsed_member and parsed_member not in ('本人', '未知', '客户'):
+            final_member = parsed_member[:40]
+            final_relation = (parsed_rel or user_relation.strip() or '本人')[:20]
+        else:
+            final_member = resolved_member[:40]
+            final_relation = (user_relation.strip() or parsed_rel or '本人')[:20]
+
+        resolved_member_id = user_member_id or None
+        if not resolved_member_id and final_member:
+            try:
+                resolved_member_id = _ensure_family_member_on_customer(
+                    db,
+                    cust,
+                    member_name=final_member,
+                    relation=final_relation,
+                )
+            except Exception:
+                resolved_member_id = None
+
+        final_insurer = (user_insurer.strip() or str(p_item.get('insurer') or '').strip())[:80]
+        final_pol_no = (
+            (user_policy_no.strip() if apply_user_single_fields else '')
+            or str(p_item.get('policy_no') or '').strip()
+        )[:80]
+        final_cov = (user_coverage.strip() or str(p_item.get('coverage_amount') or '').strip())[:40]
+        parsed_prem = _parse_float_amount(p_item.get('annual_premium'))
+        final_prem = (user_premium if (apply_user_single_fields and user_premium > 0) else parsed_prem)
+        final_pay_years = (user_payment_years.strip() or str(p_item.get('payment_years') or '').strip())[:30]
+        final_eff = (user_effective_date.strip() or str(p_item.get('effective_date') or '').strip())[:20] or None
+        final_ren = (user_renewal_date.strip() or str(p_item.get('renewal_date') or '').strip())[:20] or None
+        final_status = (user_status.strip() or str(p_item.get('status') or '').strip() or '生效中')[:20]
+        final_notes = (
+            user_notes.strip()
+            or str(p_item.get('notes') or '').strip()
+            or str(fallback_excerpt or '')[:300]
+        )[:1000]
+
+        payload = {
+            'customer_id': customer_id,
+            'member_id': resolved_member_id,
+            'member_name': final_member,
+            'relation': final_relation,
+            'category': final_cat,
+            'product_name': final_prod,
+            'insurer': final_insurer,
+            'policy_no': final_pol_no,
+            'coverage_amount': final_cov,
+            'annual_premium': final_prem,
+            'payment_years': final_pay_years,
+            'effective_date': final_eff,
+            'renewal_date': final_ren,
+            'status': final_status,
+            'notes': final_notes,
+            'file_id': file_meta['file_id'] if file_meta else None,
+            'file_name': file_meta['file_name'] if file_meta else None,
+            'auto_recognized': recognized,
+        }
+        return payload, recognized
+
     @app.post('/api/crm/customers/{customer_id}/policies')
     async def create_policy(
         customer_id: str,
@@ -2316,8 +2496,10 @@ def register_crm(app, get_db, current, audit, authenticated_user):
 
         resolved_member = member_name.strip() or (cust.payload or {}).get('name') or '本人'
         created_rows: list[Record] = []
+        recognized_count = 0
+        zip_policies_created = 0
 
-        if len(upload_items) > 1 or (upload_items and not product_name.strip()):
+        if upload_items:
             for idx_f, uf in enumerate(upload_items[:30]):
                 raw = await uf.read()
                 if not raw:
@@ -2338,7 +2520,11 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                         sent_at=effective_date.strip() or business_today(),
                         category_hint='policy',
                     )
+                    z_cnt = int((disp or {}).get('policies_created') or 0)
+                    zip_policies_created += z_cnt
+                    recognized_count += z_cnt
                     continue
+
                 f_meta = save_crm_binary_file(app, db, user, filename=fname, raw=raw, customer_id=customer_id, category='policy')
                 _, arch_dest = archive_customer_exchange_media(
                     app,
@@ -2352,61 +2538,81 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     sender_role='customer',
                     sender_label='家庭保单附件',
                     sent_at=effective_date.strip() or business_today(),
-                    context_note=f'保单附件（被保人：{resolved_member}）',
+                    context_note=(
+                        f"保单：{product_name.strip()}（被保人：{resolved_member}）"
+                        if product_name.strip()
+                        else f'保单附件（被保人：{resolved_member}）'
+                    ),
                     category_hint='policy',
                 )
-                inferred_prod = product_name.strip() or PurePosixPath(f_meta['file_name']).stem[:120]
-                prow = Record(
-                    kind='crm_policy',
-                    ip_id=None,
-                    owner_id=user.id,
-                    payload={
-                        'customer_id': customer_id,
-                        'member_id': member_id or None,
-                        'member_name': resolved_member,
-                        'relation': relation.strip() or '本人',
-                        'category': category.strip() or '医疗险',
-                        'product_name': inferred_prod,
-                        'insurer': insurer.strip()[:80],
-                        'policy_no': policy_no.strip()[:80] if idx_f == 0 else '',
-                        'coverage_amount': coverage_amount.strip()[:40],
-                        'annual_premium': prem if idx_f == 0 else 0.0,
-                        'payment_years': payment_years.strip()[:30],
-                        'effective_date': effective_date.strip()[:20] or None,
-                        'renewal_date': renewal_date.strip()[:20] or None,
-                        'status': status.strip() or '生效中',
-                        'notes': (notes.strip() or str(arch_dest.get('extracted_excerpt') or '')[:300])[:1000],
-                        'file_id': f_meta['file_id'],
-                        'file_name': f_meta['file_name'],
-                    },
+                parsed_list, extracted_txt = _extract_policy_entries_from_upload(
+                    db,
+                    file_name=f_meta['file_name'],
+                    raw_bytes=raw,
+                    file_id=f_meta['file_id'],
+                    extracted_text=str(arch_dest.get('extracted_excerpt') or ''),
+                    default_member_name=resolved_member,
+                    relation_hint=relation.strip() or '本人',
                 )
-                db.add(prow)
-                created_rows.append(prow)
-            db.flush()
-            if created_rows:
-                audit(db, user, f'批量上传客户家庭保单（{len(created_rows)} 份）', customer_id)
-                return {**as_record(created_rows[0]), 'uploaded_count': len(created_rows), 'items': [as_record(r) for r in created_rows]}
-            return {'ok': True, 'uploaded_count': 0, 'items': []}
+                if product_name.strip() or len(parsed_list) <= 1:
+                    entries = [parsed_list[0]] if parsed_list else [{}]
+                else:
+                    entries = parsed_list[:20]
 
-        file_meta = None
-        if upload_items:
-            raw = await upload_items[0].read()
-            file_meta = save_crm_binary_file(app, db, user, filename=upload_items[0].filename or 'policy.pdf', raw=raw, customer_id=customer_id, category='policy')
-            archive_customer_exchange_media(
-                app,
-                db,
-                user,
-                cust,
-                file_name=file_meta['file_name'],
-                raw_bytes=raw,
-                existing_file_meta=file_meta,
-                doc_type='policy_file',
-                sender_role='customer',
-                sender_label='家庭保单附件',
-                sent_at=effective_date.strip() or business_today(),
-                context_note=f"保单：{product_name.strip()}（被保人：{resolved_member}）",
-                category_hint='policy',
-            )
+                for p_idx, p_item in enumerate(entries):
+                    pol_payload, is_rec = _merge_policy_payload(
+                        db,
+                        cust,
+                        customer_id=customer_id,
+                        user_member_id=member_id,
+                        resolved_member=resolved_member,
+                        user_relation=relation,
+                        user_category=category,
+                        user_product_name=product_name if (idx_f == 0 and p_idx == 0) else '',
+                        user_insurer=insurer if (idx_f == 0 and p_idx == 0) else '',
+                        user_policy_no=policy_no if (idx_f == 0 and p_idx == 0) else '',
+                        user_coverage=coverage_amount if (idx_f == 0 and p_idx == 0) else '',
+                        user_premium=prem if (idx_f == 0 and p_idx == 0) else 0.0,
+                        user_payment_years=payment_years if (idx_f == 0 and p_idx == 0) else '',
+                        user_effective_date=effective_date if (idx_f == 0 and p_idx == 0) else '',
+                        user_renewal_date=renewal_date if (idx_f == 0 and p_idx == 0) else '',
+                        user_status=status,
+                        user_notes=notes if (idx_f == 0 and p_idx == 0) else '',
+                        parsed=p_item,
+                        file_meta=f_meta,
+                        fallback_excerpt=extracted_txt,
+                        apply_user_single_fields=(idx_f == 0 and p_idx == 0),
+                    )
+                    if is_rec:
+                        recognized_count += 1
+                    prow = Record(
+                        kind='crm_policy',
+                        ip_id=None,
+                        owner_id=user.id,
+                        payload=pol_payload,
+                    )
+                    db.add(prow)
+                    created_rows.append(prow)
+
+            db.flush()
+            total_created = len(created_rows) + zip_policies_created
+            if created_rows:
+                audit(db, user, f'上传并识别客户家庭保单（{total_created} 份）', customer_id)
+                return {
+                    **as_record(created_rows[0]),
+                    'uploaded_count': total_created,
+                    'recognized_count': recognized_count,
+                    'items': [as_record(r) for r in created_rows],
+                }
+            if zip_policies_created > 0:
+                audit(db, user, f'批量解压并识别客户家庭保单（{zip_policies_created} 份）', customer_id)
+            return {
+                'ok': True,
+                'uploaded_count': total_created,
+                'recognized_count': recognized_count,
+                'items': [],
+            }
+
         row = Record(
             kind='crm_policy',
             ip_id=None,
@@ -2427,14 +2633,90 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 'renewal_date': renewal_date.strip()[:20] or None,
                 'status': status.strip() or '生效中',
                 'notes': notes.strip()[:1000],
-                'file_id': file_meta['file_id'] if file_meta else None,
-                'file_name': file_meta['file_name'] if file_meta else None,
+                'file_id': None,
+                'file_name': None,
             },
         )
         db.add(row)
         db.flush()
         audit(db, user, '新增客户家庭保单', row.id)
-        return {**as_record(row), 'uploaded_count': 1, 'items': [as_record(row)]}
+        return {**as_record(row), 'uploaded_count': 1, 'recognized_count': 0, 'items': [as_record(row)]}
+
+    @app.post('/api/crm/policies/{policy_id}/recognize')
+    def recognize_policy(policy_id: str, data: dict | None = None, user=Depends(current), db=Depends(get_db)):
+        row = require_crm_row(db, user, policy_id, 'crm_policy', write=True)
+        p = dict(row.payload or {})
+        file_id = str(p.get('file_id') or '').strip()
+        if not file_id:
+            raise HTTPException(422, '该保单尚未关联电子保单附件，无法自动识别')
+        f_row = db.get(Record, file_id)
+        if not live_record(f_row, 'crm_file'):
+            raise HTTPException(404, '关联的保单附件不存在')
+        fp = dict(f_row.payload or {})
+        fname = str(fp.get('file_name') or p.get('file_name') or '电子保单.pdf')
+        raw_bytes = _read_crm_file_raw_bytes(db, fp)
+        force = bool((data or {}).get('force'))
+        parsed_list, extracted_txt = _extract_policy_entries_from_upload(
+            db,
+            file_name=fname,
+            raw_bytes=raw_bytes,
+            file_id=file_id,
+            extracted_text='' if force else str(fp.get('extracted_text') or ''),
+            default_member_name=str(p.get('member_name') or '本人'),
+            relation_hint=str(p.get('relation') or '本人'),
+            force_extract=force,
+        )
+        if not parsed_list:
+            raise HTTPException(422, '未能从保单附件中识别出有效文字，请确认附件清晰完整或重新上传原件')
+
+        parsed = parsed_list[0]
+        updated_fields: list[str] = []
+        fname_stem = PurePosixPath(fname).stem.strip()
+        cur_prod = str(p.get('product_name') or '').strip()
+        new_prod = str(parsed.get('product_name') or '').strip()
+        if new_prod and (not cur_prod or cur_prod == fname_stem or '电子保单' in cur_prod):
+            if new_prod != cur_prod:
+                p['product_name'] = new_prod[:120]
+                updated_fields.append('product_name')
+
+        new_cat = str(parsed.get('category') or '').strip()
+        if new_cat in POLICY_CATEGORIES and new_cat != '其他' and (not p.get('category') or cur_prod == fname_stem or '电子保单' in cur_prod):
+            if p.get('category') != new_cat:
+                p['category'] = new_cat
+                updated_fields.append('category')
+
+        for field in ('insurer', 'policy_no', 'coverage_amount', 'payment_years', 'effective_date', 'renewal_date'):
+            new_val = str(parsed.get(field) or '').strip()
+            if new_val and (force or not str(p.get(field) or '').strip()):
+                p[field] = new_val
+                updated_fields.append(field)
+
+        new_prem = _parse_float_amount(parsed.get('annual_premium'))
+        if new_prem > 0 and (force or _parse_float_amount(p.get('annual_premium')) <= 0):
+            p['annual_premium'] = new_prem
+            updated_fields.append('annual_premium')
+
+        new_mem = str(parsed.get('member_name') or '').strip()
+        if new_mem and new_mem not in ('本人', '未知', '客户') and (not str(p.get('member_name') or '').strip() or str(p.get('member_name') or '').strip() == '本人'):
+            p['member_name'] = new_mem[:40]
+            updated_fields.append('member_name')
+
+        if parsed.get('notes') and not str(p.get('notes') or '').strip():
+            p['notes'] = str(parsed['notes'])[:1000]
+            updated_fields.append('notes')
+        elif extracted_txt and not str(p.get('notes') or '').strip():
+            p['notes'] = extracted_txt[:300]
+
+        p['auto_recognized'] = _has_recognized_policy_fields(parsed) or bool(updated_fields)
+        row.payload = p
+        row.updated_at = now()
+        db.flush()
+        audit(db, user, '自动识别客户家庭保单', row.id)
+        return {
+            **as_record(row),
+            'recognized': bool(updated_fields or _has_recognized_policy_fields(parsed)),
+            'updated_fields': updated_fields,
+        }
 
     @app.patch('/api/crm/policies/{policy_id}')
     def patch_policy(policy_id: str, data: dict, user=Depends(current), db=Depends(get_db)):
@@ -2885,11 +3167,23 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         if 'filter_mode' in data and data['filter_mode'] in ('ai_business', 'label_whitelist', 'all'):
             p['filter_mode'] = data['filter_mode']
         if 'whitelist_tags' in data:
+            existing_custom = (
+                normalize_custom_wechat_tags(p.get('custom_tags'))
+                if isinstance(p.get('custom_tags'), list)
+                else list(public_sync_config(row).get('custom_tags') or [])
+            )
             raw = data['whitelist_tags']
             if isinstance(raw, str):
                 p['whitelist_tags'] = [t.strip() for t in raw.replace('，', ',').split(',') if t.strip()][:40]
             elif isinstance(raw, list):
                 p['whitelist_tags'] = [str(t).strip() for t in raw if str(t).strip()][:40]
+            if 'custom_tags' not in data:
+                extra_custom = normalize_custom_wechat_tags(
+                    [t for t in p.get('whitelist_tags') or [] if t not in ('保险', '咨询', '客户')]
+                )
+                p['custom_tags'] = normalize_custom_wechat_tags([*existing_custom, *extra_custom])
+        if 'custom_tags' in data:
+            p['custom_tags'] = normalize_custom_wechat_tags(data['custom_tags'])
         if 'source_tag_rules' in data and isinstance(data['source_tag_rules'], list):
             p['source_tag_rules'] = [
                 {'keyword': str(x.get('keyword') or '').strip(), 'source': str(x.get('source') or '').strip()}

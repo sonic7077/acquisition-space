@@ -1,4 +1,4 @@
-import { type ReactNode } from "react";
+import { type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { FolderOpen, X, ShieldCheck } from "lucide-react";
 import { type Row } from "../api";
 export const ROLE: Row = { admin: "管理员", leader: "团队长", member: "队员" };
@@ -246,8 +246,22 @@ export function Field({
   label: string;
   children: ReactNode;
 }) {
+  const preventLabelTrigger = (e: ReactMouseEvent<HTMLLabelElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (
+      !target?.closest(
+        'input, select, textarea, button, a, [role="button"], [contenteditable="true"]',
+      )
+    ) {
+      e.preventDefault();
+    }
+  };
   return (
-    <label className="field">
+    <label
+      className="field"
+      onMouseDown={preventLabelTrigger}
+      onClick={preventLabelTrigger}
+    >
       <span>{label}</span>
       {children}
     </label>

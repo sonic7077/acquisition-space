@@ -1006,6 +1006,7 @@ export default function CrmCustomers(
 
   // Followup form, default-collapsed state & popup chat transcript modal
   const [followupsExpanded, setFollowupsExpanded] = useState(false);
+  const followupFormRef = useRef<HTMLDivElement>(null);
   const [chatModalFuId, setChatModalFuId] = useState<string>("");
   const [chatViewMode, setChatViewMode] = useState<"bubbles" | "raw">("bubbles");
   const [chatSearchQuery, setChatSearchQuery] = useState<string>("");
@@ -1038,9 +1039,11 @@ export default function CrmCustomers(
   } | null>(null);
   const [medAttachDeleting, setMedAttachDeleting] = useState(false);
 
-  // Policy modal (Batch upload supported)
+  // Policy modal (Batch upload supported + auto recognition)
   const [policyModal, setPolicyModal] = useState<Row | null>(null);
   const [policyFiles, setPolicyFiles] = useState<File[]>([]);
+  const [policyUploading, setPolicyUploading] = useState(false);
+  const [recognizingPolicyId, setRecognizingPolicyId] = useState("");
 
   // Proposal AI & Batch Upload
   const [proposalDemand, setProposalDemand] = useState("");
@@ -1563,7 +1566,7 @@ export default function CrmCustomers(
   }
 
   async function submitPolicy() {
-    if (!policyModal || !customer) return;
+    if (!policyModal || !customer || policyUploading) return;
     if (!String(policyModal.product_name || "").trim() && policyFiles.length === 0) {
       c.notify("请填写保单产品名称或上传电子保单文件");
       return;
@@ -1589,14 +1592,58 @@ export default function CrmCustomers(
     for (const f of policyFiles) {
       fd.append("files", f);
     }
-    await c.run(
-      () => api(`/crm/customers/${encodeURIComponent(customer.id)}/policies`, { method: "POST", body: fd }),
-      policyFiles.length > 1 ? `已批量导入 ${policyFiles.length} 份家庭保单` : "已添加家庭保单",
-    );
-    setPolicyModal(null);
-    setPolicyFiles([]);
-    loadList();
-    loadDetail(customer.id);
+    const hadFiles = policyFiles.length > 0;
+    const fileCount = policyFiles.length;
+    setPolicyUploading(true);
+    try {
+      const res: any = await api(`/crm/customers/${encodeURIComponent(customer.id)}/policies`, {
+        method: "POST",
+        body: fd,
+      });
+      const uploadedCnt = Number(res?.uploaded_count || fileCount || 1);
+      const recognizedCnt = Number(res?.recognized_count || 0);
+      if (hadFiles) {
+        c.notify(
+          recognizedCnt > 0
+            ? `已上传 ${uploadedCnt} 份保单并自动识别 ${recognizedCnt} 条保单信息`
+            : `已上传 ${uploadedCnt} 份保单（如信息未完整识别，可点击「重新识别」重试）`,
+        );
+      } else {
+        c.notify("已添加家庭保单");
+      }
+      setPolicyModal(null);
+      setPolicyFiles([]);
+      loadList();
+      loadDetail(customer.id);
+    } catch (e) {
+      c.notify(getError(e));
+    } finally {
+      setPolicyUploading(false);
+    }
+  }
+
+  async function recognizeExistingPolicy(pol: Row) {
+    if (!customer || recognizingPolicyId) return;
+    const pid = String(pol.id || "");
+    if (!pid) return;
+    setRecognizingPolicyId(pid);
+    try {
+      const res: any = await post(`/crm/policies/${encodeURIComponent(pid)}/recognize`, { force: true });
+      const updatedFields: string[] = Array.isArray(res?.updated_fields) ? res.updated_fields : [];
+      c.notify(
+        updatedFields.length > 0
+          ? `保单自动识别完成，已更新 ${updatedFields.length} 项保单信息`
+          : res?.recognized
+            ? "保单信息已完成核对识别"
+            : "未能识别到更多保单字段，请检查原件清晰度",
+      );
+      loadList();
+      loadDetail(customer.id, { silent: true });
+    } catch (e) {
+      c.notify(getError(e));
+    } finally {
+      setRecognizingPolicyId("");
+    }
   }
 
   async function runProductRecommendation() {
@@ -2426,7 +2473,12 @@ export default function CrmCustomers(
                         type="button"
                         className="primary"
                         data-testid="crm-expand-add-followup-btn"
-                        onClick={() => setFollowupsExpanded(true)}
+                        onClick={() => {
+                          setFollowupsExpanded(true);
+                          requestAnimationFrame(() => {
+                            followupFormRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                          });
+                        }}
                       >
                         <Plus size={13} /> 新增跟进
                       </button>
@@ -2485,40 +2537,6 @@ export default function CrmCustomers(
                   </div>
                 ) : (
                   <>
-                    {!customer.read_only && (
-                      <div className="crm-subform">
-                        <div className="crm-form-row-2">
-                          <select value={fuType} onChange={(e) => setFuType(e.target.value)}>
-                            <option value="manual">日常人工跟进</option>
-                            <option value="meeting_minutes">腾讯会议 / 飞书录音豆沟通纪要</option>
-                            <option value="proposal_comm">产品方案沟通记录</option>
-                          </select>
-                          <input
-                            type="date"
-                            value={fuNextDate}
-                            onChange={(e) => setFuNextDate(e.target.value)}
-                            title="下次跟进日期（可选）"
-                          />
-                        </div>
-                        <input
-                          placeholder="一句话结论性总结（例如：1.0方案已沟通，客户重点关注配偶甲状腺结节核保）"
-                          value={fuSummary}
-                          onChange={(e) => setFuSummary(e.target.value)}
-                        />
-                        <textarea
-                          rows={3}
-                          placeholder="详细沟通记录 / 粘贴腾讯会议或飞书录音豆 Markdown 纪要（可选）…"
-                          value={fuRaw}
-                          onChange={(e) => setFuRaw(e.target.value)}
-                        />
-                        <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                          <button type="button" className="primary" onClick={() => void submitFollowup()}>
-                            <Plus size={14} /> 保存跟进 / 纪要
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
                     {followups.length ? (
                       <div className="crm-timeline">
                         {followups.map((fu, idx) => {
@@ -2639,8 +2657,47 @@ export default function CrmCustomers(
                     ) : (
                       <Empty
                         title="暂无跟进记录"
-                        body="可在客户列表点击「同步本地聊天」按天导入微信聊天记录，或在上方表单录入沟通跟进。"
+                        body="可在客户列表点击「同步本地聊天」按天导入微信聊天记录，或在下方表单录入沟通跟进。"
                       />
+                    )}
+
+                    {!customer.read_only && (
+                      <div
+                        className="crm-subform"
+                        ref={followupFormRef}
+                        data-testid="crm-followup-form"
+                        style={{ marginTop: followups.length ? 12 : 8 }}
+                      >
+                        <div className="crm-form-row-2">
+                          <select value={fuType} onChange={(e) => setFuType(e.target.value)}>
+                            <option value="manual">日常人工跟进</option>
+                            <option value="meeting_minutes">腾讯会议 / 飞书录音豆沟通纪要</option>
+                            <option value="proposal_comm">产品方案沟通记录</option>
+                          </select>
+                          <input
+                            type="date"
+                            value={fuNextDate}
+                            onChange={(e) => setFuNextDate(e.target.value)}
+                            title="下次跟进日期（可选）"
+                          />
+                        </div>
+                        <input
+                          placeholder="一句话结论性总结（例如：1.0方案已沟通，客户重点关注配偶甲状腺结节核保）"
+                          value={fuSummary}
+                          onChange={(e) => setFuSummary(e.target.value)}
+                        />
+                        <textarea
+                          rows={3}
+                          placeholder="详细沟通记录 / 粘贴腾讯会议或飞书录音豆 Markdown 纪要（可选）…"
+                          value={fuRaw}
+                          onChange={(e) => setFuRaw(e.target.value)}
+                        />
+                        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                          <button type="button" className="primary" onClick={() => void submitFollowup()}>
+                            <Plus size={14} /> 保存跟进 / 纪要
+                          </button>
+                        </div>
+                      </div>
                     )}
                   </>
                 )}
@@ -2714,11 +2771,23 @@ export default function CrmCustomers(
                               <Badge value={pol.status || "生效中"} />
                             </td>
                             <td>
-                              <div style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+                              <div style={{ display: "inline-flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                                 {pol.file_id && (
                                   <a className="crm-btn-link small" href={`/api/crm/files/${pol.file_id}`} download>
                                     <Download size={12} /> 保单
                                   </a>
+                                )}
+                                {pol.file_id && !customer.read_only && (
+                                  <button
+                                    type="button"
+                                    className="text-button"
+                                    disabled={recognizingPolicyId === String(pol.id)}
+                                    onClick={() => void recognizeExistingPolicy(pol)}
+                                    title="自动识别保单附件中的保险公司、保额、年交保费与续保日期"
+                                    data-testid={`crm-recognize-policy-${pol.id}`}
+                                  >
+                                    {recognizingPolicyId === String(pol.id) ? "识别中…" : "重新识别"}
+                                  </button>
                                 )}
                                 {!customer.read_only && (
                                   <button
@@ -4108,9 +4177,12 @@ export default function CrmCustomers(
       )}
 
 
-      {/* Modal: Add Family Policy (Batch file upload supported) */}
+      {/* Modal: Add Family Policy (Batch file upload supported + auto recognition) */}
       {policyModal && (
-        <Modal title="录入 / 批量上传客户家庭保单" onClose={() => setPolicyModal(null)}>
+        <Modal
+          title="录入 / 批量上传客户家庭保单"
+          onClose={() => (policyUploading ? undefined : setPolicyModal(null))}
+        >
           <div style={{ display: "grid", gap: 10 }}>
             <div className="crm-form-row-3">
               <Field label="被保人">
@@ -4139,13 +4211,13 @@ export default function CrmCustomers(
               </Field>
             </div>
             <div className="crm-form-row-2">
-              <Field label="产品名称（批量上传文件时可留空，自动按文件名识别）">
+              <Field label="产品名称（上传保单附件后自动识别，可留空）">
                 <input
                   value={policyModal.product_name || ""}
                   onChange={(e) => setPolicyModal({ ...policyModal, product_name: e.target.value })}
                 />
               </Field>
-              <Field label="保险公司">
+              <Field label="保险公司（留空自动识别）">
                 <input
                   value={policyModal.insurer || ""}
                   onChange={(e) => setPolicyModal({ ...policyModal, insurer: e.target.value })}
@@ -4153,21 +4225,21 @@ export default function CrmCustomers(
               </Field>
             </div>
             <div className="crm-form-row-3">
-              <Field label="保额">
+              <Field label="保额（留空自动识别）">
                 <input
                   value={policyModal.coverage_amount || ""}
                   placeholder="如：50万 / 400万"
                   onChange={(e) => setPolicyModal({ ...policyModal, coverage_amount: e.target.value })}
                 />
               </Field>
-              <Field label="年交保费（元）">
+              <Field label="年交保费（元，留空自动识别）">
                 <input
                   type="number"
                   value={policyModal.annual_premium || ""}
                   onChange={(e) => setPolicyModal({ ...policyModal, annual_premium: e.target.value })}
                 />
               </Field>
-              <Field label="下次续保/到期日">
+              <Field label="下次续保/到期日（留空自动识别）">
                 <input
                   type="date"
                   value={policyModal.renewal_date || ""}
@@ -4175,25 +4247,57 @@ export default function CrmCustomers(
                 />
               </Field>
             </div>
-            <Field label="保单附件（支持多选批量上传 PDF / 图片 / ZIP，可选）">
+            <Field label="保单附件（支持多选 PDF / 图片 / Excel / Word / ZIP，上传后自动识别保单信息）">
               <input
                 type="file"
                 multiple
-                accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.docx,.zip"
+                disabled={policyUploading}
+                accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.docx,.xlsx,.xls,.csv,.zip"
                 onChange={(e) => setPolicyFiles(e.target.files ? Array.from(e.target.files) : [])}
               />
             </Field>
             {policyFiles.length > 0 && (
               <div className="crm-row-sub" style={{ color: "#1d4ed8" }}>
-                已选 {policyFiles.length} 份文件：{policyFiles.map((f) => f.name).join("、")}
+                已选 {policyFiles.length} 份文件（上传后将自动识别保险公司、产品、保额、年交保费及续保日）：
+                {policyFiles.map((f) => f.name).join("、")}
+              </div>
+            )}
+            {policyUploading && policyFiles.length > 0 && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 12.5,
+                  color: "#1d4ed8",
+                  background: "#eff6ff",
+                  border: "1px solid #bfdbfe",
+                  borderRadius: 8,
+                  padding: "8px 10px",
+                }}
+              >
+                <RefreshCw size={14} className="crm-spin-icon" />
+                <span>正在上传电子保单并自动识别保单字段，请稍候…</span>
               </div>
             )}
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button type="button" onClick={() => setPolicyModal(null)}>
+              <button type="button" onClick={() => setPolicyModal(null)} disabled={policyUploading}>
                 取消
               </button>
-              <button type="button" className="primary" onClick={() => void submitPolicy()}>
-                保存保单
+              <button
+                type="button"
+                className="primary"
+                onClick={() => void submitPolicy()}
+                disabled={policyUploading}
+                data-testid="crm-submit-policy-btn"
+              >
+                {policyUploading
+                  ? policyFiles.length > 0
+                    ? "正在上传并识别…"
+                    : "保存中…"
+                  : policyFiles.length > 0
+                    ? "上传并自动识别"
+                    : "保存保单"}
               </button>
             </div>
           </div>

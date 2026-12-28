@@ -3263,6 +3263,140 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
     assert fin_out['reexported'][0]['pending_voices'] == []
 
 
+def test_policy_upload_auto_recognizes_fields_and_supports_re_recognize(tmp_path):
+    """Uploading a policy file automatically extracts insurer, product, coverage, premium & renewal date,
+    supports multi-row policy schedules, and supports 1-click re-recognition for legacy unparsed policies.
+    """
+    app = create_app(tmp_path / 'data_policy_auto')
+    with TestClient(app) as admin:
+        _login(admin)
+        cust_res = admin.post('/api/crm/customers', json={'name': '花花', 'wechat_name': '花花'})
+        assert cust_res.status_code == 200, cust_res.text
+        cid = cust_res.json()['id']
+
+        # 1) Upload electronic policy file with form fields left blank -> auto-recognized
+        policy_txt = (
+            '电子保险单\n'
+            '承保公司：平安健康保险股份有限公司\n'
+            '保单号：PA20260315008899\n'
+            '被保险人：花花\n'
+            '产品名称：平安e生保长期医疗保险（20年保证续保）\n'
+            '基本保险金额：400万元\n'
+            '年交保费：¥1,356.00\n'
+            '交费期间：1年\n'
+            '合同生效日期：2026年03月15日\n'
+            '保险期间自2026年03月15日至2027年03月14日\n'
+        ).encode('utf-8')
+        up = admin.post(
+            f'/api/crm/customers/{cid}/policies',
+            data={'member_name': '花花', 'relation': '本人', 'category': '医疗险'},
+            files=[('files', ('您的平安健康保险电子保单.txt', policy_txt, 'text/plain'))],
+        )
+        assert up.status_code == 200, up.text
+        body = up.json()
+        assert body['uploaded_count'] == 1
+        assert body['recognized_count'] == 1
+        assert body['insurer'] == '平安健康保险股份有限公司'
+        assert body['policy_no'] == 'PA20260315008899'
+        assert '400' in body['coverage_amount']
+        assert abs(float(body['annual_premium']) - 1356.0) < 0.01
+        assert body['effective_date'] == '2026-03-15'
+        assert body['renewal_date'] == '2027-03-14'
+        assert '平安e生保' in body['product_name']
+
+        # 2) Upload a multi-row schedule with blank product_name -> creates & recognizes multiple rows
+        table_txt = (
+            '被保人 | 产品名称 | 类别 | 保险公司 | 保单号 | 保额 | 年交保费 | 缴费期 | 投保时间\n'
+            '花花 | 达尔文9号重大疾病保险 | 重疾险 | 瑞华健康保险股份有限公司 | RH20250101 | 50万 | 5680 | 30年 | 2025-05-01\n'
+            '配偶 | 小蜜蜂5号综合意外险 | 意外险 | 中国太平洋财产保险股份有限公司 | CPIC20250202 | 100万 | 296 | 1年 | 2025-06-01\n'
+        ).encode('utf-8')
+        up2 = admin.post(
+            f'/api/crm/customers/{cid}/policies',
+            data={'member_name': '花花', 'relation': '本人', 'category': '医疗险'},
+            files=[('files', ('家庭保单明细表.txt', table_txt, 'text/plain'))],
+        )
+        assert up2.status_code == 200, up2.text
+        b2 = up2.json()
+        assert b2['uploaded_count'] == 2
+        assert b2['recognized_count'] == 2
+        items2 = b2['items']
+        assert len(items2) == 2
+        cats = {it['category'] for it in items2}
+        assert '重疾险' in cats and '意外险' in cats
+
+        # 3) Simulate a legacy unparsed policy (blank insurer/coverage/premium/renewal_date) & re-recognize via POST /recognize
+        pid = body['id']
+        patch_res = admin.patch(
+            f'/api/crm/policies/{pid}',
+            json={
+                'product_name': '您的平安健康保险电子保单',
+                'insurer': '',
+                'coverage_amount': '',
+                'annual_premium': 0,
+                'renewal_date': '',
+            },
+        )
+        assert patch_res.status_code == 200
+        rec_res = admin.post(f'/api/crm/policies/{pid}/recognize', json={'force': True})
+        assert rec_res.status_code == 200, rec_res.text
+        rb = rec_res.json()
+        assert rb['recognized'] is True
+        assert rb['insurer'] == '平安健康保险股份有限公司'
+        assert abs(float(rb['annual_premium']) - 1356.0) < 0.01
+        assert rb['renewal_date'] == '2027-03-14'
+        assert '平安e生保' in rb['product_name']
+
+
+def test_wechat_sync_custom_tags_persist_across_toggle_and_delete(tmp_path):
+    """Custom WeChat sync groups persist independently from active selection (`whitelist_tags`),
+    survive toggling off, support legacy backfill, and stay deleted once explicitly removed.
+    """
+    app = create_app(tmp_path / 'data_custom_tags')
+    with TestClient(app) as admin:
+        _login(admin)
+
+        # 1) Legacy backfill: only whitelist_tags saved previously with a custom group
+        r_legacy = admin.put(
+            '/api/crm/wechat-sync/config',
+            json={'whitelist_tags': ['抖音', '系统测试组']},
+        )
+        assert r_legacy.status_code == 200, r_legacy.text
+        assert '系统测试组' in r_legacy.json()['custom_tags']
+
+        # 2) Toggle `系统测试组` off (deselected from whitelist_tags) -> MUST remain in custom_tags!
+        r_toggle = admin.put(
+            '/api/crm/wechat-sync/config',
+            json={'whitelist_tags': ['抖音']},
+        )
+        assert r_toggle.status_code == 200, r_toggle.text
+        assert r_toggle.json()['whitelist_tags'] == ['抖音']
+        assert '系统测试组' in r_toggle.json()['custom_tags']
+
+        # 3) Add another custom group and verify GET returns both saved custom groups
+        r_add = admin.put(
+            '/api/crm/wechat-sync/config',
+            json={'custom_tags': ['系统测试组', '高净值客户组', '抖音'], 'whitelist_tags': ['抖音', '高净值客户组']},
+        )
+        assert r_add.status_code == 200, r_add.text
+        # Preset tag '抖音' is excluded from custom_tags
+        assert r_add.json()['custom_tags'] == ['系统测试组', '高净值客户组']
+
+        r_get = admin.get('/api/crm/wechat-sync/config')
+        assert r_get.status_code == 200
+        assert r_get.json()['custom_tags'] == ['系统测试组', '高净值客户组']
+        assert r_get.json()['whitelist_tags'] == ['抖音', '高净值客户组']
+
+        # 4) Delete `系统测试组` -> stays removed across reloads
+        r_del = admin.put(
+            '/api/crm/wechat-sync/config',
+            json={'custom_tags': ['高净值客户组'], 'whitelist_tags': ['抖音', '高净值客户组']},
+        )
+        assert r_del.status_code == 200
+        assert r_del.json()['custom_tags'] == ['高净值客户组']
+        assert admin.get('/api/crm/wechat-sync/config').json()['custom_tags'] == ['高净值客户组']
+
+
+
 
 
 

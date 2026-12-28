@@ -1493,6 +1493,39 @@ def backfill_customer_media_extractions(app, db, user, cust: Record, *, max_item
     return updated_count
 
 
+DEFAULT_WECHAT_QUICK_TAGS: tuple[str, ...] = (
+    '抖音',
+    '小红书',
+    '视频号',
+    '保险咨询',
+    '保险顾问',
+    '高意向',
+    '老客',
+    'VIP',
+)
+_LEGACY_DEFAULT_WHITELIST_TAGS: frozenset[str] = frozenset({'保险', '咨询', '客户', *DEFAULT_WECHAT_QUICK_TAGS})
+
+
+def normalize_custom_wechat_tags(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        items = [t.strip() for t in raw.replace('，', ',').split(',')]
+    elif isinstance(raw, list):
+        items = [str(t or '').strip() for t in raw]
+    else:
+        return []
+    preset = set(DEFAULT_WECHAT_QUICK_TAGS)
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if not item or item in preset or item in seen:
+            continue
+        seen.add(item)
+        out.append(item[:40])
+        if len(out) >= 40:
+            break
+    return out
+
+
 def get_sync_config_row(db, user) -> Record:
     key = f'crm-wechat-sync-config-{user.id}'
     row = db.get(Record, key)
@@ -1508,6 +1541,7 @@ def get_sync_config_row(db, user) -> Record:
                 'local_export_dir': '',
                 'filter_mode': 'ai_business',
                 'whitelist_tags': ['保险', '咨询', '客户', '抖音', '小红书', '视频号'],
+                'custom_tags': [],
                 'source_tag_rules': DEFAULT_SOURCE_TAG_RULES,
                 'auto_approve': False,
                 'auto_scan_enabled': False,
@@ -1529,6 +1563,14 @@ def public_sync_config(row: Record) -> dict[str, Any]:
     p.pop('sync_token_encrypted', None)
     synced_hashes = p.pop('synced_hashes', {})
     auto_fps = p.pop('auto_import_fingerprints', {})
+    if 'custom_tags' in p and isinstance(p.get('custom_tags'), list):
+        custom_tags = normalize_custom_wechat_tags(p.get('custom_tags'))
+    else:
+        raw_wl = p.get('whitelist_tags') if isinstance(p.get('whitelist_tags'), list) else []
+        custom_tags = normalize_custom_wechat_tags(
+            [t for t in raw_wl if str(t or '').strip() not in _LEGACY_DEFAULT_WHITELIST_TAGS]
+        )
+    p['custom_tags'] = custom_tags
     return {
         **p,
         'has_sync_token': bool((row.payload or {}).get('sync_token_hash')),

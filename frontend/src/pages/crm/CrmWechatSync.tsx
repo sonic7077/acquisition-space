@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import {
+  AlertTriangle,
   Download,
   FolderSearch,
   FolderOpen,
@@ -12,6 +14,7 @@ import {
   BookOpen,
   MessageSquarePlus,
   RefreshCw,
+  Save,
   Tag,
   Calendar,
   Monitor,
@@ -21,6 +24,7 @@ import {
   Brain,
   ArrowRight,
   Clock,
+  X,
 } from "lucide-react";
 import {
   api,
@@ -34,7 +38,7 @@ import {
   type Row,
   type WechatDailySyncProgress,
 } from "../../api";
-import { Badge, Card, Empty, Field, fmt, getError } from "../../components/ui";
+import { Badge, Card, Empty, Field, Modal, fmt, getError } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
 import ExecutorNodesPanel from "../../components/ExecutorNodesPanel";
 import WechatSyncProgressBar from "../../components/WechatSyncProgressBar";
@@ -220,10 +224,14 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   const [lookbackDays, setLookbackDays] = useState<number>(1);
   const [sinceDate, setSinceDate] = useState<string>(() => daysAgoDate(7));
   const [selectedTags, setSelectedTags] = useState<string[]>(["抖音", "保险咨询"]);
+  const [customTags, setCustomTags] = useState<string[]>([]);
   const [customTagInput, setCustomTagInput] = useState("");
+  const [deleteCustomTagTarget, setDeleteCustomTagTarget] = useState<string | null>(null);
+  const [deletingCustomTag, setDeletingCustomTag] = useState<boolean>(false);
   const [autoPushAfterExport, setAutoPushAfterExport] = useState<boolean>(false);
   const [savingExportRule, setSavingExportRule] = useState<boolean>(false);
   const [exportRuleSavedAt, setExportRuleSavedAt] = useState<string>("");
+  const sinceDateInputRef = useRef<HTMLInputElement>(null);
 
   async function persistExportRules(patch: Row, toastMsg?: string) {
     setSavingExportRule(true);
@@ -385,9 +393,19 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         const savedTags: string[] = Array.isArray(configData.whitelist_tags)
           ? configData.whitelist_tags.map((x: any) => String(x || "").trim()).filter(Boolean)
           : [];
-        if (savedTags.length > 0) {
+        if (Array.isArray(configData.whitelist_tags)) {
           setSelectedTags(savedTags);
         }
+        const savedCustomTags: string[] = Array.isArray(configData.custom_tags)
+          ? Array.from(
+              new Set(
+                configData.custom_tags
+                  .map((x: any) => String(x || "").trim())
+                  .filter((x: string) => Boolean(x) && !QUICK_TAGS.includes(x)),
+              ),
+            )
+          : savedTags.filter((x: string) => !QUICK_TAGS.includes(x) && !["保险", "咨询", "客户"].includes(x));
+        setCustomTags(savedCustomTags);
         setWhitelistText(savedTags.join("，"));
         setAutoApprove(Boolean(configData.auto_approve ?? true));
         setIncludeGroups(Boolean(configData.include_groups ?? false));
@@ -723,18 +741,79 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   function toggleTag(tag: string) {
     const next = selectedTags.includes(tag) ? selectedTags.filter((x) => x !== tag) : [...selectedTags, tag];
     setSelectedTags(next);
-    void persistExportRules({ whitelist_tags: next });
+    void persistExportRules({ whitelist_tags: next, custom_tags: customTags });
   }
 
-  function addCustomTag() {
+  async function addCustomTag() {
     const t = customTagInput.trim();
     if (!t) return;
-    if (!selectedTags.includes(t)) {
-      const next = [...selectedTags, t];
-      setSelectedTags(next);
-      void persistExportRules({ whitelist_tags: next });
-    }
     setCustomTagInput("");
+    if (QUICK_TAGS.includes(t)) {
+      const nextSelected = selectedTags.includes(t) ? selectedTags : [...selectedTags, t];
+      setSelectedTags(nextSelected);
+      await persistExportRules(
+        { whitelist_tags: nextSelected, custom_tags: customTags },
+        `「${t}」为系统默认分组，已为你选中`,
+      );
+      return;
+    }
+    if (customTags.includes(t)) {
+      const nextSelected = selectedTags.includes(t) ? selectedTags : [...selectedTags, t];
+      setSelectedTags(nextSelected);
+      await persistExportRules(
+        { whitelist_tags: nextSelected, custom_tags: customTags },
+        `自定义分组「${t}」已存在，已为你选中`,
+      );
+      return;
+    }
+    const nextCustom = [...customTags, t];
+    const nextSelected = selectedTags.includes(t) ? selectedTags : [...selectedTags, t];
+    setCustomTags(nextCustom);
+    setSelectedTags(nextSelected);
+    await persistExportRules(
+      { custom_tags: nextCustom, whitelist_tags: nextSelected },
+      `已添加并保存自定义分组「${t}」`,
+    );
+  }
+
+  async function handleSaveCustomGroups() {
+    const pending = customTagInput.trim();
+    let nextCustom = [...customTags];
+    let nextSelected = [...selectedTags];
+    if (pending) {
+      if (!QUICK_TAGS.includes(pending) && !nextCustom.includes(pending)) {
+        nextCustom = [...nextCustom, pending];
+      }
+      if (!nextSelected.includes(pending)) {
+        nextSelected = [...nextSelected, pending];
+      }
+      setCustomTags(nextCustom);
+      setSelectedTags(nextSelected);
+      setCustomTagInput("");
+    }
+    await persistExportRules(
+      { custom_tags: nextCustom, whitelist_tags: nextSelected },
+      `已保存分组配置（${nextCustom.length} 个自定义分组，当前选中 ${nextSelected.length} 个）`,
+    );
+  }
+
+  async function confirmDeleteCustomTag() {
+    if (!deleteCustomTagTarget || deletingCustomTag) return;
+    const target = deleteCustomTagTarget;
+    setDeletingCustomTag(true);
+    try {
+      const nextCustom = customTags.filter((x) => x !== target);
+      const nextSelected = selectedTags.filter((x) => x !== target);
+      setCustomTags(nextCustom);
+      setSelectedTags(nextSelected);
+      await persistExportRules(
+        { custom_tags: nextCustom, whitelist_tags: nextSelected },
+        `已永久删除自定义分组「${target}」`,
+      );
+      setDeleteCustomTagTarget(null);
+    } finally {
+      setDeletingCustomTag(false);
+    }
   }
 
   async function generateToken() {
@@ -1026,10 +1105,25 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                 <button
                   type="button"
                   className={timeMode === "since_date" ? "primary" : ""}
+                  data-testid="wb-since-date-btn"
                   onClick={() => {
                     const nextSince = !sinceDate || sinceDate > todayDate ? todayDate : sinceDate;
-                    setTimeMode("since_date");
-                    setSinceDate(nextSince);
+                    flushSync(() => {
+                      setTimeMode("since_date");
+                      setSinceDate(nextSince);
+                    });
+                    const inp = sinceDateInputRef.current;
+                    if (inp) {
+                      inp.focus();
+                      try {
+                        const picker = inp as HTMLInputElement & { showPicker?: () => void };
+                        if (typeof picker.showPicker === "function") {
+                          picker.showPicker();
+                        }
+                      } catch {
+                        // Browser may disallow programmatic showPicker in restricted contexts
+                      }
+                    }
                     void persistExportRules({
                       export_time_mode: "since_date",
                       export_since_date: nextSince,
@@ -1038,18 +1132,23 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                 >
                   <Calendar size={13} /> 指定起始日期
                 </button>
+                {timeMode === "since_date" && (
+                  <label
+                    className="wb-date-picker"
+                    title={`起始日期不能晚于当天 0 点（最晚可选 ${todayDate}）`}
+                    data-testid="wb-since-date-picker"
+                  >
+                    <span>从：</span>
+                    <input
+                      ref={sinceDateInputRef}
+                      type="date"
+                      max={todayDate}
+                      value={sinceDate > todayDate ? todayDate : sinceDate}
+                      onChange={(e) => handleSinceDateChange(e.target.value)}
+                    />
+                  </label>
+                )}
               </div>
-              {timeMode === "since_date" && (
-                <label className="wb-date-picker" title={`起始日期不能晚于当天 0 点（最晚可选 ${todayDate}）`}>
-                  <span>从：</span>
-                  <input
-                    type="date"
-                    max={todayDate}
-                    value={sinceDate > todayDate ? todayDate : sinceDate}
-                    onChange={(e) => handleSinceDateChange(e.target.value)}
-                  />
-                </label>
-              )}
             </div>
 
             <div className="wb-tag-selector">
@@ -1057,34 +1156,77 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                 点选或输入<strong>标签 / 备注关键字</strong>（可多选；只要客户的<strong>微信通讯录标签或通讯录备注中模糊包含所选关键字</strong>即命中，如选「抖音」自动命中标签「抖音客户」或备注「张女士-抖音重疾」；严禁搜聊天正文或导出群聊；留空则匹配所有打有微信标签或填写了备注的个人客户）：
               </div>
               <div className="wb-tag-pills">
-                {Array.from(new Set([...QUICK_TAGS, ...selectedTags])).map((tag) => {
+                {Array.from(new Set([...QUICK_TAGS, ...customTags])).map((tag) => {
                   const active = selectedTags.includes(tag);
+                  const isCustom = !QUICK_TAGS.includes(tag);
+                  if (!isCustom) {
+                    return (
+                      <button
+                        type="button"
+                        key={tag}
+                        className={"wb-tag-pill " + (active ? "active" : "")}
+                        onClick={() => toggleTag(tag)}
+                      >
+                        <Tag size={12} /> {tag}
+                      </button>
+                    );
+                  }
                   return (
-                    <button
-                      type="button"
-                      key={tag}
-                      className={"wb-tag-pill " + (active ? "active" : "")}
-                      onClick={() => toggleTag(tag)}
-                    >
-                      <Tag size={12} /> {tag}
-                    </button>
+                    <span className="wb-tag-pill-wrap is-custom" key={tag}>
+                      <button
+                        type="button"
+                        className={"wb-tag-pill is-custom " + (active ? "active" : "")}
+                        onClick={() => toggleTag(tag)}
+                        title={active ? `点击取消选中「${tag}」（不会删除该分组）` : `点击选中自定义分组「${tag}」`}
+                        data-testid={`wb-custom-tag-${tag}`}
+                      >
+                        <Tag size={12} /> {tag}
+                      </button>
+                      <button
+                        type="button"
+                        className="wb-tag-remove-btn"
+                        aria-label={`删除自定义分组 ${tag}`}
+                        title={`删除自定义分组「${tag}」`}
+                        data-testid={`wb-delete-custom-tag-${tag}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDeleteCustomTagTarget(tag);
+                        }}
+                      >
+                        <X size={10} strokeWidth={2.6} />
+                      </button>
+                    </span>
                   );
                 })}
               </div>
-              <div className="wb-inline-add" style={{ marginTop: 6, maxWidth: 460 }}>
+              <div className="wb-inline-add" style={{ marginTop: 6, maxWidth: 580, flexWrap: "wrap" }}>
                 <input
-                  placeholder="添加微信标签关键字（如：抖音、视频号、保险顾问、重疾），回车添加…"
+                  placeholder="输入自定义分组 / 微信标签关键字（如：系统测试组、重疾客户），回车添加并保存…"
                   value={customTagInput}
                   onChange={(e) => setCustomTagInput(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
                       e.preventDefault();
-                      addCustomTag();
+                      void addCustomTag();
                     }
                   }}
                 />
-                <button type="button" onClick={addCustomTag}>
-                  添加关键字
+                <button
+                  type="button"
+                  onClick={() => void addCustomTag()}
+                  disabled={savingExportRule || !customTagInput.trim()}
+                  data-testid="wb-add-custom-tag-btn"
+                >
+                  添加分组
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => void handleSaveCustomGroups()}
+                  disabled={savingExportRule}
+                  data-testid="wb-save-custom-tags-btn"
+                >
+                  <Save size={13} /> {savingExportRule ? "保存中…" : "保存分组"}
                 </button>
               </div>
               <label className="crm-checkbox-label" style={{ marginTop: 10 }}>
@@ -1549,6 +1691,53 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
           void detectBridgeAndStatus();
         }}
       />
+
+      {deleteCustomTagTarget && (
+        <Modal
+          title="确认删除自定义分组"
+          onClose={() => (deletingCustomTag ? undefined : setDeleteCustomTagTarget(null))}
+        >
+          <div style={{ display: "grid", gap: 12 }} data-testid="wb-delete-custom-tag-modal">
+            <div style={{ display: "flex", alignItems: "flex-start", gap: 10, fontSize: 14, lineHeight: 1.7 }}>
+              <AlertTriangle size={20} style={{ color: "#dc2626", flexShrink: 0, marginTop: 2 }} />
+              <div>
+                确定要删除自定义分组「<strong>{deleteCustomTagTarget}</strong>」吗？
+              </div>
+            </div>
+            <div
+              style={{
+                fontSize: 12.5,
+                lineHeight: 1.7,
+                color: "#b91c1c",
+                background: "#fef2f2",
+                border: "1px solid #fecaca",
+                borderRadius: 8,
+                padding: "9px 11px",
+              }}
+            >
+              删除后，该自定义分组将从分组列表中永久移除，并自动从当前导出匹配关键字中取消选中，此操作不可撤销。
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                onClick={() => setDeleteCustomTagTarget(null)}
+                disabled={deletingCustomTag}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary crm-solid-danger-btn"
+                onClick={() => void confirmDeleteCustomTag()}
+                disabled={deletingCustomTag}
+                data-testid="wb-confirm-delete-custom-tag-btn"
+              >
+                {deletingCustomTag ? "正在删除…" : "确认删除"}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
     </>
   );
 }
