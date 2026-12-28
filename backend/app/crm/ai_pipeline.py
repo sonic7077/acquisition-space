@@ -290,8 +290,9 @@ def call_crm_llm(
     max_tokens: int = 1800,
     temperature: float = 0.2,
     action_key: str = 'non_billable_crm_ai',
+    use_stream: bool | None = None,
 ) -> str | None:
-    """Invoke configured OpenAI-compatible chat completion API with automatic retry on transient 5xx/disconnects."""
+    """Invoke configured OpenAI-compatible chat completion API with SSE streaming for long outputs and transient retry."""
     import os
     import time as _time
 
@@ -304,11 +305,18 @@ def call_crm_llm(
     in_pytest = bool(os.environ.get('PYTEST_CURRENT_TEST'))
     max_attempts = 2 if in_pytest else 3
     eff_max_tokens = max_tokens
+    # Use SSE streaming for large outputs (>= 2500 tokens) in live environments so reverse proxies / Cloudflare
+    # never sever long-running medical timeline generations with 60–100s idle-read timeouts.
+    should_stream = (
+        bool(use_stream)
+        if use_stream is not None
+        else (not in_pytest and transport is None and eff_max_tokens >= 2500)
+    )
     for attempt in range(max_attempts):
         try:
             with httpx.Client(
                 transport=transport,
-                timeout=httpx.Timeout(125.0, connect=12.0),
+                timeout=httpx.Timeout(150.0, connect=15.0),
                 follow_redirects=False,
                 trust_env=False,
             ) as client:
@@ -327,6 +335,7 @@ def call_crm_llm(
                         'temperature': temperature,
                     },
                     client=client,
+                    stream=should_stream,
                     action_key=action_key,
                 )
                 if (
@@ -342,6 +351,10 @@ def call_crm_llm(
                         _time.sleep(0.8 * (attempt + 1))
                     continue
                 if not resp.is_success:
+                    # If streaming endpoint rejected stream mode with 4xx, retry once non-streaming
+                    if should_stream and resp.status_code in (400, 404, 422) and attempt + 1 < max_attempts:
+                        should_stream = False
+                        continue
                     return None
                 data = resp.json()
                 content = ((data.get('choices') or [{}])[0].get('message') or {}).get('content')
@@ -2162,6 +2175,146 @@ def _fit_multi_file_medical_text(clean_text: str, *, max_total_chars: int = 3200
     return '\n\n'.join(fitted)[:max_total_chars]
 
 
+def _parse_skill_markdown_to_timeline_dict(raw_md: str) -> dict[str, Any] | None:
+    """Recover structured timeline dict when LLM directly outputs `medical-checkup-timeline` Markdown instead of JSON."""
+    text = re.sub(r'<think>[\s\S]*?</think>', '', str(raw_md or ''), flags=re.I).strip()
+    text = re.sub(r'^```(?:markdown|md)?\s*|\s*```$', '', text, flags=re.I).strip()
+    if '## 总体判断' not in text:
+        return None
+    lines = text.splitlines()
+    doc_title = ''
+    headline = ''
+    scope_lines: list[str] = []
+    sections_raw: list[tuple[str, list[str]]] = []
+    cur_h2: str | None = None
+    cur_buf: list[str] = []
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith('# ') and not s.startswith('## '):
+            h1_txt = s[2:].strip()
+            if '｜' in h1_txt or '|' in h1_txt or '时间线' in h1_txt:
+                headline = h1_txt
+            elif not doc_title:
+                doc_title = h1_txt
+            continue
+        if s.startswith('## ') and not s.startswith('### '):
+            if cur_h2 is not None:
+                sections_raw.append((cur_h2, cur_buf))
+            cur_h2 = s[3:].strip()
+            cur_buf = []
+            continue
+        if cur_h2 is None:
+            if s:
+                scope_lines.append(s)
+        else:
+            cur_buf.append(ln)
+    if cur_h2 is not None:
+        sections_raw.append((cur_h2, cur_buf))
+
+    overall_judgments: list[str] = []
+    issue_sections: list[dict[str, Any]] = []
+    priority_order: list[str] = []
+    urgent_notice = '现有报告未提供紧急就医提示'
+    source_groups: list[dict[str, Any]] = []
+
+    for h2_title, body_lines in sections_raw:
+        body_clean = [x.strip() for x in body_lines if x.strip()]
+        if h2_title == '总体判断':
+            for bl in body_clean:
+                if bl.startswith(('-', '*', '•')):
+                    item = re.sub(r'^[-*•]\s*', '', bl).strip()
+                    if item:
+                        overall_judgments.append(item)
+        elif h2_title == '建议优先顺序':
+            for bl in body_clean:
+                item = re.sub(r'^(?:\d+[\.、\)]\s*|[-*•]\s*)', '', bl).strip()
+                if item:
+                    priority_order.append(item)
+        elif h2_title == '需要尽快就医的情况':
+            if body_clean:
+                urgent_notice = ' '.join(body_clean).strip()
+        elif h2_title == '资料来源':
+            cur_grp: dict[str, Any] | None = None
+            for bl in body_clean:
+                if bl.startswith(('-', '*', '•')):
+                    if cur_grp is None:
+                        cur_grp = {'group_title': '核对资料', 'items': []}
+                        source_groups.append(cur_grp)
+                    raw_it = re.sub(r'^[-*•]\s*', '', bl).strip()
+                    m_lk = re.match(r'^\[([^\]]+)\]\(([^)]+)\)$', raw_it)
+                    lbl = m_lk.group(1).strip() if m_lk else raw_it
+                    cur_grp['items'].append({'label': lbl, 'file_name': ''})
+                else:
+                    cur_grp = {'group_title': bl.rstrip('：:'), 'items': []}
+                    source_groups.append(cur_grp)
+        elif h2_title != '异常问题分项时间线':
+            concl = ''
+            records: list[dict[str, str]] = []
+            narr_parts: list[str] = []
+            single_bullets: list[str] = []
+            focus_points: list[str] = []
+            in_focus = False
+            for bl in body_clean:
+                if bl.startswith('### ') and '目前重点' in bl:
+                    in_focus = True
+                    continue
+                if in_focus:
+                    item = re.sub(r'^[-*•]\s*', '', bl).strip()
+                    if item:
+                        focus_points.append(item)
+                    continue
+                if re.match(r'^\*{0,2}项目结论[：:]', bl):
+                    concl = re.sub(r'^\*{0,2}项目结论[：:]\s*\*{0,2}', '', bl).strip().rstrip('*').strip()
+                    continue
+                if bl.startswith('|') and bl.endswith('|'):
+                    cells = [c.strip() for c in bl.strip('|').split('|')]
+                    if len(cells) >= 3 and not all(re.fullmatch(r'[-:\s]+', c) for c in cells) and cells[0] != '时间':
+                        records.append({
+                            'date': cells[0],
+                            'finding': cells[1],
+                            'change_interpretation': cells[2],
+                            'source': '',
+                        })
+                    continue
+                if bl.startswith(('-', '*', '•')):
+                    single_bullets.append(re.sub(r'^[-*•]\s*', '', bl).strip())
+                else:
+                    narr_parts.append(bl)
+            issue_sections.append({
+                'issue_name': re.sub(r'^\d+[\.、\s]+', '', h2_title).strip(),
+                'severity': '中度观察',
+                'conclusion': concl or (narr_parts[0][:120] if narr_parts else h2_title),
+                'records': records,
+                'single_narrative': ' '.join(narr_parts) if not records else '',
+                'single_bullets': single_bullets if not records else [],
+                'single_note': '',
+                'focus_points': focus_points or ['报告未提供进一步检查、复查周期或就诊建议，建议携原报告向医生确认。'],
+                'sources': [],
+            })
+
+    if not issue_sections and not overall_judgments:
+        return None
+    return {
+        'doc_title': doc_title,
+        'headline': headline,
+        'scope_paragraph': ' '.join(scope_lines).strip(),
+        'overall_judgments': overall_judgments,
+        'issue_sections': issue_sections,
+        'priority_order': priority_order,
+        'urgent_notice': urgent_notice,
+        'source_groups': source_groups,
+    }
+
+
+def _build_med_prompt_skill_clean(skill_spec: str) -> str:
+    """Clarify output format for API JSON transport while preserving 100% of `medical-checkup-timeline` rules."""
+    return re.sub(
+        r'- 输出一份完整、可复制的 Markdown 总结[^\n]*',
+        '- 内容结构与措辞严格按上述规范生成，本次 API 调用请按下方 JSON 字段封装返回，系统将按规范 1:1 渲染为排版报告、可复制 Markdown 与导出 PDF。',
+        skill_spec,
+    )
+
+
 def summarize_medical_report(
     app,
     db,
@@ -2207,7 +2360,7 @@ def summarize_medical_report(
             if fn_e and fn_e not in src_files_clean:
                 src_files_clean.append(fn_e)
     src_label = '、'.join(src_files_clean[:12]) if src_files_clean else f'{report_date or business_today()} 录入资料'
-    skill_spec = get_medical_timeline_skill_spec()
+    skill_spec = _build_med_prompt_skill_clean(get_medical_timeline_skill_spec())
 
     hist_block = ''
     if history_entries:
@@ -2306,10 +2459,12 @@ def summarize_medical_report(
             temperature=0.1,
         )
         parsed = extract_json_object(llm_raw) if llm_raw else None
+        if not parsed and llm_raw:
+            parsed = _parse_skill_markdown_to_timeline_dict(llm_raw)
         # Progressive compact retry when the full 32K prompt overflows a smaller-context gateway or truncates JSON
         if not parsed or not (isinstance(parsed.get('issue_sections'), list) or str(parsed.get('summary_markdown') or '').strip()):
             compact_retry_text = _fit_multi_file_medical_text(clean_report_text, max_total_chars=16000, abnormal_only=True)
-            if compact_retry_text and compact_retry_text != fitted_report_text:
+            if compact_retry_text:
                 llm_raw_retry = call_crm_llm(
                     app,
                     db,
@@ -2318,7 +2473,7 @@ def summarize_medical_report(
                     max_tokens=4096,
                     temperature=0.1,
                 )
-                parsed = extract_json_object(llm_raw_retry) if llm_raw_retry else parsed
+                parsed = (extract_json_object(llm_raw_retry) or _parse_skill_markdown_to_timeline_dict(llm_raw_retry)) if llm_raw_retry else parsed
     if parsed and (isinstance(parsed.get('issue_sections'), list) or str(parsed.get('summary_markdown') or '').strip()):
         raw_sections = parsed.get('issue_sections') if isinstance(parsed.get('issue_sections'), list) else []
         norm_sections = []

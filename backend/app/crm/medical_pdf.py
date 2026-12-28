@@ -1061,17 +1061,13 @@ def render_medical_timeline_pdf_html(
     else:
         parts.append(f'<p class="body-p">{format_inline_md_to_html(str(td.get("overview") or ""))}</p>')
 
-    if sections:
-        parts.append('<h2 class="sec-h2">异常问题分项时间线</h2>')
-
-    for s_idx, sec in enumerate(sections, start=1):
+    for sec in sections:
         iname = html.escape(strip_md_bold(str(sec.get('issue_name') or '异常关注项')))
         concl = clean_conclusion_text(str(sec.get('conclusion') or ''))
         recs = [r for r in (sec.get('records') or []) if isinstance(r, dict)]
         recs.sort(key=lambda r: str(r.get('date') or ''))
 
-        first_cls = ' is-first' if s_idx == 1 else ''
-        parts.append(f'<h3 class="issue-h2{first_cls}">{s_idx}. {iname}</h3>')
+        parts.append(f'<h2 class="sec-h2">{iname}</h2>')
         if concl:
             parts.append(f'<p class="item-conclusion">项目结论：{html.escape(concl)}</p>')
 

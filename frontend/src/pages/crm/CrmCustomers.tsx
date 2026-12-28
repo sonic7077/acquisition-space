@@ -17,9 +17,11 @@ import {
   AlertTriangle,
   Clock,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   ChevronUp,
   MessageSquare,
+  X,
 } from "lucide-react";
 import {
   api,
@@ -1065,6 +1067,10 @@ export default function CrmCustomers(
 
   // KB file/image preview modal (for viewing archived followups or medical report originals)
   const [kbPreview, setKbPreview] = useState<Row | null>(null);
+  const [medImgLightbox, setMedImgLightbox] = useState<{
+    items: { url: string; alt: string }[];
+    index: number;
+  } | null>(null);
 
   // WeChat daily sync
   const [syncingFolder, setSyncingFolder] = useState(false);
@@ -1788,9 +1794,50 @@ export default function CrmCustomers(
     win.document.close();
   }
 
+  useEffect(() => {
+    if (!medImgLightbox) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMedImgLightbox(null);
+      } else if (e.key === "ArrowLeft") {
+        setMedImgLightbox((cur) =>
+          cur && cur.items.length > 1
+            ? { ...cur, index: (cur.index - 1 + cur.items.length) % cur.items.length }
+            : cur,
+        );
+      } else if (e.key === "ArrowRight") {
+        setMedImgLightbox((cur) =>
+          cur && cur.items.length > 1
+            ? { ...cur, index: (cur.index + 1) % cur.items.length }
+            : cur,
+        );
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [medImgLightbox]);
+
   async function openKbDocPreview(docId: string) {
     try {
       const full = await api<Row>(`/knowledge/${encodeURIComponent(docId)}`);
+      const fId = String(full.crm_file_id || "").trim();
+      const fName = String(full.file_name || full.title || "").trim();
+      const fExt = String(full.file_ext || (fName.includes(".") ? `.${fName.split(".").pop()}` : "")).toLowerCase();
+      if (fId && fExt === ".pdf") {
+        window.open(`/api/crm/files/${encodeURIComponent(fId)}?inline=1`, "_blank", "noopener,noreferrer");
+        return;
+      }
+      if (
+        fId &&
+        (full.media_kind === "image" ||
+          [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"].includes(fExt))
+      ) {
+        setMedImgLightbox({
+          items: [{ url: `/api/crm/files/${encodeURIComponent(fId)}?inline=1&preview=1`, alt: fName || "图片原件" }],
+          index: 0,
+        });
+        return;
+      }
       setKbPreview(full);
     } catch (e) {
       c.notify(getError(e));
@@ -3285,70 +3332,60 @@ export default function CrmCustomers(
                               )}
                             </section>
 
-                            {view.issueSections.length > 0 && (
-                              <section className="crm-med-doc-section">
-                                <h4 className="crm-med-doc-h2">异常问题分项时间线</h4>
-                                {view.issueSections.map((sec, sIdx) => (
-                                  <div
-                                    className={`crm-med-issue-block ${sIdx === 0 ? "is-first" : ""}`}
-                                    key={sIdx}
-                                  >
-                                    <h5 className="crm-med-issue-h2">
-                                      {sIdx + 1}. {sec.issueName}
-                                    </h5>
-                                    {sec.conclusion && (
-                                      <p className="crm-med-pdf-conclusion">项目结论：{sec.conclusion}</p>
-                                    )}
+                            {view.issueSections.map((sec, sIdx) => (
+                              <section className="crm-med-doc-section" key={sIdx}>
+                                <h4 className="crm-med-doc-h2">{sec.issueName}</h4>
+                                {sec.conclusion && (
+                                  <p className="crm-med-pdf-conclusion">项目结论：{sec.conclusion}</p>
+                                )}
 
-                                    {sec.records.length >= 2 ? (
-                                      <div className="crm-med-doc-table-wrap">
-                                        <table className="crm-med-doc-table">
-                                          <thead>
-                                            <tr>
-                                              <th>时间</th>
-                                              <th>检查及发现</th>
-                                              <th>变化与解读</th>
-                                            </tr>
-                                          </thead>
-                                          <tbody>
-                                            {sec.records.map((rec, rIdx) => (
-                                              <tr key={rIdx}>
-                                                <td>{rec.date}</td>
-                                                <td>{renderInlineMdNodes(rec.finding)}</td>
-                                                <td>{renderInlineMdNodes(rec.changeInterpretation)}</td>
-                                              </tr>
-                                            ))}
-                                          </tbody>
-                                        </table>
-                                      </div>
-                                    ) : (
-                                      <>
-                                        {sec.singleNarrative && (
-                                          <p className="crm-med-doc-p">{renderInlineMdNodes(sec.singleNarrative)}</p>
-                                        )}
-                                        {sec.singleBullets.length > 0 && (
-                                          <ul className="crm-med-doc-ul">
-                                            {sec.singleBullets.map((b, bIdx) => (
-                                              <li key={bIdx}>{renderInlineMdNodes(b)}</li>
-                                            ))}
-                                          </ul>
-                                        )}
-                                        {sec.singleNote && (
-                                          <p className="crm-med-doc-p">{renderInlineMdNodes(sec.singleNote)}</p>
-                                        )}
-                                      </>
-                                    )}
-
-                                    <h6 className="crm-med-doc-h3">目前重点</h6>
-                                    <ul className="crm-med-doc-ul">
-                                      {sec.focusPoints.map((fp, fIdx) => (
-                                        <li key={fIdx}>{renderInlineMdNodes(fp)}</li>
-                                      ))}
-                                    </ul>
+                                {sec.records.length >= 2 ? (
+                                  <div className="crm-med-doc-table-wrap">
+                                    <table className="crm-med-doc-table">
+                                      <thead>
+                                        <tr>
+                                          <th>时间</th>
+                                          <th>检查及发现</th>
+                                          <th>变化与解读</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody>
+                                        {sec.records.map((rec, rIdx) => (
+                                          <tr key={rIdx}>
+                                            <td>{rec.date}</td>
+                                            <td>{renderInlineMdNodes(rec.finding)}</td>
+                                            <td>{renderInlineMdNodes(rec.changeInterpretation)}</td>
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
                                   </div>
-                                ))}
+                                ) : (
+                                  <>
+                                    {sec.singleNarrative && (
+                                      <p className="crm-med-doc-p">{renderInlineMdNodes(sec.singleNarrative)}</p>
+                                    )}
+                                    {sec.singleBullets.length > 0 && (
+                                      <ul className="crm-med-doc-ul">
+                                        {sec.singleBullets.map((b, bIdx) => (
+                                          <li key={bIdx}>{renderInlineMdNodes(b)}</li>
+                                        ))}
+                                      </ul>
+                                    )}
+                                    {sec.singleNote && (
+                                      <p className="crm-med-doc-p">{renderInlineMdNodes(sec.singleNote)}</p>
+                                    )}
+                                  </>
+                                )}
+
+                                <h5 className="crm-med-doc-h3">目前重点</h5>
+                                <ul className="crm-med-doc-ul">
+                                  {sec.focusPoints.map((fp, fIdx) => (
+                                    <li key={fIdx}>{renderInlineMdNodes(fp)}</li>
+                                  ))}
+                                </ul>
                               </section>
-                            )}
+                            ))}
 
                             <section className="crm-med-doc-section">
                               <h4 className="crm-med-doc-h2">建议优先顺序</h4>
@@ -3371,32 +3408,70 @@ export default function CrmCustomers(
                                   <div key={gIdx}>
                                     <p className="crm-med-src-group-title">{grp.groupTitle}：</p>
                                     <ul className="crm-med-doc-ul">
-                                      {grp.items.map((it, iIdx) => (
-                                        <li key={iIdx}>
-                                          {it.kbDocId ? (
-                                            <button
-                                              type="button"
-                                              className="crm-med-src-link"
-                                              onClick={() => void openKbDocPreview(it.kbDocId)}
-                                              title={`点击查看原件：${it.fileName || it.label}`}
-                                            >
-                                              {it.label}
-                                            </button>
-                                          ) : it.fileId ? (
-                                            <a
-                                              className="crm-med-src-link"
-                                              href={`/api/crm/files/${encodeURIComponent(it.fileId)}?inline=1`}
-                                              target="_blank"
-                                              rel="noreferrer"
-                                              title={`点击查看原件：${it.fileName || it.label}`}
-                                            >
-                                              {it.label}
-                                            </a>
-                                          ) : (
-                                            <span>{it.label}</span>
-                                          )}
-                                        </li>
-                                      ))}
+                                      {grp.items.map((it, iIdx) => {
+                                        const galleryDocs = memberImgDocs.filter((im) => Boolean(im.crm_file_id));
+                                        const matchedGalleryIdx = galleryDocs.findIndex(
+                                          (im) =>
+                                            (it.kbDocId && String(im.id) === String(it.kbDocId)) ||
+                                            (it.fileId && String(im.crm_file_id) === String(it.fileId)),
+                                        );
+                                        const isPdfSource =
+                                          Boolean(it.fileId) &&
+                                          String(it.fileName || it.label || "").toLowerCase().endsWith(".pdf");
+                                        return (
+                                          <li key={iIdx}>
+                                            {matchedGalleryIdx >= 0 ? (
+                                              <button
+                                                type="button"
+                                                className="crm-med-src-link"
+                                                onClick={() =>
+                                                  setMedImgLightbox({
+                                                    items: galleryDocs.map((im) => ({
+                                                      url: `/api/crm/files/${encodeURIComponent(im.crm_file_id)}?inline=1&preview=1`,
+                                                      alt: String(im.file_name || im.title || "检查图片"),
+                                                    })),
+                                                    index: matchedGalleryIdx,
+                                                  })
+                                                }
+                                                title={`点击查看原图：${it.fileName || it.label}`}
+                                              >
+                                                {it.label}
+                                              </button>
+                                            ) : isPdfSource && it.fileId ? (
+                                              <a
+                                                className="crm-med-src-link"
+                                                href={`/api/crm/files/${encodeURIComponent(it.fileId)}?inline=1`}
+                                                target="_blank"
+                                                rel="noreferrer"
+                                                title={`新窗口打开 PDF 原件：${it.fileName || it.label}`}
+                                              >
+                                                {it.label}
+                                              </a>
+                                            ) : it.kbDocId ? (
+                                              <button
+                                                type="button"
+                                                className="crm-med-src-link"
+                                                onClick={() => void openKbDocPreview(it.kbDocId)}
+                                                title={`点击查看原件：${it.fileName || it.label}`}
+                                              >
+                                                {it.label}
+                                              </button>
+                                            ) : it.fileId ? (
+                                              <a
+                                                className="crm-med-src-link"
+                                                href={`/api/crm/files/${encodeURIComponent(it.fileId)}?inline=1`}
+                                                target="_blank"
+                                                rel="noreferrer"
+                                                title={`点击查看原件：${it.fileName || it.label}`}
+                                              >
+                                                {it.label}
+                                              </a>
+                                            ) : (
+                                              <span>{it.label}</span>
+                                            )}
+                                          </li>
+                                        );
+                                      })}
                                     </ul>
                                   </div>
                                 ))}
@@ -3541,9 +3616,27 @@ export default function CrmCustomers(
                           gap: 10,
                         }}
                       >
-                        {memberImgDocs.map((img) => {
+                        {memberImgDocs.map((img, imgIdx) => {
                           const imgId = String(img.id);
                           const isSelected = selectedMedDocIds.includes(imgId);
+                          const galleryItems = memberImgDocs
+                            .filter((im) => Boolean(im.crm_file_id))
+                            .map((im) => ({
+                              url: `/api/crm/files/${encodeURIComponent(im.crm_file_id)}?inline=1&preview=1`,
+                              alt: String(im.file_name || im.title || "检查图片"),
+                            }));
+                          const openLightbox = () => {
+                            if (galleryItems.length === 0) {
+                              void openKbDocPreview(img.id);
+                              return;
+                            }
+                            const targetUrl = `/api/crm/files/${encodeURIComponent(img.crm_file_id)}?inline=1&preview=1`;
+                            const foundIdx = galleryItems.findIndex((it) => it.url === targetUrl);
+                            setMedImgLightbox({
+                              items: galleryItems,
+                              index: foundIdx >= 0 ? foundIdx : Math.min(imgIdx, galleryItems.length - 1),
+                            });
+                          };
                           return (
                             <div
                               key={img.id}
@@ -3566,7 +3659,7 @@ export default function CrmCustomers(
                               {img.crm_file_id ? (
                                 <button
                                   type="button"
-                                  onClick={() => void openKbDocPreview(img.id)}
+                                  onClick={openLightbox}
                                   style={{
                                     padding: 0,
                                     border: 0,
@@ -3575,8 +3668,9 @@ export default function CrmCustomers(
                                     height: 118,
                                     width: "100%",
                                     overflow: "hidden",
+                                    cursor: "zoom-in",
                                   }}
-                                  title="点击查看大图"
+                                  title="点击查看大图（支持左右切换上一张/下一张）"
                                 >
                                   <img
                                     src={`/api/crm/files/${encodeURIComponent(img.crm_file_id)}?inline=1&thumb=1`}
@@ -3610,7 +3704,7 @@ export default function CrmCustomers(
                                     type="button"
                                     className="text-button"
                                     style={{ padding: 0, fontSize: 11.5 }}
-                                    onClick={() => void openKbDocPreview(img.id)}
+                                    onClick={openLightbox}
                                   >
                                     查看大图
                                   </button>
@@ -3697,19 +3791,44 @@ export default function CrmCustomers(
                                     </td>
                                   )}
                                   <td className="crm-kb-col-name">
-                                    <strong>{d.file_name || d.title}</strong>
+                                    {d.crm_file_id && String(d.file_name || d.title || "").toLowerCase().endsWith(".pdf") ? (
+                                      <a
+                                        href={`/api/crm/files/${encodeURIComponent(d.crm_file_id)}?inline=1`}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        style={{ color: "#1d4ed8", fontWeight: 600, textDecoration: "none" }}
+                                        title="点击在新窗口打开 PDF 原件"
+                                      >
+                                        {d.file_name || d.title}
+                                      </a>
+                                    ) : (
+                                      <strong>{d.file_name || d.title}</strong>
+                                    )}
                                     {d.context_note && <div className="crm-row-sub">{d.context_note}</div>}
                                   </td>
                                   <td className="crm-kb-col-time">{d.sent_at || fmt(d.updated_at)}</td>
                                   <td className="crm-kb-col-actions">
                                     <div className="crm-kb-actions-row">
-                                      <button
-                                        type="button"
-                                        className="text-button"
-                                        onClick={() => void openKbDocPreview(d.id)}
-                                      >
-                                        查看详情
-                                      </button>
+                                      {d.crm_file_id && String(d.file_name || d.title || "").toLowerCase().endsWith(".pdf") ? (
+                                        <a
+                                          className="text-button"
+                                          href={`/api/crm/files/${encodeURIComponent(d.crm_file_id)}?inline=1`}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+                                          title="在新窗口直接打开 PDF 报告原件"
+                                        >
+                                          <ExternalLink size={12} /> 查看原件
+                                        </a>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          className="text-button"
+                                          onClick={() => void openKbDocPreview(d.id)}
+                                        >
+                                          查看详情
+                                        </button>
+                                      )}
                                       {d.crm_file_id && (
                                         <a
                                           className="crm-btn-link small"
@@ -4676,7 +4795,86 @@ export default function CrmCustomers(
         );
       })()}
 
-      {/* Modal: Preview KB Doc / Medical Original Image, PDF or Source File */}
+      {/* Frameless Pure-Image Lightbox with Prev / Next Navigation */}
+      {medImgLightbox && medImgLightbox.items[medImgLightbox.index] && (
+        <div
+          className="crm-frameless-lightbox"
+          role="dialog"
+          aria-modal="true"
+          data-testid="crm-med-frameless-lightbox"
+          onClick={() => setMedImgLightbox(null)}
+        >
+          <button
+            type="button"
+            className="crm-lightbox-close"
+            aria-label="关闭大图"
+            onClick={(e) => {
+              e.stopPropagation();
+              setMedImgLightbox(null);
+            }}
+          >
+            <X size={20} />
+          </button>
+
+          {medImgLightbox.items.length > 1 && (
+            <button
+              type="button"
+              className="crm-lightbox-nav is-prev"
+              aria-label="上一张"
+              data-testid="crm-lightbox-prev"
+              onClick={(e) => {
+                e.stopPropagation();
+                setMedImgLightbox((cur) =>
+                  cur
+                    ? { ...cur, index: (cur.index - 1 + cur.items.length) % cur.items.length }
+                    : null,
+                );
+              }}
+            >
+              <ChevronLeft size={28} />
+            </button>
+          )}
+
+          <div
+            className="crm-lightbox-stage"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setMedImgLightbox(null);
+            }}
+          >
+            <img
+              src={medImgLightbox.items[medImgLightbox.index].url}
+              alt={medImgLightbox.items[medImgLightbox.index].alt}
+              className="crm-lightbox-img"
+              onClick={(e) => e.stopPropagation()}
+            />
+          </div>
+
+          {medImgLightbox.items.length > 1 && (
+            <button
+              type="button"
+              className="crm-lightbox-nav is-next"
+              aria-label="下一张"
+              data-testid="crm-lightbox-next"
+              onClick={(e) => {
+                e.stopPropagation();
+                setMedImgLightbox((cur) =>
+                  cur ? { ...cur, index: (cur.index + 1) % cur.items.length } : null,
+                );
+              }}
+            >
+              <ChevronRight size={28} />
+            </button>
+          )}
+
+          {medImgLightbox.items.length > 1 && (
+            <div className="crm-lightbox-counter" onClick={(e) => e.stopPropagation()}>
+              {medImgLightbox.index + 1} / {medImgLightbox.items.length}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Modal: Preview KB Doc / Non-Image Non-PDF Files */}
       {kbPreview && (() => {
         const fileId = String(kbPreview.crm_file_id || "").trim();
         const fileName = String(kbPreview.file_name || kbPreview.title || "原文件").trim();
@@ -4785,21 +4983,29 @@ export default function CrmCustomers(
                   />
                 </div>
               ) : isPdfSrc ? (
-                <div
-                  data-testid="crm-kb-pdf-source-preview"
-                  style={{
-                    background: "#f8fafc",
-                    border: "1px solid #e2e8f0",
-                    borderRadius: 10,
-                    overflow: "hidden",
-                    height: "76vh",
-                  }}
-                >
-                  <iframe
-                    src={`${inlineUrl}#view=FitH`}
-                    title={fileName}
-                    style={{ width: "100%", height: "100%", border: 0, display: "block" }}
-                  />
+                <div className="crm-source-file-fallback" data-testid="crm-kb-pdf-newtab-preview">
+                  <FileText size={36} color="#2563eb" />
+                  <strong style={{ fontSize: 14.5 }}>{fileName}</strong>
+                  <a
+                    className="crm-btn-link primary"
+                    href={inlineUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{
+                      background: "#2563eb",
+                      color: "#fff",
+                      borderColor: "#1d4ed8",
+                      padding: "8px 16px",
+                      borderRadius: 8,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      fontSize: 13,
+                      marginTop: 4,
+                    }}
+                  >
+                    <ExternalLink size={14} /> 在新窗口打开 PDF 原件
+                  </a>
                 </div>
               ) : isVideoSrc ? (
                 <div

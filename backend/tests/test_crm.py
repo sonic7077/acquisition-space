@@ -2921,7 +2921,8 @@ def test_medical_report_replaces_mother_and_appellations_with_examinee_real_name
     assert '1. 1.' not in pdf_html
     assert '**' not in pdf_html
     assert '<li>腰椎退行性改变。</li>' in pdf_html
-    assert '异常问题分项时间线' in pdf_html
+    assert '<h2 class="sec-h2">双侧甲状腺结节</h2>' in pdf_html
+    assert '异常问题分项时间线' not in pdf_html
 
 
 def test_delete_customer_medical_attachments_single_and_batch(tmp_path):
@@ -3602,6 +3603,38 @@ def test_medical_summary_excludes_normal_and_ocr_meta_noise_and_clears_deep_bann
     assert '白球比值 1.22 ↓' in summary_md
     assert '鼻前庭囊肿' in summary_md
     assert '高尿酸血症' in summary_md
+
+    # Verify Skill Markdown recovery parser + 1:1 medical-checkup-timeline PDF HTML hierarchy (no extra wrapper / no `1.` prefix)
+    from backend.app.crm.ai_pipeline import _parse_skill_markdown_to_timeline_dict
+    from backend.app.crm.medical_pdf import render_medical_timeline_pdf_html
+
+    sample_skill_md = (
+        '# 宁乐容的异常分析总结\n\n'
+        '# 宁乐容｜异常问题时间线总结\n\n'
+        '资料时间范围为2022年2月8日至2025年2月9日，均为历史医疗资料，不能代表当前状态。\n\n'
+        '## 总体判断\n\n'
+        '- 双侧鼻前庭囊肿（出院诊断）。\n'
+        '- 双侧甲状腺结节，TI-RADS 3级。\n\n'
+        '## 双侧鼻前庭囊肿\n\n'
+        '**项目结论：**双侧鼻前庭囊肿为2025年2月住院出院诊断。\n\n'
+        '2025年2月7日出院证记载出院诊断：鼻前庭囊肿（双侧）。\n\n'
+        '### 目前重点\n'
+        '- 报告未提供进一步检查建议，建议携原报告向医生确认。\n\n'
+        '## 建议优先顺序\n'
+        '1. 其余问题建议携原报告向医生确认。\n\n'
+        '## 需要尽快就医的情况\n'
+        '现有报告未提供紧急就医提示。\n'
+    )
+    recovered = _parse_skill_markdown_to_timeline_dict(sample_skill_md)
+    assert recovered is not None
+    assert len(recovered['issue_sections']) == 1
+    assert recovered['issue_sections'][0]['issue_name'] == '双侧鼻前庭囊肿'
+    assert '出院诊断' in recovered['issue_sections'][0]['conclusion']
+
+    pdf_html = render_medical_timeline_pdf_html(res['timeline_data'])
+    assert '异常问题分项时间线' not in pdf_html
+    assert '<h3 class="issue-h2' not in pdf_html
+    assert '<h2 class="sec-h2">总体判断</h2>' in pdf_html
 
 
 

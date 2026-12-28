@@ -264,6 +264,123 @@
   color: #334155;
 }
 
+/* Frameless Fullscreen Image Lightbox (no outer dialog box or toolbar chrome) */
+.crm-frameless-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  background: rgba(15, 23, 42, 0.88);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  animation: crm-lb-fade 0.14s ease-out;
+}
+
+@keyframes crm-lb-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.crm-lightbox-stage {
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 36px 76px 56px;
+  box-sizing: border-box;
+}
+
+.crm-lightbox-img {
+  max-width: min(90vw, 1120px);
+  width: auto;
+  height: auto;
+  display: block;
+  margin: auto 0;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
+  border-radius: 2px;
+  user-select: none;
+}
+
+.crm-lightbox-close {
+  position: fixed;
+  top: 18px;
+  right: 22px;
+  z-index: 97;
+  width: 40px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(15, 23, 42, 0.68);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+}
+
+.crm-lightbox-close:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.9);
+  border-color: rgba(255, 255, 255, 0.55);
+}
+
+.crm-lightbox-nav {
+  position: fixed;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 97;
+  width: 48px;
+  height: 48px;
+  min-height: 48px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: rgba(15, 23, 42, 0.65);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+}
+
+.crm-lightbox-nav.is-prev {
+  left: 20px;
+}
+
+.crm-lightbox-nav.is-next {
+  right: 20px;
+}
+
+.crm-lightbox-nav:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.88);
+  border-color: rgba(255, 255, 255, 0.6);
+}
+
+.crm-lightbox-counter {
+  position: fixed;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 97;
+  padding: 4px 14px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.72);
+  color: #f8fafc;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  backdrop-filter: blur(6px);
+}
+
 /* Clickable Trigger Pill for Opening Full Chat Record / Raw Minutes in Popup Modal */
 button.crm-chat-popup-trigger {
   display: inline-flex;
@@ -982,93 +1099,59 @@ button.primary.crm-solid-danger-btn:active:not(:disabled) {
 /* L1 Main Document Title */
 .crm-med-pdf-doctitle {
   margin: 0 0 6px;
-  font-size: 24px;
+  font-size: 22px;
   font-weight: 800;
   color: #0f172a;
   line-height: 1.32;
-  letter-spacing: -0.25px;
+  letter-spacing: -0.2px;
 }
 
 /* L1 Subtitle / Headline */
 .crm-med-doc-h1 {
-  margin: 0 0 16px;
-  padding-bottom: 12px;
-  border-bottom: 1.5px solid #e2e8f0;
-  font-size: 15.5px;
-  font-weight: 600;
-  color: #475569;
-  line-height: 1.45;
-}
-
-/* Scope & Disclaimer Metadata Callout */
-.crm-med-doc-intro {
-  margin: 0 0 24px;
-  padding: 10px 14px;
-  background: #f8fafc;
-  border-left: 3px solid #94a3b8;
-  border-radius: 0 6px 6px 0;
-  font-size: 13px;
-  color: #475569;
-  line-height: 1.78;
-}
-
-.crm-med-doc-section {
-  margin-top: 26px;
-}
-
-/* L2 Major Chapter Heading (总体判断 / 异常问题分项时间线 / 建议优先顺序 / 需要尽快就医的情况 / 资料来源) */
-.crm-med-doc-h2 {
-  margin: 0 0 12px;
-  padding: 0 0 6px 10px;
-  border-left: 3.5px solid #0f766e;
-  border-bottom: 1px solid #f1f5f9;
+  margin: 0 0 14px;
   font-size: 18px;
   font-weight: 700;
   color: #0f172a;
   line-height: 1.4;
 }
 
-/* L3 Individual Abnormality Subsection */
-.crm-med-issue-block {
-  margin-top: 18px;
-  padding-top: 14px;
-  border-top: 1px solid #f1f5f9;
+/* Scope & Disclaimer Intro Paragraph (matching medical-checkup-timeline & reference PDF) */
+.crm-med-doc-intro {
+  margin: 0 0 22px;
+  font-size: 14px;
+  color: #334155;
+  line-height: 1.82;
 }
 
-.crm-med-issue-block.is-first {
-  margin-top: 10px;
-  padding-top: 0;
-  border-top: 0;
+.crm-med-doc-section {
+  margin-top: 24px;
 }
 
-.crm-med-issue-h2 {
-  margin: 0 0 8px;
-  font-size: 15.5px;
+/* L2 Peer Section Heading (总体判断 / 各异常问题 / 建议优先顺序 / 需要尽快就医的情况 / 资料来源) */
+.crm-med-doc-h2 {
+  margin: 0 0 10px;
+  font-size: 17px;
   font-weight: 700;
   color: #0f172a;
-  line-height: 1.42;
+  line-height: 1.4;
 }
 
-/* L4.5 Subsection Focus Heading (目前重点) */
+/* L3 Subsection Focus Heading (目前重点) */
 .crm-med-doc-h3 {
   margin: 12px 0 6px;
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 700;
-  color: #0f766e;
+  color: #0f172a;
   line-height: 1.45;
 }
 
-/* L4 Conclusion Callout Strip (项目结论) */
+/* Bold Project Conclusion Line (项目结论：...) */
 .crm-med-pdf-conclusion {
-  margin: 0 0 12px;
-  padding: 8px 12px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  border-radius: 6px;
+  margin: 0 0 10px;
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 700;
   color: #0f172a;
-  line-height: 1.72;
+  line-height: 1.78;
 }
 
 .crm-med-doc-p {
