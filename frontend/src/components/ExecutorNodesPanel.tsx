@@ -18,13 +18,13 @@ import VcatOnboardingCard from "./VcatOnboardingCard";
 import { useLocalNodeStatus } from "./LocalNodeDeployBanner";
 import { type Ctx } from "../context";
 
-const OS_OPTIONS = [
+export const OS_OPTIONS = [
   { key: "macos_arm64", label: "macOS (Apple Silicon / M系列)" },
   { key: "macos_x64", label: "macOS (Intel x64)" },
   { key: "windows_x64", label: "Windows 10/11 (x64)" },
 ];
 
-function formatInstallerBytes(size?: number | null): string {
+export function formatInstallerBytes(size?: number | null): string {
   if (!size || size <= 0) return "";
   const mb = size / (1024 * 1024);
   return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;

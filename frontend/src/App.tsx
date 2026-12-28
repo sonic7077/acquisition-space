@@ -30,10 +30,12 @@ import {
   Compass,
   Sparkles,
   ClipboardPen,
+  ArrowUpCircle,
+  Download,
 } from "lucide-react";
 import { api, post, type Row } from "./api";
 
-import { Empty, Card, Badge, Modal } from "./components/ui";
+import { Empty, Card, Badge, Field, Modal, Notice } from "./components/ui";
 import CartoonLoading from "./components/CartoonLoading";
 import NotificationBell, { type TranscriptQueue } from "./components/NotificationBell";
 import {
@@ -43,8 +45,10 @@ import {
 } from "./components/AccountHealthContext";
 import ExpiredAccountsHeaderPill from "./components/ExpiredAccountsHeaderPill";
 import {
+  OS_OPTIONS,
   channelLabel,
   formatHeartbeatAge,
+  formatInstallerBytes,
 } from "./components/ExecutorNodesPanel";
 import AgentDeployModal from "./components/AgentDeployModal";
 import NodeCommandsModal from "./components/NodeCommandsModal";
@@ -269,6 +273,8 @@ export default function App() {
     prevPageRef = useRef<string | null>(null),
     tourInitUserRef = useRef<string>(""),
     [commandsModalNode, setCommandsModalNode] = useState<{ id: string; name: string } | null>(null),
+    [upgradingNodeId, setUpgradingNodeId] = useState<string | null>(null),
+    [execUpgradeModal, setExecUpgradeModal] = useState<{ node: Row; plan: Row } | null>(null),
     [notifItems, setNotifItems] = useState<Row[]>([]),
     [notifUnread, setNotifUnread] = useState(0),
     [pendingPublishCount, setPendingPublishCount] = useState(0),
@@ -324,6 +330,43 @@ export default function App() {
       return null;
     }
   };
+  const triggerExecNodeUpgrade = (node: Row, osKey?: string) =>
+    run(async () => {
+      const nid = String(node.id || "");
+      if (!nid) return;
+      setUpgradingNodeId(nid);
+      try {
+        const res = (await post(`/ops/nodes/${nid}/upgrade`, {
+          ...(osKey ? { os_key: osKey } : {}),
+          server_url: window.location.origin,
+        })) as Row;
+        if (res.mode === "gui_installer" || res.mode === "in_place_script") {
+          setExecOpen(false);
+          setExecUpgradeModal({ node, plan: res });
+        } else {
+          setExecUpgradeModal(null);
+          setExecOpen(false);
+          notify(res.message || `本机执行端「${node.name || "本机"}」已完成远程自升级`);
+          api<Row>("/ops/nodes")
+            .then((next) => {
+              setExecInfo(next);
+              notifyExecutorNodesUpdated(next);
+            })
+            .catch(() => {});
+          window.setTimeout(() => {
+            void probeLocalAgentHealth(true);
+            api<Row>("/ops/nodes")
+              .then((next) => {
+                setExecInfo(next);
+                notifyExecutorNodesUpdated(next);
+              })
+              .catch(() => {});
+          }, 4500);
+        }
+      } finally {
+        setUpgradingNodeId(null);
+      }
+    });
   useEffect(() => {
     api("/auth/me")
       .then((u: Row) => {
@@ -950,20 +993,66 @@ export default function App() {
                 : isLocalMcpErr || isLocalUnpaired || isPortConflict || isInstalledStopped
                   ? "offline"
                   : "idle";
+              const upgradeTargetNode: Row | null =
+                (localMatched && localMatched.upgrade_available ? localMatched : null) ||
+                execNodes.find((n) => n.upgrade_available && n.status === "online") ||
+                execNodes.find((n) => n.upgrade_available) ||
+                null;
+              const hasUpgrade = Boolean(upgradeTargetNode);
+              const latestAgentVer = String(
+                execInfo?.latest_agent_version || upgradeTargetNode?.latest_agent_version || "",
+              );
+              const isUpgradingTopbar = Boolean(
+                upgradingNodeId && upgradeTargetNode && upgradingNodeId === String(upgradeTargetNode.id),
+              );
               return (
                 <div className="exec-status-wrap">
-                  <button
-                    type="button"
-                    className="exec-pill"
-                    aria-label="本机执行端状态"
-                    aria-expanded={execOpen}
-                    onClick={() => setExecOpen((v) => !v)}
-                  >
-                    <span className={`exec-dot ${dotTone}`} />
-                    <span>{pillName}</span>
-                    <small>{pillSub}</small>
-                    {runningCount > 0 && <small className="exec-busy-tag">执行中 {runningCount}</small>}
-                  </button>
+                  {hasUpgrade && upgradeTargetNode ? (
+                    <div className="exec-pill-group has-upgrade" data-testid="topbar-agent-pill-upgrade">
+                      <button
+                        type="button"
+                        className="exec-pill-main"
+                        aria-label="本机执行端状态"
+                        aria-expanded={execOpen}
+                        onClick={() => setExecOpen((v) => !v)}
+                      >
+                        <span className={`exec-dot ${dotTone}`} />
+                        <span>{pillName}</span>
+                        <small>{pillSub}</small>
+                        {runningCount > 0 && <small className="exec-busy-tag">执行中 {runningCount}</small>}
+                      </button>
+                      <button
+                        type="button"
+                        className="exec-upgrade-cta"
+                        disabled={isUpgradingTopbar}
+                        data-testid="topbar-agent-upgrade-btn"
+                        title={`发现新版 Agent${latestAgentVer ? ` v${latestAgentVer}` : ""}，点击立即升级`}
+                        onClick={() => void triggerExecNodeUpgrade(upgradeTargetNode)}
+                      >
+                        <ArrowUpCircle size={12} />
+                        <span>
+                          {isUpgradingTopbar
+                            ? "升级中…"
+                            : latestAgentVer
+                              ? `点击升级 v${latestAgentVer}`
+                              : "点击升级"}
+                        </span>
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="exec-pill"
+                      aria-label="本机执行端状态"
+                      aria-expanded={execOpen}
+                      onClick={() => setExecOpen((v) => !v)}
+                    >
+                      <span className={`exec-dot ${dotTone}`} />
+                      <span>{pillName}</span>
+                      <small>{pillSub}</small>
+                      {runningCount > 0 && <small className="exec-busy-tag">执行中 {runningCount}</small>}
+                    </button>
+                  )}
                   {execOpen && (
                     <div className="exec-popover" role="dialog" aria-label="本机执行端状态面板">
                       <div className="exec-popover-head">
@@ -981,6 +1070,29 @@ export default function App() {
                           关闭
                         </button>
                       </div>
+                      {hasUpgrade && upgradeTargetNode && (
+                        <div className="exec-popover-upgrade-banner">
+                          <div style={{ minWidth: 0 }}>
+                            <strong>
+                              发现新版执行端{latestAgentVer ? ` v${latestAgentVer}` : ""}
+                            </strong>
+                            <small>
+                              当前「{upgradeTargetNode.name}」版本为{" "}
+                              {upgradeTargetNode.agent_version ? `v${upgradeTargetNode.agent_version}` : "旧版"}，点击即可一键升级
+                            </small>
+                          </div>
+                          <button
+                            type="button"
+                            className="primary"
+                            style={{ fontSize: 12, padding: "5px 10px", flexShrink: 0 }}
+                            disabled={upgradingNodeId === String(upgradeTargetNode.id)}
+                            onClick={() => void triggerExecNodeUpgrade(upgradeTargetNode)}
+                          >
+                            <ArrowUpCircle size={13} />
+                            {upgradingNodeId === String(upgradeTargetNode.id) ? "升级中…" : "一键升级"}
+                          </button>
+                        </div>
+                      )}
                       {!isLocalReady && (
                         <div
                           style={{
@@ -1039,6 +1151,17 @@ export default function App() {
                                 </div>
                               </div>
                               <div className="exec-popover-node-actions" style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                                {n.upgrade_available && (
+                                  <button
+                                    type="button"
+                                    className="primary"
+                                    style={{ fontSize: 11.5, padding: "3px 8px" }}
+                                    disabled={upgradingNodeId === String(n.id)}
+                                    onClick={() => void triggerExecNodeUpgrade(n)}
+                                  >
+                                    {upgradingNodeId === String(n.id) ? "升级中…" : "一键升级"}
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   className="text-button"
@@ -1370,6 +1493,73 @@ export default function App() {
           }}
         />
       )}
+      {execUpgradeModal && (() => {
+        const currentOs = OS_OPTIONS.some((o) => o.key === execUpgradeModal.plan.os_key)
+          ? String(execUpgradeModal.plan.os_key)
+          : "macos_arm64";
+        const installerMeta: Row | null =
+          execUpgradeModal.plan.installer ||
+          execUpgradeModal.plan.installers?.[currentOs] ||
+          null;
+        const latestVer = String(
+          installerMeta?.version ||
+            execUpgradeModal.plan.target_version ||
+            execInfo?.latest_agent_version ||
+            "",
+        );
+        return (
+          <Modal
+            title={`升级本机执行端 · ${execUpgradeModal.node.name}`}
+            onClose={() => setExecUpgradeModal(null)}
+          >
+            <div style={{ display: "grid", gap: 12 }}>
+              <Notice>{execUpgradeModal.plan.message}</Notice>
+              <Field label="目标操作系统">
+                <select
+                  value={currentOs}
+                  disabled={upgradingNodeId === String(execUpgradeModal.node.id)}
+                  onChange={(e) => void triggerExecNodeUpgrade(execUpgradeModal.node, e.target.value)}
+                >
+                  {OS_OPTIONS.map((opt) => (
+                    <option key={opt.key} value={opt.key}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <div style={{ display: "grid", gap: 8 }}>
+                {installerMeta?.available ? (
+                  <>
+                    <div className="button-row" style={{ flexWrap: "wrap" }}>
+                      <a
+                        className="button-link primary"
+                        href={installerMeta.download_url}
+                        download={installerMeta.filename || undefined}
+                      >
+                        <Download size={14} />
+                        下载最新版安装包（{installerMeta.filename}
+                        {installerMeta.size_bytes ? ` · ${formatInstallerBytes(installerMeta.size_bytes)}` : ""}）
+                      </a>
+                    </div>
+                    <small className="muted">
+                      目标版本 v{latestVer} · 双击覆盖安装即可，自动保留原配对凭据与访问令牌，无需重新配对。
+                    </small>
+                  </>
+                ) : (
+                  <span className="badge warn">
+                    当前服务端尚未同步 {installerMeta?.filename || "该系统新版图形安装包"}，请联系管理员完成部署同步后再下载安装
+                  </span>
+                )}
+              </div>
+              <div className="modal-actions">
+                <button type="button" onClick={() => setExecUpgradeModal(null)}>
+                  关闭
+                </button>
+              </div>
+            </div>
+          </Modal>
+        );
+      })()}
       {creditAlert && (
         <Modal title="积分不足，操作已拦截" onClose={() => setCreditAlert(null)}>
           <div style={{ display: "grid", gap: 12 }}>

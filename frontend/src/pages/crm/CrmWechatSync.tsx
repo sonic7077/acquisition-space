@@ -31,7 +31,6 @@ import {
 } from "../../api";
 import { Badge, Card, Field, Modal, fmt, getError } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
-import ExecutorNodesPanel from "../../components/ExecutorNodesPanel";
 import type { Ctx } from "../../context";
 
 const CHANNEL_LABEL: Record<string, string> = {
@@ -1323,14 +1322,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
           </details>
         </Card>
       )}
-
-      {/* Same Local Agent Upgrade / Probe / Deploy / Repair Panel as OpsAccounts (#ops-accounts) */}
-      <ExecutorNodesPanel
-        ctx={c}
-        onChanged={() => {
-          void detectBridgeAndStatus();
-        }}
-      />
 
       {deleteCustomTagTarget && (
         <Modal
