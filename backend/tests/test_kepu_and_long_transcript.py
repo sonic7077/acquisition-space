@@ -77,6 +77,24 @@ def test_douyin_urls_prefers_smallest_data_size_and_response_media_retries_fallb
     assert len(hosts_seen) == 2
     assert urls[0] == 'https://v26.douyinvod.com/sd-38mb.mp4'
 
+    # Retryable upstream HTTP 400 on Douyin web/fetch_one_video automatically falls back to app/v3/fetch_one_video
+    paths_seen = []
+
+    def handler_400(request: httpx.Request) -> httpx.Response:
+        paths_seen.append(request.url.path)
+        if request.url.path == transcript.DOUYIN_DETAIL:
+            return httpx.Response(
+                400,
+                json={'detail': {'code': 400, 'message': "Request failed. Please retry. You won't be charged."}},
+            )
+        assert request.url.path == transcript.DOUYIN_DETAIL_APP
+        return httpx.Response(200, json={'code': 200, 'data': data})
+
+    with httpx.Client(transport=httpx.MockTransport(handler_400)) as http:
+        urls2 = transcript.response_media(http, identity, 'token', base_url='https://api.tikhub.dev')
+    assert paths_seen == [transcript.DOUYIN_DETAIL, transcript.DOUYIN_DETAIL_APP]
+    assert urls2[0] == 'https://v26.douyinvod.com/sd-38mb.mp4'
+
 
 def test_oversize_long_video_falls_back_to_ffmpeg_direct_audio_stream(tmp_path, monkeypatch):
     """When all CDN variants exceed 120MB raw video cap, read_platform_audio falls back to direct audio-only FFmpeg streaming."""

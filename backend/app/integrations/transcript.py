@@ -34,6 +34,7 @@ from .transcript_corrector import INSURANCE_ASR_INITIAL_PROMPT, apply_asr_glossa
 from .transcript_network import platform_media_candidates
 
 DOUYIN_DETAIL = '/api/v1/douyin/web/fetch_one_video'
+DOUYIN_DETAIL_APP = '/api/v1/douyin/app/v3/fetch_one_video'
 DOUYIN_SHARE = '/api/v1/douyin/web/fetch_one_video_by_share_url'
 XHS_DETAIL = '/api/v1/xiaohongshu/app_v2/get_video_note_detail'
 MAX_MEDIA_BYTES = 120_000_000
@@ -164,11 +165,12 @@ def response_media(http, identity, key, *, base_url=None):
     params = {identity.parameter: identity.value}
     auth = {'Authorization': 'Bearer ' + key}
 
-    def _call(target_base: str, active_http=None):
+    def _call(target_base: str, active_http=None, *, path_override: str | None = None):
         cli = active_http or http
+        req_path = path_override or identity.path
         if identity.platform == '视频号':
-            return cli.post(target_base + identity.path, headers=auth, json={**params, 'raw': False})
-        return cli.get(target_base + identity.path, headers=auth, params=params)
+            return cli.post(target_base + req_path, headers=auth, json={**params, 'raw': False})
+        return cli.get(target_base + req_path, headers=auth, params=params)
 
     alt = tikhub.fallback_base(base)
     bases = [b for b in (base, alt) if b]
@@ -178,8 +180,25 @@ def response_media(http, identity, key, *, base_url=None):
         try:
             resp = _call(target_base)
             response = resp
-            if resp.status_code in (429, 500, 502, 503, 504) and idx + 1 < len(bases):
-                LOGGER.warning('TikHub %s returned HTTP %s for transcript media; trying fallback base', target_base, resp.status_code)
+            # TikHub's Douyin web/fetch_one_video frequently returns zero-charge retryable HTTP 400
+            # while app/v3/fetch_one_video succeeds immediately for the same aweme_id.
+            if identity.path == DOUYIN_DETAIL and (
+                tikhub.is_retryable_upstream_400(resp) or resp.status_code in (429, 500, 502, 503, 504)
+            ):
+                LOGGER.warning(
+                    'TikHub %s%s returned HTTP %s; falling back to Douyin app/v3 detail endpoint',
+                    target_base, identity.path, resp.status_code,
+                )
+                try:
+                    app_resp = _call(target_base, path_override=DOUYIN_DETAIL_APP)
+                    if app_resp.status_code == 200:
+                        response = app_resp
+                        break
+                    response = app_resp
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError) as app_exc:
+                    last_exc = app_exc
+            if response.status_code in (429, 500, 502, 503, 504) and idx + 1 < len(bases):
+                LOGGER.warning('TikHub %s returned HTTP %s for transcript media; trying fallback base', target_base, response.status_code)
                 continue
             break
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
