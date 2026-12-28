@@ -3872,7 +3872,7 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
             raw_origin = (self.headers.get("Origin") or "").strip()
             try:
                 length = int(self.headers.get("Content-Length") or "0")
-                raw_body = self.rfile.read(min(length, 256 * 1024)) if length > 0 else b"{}"
+                raw_body = self.rfile.read(min(length, 4 * 1024 * 1024)) if length > 0 else b"{}"
                 payload = json.loads(raw_body.decode("utf-8") or "{}")
                 if not isinstance(payload, dict):
                     payload = {}
@@ -4106,6 +4106,7 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                         server_url=str(payload.get("server_url") or runner.server_url or "").strip(),
                         sync_token=str(payload.get("sync_token") or "").strip(),
                         archive_dir=str(payload.get("archive_dir") or "").strip(),
+                        export_defaults=payload.get("export_defaults") if isinstance(payload.get("export_defaults"), dict) else None,
                         files=payload.get("files") if isinstance(payload.get("files"), dict) else None,
                         decrypt_files=payload.get("decrypt_files") if isinstance(payload.get("decrypt_files"), dict) else None,
                         init_wx4_venv=bool(payload.get("init_wx4_venv", False)),

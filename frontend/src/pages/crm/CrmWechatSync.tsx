@@ -122,6 +122,53 @@ const DECRYPT_SKILL_VERSION = "1.2.4";
 const SKILL_TRIGGER_PROMPT =
   "请使用 crm-wechat-sync 技能执行今天的 CRM 客户微信导出任务（自动同步 CRM 最新保存的标签关键字、时间范围与导出目录，完整处理语音转写、图片解密与十类文件分类归档，按配置自动同步至 CRM）。";
 
+function splitFileMapByJsonBytes(filesMap: Record<string, string>, maxJsonBytes = 140_000): Record<string, string>[] {
+  const entries = Object.entries(filesMap || {});
+  if (!entries.length) return [];
+  const encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+  const byteLen = (s: string) => (encoder ? encoder.encode(s).length : s.length * 2);
+  const batches: Record<string, string>[] = [];
+  let current: Record<string, string> = {};
+  let currentSize = 64;
+  for (const [k, v] of entries) {
+    const itemSize = byteLen(JSON.stringify(k)) + byteLen(JSON.stringify(String(v ?? ""))) + 8;
+    if (Object.keys(current).length > 0 && currentSize + itemSize > maxJsonBytes) {
+      batches.push(current);
+      current = {};
+      currentSize = 64;
+    }
+    current[k] = String(v ?? "");
+    currentSize += itemSize;
+  }
+  if (Object.keys(current).length > 0) batches.push(current);
+  return batches;
+}
+
+const LOCAL_INSTALLED_CRM_VER_KEY = "crm_wb_installed_crm_ver_v1";
+
+function readCachedAgentCrmVer(nodeKey: string): string {
+  if (!nodeKey || typeof window === "undefined") return "";
+  try {
+    const raw = window.localStorage.getItem(LOCAL_INSTALLED_CRM_VER_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    return typeof map?.[nodeKey] === "string" ? map[nodeKey] : "";
+  } catch {
+    return "";
+  }
+}
+
+function writeCachedAgentCrmVer(nodeKey: string, ver: string) {
+  if (!nodeKey || typeof window === "undefined") return;
+  try {
+    const raw = window.localStorage.getItem(LOCAL_INSTALLED_CRM_VER_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    map[nodeKey] = ver;
+    window.localStorage.setItem(LOCAL_INSTALLED_CRM_VER_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function parseSemver(version: string): number[] {
   const cleaned = String(version || "").trim().replace(/^v/i, "");
   if (!cleaned) return [0];
@@ -214,6 +261,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   const [agentProbe, setAgentProbe] = useState<LocalAgentHealthProbe | null>(null);
   const [wbStatus, setWbStatus] = useState<Row | null>(null);
   const [bridgeSource, setBridgeSource] = useState<"agent" | "local_host" | "none">("none");
+  const [installedCrmVerOverride, setInstalledCrmVerOverride] = useState<string>("");
   const [bootstrapUrl, setBootstrapUrl] = useState<string>("");
   const [remoteMcpUrl, setRemoteMcpUrl] = useState<string>("");
 
@@ -336,21 +384,8 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
     const probe = await probeLocalAgentHealth(true).catch(() => null);
     setAgentProbe(probe);
 
-    if (probe?.reachable && probe.paired && probe.supports_workbuddy_bridge) {
-      try {
-        const st = await callLocalAgent<Row>("/local/workbuddy/status", {});
-        setWbStatus(st);
-        setBridgeSource("agent");
-        if (String(st.os_platform || "").startsWith("win")) setClientOs("windows");
-        else if (st.os_platform === "darwin") setClientOs("macos");
-        if (st.saved_archive_dir) setSaveDir((cur) => cur || st.saved_archive_dir);
-        else if (st.default_suggested_dir) setSaveDir((cur) => cur || st.default_suggested_dir);
-        return;
-      } catch {
-        // fall through
-      }
-    }
-
+    // On loopback (local deployment), prefer local-host bridge first so we read the exact latest
+    // Skill v2.0 status and install directly without older desktop agent's 256KB body cap.
     if (isLoopbackPage()) {
       try {
         const st = await post("/crm/wechat-sync/local-host/status", {});
@@ -362,7 +397,25 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         else if (st.default_suggested_dir) setSaveDir((cur) => cur || st.default_suggested_dir);
         return;
       } catch {
-        // ignore
+        // fall through to desktop agent
+      }
+    }
+
+    if (probe?.reachable && probe.paired && probe.supports_workbuddy_bridge) {
+      try {
+        const st = await callLocalAgent<Row>("/local/workbuddy/status", {});
+        setWbStatus(st);
+        setBridgeSource("agent");
+        const nodeKey = String(st.node_id || probe.node_id || st.hostname || "");
+        const cachedVer = readCachedAgentCrmVer(nodeKey);
+        if (cachedVer) setInstalledCrmVerOverride(cachedVer);
+        if (String(st.os_platform || "").startsWith("win")) setClientOs("windows");
+        else if (st.os_platform === "darwin") setClientOs("macos");
+        if (st.saved_archive_dir) setSaveDir((cur) => cur || st.saved_archive_dir);
+        else if (st.default_suggested_dir) setSaveDir((cur) => cur || st.default_suggested_dir);
+        return;
+      } catch {
+        // fall through
       }
     }
 
@@ -500,25 +553,57 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
     setInstallingSkill(true);
     try {
       const targetDir = saveDir.trim() || wbStatus?.default_suggested_dir || "";
-      if (bridgeSource === "agent") {
-        const bundle = await post("/crm/wechat-sync/skill-bundle", { archive_dir: targetDir });
-        const res = await callLocalAgent<Row>("/local/workbuddy/install-skills", {
-          server_url: bundle.server_url,
-          sync_token: bundle.sync_token,
-          archive_dir: bundle.archive_dir || targetDir,
-          files: bundle.files,
-          decrypt_files: bundle.decrypt_files,
-          init_wx4_venv: false,
-        });
-        if (res?.status) setWbStatus(res.status);
-        c.notify(`已将 crm-wechat-sync v${CRM_SKILL_VERSION} 编排技能与 wechat-4x-decrypt v${DECRYPT_SKILL_VERSION} 自动安装到本机 WorkBuddy！`);
-        void detectBridgeAndStatus();
-      } else if (bridgeSource === "local_host") {
+      if (bridgeSource === "local_host") {
         const res = await post("/crm/wechat-sync/local-host/install-skills", {
           archive_dir: targetDir,
           init_wx4_venv: false,
         });
         if (res?.status) setWbStatus(res.status);
+        setInstalledCrmVerOverride(CRM_SKILL_VERSION);
+        c.notify(`已将 crm-wechat-sync v${CRM_SKILL_VERSION} 编排技能与 wechat-4x-decrypt v${DECRYPT_SKILL_VERSION} 自动安装到本机 WorkBuddy！`);
+        void detectBridgeAndStatus();
+      } else if (bridgeSource === "agent") {
+        const bundle = await post("/crm/wechat-sync/skill-bundle", { archive_dir: targetDir });
+        const crmFiles: Record<string, string> = bundle.files || {};
+        const decFiles: Record<string, string> = bundle.decrypt_files || {};
+        const exportDefaults = {
+          tags: selectedTags,
+          time_mode: timeMode,
+          lookback_days: lookbackDays,
+          export_since_date: timeMode === "since_date" ? sinceDate : "",
+          auto_push_after_export: autoPushAfterExport,
+        };
+        // Chunk requests strictly < 150 KB each so even older v3.4~v3.7.1 desktop Agents
+        // (with a 256 KB HTTP body cap) install all files cleanly without JSON truncation!
+        let lastRes: Row | null = null;
+        const crmBatches = splitFileMapByJsonBytes(crmFiles, 135_000);
+        for (const batch of crmBatches) {
+          lastRes = await callLocalAgent<Row>("/local/workbuddy/install-skills", {
+            server_url: bundle.server_url,
+            sync_token: bundle.sync_token,
+            archive_dir: bundle.archive_dir || targetDir,
+            export_defaults: exportDefaults,
+            files: batch,
+            init_wx4_venv: false,
+          });
+        }
+        const decBatches = splitFileMapByJsonBytes(decFiles, 135_000);
+        const minimalCrm = crmFiles["SKILL.md"] ? { "SKILL.md": crmFiles["SKILL.md"] } : undefined;
+        for (const decBatch of decBatches) {
+          lastRes = await callLocalAgent<Row>("/local/workbuddy/install-skills", {
+            server_url: bundle.server_url,
+            sync_token: bundle.sync_token,
+            archive_dir: bundle.archive_dir || targetDir,
+            export_defaults: exportDefaults,
+            ...(minimalCrm ? { files: minimalCrm } : {}),
+            decrypt_files: decBatch,
+            init_wx4_venv: false,
+          });
+        }
+        const nodeKey = String(lastRes?.node_id || wbStatus?.node_id || agentProbe?.node_id || wbStatus?.hostname || "");
+        writeCachedAgentCrmVer(nodeKey, CRM_SKILL_VERSION);
+        setInstalledCrmVerOverride(CRM_SKILL_VERSION);
+        if (lastRes?.status) setWbStatus(lastRes.status);
         c.notify(`已将 crm-wechat-sync v${CRM_SKILL_VERSION} 编排技能与 wechat-4x-decrypt v${DECRYPT_SKILL_VERSION} 自动安装到本机 WorkBuddy！`);
         void detectBridgeAndStatus();
       } else {
@@ -897,8 +982,19 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         : wbStatus?.wechat_4x_decrypt_needs_update),
   );
   const crmSkillInstalled = Boolean(wbStatus?.crm_skill_installed);
-  const crmSkillVersion = String(wbStatus?.crm_skill_version || "");
-  const crmOrchestratorReady = Boolean(wbStatus?.crm_orchestrator_ready);
+  const rawCrmSkillVersion = String(wbStatus?.crm_skill_version || "");
+  const isLegacyAgentStatus = Boolean(
+    wbStatus && wbStatus.crm_orchestrator_ready === undefined && wbStatus.crm_skill_latest_version === undefined,
+  );
+  const effectiveCrmVer =
+    isLegacyAgentStatus && installedCrmVerOverride && !isSemverOlder(installedCrmVerOverride, CRM_SKILL_VERSION)
+      ? installedCrmVerOverride
+      : rawCrmSkillVersion;
+  const crmOrchestratorReady = Boolean(
+    wbStatus?.crm_orchestrator_ready ||
+      (isLegacyAgentStatus && Boolean(effectiveCrmVer) && !isSemverOlder(effectiveCrmVer, CRM_SKILL_VERSION)),
+  );
+  const crmSkillVersion = effectiveCrmVer;
   const crmNeedsUpdate = Boolean(
     wbStatus && (!crmOrchestratorReady || (crmSkillVersion && isSemverOlder(crmSkillVersion, CRM_SKILL_VERSION))),
   );
