@@ -48,7 +48,7 @@ const POLICY_CATS = ["医疗险", "重疾险", "意外险", "定期寿险", "终
 
 function normalizeSourceDisplay(raw?: string | null): string {
   const s = String(raw || "").trim();
-  if (!s || s === "微信私域") return "";
+  if (!s || s === "微信私域" || s === "未标注来源") return SOURCES[0];
   return s;
 }
 
@@ -950,7 +950,7 @@ function buildEmptyCustomerForm(): Row {
   return {
     name: "",
     wechat_remark: "",
-    source: "",
+    source: SOURCES[0],
     customer_type: "新客户",
     follow_level: "C",
     last_contact_at: "",
@@ -1071,6 +1071,7 @@ export default function CrmCustomers(
     items: { url: string; alt: string }[];
     index: number;
   } | null>(null);
+  const lightboxStageRef = useRef<HTMLDivElement | null>(null);
 
   // WeChat daily sync
   const [syncingFolder, setSyncingFolder] = useState(false);
@@ -1794,23 +1795,30 @@ export default function CrmCustomers(
     win.document.close();
   }
 
+  function stepLightbox(delta: number) {
+    setMedImgLightbox((cur) => {
+      if (!cur || cur.items.length === 0) return cur;
+      const len = cur.items.length;
+      const nextIdx = ((cur.index + delta) % len + len) % len;
+      return { ...cur, index: nextIdx };
+    });
+  }
+
+  useEffect(() => {
+    if (lightboxStageRef.current) {
+      lightboxStageRef.current.scrollTop = 0;
+    }
+  }, [medImgLightbox?.index]);
+
   useEffect(() => {
     if (!medImgLightbox) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setMedImgLightbox(null);
       } else if (e.key === "ArrowLeft") {
-        setMedImgLightbox((cur) =>
-          cur && cur.items.length > 1
-            ? { ...cur, index: (cur.index - 1 + cur.items.length) % cur.items.length }
-            : cur,
-        );
+        stepLightbox(-1);
       } else if (e.key === "ArrowRight") {
-        setMedImgLightbox((cur) =>
-          cur && cur.items.length > 1
-            ? { ...cur, index: (cur.index + 1) % cur.items.length }
-            : cur,
-        );
+        stepLightbox(1);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1832,9 +1840,26 @@ export default function CrmCustomers(
         (full.media_kind === "image" ||
           [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"].includes(fExt))
       ) {
+        const allImgDocs = (kbDocs || []).filter(
+          (d) =>
+            Boolean(d.crm_file_id) &&
+            (d.media_kind === "image" ||
+              [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"].includes(
+                String(d.file_ext || "").toLowerCase(),
+              )),
+        );
+        const targetUrl = `/api/crm/files/${encodeURIComponent(fId)}?inline=1&preview=1`;
+        const items =
+          allImgDocs.length > 0
+            ? allImgDocs.map((im) => ({
+                url: `/api/crm/files/${encodeURIComponent(im.crm_file_id)}?inline=1&preview=1`,
+                alt: String(im.file_name || im.title || "图片原件"),
+              }))
+            : [{ url: targetUrl, alt: fName || "图片原件" }];
+        const foundIdx = items.findIndex((it) => it.url === targetUrl);
         setMedImgLightbox({
-          items: [{ url: `/api/crm/files/${encodeURIComponent(fId)}?inline=1&preview=1`, alt: fName || "图片原件" }],
-          index: 0,
+          items: foundIdx >= 0 ? items : [{ url: targetUrl, alt: fName || "图片原件" }, ...items],
+          index: foundIdx >= 0 ? foundIdx : 0,
         });
         return;
       }
@@ -2115,7 +2140,7 @@ export default function CrmCustomers(
                 {customers.map((row) => {
                   const pNeed = String(row.proposal_need || (row.has_proposal ? "已出方案" : "没聊到方案"));
                   const dStatus = String(row.deal_status || "未成交");
-                  const srcLabel = normalizeSourceDisplay(row.source) || "未标注";
+                  const srcLabel = normalizeSourceDisplay(row.source);
                   const cType = normalizeCustomerTypeValue(row.customer_type);
                   const fLevel = normalizeFollowGradeValue(row.follow_level);
                   const countdown = computeFollowupCountdown(row.last_contact_at, row.next_follow_up_at, dStatus);
@@ -2277,7 +2302,7 @@ export default function CrmCustomers(
                           return (
                             <>
                               <span className={`crm-hl-pill ${sourceHighlightClass(curSource)}`}>
-                                {curSource || "未标注来源"}
+                                {curSource}
                               </span>
                               <span className={`crm-hl-pill ${customerTypeHighlightClass(curType)}`}>{curType}</span>
                               <span className={`crm-hl-pill ${followGradeHighlightClass(curGrade)}`}>
@@ -2296,6 +2321,8 @@ export default function CrmCustomers(
                               className={`crm-hl-pill crm-hl-select-wrap ${sourceHighlightClass(curSource)}`}
                               title="点击直接修改客户来源"
                             >
+                              <span className="crm-hl-select-label">{curSource}</span>
+                              <ChevronDown size={11} className="crm-hl-select-caret" />
                               <select
                                 className="crm-hl-native-select"
                                 aria-label="修改客户来源"
@@ -2306,7 +2333,6 @@ export default function CrmCustomers(
                                   void quickPatchCustomerField({ source: e.target.value }, "已更新客户来源")
                                 }
                               >
-                                <option value="">未标注来源</option>
                                 {curSource && !SOURCES.includes(curSource) && (
                                   <option value={curSource}>{curSource}</option>
                                 )}
@@ -2316,13 +2342,14 @@ export default function CrmCustomers(
                                   </option>
                                 ))}
                               </select>
-                              <ChevronDown size={11} className="crm-hl-select-caret" />
                             </label>
 
                             <label
                               className={`crm-hl-pill crm-hl-select-wrap ${customerTypeHighlightClass(curType)}`}
                               title="点击直接修改客户属性"
                             >
+                              <span className="crm-hl-select-label">{curType}</span>
+                              <ChevronDown size={11} className="crm-hl-select-caret" />
                               <select
                                 className="crm-hl-native-select"
                                 aria-label="修改客户属性"
@@ -2339,13 +2366,14 @@ export default function CrmCustomers(
                                   </option>
                                 ))}
                               </select>
-                              <ChevronDown size={11} className="crm-hl-select-caret" />
                             </label>
 
                             <label
                               className={`crm-hl-pill crm-hl-select-wrap ${followGradeHighlightClass(curGrade)}`}
                               title="点击直接修改跟进等级"
                             >
+                              <span className="crm-hl-select-label">等级：{curGrade}</span>
+                              <ChevronDown size={11} className="crm-hl-select-caret" />
                               <select
                                 className="crm-hl-native-select"
                                 aria-label="修改跟进等级"
@@ -2365,13 +2393,14 @@ export default function CrmCustomers(
                                   </option>
                                 ))}
                               </select>
-                              <ChevronDown size={11} className="crm-hl-select-caret" />
                             </label>
 
                             <label
                               className={`crm-hl-pill crm-hl-select-wrap ${proposalNeedHighlightClass(curPropNeed)}`}
                               title="点击直接修改方案状态"
                             >
+                              <span className="crm-hl-select-label">{curPropNeed}</span>
+                              <ChevronDown size={11} className="crm-hl-select-caret" />
                               <select
                                 className="crm-hl-native-select"
                                 aria-label="修改方案状态"
@@ -3935,7 +3964,6 @@ export default function CrmCustomers(
                   value={normalizeSourceDisplay(custModal.data.source)}
                   onChange={(e) => setCustModal({ ...custModal, data: { ...custModal.data, source: e.target.value } })}
                 >
-                  <option value="">请选择客户来源</option>
                   {SOURCES.map((s) => (
                     <option key={s} value={s}>
                       {s}
@@ -4824,11 +4852,7 @@ export default function CrmCustomers(
               data-testid="crm-lightbox-prev"
               onClick={(e) => {
                 e.stopPropagation();
-                setMedImgLightbox((cur) =>
-                  cur
-                    ? { ...cur, index: (cur.index - 1 + cur.items.length) % cur.items.length }
-                    : null,
-                );
+                stepLightbox(-1);
               }}
             >
               <ChevronLeft size={28} />
@@ -4836,6 +4860,7 @@ export default function CrmCustomers(
           )}
 
           <div
+            ref={lightboxStageRef}
             className="crm-lightbox-stage"
             onClick={(e) => {
               if (e.target === e.currentTarget) setMedImgLightbox(null);
@@ -4857,9 +4882,7 @@ export default function CrmCustomers(
               data-testid="crm-lightbox-next"
               onClick={(e) => {
                 e.stopPropagation();
-                setMedImgLightbox((cur) =>
-                  cur ? { ...cur, index: (cur.index + 1) % cur.items.length } : null,
-                );
+                stepLightbox(1);
               }}
             >
               <ChevronRight size={28} />
