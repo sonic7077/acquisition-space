@@ -248,6 +248,22 @@
   width: min(92vw, 900px);
 }
 
+.modal.crm-pdf-preview-modal {
+  width: min(94vw, 1020px);
+}
+
+.crm-source-file-fallback {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 36px 20px;
+  background: #f8fafc;
+  border: 1px dashed #cbd5e1;
+  border-radius: 10px;
+  text-align: center;
+  color: #334155;
+}
+
 /* Clickable Trigger Pill for Opening Full Chat Record / Raw Minutes in Popup Modal */
 button.crm-chat-popup-trigger {
   display: inline-flex;
@@ -854,6 +870,41 @@ button.primary.crm-solid-danger-btn:active:not(:disabled) {
   background: #fffbeb;
   color: #92400e;
   border-bottom-color: #fde68a;
+}
+
+.crm-med-reanalyze-banner.is-error {
+  background: #fef2f2;
+  color: #991b1b;
+  border-bottom-color: #fecaca;
+}
+
+.crm-med-progress-wrap {
+  width: 100%;
+  display: grid;
+  gap: 6px;
+}
+
+.crm-med-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.6px;
+}
+
+.crm-med-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.14);
+  overflow: hidden;
+}
+
+.crm-med-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #2563eb 0%, #0ea5e9 100%);
+  transition: width 0.35s ease;
 }
 
 @keyframes crm-spin-kf {

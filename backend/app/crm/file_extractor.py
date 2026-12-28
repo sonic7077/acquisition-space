@@ -23,8 +23,8 @@ MAX_ZIP_INNER_FILES = 25
 MAX_ZIP_INNER_IMAGES = 6
 MAX_ZIP_TOTAL_UNCOMPRESSED = 30 * 1024 * 1024
 MAX_DOC_UNCOMPRESSED = 80 * 1024 * 1024
-MAX_PDF_OCR_PAGES = 5
-MAX_PDF_OCR_IMAGES = 6
+MAX_PDF_OCR_PAGES = 20
+MAX_PDF_OCR_IMAGES = 25
 
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'}
 TEXT_EXTENSIONS = {'.txt', '.md', '.csv', '.tsv', '.json'}
@@ -597,9 +597,9 @@ def _rasterize_pdf_pages_pdftoppm(raw_bytes: bytes, max_pages: int) -> list[tupl
             pdf_p.write_bytes(raw_bytes)
             prefix = Path(td) / 'page'
             subprocess.run(
-                [pdftoppm_bin, '-png', '-r', '180', '-f', '1', '-l', str(max_pages), str(pdf_p), str(prefix)],
+                [pdftoppm_bin, '-png', '-r', '160', '-f', '1', '-l', str(max_pages), str(pdf_p), str(prefix)],
                 capture_output=True,
-                timeout=35,
+                timeout=max(45, min(120, max_pages * 4)),
             )
             for idx, png_p in enumerate(sorted(Path(td).glob('page-*.png'))[:max_pages], start=1):
                 data = png_p.read_bytes()
@@ -618,11 +618,14 @@ def _extract_pdf_text(
     raw_bytes: bytes,
     enable_vision: bool,
     max_chars: int,
+    max_pdf_pages: int | None = None,
 ) -> dict[str, Any]:
+    from concurrent.futures import ThreadPoolExecutor
     from pypdf import PdfReader
 
     reader = PdfReader(io.BytesIO(raw_bytes))
-    if len(reader.pages) > 500:
+    total_pdf_pages = len(reader.pages)
+    if total_pdf_pages > 500:
         raise ValueError('PDF页数超过500页')
     page_texts: list[str] = []
     raw_garbled_count = 0
@@ -647,77 +650,136 @@ def _extract_pdf_text(
             'method': 'pdf_text',
             'inner_files': [],
             'pages_ocr': 0,
+            'total_pdf_pages': total_pdf_pages,
+            'pdf_full_read': True,
         }
 
     # Scanned / image-only / custom-font garbled PDF fallback:
     # 1) Try full-page rasterization via `pdftoppm` (works even for vector-glyph / CCITT / tiled PDFs)
     # 2) Fall back to inspecting embedded `page.images` via pypdf
+    eff_max_pages = max(1, min(40, int(max_pdf_pages or MAX_PDF_OCR_PAGES)))
+    eff_max_images = max(eff_max_pages, MAX_PDF_OCR_IMAGES, eff_max_pages + 6)
     ocr_sections: list[str] = []
     if combined and garbled_ratio < 0.5:
         ocr_sections.append(combined)
     images_processed = 0
     used_vision = False
 
-    raster_pages = _rasterize_pdf_pages_pdftoppm(raw_bytes, MAX_PDF_OCR_PAGES)
+    raster_pages = _rasterize_pdf_pages_pdftoppm(raw_bytes, eff_max_pages)
+    session_cls = getattr(getattr(app, 'state', None), 'Session', None)
     if raster_pages:
-        for page_idx, png_data in raster_pages:
-            images_processed += 1
-            res = extract_image_text(
+        per_page_chars = max(2400, max_chars // max(4, min(len(raster_pages), 16)))
+
+        def _ocr_raster_page(item: tuple[int, bytes]) -> tuple[int, dict[str, Any]]:
+            p_idx, png_b = item
+            if session_cls is not None:
+                with session_cls() as page_db:
+                    return p_idx, extract_image_text(
+                        app,
+                        page_db,
+                        raw_bytes=png_b,
+                        filename=f'{filename}#第{p_idx}页.png',
+                        enable_vision=enable_vision,
+                        prefer_vision=bool(enable_vision),
+                        max_chars=per_page_chars,
+                    )
+            return p_idx, extract_image_text(
                 app,
                 db,
-                raw_bytes=png_data,
-                filename=f'{filename}#第{page_idx}页.png',
+                raw_bytes=png_b,
+                filename=f'{filename}#第{p_idx}页.png',
                 enable_vision=enable_vision,
-                max_chars=max(2000, max_chars // 2),
+                prefer_vision=bool(enable_vision),
+                max_chars=per_page_chars,
             )
+
+        images_processed = len(raster_pages)
+        if enable_vision and session_cls is not None and len(raster_pages) > 1:
+            with ThreadPoolExecutor(max_workers=min(3, len(raster_pages))) as pool:
+                page_results = list(pool.map(_ocr_raster_page, raster_pages))
+        else:
+            page_results = [_ocr_raster_page(it) for it in raster_pages]
+        for page_idx, res in sorted(page_results, key=lambda x: x[0]):
             if res.get('method') in ('vision_llm', 'tesseract+vision_llm'):
                 used_vision = True
             if res.get('text'):
                 ocr_sections.append(f'### 第 {page_idx} 页（页面图像识别）\n{res["text"]}')
     else:
-        for page_idx, page in enumerate(reader.pages[:MAX_PDF_OCR_PAGES], start=1):
-            if images_processed >= MAX_PDF_OCR_IMAGES:
+        embedded_jobs: list[tuple[int, str, bytes]] = []
+        for page_idx, page in enumerate(reader.pages[:eff_max_pages], start=1):
+            if len(embedded_jobs) >= eff_max_images:
                 break
             try:
                 page_imgs = list(page.images)
             except Exception:
                 continue
-            page_ocr_bits: list[str] = []
             for img_obj in page_imgs:
-                if images_processed >= MAX_PDF_OCR_IMAGES:
+                if len(embedded_jobs) >= eff_max_images:
                     break
                 data = getattr(img_obj, 'data', None)
                 if not isinstance(data, (bytes, bytearray)) or len(data) < 2048:
                     continue
-                images_processed += 1
-                res = extract_image_text(
-                    app,
-                    db,
-                    raw_bytes=bytes(data),
-                    filename=f'{filename}#p{page_idx}_{getattr(img_obj, "name", "img")}',
-                    enable_vision=enable_vision,
-                    max_chars=max(2000, max_chars // 2),
-                )
-                if res.get('method') in ('vision_llm', 'tesseract+vision_llm'):
-                    used_vision = True
-                if res.get('text'):
-                    page_ocr_bits.append(res['text'])
-            if page_ocr_bits:
-                ocr_sections.append(f'### 第 {page_idx} 页（扫描件识别）\n' + '\n'.join(page_ocr_bits))
+                embedded_jobs.append((page_idx, str(getattr(img_obj, 'name', 'img')), bytes(data)))
+
+        per_img_chars = max(2400, max_chars // max(4, min(len(embedded_jobs), 16)))
+
+        def _ocr_embedded(job: tuple[int, str, bytes]) -> tuple[int, dict[str, Any]]:
+            p_idx, img_nm, img_b = job
+            if session_cls is not None:
+                with session_cls() as page_db:
+                    return p_idx, extract_image_text(
+                        app,
+                        page_db,
+                        raw_bytes=img_b,
+                        filename=f'{filename}#p{p_idx}_{img_nm}',
+                        enable_vision=enable_vision,
+                        prefer_vision=bool(enable_vision),
+                        max_chars=per_img_chars,
+                    )
+            return p_idx, extract_image_text(
+                app,
+                db,
+                raw_bytes=img_b,
+                filename=f'{filename}#p{p_idx}_{img_nm}',
+                enable_vision=enable_vision,
+                prefer_vision=bool(enable_vision),
+                max_chars=per_img_chars,
+            )
+
+        images_processed = len(embedded_jobs)
+        if enable_vision and session_cls is not None and len(embedded_jobs) > 1:
+            with ThreadPoolExecutor(max_workers=min(3, len(embedded_jobs))) as pool:
+                emb_results = list(pool.map(_ocr_embedded, embedded_jobs))
+        else:
+            emb_results = [_ocr_embedded(j) for j in embedded_jobs]
+
+        by_page: dict[int, list[str]] = {}
+        for page_idx, res in emb_results:
+            if res.get('method') in ('vision_llm', 'tesseract+vision_llm'):
+                used_vision = True
+            if res.get('text'):
+                by_page.setdefault(page_idx, []).append(res['text'])
+        for page_idx in sorted(by_page):
+            ocr_sections.append(f'### 第 {page_idx} 页（扫描件识别）\n' + '\n'.join(by_page[page_idx]))
 
     final_txt = '\n\n'.join(ocr_sections).strip()
+    full_read = total_pdf_pages <= eff_max_pages
     if final_txt and images_processed > 0:
         return {
             'text': final_txt[:max_chars],
             'method': 'pdf_vision' if used_vision else 'pdf_ocr',
             'inner_files': [],
             'pages_ocr': images_processed,
+            'total_pdf_pages': total_pdf_pages,
+            'pdf_full_read': full_read,
         }
     return {
         'text': combined[:max_chars],
         'method': 'pdf_text' if combined else 'empty',
         'inner_files': [],
         'pages_ocr': 0,
+        'total_pdf_pages': total_pdf_pages,
+        'pdf_full_read': full_read,
     }
 
 
@@ -1088,6 +1150,7 @@ def extract_attachment_text(
     enable_vision: bool = True,
     prefer_vision: bool = False,
     max_chars: int = 24000,
+    max_pdf_pages: int | None = None,
     _depth: int = 0,
 ) -> dict[str, Any]:
     """Extract readable text from any supported CRM attachment (docs, spreadsheets, decks, ZIPs, scanned PDFs, images)."""
@@ -1122,6 +1185,7 @@ def extract_attachment_text(
                 raw_bytes=raw_bytes,
                 enable_vision=enable_vision,
                 max_chars=max_chars,
+                max_pdf_pages=max_pdf_pages,
             )
         if ext == '.docx':
             return _extract_docx_text(raw_bytes, max_chars)

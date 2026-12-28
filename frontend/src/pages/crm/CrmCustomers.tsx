@@ -9,6 +9,7 @@ import {
   Upload,
   Trash2,
   Download,
+  ExternalLink,
   Printer,
   Copy,
   RefreshCw,
@@ -1033,6 +1034,15 @@ export default function CrmCustomers(
     totalFiles?: number;
   } | null>(null);
   const [reanalyzingMedId, setReanalyzingMedId] = useState<string>("");
+  const [medRefreshProgress, setMedRefreshProgress] = useState<{
+    reportId: string;
+    percent: number;
+    message: string;
+  } | null>(null);
+  const [medRefreshError, setMedRefreshError] = useState<{
+    reportId: string;
+    message: string;
+  } | null>(null);
   const [selectedMedDocIds, setSelectedMedDocIds] = useState<string[]>([]);
   const [medAttachDeleteConfirm, setMedAttachDeleteConfirm] = useState<{
     docs: { id: string; name: string }[];
@@ -1520,6 +1530,90 @@ export default function CrmCustomers(
     }
   }
 
+  async function runAsyncMedicalRefresh(
+    reportId: string,
+    payload: { append_text: string; reextract_vision: boolean },
+    successMsg: string,
+  ) {
+    if (!customer) return;
+    const custId = String(customer.id);
+    setMedRefreshError((cur) => (cur?.reportId === reportId ? null : cur));
+    setReanalyzingMedId(reportId);
+    setMedRefreshProgress({
+      reportId,
+      percent: 5,
+      message: "正在启动全量深度解读任务…",
+    });
+    try {
+      const startRes: any = await post(
+        `/crm/medical-reports/${encodeURIComponent(reportId)}/refresh-summary`,
+        { ...payload, async_mode: true },
+      );
+      if (!startRes?.async || !startRes?.job_id) {
+        c.notify(successMsg);
+        loadList();
+        loadDetail(custId, { silent: true });
+        return;
+      }
+      const jobId = String(startRes.job_id);
+      setMedRefreshProgress({
+        reportId,
+        percent: Number(startRes.percent || 8),
+        message: String(startRes.message || "正在逐份核对并识别体检与病历原件…"),
+      });
+
+      // Poll live backend progress until done/error (zero 60s proxy timeout risk)
+      let transientErrors = 0;
+      for (let tick = 0; tick < 300; tick += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1200));
+        try {
+          const st: any = await api(
+            `/crm/medical-reports/${encodeURIComponent(reportId)}/refresh-status/${encodeURIComponent(jobId)}`,
+            { retries: 0 },
+          );
+          transientErrors = 0;
+          if (st?.status === "done") {
+            setMedRefreshProgress({
+              reportId,
+              percent: 100,
+              message: String(st.message || successMsg),
+            });
+            c.notify(successMsg);
+            loadList();
+            loadDetail(custId, { silent: true });
+            return;
+          }
+          if (st?.status === "error") {
+            const errMsg = String(st.error || st.message || "全量解读失败，请稍后重试");
+            setMedRefreshError({ reportId, message: errMsg });
+            c.notify(errMsg);
+            return;
+          }
+          setMedRefreshProgress({
+            reportId,
+            percent: Math.max(6, Math.min(99, Number(st?.percent || 12))),
+            message: String(st?.message || "正在识别并综合全部体检与病历原件…"),
+          });
+        } catch (pollErr: any) {
+          transientErrors += 1;
+          if (transientErrors >= 4) {
+            throw pollErr;
+          }
+        }
+      }
+      const timeoutMsg = "全量解读耗时较长，任务仍在后台继续运行，请稍后刷新页面查看最新结果";
+      setMedRefreshError({ reportId, message: timeoutMsg });
+      c.notify(timeoutMsg);
+    } catch (e) {
+      const errMsg = getError(e) || "全量解读请求失败，请重试";
+      setMedRefreshError({ reportId, message: errMsg });
+      c.notify(errMsg);
+    } finally {
+      setReanalyzingMedId("");
+      setMedRefreshProgress((cur) => (cur?.reportId === reportId ? null : cur));
+    }
+  }
+
   async function submitRefreshMedical() {
     if (!refreshMedModal || !customer || reanalyzingMedId) return;
     const targetId = String(refreshMedModal.id);
@@ -1527,42 +1621,26 @@ export default function CrmCustomers(
     const reextractVision = Boolean(refreshMedModal.reextractVision);
     const totalFiles = Number(refreshMedModal.totalFiles || 0);
     setRefreshMedModal(null);
-    setReanalyzingMedId(targetId);
-    try {
-      await c.run(
-        () =>
-          post(`/crm/medical-reports/${encodeURIComponent(targetId)}/refresh-summary`, {
-            append_text: appendText,
-            reextract_vision: reextractVision,
-          }),
-        reextractVision && !appendText.trim() && totalFiles > 0
-          ? `已对全部 ${totalFiles} 份体检与病历原件完成高清视觉全量识别与时间线总结更新`
-          : "已更新复查记录并按标准结构刷新体检异常时间线总结",
-      );
-      loadList();
-      loadDetail(customer.id, { silent: true });
-    } finally {
-      setReanalyzingMedId("");
-    }
+    const msg =
+      reextractVision && !appendText.trim() && totalFiles > 0
+        ? `已对全部 ${totalFiles} 份体检与病历原件完成全量识别与时间线总结更新`
+        : "已更新复查记录并按标准结构刷新体检异常时间线总结";
+    await runAsyncMedicalRefresh(
+      targetId,
+      { append_text: appendText, reextract_vision: reextractVision },
+      msg,
+    );
   }
 
   async function runFullDeepReanalysis(rep: Row, totalFiles: number) {
     if (!customer || reanalyzingMedId) return;
-    setReanalyzingMedId(String(rep.id));
-    try {
-      await c.run(
-        () =>
-          post(`/crm/medical-reports/${encodeURIComponent(rep.id)}/refresh-summary`, {
-            append_text: "",
-            reextract_vision: true,
-          }),
-        `已对全部 ${Math.max(1, totalFiles)} 份体检与病历原件完成高清视觉全量识别与时间线总结更新`,
-      );
-      loadList();
-      loadDetail(customer.id, { silent: true });
-    } finally {
-      setReanalyzingMedId("");
-    }
+    // Smart full deep-read: reuses valid cached high-res OCR on already-verified files,
+    // completes full multi-page PDF / un-OCR'd vision reads, and synthesizes ALL files across all years.
+    await runAsyncMedicalRefresh(
+      String(rep.id),
+      { append_text: "", reextract_vision: false },
+      `已对全部 ${Math.max(1, totalFiles)} 份体检与病历原件完成全量深度解读与时间线总结更新`,
+    );
   }
 
   async function submitPolicy() {
@@ -3102,12 +3180,54 @@ export default function CrmCustomers(
                         </div>
 
                         {isThisReanalyzing && (
-                          <div className="crm-med-reanalyze-banner is-running" role="status">
-                            <RefreshCw size={14} className="crm-spin-icon" />
-                            <span>
-                              正在对全部 <strong>{totalSrcCount || "已归档"}</strong>{" "}
-                              份体检与病历原件（含超长拼接截图顶部至底部完整分段）执行高清视觉识别与逐份核对归并解读，完成后将自动刷新当前总结…
-                            </span>
+                          <div className="crm-med-reanalyze-banner is-running" role="status" data-testid="crm-med-reanalyze-progress">
+                            <div className="crm-med-progress-wrap">
+                              <div className="crm-med-progress-head">
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                                  <RefreshCw size={14} className="crm-spin-icon" style={{ flexShrink: 0 }} />
+                                  <span>
+                                    {medRefreshProgress?.reportId === String(rep.id)
+                                      ? medRefreshProgress.message
+                                      : `正在对全部 ${totalSrcCount || "已归档"} 份体检与病历原件执行全量核对与时间线综合解读，完成后将自动刷新…`}
+                                  </span>
+                                </span>
+                                <strong style={{ flexShrink: 0 }}>
+                                  {medRefreshProgress?.reportId === String(rep.id)
+                                    ? `${medRefreshProgress.percent}%`
+                                    : "处理中…"}
+                                </strong>
+                              </div>
+                              <div className="crm-med-progress-track">
+                                <div
+                                  className="crm-med-progress-fill"
+                                  style={{
+                                    width: `${
+                                      medRefreshProgress?.reportId === String(rep.id)
+                                        ? Math.max(6, Math.min(100, medRefreshProgress.percent))
+                                        : 28
+                                    }%`,
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {!isThisReanalyzing && medRefreshError?.reportId === String(rep.id) && (
+                          <div className="crm-med-reanalyze-banner is-error" role="alert" data-testid="crm-med-reanalyze-error">
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 280px" }}>
+                              <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+                              <span>{medRefreshError.message}</span>
+                            </div>
+                            {!customer.read_only && (
+                              <button
+                                type="button"
+                                className="primary"
+                                onClick={() => void runFullDeepReanalysis(rep, totalSrcCount)}
+                              >
+                                <RefreshCw size={13} /> 重新执行全量解读
+                              </button>
+                            )}
                           </div>
                         )}
 
@@ -4542,97 +4662,187 @@ export default function CrmCustomers(
         );
       })()}
 
-      {/* Modal: Preview KB Doc / Medical Original Image or File */}
-      {kbPreview && (
-        <Modal
-          title={kbPreview.title}
-          onClose={() => setKbPreview(null)}
-          className={
-            kbPreview.crm_file_id && kbPreview.media_kind === "image"
-              ? "crm-topmost-modal crm-img-preview-modal"
-              : "crm-topmost-modal"
-          }
-        >
-          <div style={{ display: "grid", gap: 12 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-              <div className="crm-row-sub">
-                知识库路径：<span className="crm-ui-path-text">{kbPreview.category_path}</span>
-                {kbPreview.file_category_label ? ` · 分类：${kbPreview.file_category_label}` : ""}
-                {kbPreview.sender_label ? ` · ${kbPreview.sender_label}` : ""}
-                {kbPreview.sent_at ? ` · ${kbPreview.sent_at}` : ""}
-              </div>
-              {kbPreview.crm_file_id && (
-                <a
-                  className="crm-btn-link primary"
-                  href={`/api/crm/files/${encodeURIComponent(kbPreview.crm_file_id)}`}
-                  download
-                  style={{
-                    background: "#2563eb",
-                    color: "#fff",
-                    borderColor: "#1d4ed8",
-                    padding: "6px 12px",
-                    borderRadius: 7,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 6,
-                    fontSize: 12,
-                  }}
-                >
-                  <Download size={13} /> 下载原文件（{kbPreview.file_name || "附件"}）
-                </a>
-              )}
-            </div>
-            {kbPreview.crm_file_id && kbPreview.media_kind === "image" ? (
-              <div
-                className="crm-img-preview-scroll"
-                data-testid="crm-kb-image-only-preview"
-                style={{
-                  background: "#f8fafc",
-                  border: "1px solid #e2e8f0",
-                  borderRadius: 10,
-                  padding: 10,
-                  textAlign: "center",
-                  maxHeight: "76vh",
-                  overflowY: "auto",
-                }}
-              >
-                <img
-                  src={`/api/crm/files/${encodeURIComponent(kbPreview.crm_file_id)}?inline=1&preview=1`}
-                  alt={kbPreview.file_name || kbPreview.title}
-                  style={{
-                    width: "100%",
-                    maxWidth: "100%",
-                    height: "auto",
-                    borderRadius: 6,
-                    display: "block",
-                    margin: "0 auto",
-                  }}
-                />
-              </div>
-            ) : (
-              <>
-                {kbPreview.crm_file_id && (kbPreview.file_ext === ".mp4" || kbPreview.file_ext === ".mov") && (
-                  <div
-                    style={{
-                      background: "#0f172a",
-                      borderRadius: 10,
-                      padding: 8,
-                      textAlign: "center",
-                    }}
-                  >
-                    <video
-                      src={`/api/crm/files/${encodeURIComponent(kbPreview.crm_file_id)}?inline=1`}
-                      controls
-                      style={{ maxWidth: "100%", maxHeight: "55vh", borderRadius: 6 }}
-                    />
+      {/* Modal: Preview KB Doc / Medical Original Image, PDF or Source File */}
+      {kbPreview && (() => {
+        const fileId = String(kbPreview.crm_file_id || "").trim();
+        const fileName = String(kbPreview.file_name || kbPreview.title || "原文件").trim();
+        const extLow = String(
+          kbPreview.file_ext || (fileName.includes(".") ? `.${fileName.split(".").pop()}` : ""),
+        ).toLowerCase();
+        const isImgSrc = Boolean(
+          fileId &&
+            (kbPreview.media_kind === "image" ||
+              [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"].includes(extLow)),
+        );
+        const isPdfSrc = Boolean(fileId && extLow === ".pdf");
+        const isVideoSrc = Boolean(fileId && [".mp4", ".mov", ".webm", ".m4v"].includes(extLow));
+        const isAudioSrc = Boolean(fileId && [".mp3", ".wav", ".m4a", ".ogg", ".aac"].includes(extLow));
+        const isPlainTextSrc = Boolean([".md", ".txt", ".csv", ".tsv", ".json"].includes(extLow));
+        const hasBinarySource = Boolean(fileId && !isPlainTextSrc);
+        const inlineUrl = fileId ? `/api/crm/files/${encodeURIComponent(fileId)}?inline=1` : "";
+        const downloadUrl = fileId ? `/api/crm/files/${encodeURIComponent(fileId)}` : "";
+        const modalCls = isPdfSrc
+          ? "crm-topmost-modal crm-pdf-preview-modal"
+          : isImgSrc
+            ? "crm-topmost-modal crm-img-preview-modal"
+            : "crm-topmost-modal";
+        const displayKbPath = String(kbPreview.category_path || "").replace(/^7-客户档案(?=\/|$)/, "客户档案");
+
+        return (
+          <Modal
+            title={kbPreview.title}
+            onClose={() => setKbPreview(null)}
+            className={modalCls}
+          >
+            <div style={{ display: "grid", gap: 12 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                <div className="crm-row-sub">
+                  知识库路径：<span className="crm-ui-path-text">{displayKbPath}</span>
+                  {kbPreview.file_category_label ? ` · 分类：${kbPreview.file_category_label}` : ""}
+                  {kbPreview.sender_label ? ` · ${kbPreview.sender_label}` : ""}
+                  {kbPreview.sent_at ? ` · ${kbPreview.sent_at}` : ""}
+                </div>
+                {fileId && (
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    {(isPdfSrc || isImgSrc) && (
+                      <a
+                        className="crm-btn-link"
+                        href={inlineUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{
+                          padding: "6px 11px",
+                          borderRadius: 7,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 5,
+                          fontSize: 12,
+                        }}
+                      >
+                        <ExternalLink size={13} /> 新窗口打开原件
+                      </a>
+                    )}
+                    <a
+                      className="crm-btn-link primary"
+                      href={downloadUrl}
+                      download
+                      style={{
+                        background: "#2563eb",
+                        color: "#fff",
+                        borderColor: "#1d4ed8",
+                        padding: "6px 12px",
+                        borderRadius: 7,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                        fontSize: 12,
+                      }}
+                    >
+                      <Download size={13} /> 下载原文件（{fileName}）
+                    </a>
                   </div>
                 )}
+              </div>
+              {isImgSrc ? (
+                <div
+                  className="crm-img-preview-scroll"
+                  data-testid="crm-kb-image-only-preview"
+                  style={{
+                    background: "#f8fafc",
+                    border: "1px solid #e2e8f0",
+                    borderRadius: 10,
+                    padding: 10,
+                    textAlign: "center",
+                    maxHeight: "76vh",
+                    overflowY: "auto",
+                  }}
+                >
+                  <img
+                    src={`/api/crm/files/${encodeURIComponent(fileId)}?inline=1&preview=1`}
+                    alt={fileName}
+                    style={{
+                      width: "100%",
+                      maxWidth: "100%",
+                      height: "auto",
+                      borderRadius: 6,
+                      display: "block",
+                      margin: "0 auto",
+                    }}
+                  />
+                </div>
+              ) : isPdfSrc ? (
+                <div
+                  data-testid="crm-kb-pdf-source-preview"
+                  style={{
+                    background: "#f8fafc",
+                    border: "1px solid #e2e8f0",
+                    borderRadius: 10,
+                    overflow: "hidden",
+                    height: "76vh",
+                  }}
+                >
+                  <iframe
+                    src={`${inlineUrl}#view=FitH`}
+                    title={fileName}
+                    style={{ width: "100%", height: "100%", border: 0, display: "block" }}
+                  />
+                </div>
+              ) : isVideoSrc ? (
+                <div
+                  data-testid="crm-kb-video-source-preview"
+                  style={{
+                    background: "#0f172a",
+                    borderRadius: 10,
+                    padding: 8,
+                    textAlign: "center",
+                  }}
+                >
+                  <video
+                    src={inlineUrl}
+                    controls
+                    style={{ maxWidth: "100%", maxHeight: "70vh", borderRadius: 6 }}
+                  />
+                </div>
+              ) : isAudioSrc ? (
+                <div className="crm-source-file-fallback" data-testid="crm-kb-audio-source-preview">
+                  <FileText size={32} color="#2563eb" />
+                  <strong style={{ fontSize: 14 }}>{fileName}</strong>
+                  <audio src={inlineUrl} controls style={{ width: "min(480px, 100%)" }} />
+                </div>
+              ) : hasBinarySource ? (
+                <div className="crm-source-file-fallback" data-testid="crm-kb-binary-source-preview">
+                  <FileText size={36} color="#2563eb" />
+                  <strong style={{ fontSize: 14.5 }}>{fileName}</strong>
+                  <div style={{ fontSize: 12.5, color: "#64748b" }}>
+                    该文件格式（{extLow || "二进制原件"}）暂不支持浏览器内嵌渲染，请点击下方按钮直接下载打开原文件查看。
+                  </div>
+                  <a
+                    className="crm-btn-link primary"
+                    href={downloadUrl}
+                    download
+                    style={{
+                      background: "#2563eb",
+                      color: "#fff",
+                      borderColor: "#1d4ed8",
+                      padding: "8px 16px",
+                      borderRadius: 8,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      fontSize: 13,
+                      marginTop: 4,
+                    }}
+                  >
+                    <Download size={14} /> 下载并打开原文件
+                  </a>
+                </div>
+              ) : (
                 <pre className="crm-code-pre">{kbPreview.text}</pre>
-              </>
-            )}
-          </div>
-        </Modal>
-      )}
+              )}
+            </div>
+          </Modal>
+        );
+      })()}
 
     </>
   );

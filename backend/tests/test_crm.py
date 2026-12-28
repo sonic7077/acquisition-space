@@ -3420,6 +3420,126 @@ def test_wechat_sync_custom_tags_persist_across_toggle_and_delete(tmp_path):
         assert admin.get('/api/crm/wechat-sync/config').json()['custom_tags'] == ['高净值客户组']
 
 
+def test_medical_pdf_inline_preview_merges_existing_kb_hospital_records_and_async_refresh(tmp_path):
+    """Verify:
+    1) Inline PDF source file endpoint returns `application/pdf`, `Content-Disposition: inline`, and `X-Frame-Options: SAMEORIGIN`
+       while `/api/health` remains `DENY`.
+    2) Uploading a 2022 medical report PDF for a member who ALREADY has 2025 hospitalization records archived in KB
+       automatically includes BOTH 2022 and 2025 records in the unified timeline summary (never dropping earlier records).
+    3) `POST /api/crm/medical-reports/{id}/refresh-summary` with `async_mode=True` runs in background and polls to `done`
+       via `GET /api/crm/medical-reports/{id}/refresh-status/{job_id}` without blocking/timing out.
+    """
+    import time as _t
+    from pypdf import PdfWriter
+    from backend.app.crm.service import archive_customer_exchange_media, save_crm_binary_file
+
+    # Build a valid minimal PDF byte stream
+    pdf_buf = io.BytesIO()
+    writer = PdfWriter()
+    writer.add_blank_page(width=400, height=600)
+    writer.write(pdf_buf)
+    pdf_bytes = pdf_buf.getvalue()
+
+    app = create_app(tmp_path / 'data_med_inline_async')
+    with TestClient(app) as admin:
+        _login(admin)
+        cust_res = admin.post('/api/crm/customers', json={'name': '花花', 'wechat_name': '花花'})
+        assert cust_res.status_code == 200, cust_res.text
+        cid = cust_res.json()['id']
+
+        fm_res = admin.post(f'/api/crm/customers/{cid}/family-members', json={'name': '宁乐容', 'relation': '母亲'})
+        assert fm_res.status_code == 200, fm_res.text
+        mid = fm_res.json()['member']['id']
+
+        # Seed a previously archived 2025 hospitalization record in KB (simulating WeChat sync without an existing medical report row)
+        with app.state.Session.begin() as db:
+            from backend.app.db import Record, User
+            from sqlalchemy import select as _sel
+            owner = db.scalar(_sel(User))
+            cust_row = db.get(Record, cid)
+            hosp_txt = (
+                '姓名：宁乐容 性别：女\n'
+                '入院日期：2025-02-05 出院日期：2025-02-07\n'
+                '出院诊断：双侧鼻前庭囊肿、高尿酸血症、糖耐量受损（糖化血红蛋白 6.2% ↑，参考 3.6-6%）。\n'
+            )
+            f2025 = save_crm_binary_file(
+                app, db, owner,
+                filename='2025-02-07_宁乐容出院记录.txt',
+                raw=hosp_txt.encode('utf-8'),
+                customer_id=cid,
+                category='medical_report',
+            )
+            frow = db.get(Record, f2025['file_id'])
+            frow.payload = {**frow.payload, 'extracted_text': hosp_txt, 'extract_method': 'text'}
+            archive_customer_exchange_media(
+                app, db, owner, cust_row,
+                file_name='2025-02-07_宁乐容出院记录.txt',
+                raw_bytes=hosp_txt.encode('utf-8'),
+                existing_file_meta={**f2025, 'extracted_text': hosp_txt, 'extract_method': 'text'},
+                doc_type='medical_report_file',
+                sender_role='customer',
+                sender_label='母亲体检报告原件',
+                sent_at='2025-02-07',
+                context_note='受检成员：宁乐容（母亲）',
+                category_hint='medical',
+            )
+
+        # Now upload a 2022 checkup PDF (plus text notes) via POST /medical-reports
+        up = admin.post(
+            f'/api/crm/customers/{cid}/medical-reports',
+            data={
+                'member_id': mid,
+                'member_name': '宁乐容',
+                'relation': '母亲',
+                'report_date': '2022-02-08',
+                'report_text': '姓名：宁乐容 体检日期：2022-02-08 双侧甲状腺结节 TI-RADS 3级，脂肪肝，甘油三酯 2.40 mmol/L ↑。',
+            },
+            files=[('files', ('娄底市中心医院健康管理中心体检报告.pdf', pdf_bytes, 'application/pdf'))],
+        )
+        assert up.status_code == 200, up.text
+        rep = up.json()
+        rid = rep['id']
+
+        # Both 2022 PDF AND previously archived 2025 hospitalization record MUST be merged!
+        assert '2025-02-07' in (rep.get('raw_text') or '') or '鼻前庭囊肿' in (rep.get('raw_text') or '')
+        assert '甲状腺结节' in (rep.get('raw_text') or '')
+        assert len(rep.get('source_files') or []) >= 2
+        assert any('2025-02-07_宁乐容出院记录.txt' in str(fn) for fn in (rep.get('file_names') or []))
+        assert any('娄底市中心医院健康管理中心体检报告.pdf' in str(fn) for fn in (rep.get('file_names') or []))
+
+        # Verify inline PDF serving headers allow same-origin iframe embedding
+        pdf_fid = rep['file_id']
+        pdf_res = admin.get(f'/api/crm/files/{pdf_fid}?inline=1')
+        assert pdf_res.status_code == 200
+        assert pdf_res.headers['content-type'].startswith('application/pdf')
+        assert 'inline' in pdf_res.headers.get('content-disposition', '').lower()
+        assert pdf_res.headers.get('x-frame-options') == 'SAMEORIGIN'
+        assert admin.get('/api/health').headers.get('x-frame-options') == 'DENY'
+
+        # Verify async_mode=True full reanalysis returns immediately and completes cleanly via status poll
+        start = admin.post(
+            f'/api/crm/medical-reports/{rid}/refresh-summary',
+            json={'append_text': '', 'reextract_vision': False, 'async_mode': True},
+        )
+        assert start.status_code == 200, start.text
+        sdata = start.json()
+        assert sdata['async'] is True
+        jid = sdata['job_id']
+        final_st = None
+        for _ in range(40):
+            pol = admin.get(f'/api/crm/medical-reports/{rid}/refresh-status/{jid}')
+            assert pol.status_code == 200, pol.text
+            final_st = pol.json()
+            if final_st['status'] in ('done', 'error'):
+                break
+            _t.sleep(0.2)
+        assert final_st is not None and final_st['status'] == 'done', final_st
+        assert final_st['percent'] == 100
+        res_rep = final_st['result']
+        assert '鼻前庭囊肿' in (res_rep.get('raw_text') or '') or '高尿酸血症' in (res_rep.get('ai_summary') or '')
+        assert '2025' in (res_rep.get('ai_summary') or '') and '2022' in (res_rep.get('ai_summary') or '')
+
+
 
 
 

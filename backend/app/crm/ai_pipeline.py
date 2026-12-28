@@ -303,6 +303,7 @@ def call_crm_llm(
     transport = getattr(app.state, 'integration_transport', None)
     in_pytest = bool(os.environ.get('PYTEST_CURRENT_TEST'))
     max_attempts = 2 if in_pytest else 3
+    eff_max_tokens = max_tokens
     for attempt in range(max_attempts):
         try:
             with httpx.Client(
@@ -322,12 +323,20 @@ def call_crm_llm(
                             {'role': 'system', 'content': system_prompt},
                             {'role': 'user', 'content': user_prompt},
                         ],
-                        'max_tokens': max_tokens,
+                        'max_tokens': eff_max_tokens,
                         'temperature': temperature,
                     },
                     client=client,
                     action_key=action_key,
                 )
+                if (
+                    resp.status_code == 400
+                    and eff_max_tokens > 4096
+                    and 'max_tokens' in (resp.text or '').lower()
+                    and attempt + 1 < max_attempts
+                ):
+                    eff_max_tokens = 4096
+                    continue
                 if resp.status_code in _CRM_RETRYABLE_STATUSES and attempt + 1 < max_attempts:
                     if not in_pytest:
                         _time.sleep(0.8 * (attempt + 1))
@@ -2027,7 +2036,8 @@ def summarize_medical_report(
         file_checklist_block = (
             f'\n【逐份原件完整性核对清单（共 {len(non_zip_files)} 份文件，必须 100% 逐份完整解读，严禁遗漏任何一份）】\n'
             f'{numbered_files}\n'
-            f'硬性要求：你必须从头到尾逐份审阅上述全部 {len(non_zip_files)} 份原件（包含每一份超长截图的所有分段、出院/门诊/家庭病床诊断证明及盖章结论、血常规、尿常规、生化/肝功/肾功/白蛋白/血糖/血脂/电解质/心肌酶/凝血/甲功、超声与心电图等）！\n'
+            f'硬性要求：你必须从头到尾逐份审阅上述全部 {len(non_zip_files)} 份原件（包含每一份超长截图的所有分段、多页扫描 PDF 的所有页面、不同年份的全部体检报告与住院/门诊/家庭病床诊断证明及盖章结论、血常规、尿常规、生化/肝功/肾功/白蛋白/血糖/血脂/电解质/心肌酶/凝血/甲功、超声与心电图等）！\n'
+            f'跨年份完整性硬约束：若原件跨越多个年份或包含多次住院/体检记录（例如同时包含 2022 年体检报告与 2025 年住院病历/检验报告），必须在 `date_range`、`scope_paragraph`、`overall_judgments`、`issue_sections` 与 `source_groups` 中完整呈现所有年份与每一次住院/检查记录，严禁只写其中某一年或最新上传的那 1 份而遗漏其他年份的住院/体检资料！\n'
             f'凡是原件中带有 ↑、↓、+、阳性、弱阳性、超出参考区间、疾病诊断或影像异常的项目，必须全部纳入 `overall_judgments` 与 `issue_sections`（同类系统指标可按医学问题合理归并分节，例如将多项贫血/血常规异常、低白蛋白/营养与肝功指标、肾功/电解质指标、血糖异常、尿检异常、临床诊断等分别清晰立节并列出具体数值与参考范围），绝不允许只挑前几份文件而漏掉后面的文件！\n'
         )
 

@@ -338,7 +338,13 @@ def create_app(data_dir=None):
                     return JSONResponse({'detail': '请求来源不允许'}, status_code=403)
         response = await call_next(request)
         response.headers['X-Content-Type-Options'] = 'nosniff'
-        response.headers['X-Frame-Options'] = 'DENY'
+        # Allow same-origin iframe embedding specifically for inline CRM source file previews (e.g. PDF viewer modal)
+        is_inline_crm_file = (
+            request.method in ('GET', 'HEAD')
+            and request.url.path.startswith('/api/crm/files/')
+            and str(request.query_params.get('inline') or '').lower() in ('1', 'true', 'yes')
+        )
+        response.headers['X-Frame-Options'] = 'SAMEORIGIN' if is_inline_crm_file else 'DENY'
         response.headers['Referrer-Policy'] = 'same-origin'
         response.headers['Permissions-Policy'] = 'camera=(), geolocation=()'
         if _cookie_secure(request):
