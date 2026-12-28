@@ -1818,10 +1818,21 @@ def is_same_family_member_report(
     e_rel = str(ep.get('relation') or '本人').strip()
     if t_rel == '本人' and e_rel == '本人':
         return True
+    t_nm = str(member_name or '').strip()
+    e_nm = str(ep.get('member_name') or '').strip()
+    e_ex = str(ep.get('examinee_name') or '').strip()
+    if t_nm and e_ex and t_nm == e_ex:
+        return True
     if t_rel in ('配偶', '父亲', '母亲', '岳父', '岳母') and t_rel == e_rel:
-        t_nm = str(member_name or '').strip()
-        e_nm = str(ep.get('member_name') or '').strip()
-        if not t_nm or not e_nm or t_nm == t_rel or e_nm == e_rel or t_nm.lower() == e_nm.lower():
+        from .medical_pdf import is_generic_member_name
+
+        if (
+            not t_nm
+            or not e_nm
+            or is_generic_member_name(t_nm)
+            or is_generic_member_name(e_nm)
+            or t_nm.lower() == e_nm.lower()
+        ):
             return True
     return False
 
@@ -1968,9 +1979,23 @@ def summarize_medical_report(
     allow_llm: bool = True,
 ) -> dict[str, Any]:
     """Generate PDF-structured medical checkup timeline summary following `medical-checkup-timeline/SKILL.md`."""
-    from .medical_pdf import build_pdf_titles, format_cn_date, normalize_or_upgrade_medical_timeline
+    from .medical_pdf import (
+        build_pdf_titles,
+        extract_examinee_name_from_medical_text,
+        extract_staff_names_from_medical_text,
+        format_cn_date,
+        is_generic_member_name,
+        normalize_or_upgrade_medical_timeline,
+        validate_examinee_name,
+    )
 
-    titles = build_pdf_titles(customer_name, member_name, relation)
+    hist_texts = '\n'.join(str(h.get('raw_text') or '') for h in (history_entries or []) if isinstance(h, dict))
+    combined_for_name = f'{report_text or ""}\n{hist_texts}'
+    staff_blacklist = extract_staff_names_from_medical_text(combined_for_name)
+    detected_examinee = extract_examinee_name_from_medical_text(combined_for_name, extra_blacklist=staff_blacklist)
+    eff_member_for_title = detected_examinee if (detected_examinee and is_generic_member_name(member_name)) else member_name
+
+    titles = build_pdf_titles(customer_name, eff_member_for_title, relation, examinee_name=detected_examinee)
     doc_title = titles['doc_title']
     person_label = titles['person_label']
     headline = titles['headline']
@@ -2008,15 +2033,23 @@ def summarize_medical_report(
 
     fitted_report_text = _fit_multi_file_medical_text(clean_report_text, max_total_chars=80000)
 
+    name_instruction = (
+        f'受检人真实姓名：{detected_examinee}（已在检查单中识别到受检人真实姓名「{detected_examinee}」，顶层标题与正文描述请统一直接使用「{detected_examinee}」，严禁使用“母亲/父亲/本人/受检人/患者”等代称！）'
+        if detected_examinee
+        else '受检人真实姓名：请从报告/病历表头提取“姓名/患者姓名/受检人”（注意切勿将“报告者/审核者/检验者/申请医生”误作患者姓名）；若原文载有患者真实姓名，标题与正文一律使用该真实姓名替换“母亲/父亲/本人/患者/受检人”等代称。'
+    )
+
     prompt = (
         f"请严格遵循 `medical-checkup-timeline` 技能规范及标准医疗时间线报告版式，对受检成员的全部体检报告/检验单/病历诊断证明与影像报告进行完整无遗漏的结构化时间线总结。\n\n"
         f"【技能规范】\n{skill_spec}\n\n"
         f"【受检信息】\n"
+        f"{name_instruction}\n"
         f"角色标题：{doc_title} ｜ 主标题：{headline} ｜ 本次报告日期：{report_date or '待从文本核对'} ｜ 归档源文件（共 {max(1, len(non_zip_files))} 份）：{', '.join(non_zip_files[:30]) or src_label}\n"
         f"{file_checklist_block}{hist_block}{prev_block}\n"
         f"【体检与医疗报告全量原文】\n{fitted_report_text}\n\n"
         f"请只返回合法 JSON 对象（不要 Markdown 代码围栏），结构如下：\n"
         f'{{\n'
+        f'  "examinee_name": "{detected_examinee or "从报告原件识别到的患者/受检人本人真实姓名（2-5个汉字，禁填报告者/医生；若无则填 空字符串）"}",\n'
         f'  "doc_title": "{doc_title}",\n'
         f'  "headline": "{headline}",\n'
         f'  "date_range": "YYYY-MM-DD ~ YYYY-MM-DD 或单次 YYYY-MM-DD",\n'
@@ -2121,9 +2154,13 @@ def summarize_medical_report(
             'source_groups': parsed.get('source_groups') if isinstance(parsed.get('source_groups'), list) else [],
             'issue_sections': norm_sections,
         }
+        llm_examinee = validate_examinee_name(str(parsed.get('examinee_name') or ''), staff_blacklist)
+        final_examinee = detected_examinee or llm_examinee
+        final_member_name = final_examinee if (final_examinee and is_generic_member_name(member_name)) else member_name
         timeline_data, rendered_md = normalize_or_upgrade_medical_timeline(
             {
-                'member_name': member_name,
+                'member_name': final_member_name,
+                'examinee_name': final_examinee,
                 'relation': relation,
                 'report_date': report_date,
                 'file_names': src_files_clean,
@@ -2132,6 +2169,7 @@ def summarize_medical_report(
             },
             customer_name=customer_name,
             extra_source_files=source_file_entries,
+            examinee_name=final_examinee,
         )
         ab_items = parsed.get('abnormal_items') if isinstance(parsed.get('abnormal_items'), list) else []
         if not ab_items and norm_sections:
@@ -2145,6 +2183,8 @@ def summarize_medical_report(
                 for s in norm_sections
             ]
         return {
+            'examinee_name': final_examinee,
+            'member_name': final_member_name,
             'abnormal_items': ab_items,
             'underwriting_notes': str(parsed.get('underwriting_notes') or '').strip(),
             'follow_up_checks': parsed.get('follow_up_checks') if isinstance(parsed.get('follow_up_checks'), list) else [],
@@ -2388,7 +2428,8 @@ def summarize_medical_report(
     }
     timeline_data, summary_md = normalize_or_upgrade_medical_timeline(
         {
-            'member_name': member_name,
+            'member_name': eff_member_for_title,
+            'examinee_name': detected_examinee,
             'relation': relation,
             'report_date': report_date,
             'file_names': src_files_clean,
@@ -2397,6 +2438,7 @@ def summarize_medical_report(
         },
         customer_name=customer_name,
         extra_source_files=source_file_entries,
+        examinee_name=detected_examinee,
     )
 
     notes = (
@@ -2421,6 +2463,8 @@ def summarize_medical_report(
     )
 
     return {
+        'examinee_name': detected_examinee,
+        'member_name': eff_member_for_title,
         'abnormal_items': found_items,
         'underwriting_notes': notes,
         'follow_up_checks': follow_checks,

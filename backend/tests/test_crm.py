@@ -2479,8 +2479,9 @@ def test_crm_medical_checkup_timeline_skill_format(tmp_path):
         td1 = d1['timeline_data']
         assert td1['skill'] == 'medical-checkup-timeline'
         assert td1['format_version'] == 'pdf_v2'
-        assert td1['doc_title'] == '母亲的异常分析总结'
-        assert td1['headline'] == '周女士 母亲｜异常问题时间线总结'
+        assert d1['member_name'] == '周母'
+        assert td1['doc_title'] == '周母的异常分析总结'
+        assert td1['headline'] == '周母｜异常问题时间线总结'
         assert td1['urgent_notice'] == '现有报告未提供紧急就医提示'
         assert '历史医疗资料，不能代表当前状态' in td1['scope_paragraph']
         assert '重复报告不重复计算' in td1['scope_paragraph']
@@ -2490,8 +2491,8 @@ def test_crm_medical_checkup_timeline_skill_format(tmp_path):
         assert '310101196508123456' not in md1
         assert '13912345678' not in md1
         assert 'ZY2026061088' not in md1
-        assert '# 母亲的异常分析总结' in md1
-        assert '# 周女士 母亲｜异常问题时间线总结' in md1
+        assert '# 周母的异常分析总结' in md1
+        assert '# 周母｜异常问题时间线总结' in md1
         assert '## 总体判断' in md1
         assert '资料明确记载的主要问题包括：' in md1
         assert '**项目结论：' in md1
@@ -2799,6 +2800,96 @@ def test_medical_7_long_screenshots_full_tiling_no_truncation_and_thumb(tmp_path
         summary_md = ref_body['ai_summary']
         for expected_kw in ('临床诊断', '尿常规', '血糖', '白蛋白', '肾功能', '血常规'):
             assert expected_kw in summary_md, f'Expected {expected_kw} in full 7-file summary: {summary_md}'
+
+
+def test_medical_report_replaces_mother_and_appellations_with_examinee_real_name(tmp_path):
+    """Verify generic kin member names (`母亲`) on family member cards AND generic appellations
+    (`母亲`, `花花 母亲`, `受检人`, `患者`) in medical reports are replaced by the examinee's real person
+    name from the checkup report, while strictly ignoring doctor/reporter names (`报告者：刘萍娟`).
+    """
+    from backend.app.crm.medical_pdf import extract_examinee_name_from_medical_text
+    from backend.app.db import Record
+
+    # 1) Lab sheets with only `报告者：刘萍娟` must NEVER mistake reporter/doctor for patient name
+    only_staff_txt = '医院流水号：78021766\n申请科室：家庭病床科\n报告者：刘萍娟\n审核者：陈建国\n葡萄糖 6.3 ↑'
+    assert extract_examinee_name_from_medical_text(only_staff_txt) == ''
+
+    # 2) Two-row Markdown header table + doctor names extracts `张秀兰` accurately
+    md_tbl_txt = (
+        only_staff_txt
+        + '\n| 姓名 | 性别 | 年龄 | 科别 |\n| --- | --- | --- | --- |\n| 张秀兰 | 女 | 60岁 | 家庭病床科 |'
+    )
+    assert extract_examinee_name_from_medical_text(md_tbl_txt) == '张秀兰'
+
+    # 3) End-to-end upgrade of an existing `花花` + `母亲` report on `GET /api/crm/customers/{id}`
+    app = create_app(tmp_path / 'data')
+    with TestClient(app) as admin:
+        _login(admin)
+        cust = admin.post('/api/crm/customers', json={'name': '花花', 'source': '小红书'}).json()
+        mem_resp = admin.post(
+            f"/api/crm/customers/{cust['id']}/family-members",
+            json={'name': '母亲', 'relation': '母亲', 'age': '60'},
+        )
+        assert mem_resp.status_code == 200
+        mother_id = mem_resp.json()['member']['id']
+
+        up = admin.post(
+            f"/api/crm/customers/{cust['id']}/medical-reports",
+            data={'member_id': mother_id, 'member_name': '母亲', 'relation': '母亲'},
+            files=[
+                ('files', ('微信图片_49.txt', only_staff_txt.encode('utf-8'), 'text/plain')),
+                ('files', ('微信图片_41.txt', '诊断证明书\n患者姓名：张秀兰  性别：女  年龄：60岁\n临床诊断：高血压、糖耐量受损'.encode('utf-8'), 'text/plain')),
+            ],
+        )
+        assert up.status_code == 200, up.text
+        rep = up.json()
+        assert rep['member_name'] == '张秀兰'
+        assert rep['examinee_name'] == '张秀兰'
+        assert rep['timeline_data']['doc_title'] == '张秀兰的异常分析总结'
+        assert rep['timeline_data']['headline'] == '张秀兰｜异常问题时间线总结'
+        assert '刘萍娟' not in rep['timeline_data']['headline']
+
+        # Simulate legacy online DB state where member card was still `母亲` and report text used `母亲` / `受检人` / `患者`
+        with app.state.Session() as s:
+            c_db = s.get(Record, cust['id'])
+            cp = dict(c_db.payload or {})
+            for m in cp['family_members']:
+                if m['id'] == mother_id:
+                    m['name'] = '母亲'
+                    m.pop('alias_names', None)
+            c_db.payload = cp
+
+            r_db = s.get(Record, rep['id'])
+            rp = dict(r_db.payload or {})
+            rp['member_name'] = '母亲'
+            rp.pop('examinee_name', None)
+            td = dict(rp['timeline_data'])
+            td.pop('examinee_name', None)
+            td['doc_title'] = '母亲的异常分析总结'
+            td['person_label'] = '花花 母亲'
+            td['headline'] = '花花 母亲｜异常问题时间线总结'
+            td['overall_judgments'] = ['母亲自述高血压；受检人糖耐量受损；患者既往子宫肌瘤术后。']
+            rp['timeline_data'] = td
+            r_db.payload = rp
+            s.commit()
+
+        # Calling `GET /api/crm/customers/{id}` auto-upgrades BOTH the family member card AND report appellations!
+        det = admin.get(f"/api/crm/customers/{cust['id']}").json()
+        mother_card = next(m for m in det['customer']['family_members'] if m['id'] == mother_id)
+        assert mother_card['name'] == '张秀兰'
+        assert mother_card['relation'] == '母亲'
+        assert '母亲' in (mother_card.get('alias_names') or [])
+
+        up_rep = det['medical_reports'][0]
+        assert up_rep['member_name'] == '张秀兰'
+        assert up_rep['timeline_data']['doc_title'] == '张秀兰的异常分析总结'
+        assert up_rep['timeline_data']['headline'] == '张秀兰｜异常问题时间线总结'
+        jg0 = up_rep['timeline_data']['overall_judgments'][0]
+        assert '张秀兰自述高血压' in jg0
+        assert '张秀兰糖耐量受损' in jg0
+        assert '张秀兰既往子宫肌瘤术后' in jg0
+        assert '母亲自述' not in up_rep['ai_summary']
+
 
 
 

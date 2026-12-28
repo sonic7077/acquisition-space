@@ -571,6 +571,98 @@ def upsert_auto_policy_record(
     return row, True
 
 
+def sync_family_member_real_name(
+    db,
+    cust: Record,
+    *,
+    member_id: str | None,
+    current_member_name: str,
+    relation: str,
+    examinee_name: str,
+) -> tuple[str, str, str | None]:
+    """Replace generic kin member names (e.g. `母亲` / `妈妈` / `父亲` / `本人`) on `cust.payload['family_members']`
+    with the examinee's real person name from the checkup report, preserving old kin aliases for KB doc linking.
+    Returns `(effective_member_name, effective_relation, matched_member_id)`.
+    """
+    from .medical_pdf import is_generic_member_name, validate_examinee_name
+
+    real_nm = validate_examinee_name(examinee_name)
+    cur_nm = str(current_member_name or '').strip()
+    rel = str(relation or '本人').strip()
+    cp = dict(cust.payload or {})
+    members = [dict(m) for m in (cp.get('family_members') or []) if isinstance(m, dict)]
+
+    matched_idx = -1
+    for idx, m in enumerate(members):
+        if member_id and m.get('id') == member_id:
+            matched_idx = idx
+            break
+    if matched_idx < 0:
+        for idx, m in enumerate(members):
+            m_nm = str(m.get('name') or '').strip()
+            m_rel = str(m.get('relation') or '').strip()
+            m_aliases = [str(a).strip() for a in (m.get('alias_names') or []) if str(a).strip()]
+            if real_nm and (m_nm == real_nm or real_nm in m_aliases):
+                matched_idx = idx
+                break
+            if cur_nm and (m_nm == cur_nm or cur_nm in m_aliases):
+                matched_idx = idx
+                break
+            if rel == '本人' and m_rel == '本人':
+                matched_idx = idx
+                break
+            if rel in ('母亲', '父亲', '配偶', '岳母', '岳父') and m_rel == rel:
+                same_rel_cnt = sum(1 for om in members if str(om.get('relation') or '').strip() == rel)
+                if same_rel_cnt == 1:
+                    matched_idx = idx
+                    break
+
+    if matched_idx >= 0:
+        m = members[matched_idx]
+        old_nm = str(m.get('name') or '').strip()
+        old_rel = str(m.get('relation') or rel or '家人').strip()
+        eff_rel = old_rel
+        if old_rel in ('父母', '家人', '其他', ''):
+            if any(k in f'{old_nm} {cur_nm} {rel}' for k in ('母', '妈')):
+                eff_rel = '母亲'
+            elif any(k in f'{old_nm} {cur_nm} {rel}' for k in ('父', '爸')):
+                eff_rel = '父亲'
+            elif any(k in f'{old_nm} {cur_nm} {rel}' for k in ('老公', '老婆', '丈夫', '妻子', '配偶')):
+                eff_rel = '配偶'
+
+        changed = False
+        if eff_rel != old_rel:
+            m['relation'] = eff_rel
+            changed = True
+
+        eff_nm = old_nm or cur_nm or eff_rel
+        if real_nm and (is_generic_member_name(old_nm) or (eff_rel == '本人' and old_nm == str(cp.get('wechat_name') or '').strip())):
+            aliases = [str(a).strip() for a in (m.get('alias_names') or []) if str(a).strip()]
+            for cand_alias in (old_nm, cur_nm):
+                if cand_alias and cand_alias != real_nm and cand_alias not in aliases:
+                    aliases.append(cand_alias)
+            if aliases != list(m.get('alias_names') or []):
+                m['alias_names'] = aliases
+                changed = True
+            if old_nm != real_nm:
+                m['name'] = real_nm[:40]
+                changed = True
+            eff_nm = real_nm
+        elif real_nm and is_generic_member_name(eff_nm):
+            eff_nm = real_nm
+
+        if changed:
+            members[matched_idx] = m
+            cp['family_members'] = members
+            cust.payload = cp
+            cust.updated_at = now()
+            db.flush()
+        return eff_nm, eff_rel, str(m.get('id') or '')
+
+    eff_nm = real_nm if (real_nm and is_generic_member_name(cur_nm)) else (cur_nm or real_nm or rel)
+    return eff_nm, rel, member_id
+
+
 def _sync_member_health_notes(
     db,
     cust: Record,
@@ -744,6 +836,18 @@ def upsert_auto_medical_report_record(
         history_entries=member_hist[:8],
     )
 
+    eff_examinee = str(ai_res.get('examinee_name') or '').strip()
+    resolved_member, resolved_relation, synced_mid = sync_family_member_real_name(
+        db,
+        cust,
+        member_id=member_id,
+        current_member_name=str(ai_res.get('member_name') or resolved_member),
+        relation=resolved_relation,
+        examinee_name=eff_examinee,
+    )
+    if synced_mid:
+        member_id = synced_mid
+
     analyzed_fids = [
         str(sf.get('file_id') or '').strip()
         for sf in merged_src_files
@@ -763,6 +867,7 @@ def upsert_auto_medical_report_record(
             'customer_id': cust.id,
             'member_id': member_id,
             'member_name': resolved_member[:40],
+            'examinee_name': eff_examinee or old_p.get('examinee_name') or '',
             'relation': resolved_relation[:20],
             'report_date': max(str(old_p.get('report_date') or ''), eff_date),
             'title': std_headline,
@@ -800,6 +905,7 @@ def upsert_auto_medical_report_record(
                 'customer_id': cust.id,
                 'member_id': member_id,
                 'member_name': resolved_member[:40],
+                'examinee_name': eff_examinee,
                 'relation': resolved_relation[:20],
                 'report_date': eff_date,
                 'title': std_headline,

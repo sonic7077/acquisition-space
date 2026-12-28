@@ -11,6 +11,7 @@ Aligns medical abnormality timeline summaries 1:1 with the reference 4-page PDF 
 """
 from __future__ import annotations
 
+from collections import Counter
 import html
 import os
 from pathlib import Path, PurePosixPath
@@ -19,6 +20,156 @@ import shutil
 import subprocess
 import tempfile
 from typing import Any
+
+
+GENERIC_KIN_AND_ROLE_NAMES = frozenset({
+    '本人', '自己', '我的', '客户', '患者', '病人', '受检人', '受检者', '被检人', '体检人', '被保险人',
+    '母亲', '妈妈', '老妈', '婆婆', '岳母', '丈母娘',
+    '父亲', '爸爸', '老爸', '公公', '岳父', '老丈人',
+    '父母', '老人', '家人', '家属', '亲属', '其他',
+    '配偶', '老公', '老婆', '丈夫', '妻子', '爱人', '先生', '太太',
+    '儿子', '女儿', '孩子', '小孩', '宝宝', '大宝', '二宝', '子女',
+    '哥哥', '姐姐', '弟弟', '妹妹', '爷爷', '奶奶', '外公', '外婆',
+})
+
+_NON_PERSON_NAME_EXACT = frozenset({
+    '男', '女', '性别', '年龄', '科别', '科室', '病房', '床号', '门诊', '住院', '急诊',
+    '诊断', '临床', '家庭', '病床', '检查', '检验', '报告', '化验', '超声', '病理', '体检',
+    '医院', '普通', '自费', '医保', '正常', '异常', '阴性', '阳性', '未见', '不详', '未知',
+    '无名', '无名氏', '匿名', '未填', '未拍到', '已脱敏', '无', '空',
+})
+
+_NON_PERSON_NAME_SUBSTRINGS = (
+    '性别', '年龄', '科室', '科别', '门诊', '住院', '病床', '医院', '病房', '床号',
+    '诊断', '报告', '审核', '检验', '送检', '标本', '样本', '日期', '时间', '流水',
+    '编号', '电话', '手机', '身份', '地址', '医保', '脱敏', '签字', '签名', '医师', '医生',
+)
+
+
+def is_generic_member_name(name: str) -> bool:
+    s = str(name or '').strip()
+    return (not s) or (s in GENERIC_KIN_AND_ROLE_NAMES)
+
+
+def extract_staff_names_from_medical_text(text: str) -> set[str]:
+    """Collect hospital doctor / lab reporter / reviewer names so they are never mistaken for the patient."""
+    s = str(text or '')
+    if not s:
+        return set()
+    staff: set[str] = set()
+    staff_pat = re.compile(
+        r'(?:报告者|报告人|审核者|审核人|检验者|检验师|核对者|操作者|记录者|采样人|录入者|'
+        r'申请医生|送检医生|主治医师|住院医师|门诊医师|经治医师|报告医生|检查医生|超声医生|'
+        r'医师签名|医生签名|执业医师|医师|医生)\s*[：:|｜]\s*\*{0,2}\s*([\u4e00-\u9fff·]{2,5})'
+    )
+    for m in staff_pat.finditer(s):
+        cand = m.group(1).strip('·')
+        if 2 <= len(cand) <= 5:
+            staff.add(cand)
+    return staff
+
+
+def validate_examinee_name(candidate: str, staff_blacklist: set[str] | None = None) -> str:
+    """Return a clean 2-6 character real person name or `''` if invalid / generic / medical staff."""
+    raw = strip_md_bold(str(candidate or '')).strip()
+    raw = re.sub(r'^(?:患者姓名|病人姓名|受检人姓名|受检人|受检者|被检人|姓名)\s*[：:]\s*', '', raw).strip()
+    raw = re.sub(r'(?:同志)\s*$', '', raw).strip(' ·，,。；;（）()[]【】|｜')
+    if not raw or not re.fullmatch(r'[\u4e00-\u9fff·]{2,6}', raw):
+        return ''
+    if raw in GENERIC_KIN_AND_ROLE_NAMES or raw in _NON_PERSON_NAME_EXACT:
+        return ''
+    if staff_blacklist and raw in staff_blacklist:
+        return ''
+    if any(sub in raw for sub in _NON_PERSON_NAME_SUBSTRINGS):
+        return ''
+    # Reject surname + honorific placeholders like `张女士` / `李先生` so we don't replace with a vague title
+    if len(raw) <= 3 and raw.endswith(('女士', '先生', '老师', '阿姨', '大爷', '奶奶', '爷爷')):
+        return ''
+    return raw
+
+
+def extract_examinee_name_from_medical_text(
+    text: str,
+    *,
+    extra_blacklist: set[str] | None = None,
+) -> str:
+    """Extract the real examinee / patient name (`姓名` / `患者姓名` / `受检人`) from OCR'd medical reports,
+    strictly excluding doctors/reporters (`报告者` / `审核者` / `检验者` / `申请医生`).
+    """
+    s = str(text or '')
+    if not s.strip():
+        return ''
+    staff = extract_staff_names_from_medical_text(s)
+    if extra_blacklist:
+        staff |= {str(x).strip() for x in extra_blacklist if str(x).strip()}
+
+    votes: Counter[str] = Counter()
+
+    # 1. Explicit key:value patient name labels (`姓名：张秀兰`, `**姓名**：张秀兰`, `患者姓名: 张秀兰`)
+    kv_pat = re.compile(
+        r'(?<![医报告审核检验核对申请送检操作录入联系人家属单位])'
+        r'\*{0,2}(?:患者姓名|病人姓名|受检人姓名|受检者姓名|被检人姓名|体检人姓名|受检人|受检者|被检人|体检人|姓名)\*{0,2}'
+        r'\s*[：:]\s*\*{0,2}\s*([\u4e00-\u9fff·]{2,6})'
+        r'(?=\s|$|[，,。；;|｜\*\n（(]|性别|年龄|科|门诊|住院|床|号|女|男)'
+    )
+    for m in kv_pat.finditer(s):
+        nm = validate_examinee_name(m.group(1), staff)
+        if nm:
+            votes[nm] += 3
+
+    # 2. Inline Markdown table key-cell (`| 姓名 | 张秀兰 | 性别 | 女 |`)
+    inline_tbl_pat = re.compile(
+        r'[|｜]\s*\*{0,2}(?:患者姓名|病人姓名|受检人|受检者|被检人|姓名)\*{0,2}\s*[|｜]\s*\*{0,2}([\u4e00-\u9fff·]{2,6})\*{0,2}\s*[|｜]'
+    )
+    for m in inline_tbl_pat.finditer(s):
+        nm = validate_examinee_name(m.group(1), staff)
+        if nm:
+            votes[nm] += 3
+
+    # 3. Two-row Markdown header + value tables (`| 姓名 | 性别 | 年龄 |` -> `| --- |` -> `| 张秀兰 | 女 | 60岁 |`)
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    patient_headers = {'姓名', '患者姓名', '病人姓名', '受检人', '受检者', '被检人', '体检人'}
+    for idx, ln in enumerate(lines[:-1]):
+        if '|' not in ln and '｜' not in ln:
+            continue
+        cells = [strip_md_bold(c).strip() for c in re.split(r'[|｜]', ln)]
+        name_col = next((ci for ci, cv in enumerate(cells) if cv in patient_headers), -1)
+        if name_col < 0:
+            continue
+        # Check if same row is key-value pair or next row (skipping `---` separator) is data row
+        for next_idx in range(idx + 1, min(len(lines), idx + 4)):
+            nxt = lines[next_idx]
+            if '|' not in nxt and '｜' not in nxt:
+                break
+            nxt_cells = [strip_md_bold(c).strip() for c in re.split(r'[|｜]', nxt)]
+            if all(not c or re.fullmatch(r'[:\-\s]+', c) for c in nxt_cells):
+                continue
+            if name_col < len(nxt_cells):
+                nm = validate_examinee_name(nxt_cells[name_col], staff)
+                if nm:
+                    votes[nm] += 3
+            break
+
+    # 4. Space-separated hospital header (`姓名 张秀兰 性别 女 年龄 60岁`) or diagnosis certificate (`兹证明 张秀兰 同志` / `患者 张秀兰，女，60岁`)
+    space_hdr_pat = re.compile(
+        r'(?<![医报告审核检验申请送检])(?:患者姓名|病人姓名|受检人|姓名)\s+([\u4e00-\u9fff·]{2,5})\s+(?:性别|[男女]\b|年龄|\d{1,3}\s*岁|科别|科室|门诊|住院)'
+    )
+    for m in space_hdr_pat.finditer(s):
+        nm = validate_examinee_name(m.group(1), staff)
+        if nm:
+            votes[nm] += 2
+
+    cert_pat = re.compile(
+        r'(?:兹证明|患者|病人)\s*[：:]?\s*([\u4e00-\u9fff]{2,4})\s*(?:同志|[，,（(\s]+(?:性别\s*[：:]?\s*)?[男女]\s*[，,｜|/\s]+(?:年龄\s*[：:]?\s*)?\d{1,3}\s*岁)'
+    )
+    for m in cert_pat.finditer(s):
+        nm = validate_examinee_name(m.group(1), staff)
+        if nm:
+            votes[nm] += 2
+
+    if not votes:
+        return ''
+    return votes.most_common(1)[0][0]
 
 
 def format_cn_date(raw_ymd: str) -> str:
@@ -44,11 +195,29 @@ def format_cn_date_range(date_range: str) -> tuple[str, bool]:
     return format_cn_date(parts[0]), False
 
 
-def build_pdf_titles(customer_name: str, member_name: str, relation: str) -> dict[str, str]:
-    """Build `doc_title` (`本人的异常分析总结`), `person_label` (`小金豆苗 本人`), and `headline`."""
+def build_pdf_titles(
+    customer_name: str,
+    member_name: str,
+    relation: str,
+    examinee_name: str = '',
+) -> dict[str, str]:
+    """Build `doc_title`, `person_label`, and `headline`, preferring the examinee's real name from the checkup report."""
     c_name = str(customer_name or '客户').strip()
     m_name = str(member_name or '').strip()
     rel = str(relation or '本人').strip()
+    ex_name = validate_examinee_name(examinee_name)
+    if not ex_name and not is_generic_member_name(m_name):
+        if rel != '本人' or (m_name != c_name):
+            ex_name = validate_examinee_name(m_name)
+
+    if ex_name:
+        return {
+            'real_name': ex_name,
+            'short_role': ex_name,
+            'doc_title': f'{ex_name}的异常分析总结',
+            'person_label': ex_name,
+            'headline': f'{ex_name}｜异常问题时间线总结',
+        }
 
     if rel == '本人':
         short_role = '本人'
@@ -59,11 +228,57 @@ def build_pdf_titles(customer_name: str, member_name: str, relation: str) -> dic
         person_label = f'{c_name} {short_role}' if c_name and c_name != short_role else short_role
 
     return {
+        'real_name': '',
         'short_role': short_role,
         'doc_title': f'{short_role}的异常分析总结',
         'person_label': person_label,
         'headline': f'{person_label}｜异常问题时间线总结',
     }
+
+
+def replace_report_appellations_with_real_name(
+    text: str,
+    *,
+    real_name: str,
+    customer_name: str = '',
+    relation: str = '',
+    old_member_name: str = '',
+) -> str:
+    """Replace generic kin / patient appellations (`母亲`, `花花 母亲`, `受检人`, `患者`, etc.) in report text with `real_name`."""
+    s = str(text or '')
+    rn = validate_examinee_name(real_name)
+    if not s or not rn:
+        return s
+
+    c_esc = re.escape(customer_name.strip()) if customer_name and customer_name.strip() else ''
+    kin_terms: list[str] = []
+    for k in (old_member_name.strip(), relation.strip()):
+        if k and k in GENERIC_KIN_AND_ROLE_NAMES and k not in ('客户', '患者', '病人', '受检人', '受检者', '被检人', '体检人') and k not in kin_terms:
+            kin_terms.append(k)
+    if relation.strip() in ('母亲', '妈妈') and '母亲' not in kin_terms:
+        kin_terms.append('母亲')
+    if relation.strip() in ('父亲', '爸爸') and '父亲' not in kin_terms:
+        kin_terms.append('父亲')
+
+    for kin in kin_terms:
+        k_esc = re.escape(kin)
+        if c_esc:
+            s = re.sub(rf'{c_esc}\s*(?:的)?\s*{k_esc}', rn, s)
+        s = re.sub(rf'(?:客户|家属|该|其)\s*(?:的)?\s*{k_esc}', rn, s)
+        s = re.sub(rf'(?<![\u4e00-\u9fff]){k_esc}(?=的异常分析总结|\s*[｜|]\s*异常问题时间线总结)', rn, s)
+        s = re.sub(
+            rf'(?<!家族史：)(?<!家族史:)(?<![\u4e00-\u9fff]){k_esc}'
+            rf'(?=的|于|在|自述|主诉|既往|现|存在|出现|检出|检查|报告|诊断|手术|住院|门诊|目前|有|无|行|曾|，|,|。|；)',
+            rn,
+            s,
+        )
+
+    s = re.sub(r'(?:受检人|受检者|被检人|体检人|患者本人|该患者)', rn, s)
+    s = re.sub(r'(?<![\u4e00-\u9fff])患者(?=自述|主诉|既往|于|在|现|存在|出现|检出|目前|有|无|行|因|曾|未)', rn, s)
+    s = re.sub(r'(?<=建议|提示|告知)患者', rn, s)
+    # Collapse accidental double repetition like `张秀兰张秀兰` if customer_name equaled real_name
+    s = s.replace(f'{rn} {rn}', rn).replace(f'{rn}{rn}', rn)
+    return s
 
 
 def strip_md_bold(text: str) -> str:
@@ -477,12 +692,32 @@ def normalize_or_upgrade_medical_timeline(
     *,
     customer_name: str,
     extra_source_files: list[dict[str, Any]] | None = None,
+    examinee_name: str = '',
 ) -> tuple[dict[str, Any], str]:
     """Ensure ANY `crm_medical_report` payload has a complete `pdf_v2` `timeline_data` + Markdown."""
-    member_name = str(rep_payload.get('member_name') or '').strip()
+    raw_member_name = str(rep_payload.get('member_name') or '').strip()
     relation = str(rep_payload.get('relation') or '本人').strip()
     rep_date = str(rep_payload.get('report_date') or '').strip()
-    titles = build_pdf_titles(customer_name, member_name, relation)
+    detected_ex_name = (
+        validate_examinee_name(examinee_name)
+        or validate_examinee_name(str(rep_payload.get('examinee_name') or ''))
+        or validate_examinee_name(str((rep_payload.get('timeline_data') or {}).get('examinee_name') or ''))
+        or extract_examinee_name_from_medical_text(str(rep_payload.get('raw_text') or ''))
+    )
+    eff_member_name = detected_ex_name if (detected_ex_name and is_generic_member_name(raw_member_name)) else raw_member_name
+    titles = build_pdf_titles(customer_name, eff_member_name, relation, examinee_name=detected_ex_name)
+    real_name = titles.get('real_name') or ''
+
+    def _sub_name(val: str) -> str:
+        if not real_name or not val:
+            return val
+        return replace_report_appellations_with_real_name(
+            val,
+            real_name=real_name,
+            customer_name=customer_name,
+            relation=relation,
+            old_member_name=raw_member_name,
+        )
 
     merged_sf_entries: list[dict[str, Any]] = []
     seen_fids: set[str] = set()
@@ -583,15 +818,22 @@ def normalize_or_upgrade_medical_timeline(
             )
 
         norm_sections.append({
-            'issue_name': iname,
+            'issue_name': _sub_name(iname),
             'severity': str(sec.get('severity') or '中度观察').strip(),
-            'conclusion': concl,
-            'records': recs,
-            'single_narrative': single_narrative,
-            'single_bullets': [str(b).strip() for b in (sec.get('single_bullets') or []) if str(b).strip()],
-            'single_note': str(sec.get('single_note') or '').strip(),
-            'focus_points': focus_points,
-            'current_focus': cur_focus_str,
+            'conclusion': _sub_name(concl),
+            'records': [
+                {
+                    **r,
+                    'finding': _sub_name(str(r.get('finding') or '')),
+                    'change_interpretation': _sub_name(str(r.get('change_interpretation') or '本次报告首次记载。')),
+                }
+                for r in recs
+            ],
+            'single_narrative': _sub_name(single_narrative),
+            'single_bullets': [_sub_name(str(b).strip()) for b in (sec.get('single_bullets') or []) if str(b).strip()],
+            'single_note': _sub_name(str(sec.get('single_note') or '').strip()),
+            'focus_points': [_sub_name(fp) for fp in focus_points],
+            'current_focus': _sub_name(cur_focus_str),
             'sources': [str(s).strip() for s in (sec.get('sources') or []) if str(s).strip()],
         })
 
@@ -631,7 +873,8 @@ def normalize_or_upgrade_medical_timeline(
         dedup_tail = dedup_note if '重复报告不重复计算' in dedup_note else f'{dedup_note}；重复报告不重复计算'
         scope_paragraph = f'{range_prefix}，均为历史医疗资料，不能代表当前状态。{dedup_tail.rstrip("。")}。{gap_extra}'.strip()
 
-    overall_judgments = [strip_md_bold(str(x).strip()) for x in (td.get('overall_judgments') or []) if str(x).strip()]
+    scope_paragraph = _sub_name(scope_paragraph)
+    overall_judgments = [_sub_name(strip_md_bold(str(x).strip())) for x in (td.get('overall_judgments') or []) if str(x).strip()]
     if not overall_judgments and norm_sections:
         for sec in norm_sections:
             c_txt = sec['conclusion'].rstrip('。') + '。'
@@ -640,18 +883,21 @@ def normalize_or_upgrade_medical_timeline(
             else:
                 overall_judgments.append(c_txt)
 
-    overview = str(td.get('overview') or '').strip()
+    overview = _sub_name(str(td.get('overview') or '').strip())
     if not overview:
         overview = '；'.join(overall_judgments) if overall_judgments else '已对现有报告可见记录完成归并核对。'
 
-    urgent_notice = str(td.get('urgent_notice') or '现有报告未提供紧急就医提示').strip().rstrip('。')
+    urgent_notice = _sub_name(str(td.get('urgent_notice') or '现有报告未提供紧急就医提示').strip().rstrip('。'))
 
     priority_followups = td.get('priority_followups') if isinstance(td.get('priority_followups'), list) else []
-    priority_order = build_priority_order_items(
-        norm_sections,
-        priority_followups=priority_followups,
-        explicit_priority_order=td.get('priority_order') if isinstance(td.get('priority_order'), list) else None,
-    )
+    priority_order = [
+        _sub_name(item)
+        for item in build_priority_order_items(
+            norm_sections,
+            priority_followups=priority_followups,
+            explicit_priority_order=td.get('priority_order') if isinstance(td.get('priority_order'), list) else None,
+        )
+    ]
 
     source_groups = build_medical_source_groups(
         raw_source_groups=td.get('source_groups') if isinstance(td.get('source_groups'), list) else None,
@@ -661,12 +907,22 @@ def normalize_or_upgrade_medical_timeline(
         default_date=rep_date,
     )
 
+    # Always force canonical real-name `doc_title` / `headline` when examinee's real name is known,
+    # replacing stale generic titles like `母亲的异常分析总结` or `花花 母亲｜异常问题时间线总结`.
+    if real_name:
+        final_doc_title = titles['doc_title']
+        final_headline = titles['headline']
+    else:
+        final_doc_title = str(td.get('doc_title') or titles['doc_title']).strip()
+        final_headline = str(td.get('headline') or titles['headline']).strip()
+
     final_td: dict[str, Any] = {
         'skill': 'medical-checkup-timeline',
         'format_version': 'pdf_v2',
-        'doc_title': str(td.get('doc_title') or titles['doc_title']).strip(),
+        'examinee_name': real_name,
+        'doc_title': final_doc_title,
         'person_label': titles['person_label'],
-        'headline': str(td.get('headline') or titles['headline']).strip(),
+        'headline': final_headline,
         'date_range': raw_date_range,
         'scope_paragraph': scope_paragraph,
         'dedup_note': dedup_note,

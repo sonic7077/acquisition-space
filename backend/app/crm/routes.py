@@ -23,6 +23,7 @@ from .ai_pipeline import (
     DEFAULT_SUMMARY_SKILL_PROMPT,
     EXCHANGE_FILE_CATEGORIES,
     MEDIA_IMAGE_EXTENSIONS,
+    call_crm_vision_llm,
     generate_product_recommendation,
     get_llm_config,
     get_vision_llm_configs,
@@ -33,7 +34,7 @@ from .ai_pipeline import (
     scan_local_wechat_export_dir,
     summarize_medical_report,
 )
-from .archive_dispatcher import _sync_member_health_notes
+from .archive_dispatcher import _sync_member_health_notes, sync_family_member_real_name
 from .auto_import import (
     auto_import_settings,
     claim_auto_import,
@@ -41,7 +42,19 @@ from .auto_import import (
     run_auto_import_in_background,
     server_can_read_dir,
 )
-from .file_extractor import IMAGE_DECODE_SEMAPHORE, _open_normalized_rgb_image, extract_attachment_text
+from .file_extractor import (
+    IMAGE_DECODE_SEMAPHORE,
+    _encode_pil_image,
+    _open_normalized_rgb_image,
+    extract_attachment_text,
+)
+from .medical_pdf import (
+    extract_examinee_name_from_medical_text,
+    extract_staff_names_from_medical_text,
+    is_generic_member_name,
+    normalize_or_upgrade_medical_timeline,
+    validate_examinee_name,
+)
 from .service import (
     CUSTOMER_SOURCES,
     CUSTOMER_TYPES,
@@ -133,9 +146,10 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             return legacy_path.read_bytes()
         return None
 
-    def _member_match_tokens(m_name: str, m_rel: str) -> list[str]:
-        combo = f'{m_name} {m_rel}'.strip()
-        tokens: list[str] = [m_name.strip()]
+    def _member_match_tokens(m_name: str, m_rel: str, aliases: list[str] | None = None) -> list[str]:
+        alias_list = [str(a).strip() for a in (aliases or []) if str(a).strip()]
+        combo = ' '.join([m_name, m_rel, *alias_list]).strip()
+        tokens: list[str] = [m_name.strip(), *alias_list]
         if m_rel and m_rel not in ('本人', '父母', '家人', '其他'):
             tokens.append(m_rel.strip())
         if any(k in combo for k in ('妈', '母', '婆婆', '岳母')):
@@ -150,6 +164,130 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             if len(tl) >= 2 and tl not in out:
                 out.append(tl)
         return out
+
+    def _resolve_or_probe_member_examinee_name(
+        db,
+        cust: Record,
+        rep_payload: dict[str, Any],
+        member_sfs: list[dict[str, Any]],
+        *,
+        allow_vision_probe: bool = False,
+    ) -> tuple[str, bool]:
+        """Extract the examinee's real person name from cached medical report texts (or 1-time low-RAM Vision header probe).
+        Returns `(real_name, did_vision_probe)`.
+        """
+        existing_ex = validate_examinee_name(str(rep_payload.get('examinee_name') or ''))
+        if not existing_ex:
+            existing_ex = validate_examinee_name(str((rep_payload.get('timeline_data') or {}).get('examinee_name') or ''))
+        if existing_ex:
+            return existing_ex, False
+
+        text_chunks: list[str] = [str(rep_payload.get('raw_text') or '')]
+        for sfe in member_sfs[:35]:
+            fid = str(sfe.get('file_id') or '').strip()
+            if fid:
+                frow = db.get(Record, fid)
+                if live_record(frow, 'crm_file'):
+                    ftxt = str((frow.payload or {}).get('extracted_text') or '').strip()
+                    if ftxt:
+                        text_chunks.append(ftxt)
+            kb_id = str(sfe.get('kb_doc_id') or '').strip()
+            if kb_id:
+                krow = db.get(Record, kb_id)
+                if live_record(krow, 'document'):
+                    ktxt = str((krow.payload or {}).get('text') or '').strip()
+                    if ktxt:
+                        text_chunks.append(ktxt)
+
+        combined_txt = '\n'.join(c for c in text_chunks if c)
+        staff_blacklist = extract_staff_names_from_medical_text(combined_txt)
+        found_from_text = extract_examinee_name_from_medical_text(combined_txt, extra_blacklist=staff_blacklist)
+        if found_from_text:
+            return found_from_text, False
+
+        if not allow_vision_probe or bool(rep_payload.get('examinee_name_probed_v1')):
+            return '', False
+
+        # One-time low-RAM Vision probe across member medical images (normal-aspect certificates/photos first, then top headers of tall screenshots)
+        img_candidates: list[tuple[int, str, dict[str, Any]]] = []
+        for sfe in member_sfs[:15]:
+            fid = str(sfe.get('file_id') or '').strip()
+            if not fid:
+                continue
+            frow = db.get(Record, fid)
+            if not live_record(frow, 'crm_file'):
+                continue
+            fp = frow.payload or {}
+            fname = str(sfe.get('file_name') or fp.get('file_name') or '').strip()
+            ext_low = str(fp.get('ext') or PurePosixPath(fname).suffix).lower()
+            if ext_low not in MEDIA_IMAGE_EXTENSIONS:
+                continue
+            fbytes = int(fp.get('bytes') or 0)
+            # Prioritize normal-sized photos / diagnosis certificates (< 600 KB or earlier names like `_41_`) first
+            priority_key = 0 if (0 < fbytes < 450_000) else 1
+            img_candidates.append((priority_key, fname, fp))
+
+        img_candidates.sort(key=lambda item: (item[0], item[1]))
+        probe_prompt = (
+            '请识别这张医疗检查报告/化验单/病历或诊断证明图片中的【患者/受检人本人真实姓名】。\n'
+            '严格注意：绝不要输出“报告者、审核者、检验者、核对者、申请医生、送检医生、医师签名”（如化验单上的检验人员或报告医生）的名字！'
+            '只提取“姓名 / 患者姓名 / 病人姓名 / 受检人 / 兹证明___同志”对应的患者本人真实姓名。\n'
+            '若图中清晰可见患者本人真实姓名，请严格只输出一行：患者姓名：XXX\n'
+            '若该截图中确实未拍到患者本人姓名，请只输出：无'
+        )
+
+        for _, fname, fp in img_candidates[:7]:
+            header_jpeg: bytes | None = None
+            with IMAGE_DECODE_SEMAPHORE:
+                raw_b = _read_crm_file_raw_bytes(db, fp)
+                if raw_b:
+                    img = None
+                    crop_img = None
+                    try:
+                        img = _open_normalized_rgb_image(raw_b)
+                        del raw_b
+                        if img is not None:
+                            w, h = img.size
+                            if h > int(w * 2.1):
+                                crop_img = img.crop((0, 0, w, min(h, int(w * 1.45))))
+                                header_jpeg = _encode_pil_image(crop_img, max_edge=1600, out_format='JPEG', jpeg_quality=88)
+                            else:
+                                header_jpeg = _encode_pil_image(img, max_edge=2000, out_format='JPEG', jpeg_quality=90)
+                    except Exception:
+                        header_jpeg = None
+                    finally:
+                        if crop_img is not None and crop_img is not img:
+                            try:
+                                crop_img.close()
+                            except Exception:
+                                pass
+                        if img is not None:
+                            try:
+                                img.close()
+                            except Exception:
+                                pass
+                        gc.collect()
+            if not header_jpeg:
+                continue
+            v_ans = (
+                call_crm_vision_llm(
+                    app,
+                    db,
+                    image_bytes=header_jpeg,
+                    mime_type='image/jpeg',
+                    filename=fname,
+                    prompt=probe_prompt,
+                    max_tokens=60,
+                )
+                or ''
+            ).strip()
+            probed_nm = extract_examinee_name_from_medical_text(v_ans, extra_blacklist=staff_blacklist)
+            if not probed_nm and v_ans and v_ans != '无' and '未拍到' not in v_ans:
+                probed_nm = validate_examinee_name(v_ans, staff_blacklist)
+            if probed_nm:
+                return probed_nm, True
+
+        return '', True
 
     def _collect_member_medical_source_entries(
         db,
@@ -221,14 +359,22 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             rep_rel == '本人'
             and not any(k in f'{rep_member} {rep_rel}' for k in ('妈', '母', '爸', '父', '配偶', '老公', '老婆', '儿子', '女儿'))
         )
-        target_tokens = _member_match_tokens(rep_member, rep_rel)
+        matched_member_aliases: list[str] = []
+        rep_mid = str(rep_payload.get('member_id') or '').strip()
+        for om in all_members:
+            if (rep_mid and str(om.get('id') or '') == rep_mid) or (
+                rep_rel != '本人' and str(om.get('relation') or '').strip() == rep_rel
+            ):
+                matched_member_aliases.extend(str(a).strip() for a in (om.get('alias_names') or []) if str(a).strip())
+        target_tokens = _member_match_tokens(rep_member, rep_rel, aliases=matched_member_aliases)
         other_non_self_tokens: list[str] = []
         for om in all_members:
             om_name = str(om.get('name') or '').strip()
             om_rel = str(om.get('relation') or '').strip()
+            om_aliases = [str(a).strip() for a in (om.get('alias_names') or []) if str(a).strip()]
             if om_rel == '本人':
                 continue
-            for tk in _member_match_tokens(om_name, om_rel):
+            for tk in _member_match_tokens(om_name, om_rel, aliases=om_aliases):
                 if tk not in other_non_self_tokens:
                     other_non_self_tokens.append(tk)
         for generic_kin in ('母亲', '妈妈', '父亲', '爸爸', '婆婆', '岳母', '公公', '岳父', '配偶', '老公', '老婆', '儿子', '女儿'):
@@ -470,6 +616,41 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             history_entries=prev_other_reports[:8],
             allow_llm=True,
         )
+        eff_examinee = str(ai_res.get('examinee_name') or '').strip()
+        if not eff_examinee:
+            eff_examinee, _ = _resolve_or_probe_member_examinee_name(
+                db,
+                cust,
+                {**p, 'raw_text': merged_raw},
+                member_sfs,
+                allow_vision_probe=bool(has_vision and not os.environ.get('PYTEST_CURRENT_TEST')),
+            )
+        member_name_val, relation_val, synced_mid = sync_family_member_real_name(
+            db,
+            cust,
+            member_id=p.get('member_id'),
+            current_member_name=str(ai_res.get('member_name') or member_name_val),
+            relation=relation_val,
+            examinee_name=eff_examinee,
+        )
+        if eff_examinee:
+            up_td, up_md = normalize_or_upgrade_medical_timeline(
+                {
+                    **p,
+                    'member_name': member_name_val,
+                    'examinee_name': eff_examinee,
+                    'relation': relation_val,
+                    'file_names': all_fnames or list(p.get('file_names') or []),
+                    'source_files': member_sfs,
+                    'timeline_data': ai_res.get('timeline_data'),
+                },
+                customer_name=cust_disp_name,
+                extra_source_files=member_sfs,
+                examinee_name=eff_examinee,
+            )
+            ai_res['timeline_data'] = up_td
+            ai_res['ai_summary'] = up_md
+
         for dup_r in prev_other_rows:
             if can_record(db, user, dup_r, write=True):
                 mark_deleted(dup_r, user.id)
@@ -498,6 +679,11 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         std_headline = str((ai_res.get('timeline_data') or {}).get('headline') or p.get('title') or f'{member_name_val}｜异常问题时间线总结')
         row.payload = {
             **p,
+            'member_id': synced_mid or p.get('member_id'),
+            'member_name': member_name_val,
+            'examinee_name': eff_examinee or p.get('examinee_name') or '',
+            'examinee_name_probed_v1': True if eff_examinee else bool(p.get('examinee_name_probed_v1')),
+            'relation': relation_val,
             'report_date': max(str(p.get('report_date') or ''), eff_refresh_date),
             'title': std_headline,
             'raw_text': merged_raw[:180000],
@@ -1052,8 +1238,6 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     rep_dict = {**as_record(primary_r), **new_p}
                     eff_payload = new_p
             elif needs_pdf_v2:
-                from .medical_pdf import normalize_or_upgrade_medical_timeline
-
                 up_td, up_md = normalize_or_upgrade_medical_timeline(pp, customer_name=cust_name_for_med)
                 new_p = {**pp, 'title': up_td['headline'], 'timeline_data': up_td, 'ai_summary': up_md}
                 if cust_writable:
@@ -1070,6 +1254,146 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 eff_payload = pp
 
             member_sfs = _collect_member_medical_source_entries(db, user, cust, eff_payload)
+
+            # Auto-sync examinee's real person name from the checkup report onto BOTH the family member card
+            # (`母亲` -> real name) AND the report titles / body appellations!
+            cur_rep_member = str(eff_payload.get('member_name') or '').strip()
+            cur_rep_rel = str(eff_payload.get('relation') or '本人').strip()
+            real_ex_name, did_probe_ex = _resolve_or_probe_member_examinee_name(
+                db,
+                cust,
+                eff_payload,
+                member_sfs,
+                allow_vision_probe=bool(
+                    cust_writable
+                    and has_vision_cfg
+                    and not in_pytest_env
+                    and (is_generic_member_name(cur_rep_member) or cur_rep_rel == '本人')
+                ),
+            )
+            if real_ex_name or did_probe_ex:
+                synced_nm, synced_rel, synced_mid = sync_family_member_real_name(
+                    db,
+                    cust,
+                    member_id=eff_payload.get('member_id'),
+                    current_member_name=cur_rep_member,
+                    relation=cur_rep_rel,
+                    examinee_name=real_ex_name,
+                )
+                cur_td_obj = eff_payload.get('timeline_data') if isinstance(eff_payload.get('timeline_data'), dict) else {}
+                expected_doc_title = f'{real_ex_name}的异常分析总结' if real_ex_name else ''
+                expected_headline = f'{real_ex_name}｜异常问题时间线总结' if real_ex_name else ''
+                needs_name_rewrite = bool(
+                    (real_ex_name and (
+                        eff_payload.get('examinee_name') != real_ex_name
+                        or eff_payload.get('member_name') != synced_nm
+                        or cur_td_obj.get('doc_title') != expected_doc_title
+                        or cur_td_obj.get('headline') != expected_headline
+                        or cur_td_obj.get('person_label') != real_ex_name
+                    ))
+                    or (did_probe_ex and not eff_payload.get('examinee_name_probed_v1'))
+                )
+                if needs_name_rewrite:
+                    patched_p = {
+                        **eff_payload,
+                        'member_id': synced_mid or eff_payload.get('member_id'),
+                        'member_name': synced_nm,
+                        'relation': synced_rel,
+                        'examinee_name': real_ex_name or eff_payload.get('examinee_name') or '',
+                        'examinee_name_probed_v1': True if (did_probe_ex or real_ex_name) else bool(eff_payload.get('examinee_name_probed_v1')),
+                    }
+                    if real_ex_name:
+                        up_td_nm, up_md_nm = normalize_or_upgrade_medical_timeline(
+                            patched_p,
+                            customer_name=cust_name_for_med,
+                            extra_source_files=member_sfs,
+                            examinee_name=real_ex_name,
+                        )
+                        patched_p['title'] = up_td_nm['headline']
+                        patched_p['timeline_data'] = up_td_nm
+                        patched_p['ai_summary'] = up_md_nm
+                        kb_sum_id = str(patched_p.get('kb_doc_id') or '').strip()
+                        if kb_sum_id and cust_writable:
+                            kb_sum_r = db.get(Record, kb_sum_id)
+                            if live_record(kb_sum_r, 'document'):
+                                ksp = dict(kb_sum_r.payload or {})
+                                ksp['text'] = up_md_nm
+                                w_nm = str((cust.payload or {}).get('wechat_name') or cust_name_for_med).strip()
+                                ksp['title'] = f'{w_nm}-体检异常时间线-{synced_nm}'
+                                kb_sum_r.payload = ksp
+                                kb_sum_r.updated_at = now()
+                    eff_payload = patched_p
+                    if cust_writable:
+                        primary_r.payload = patched_p
+                        primary_r.updated_at = now()
+                        db.flush()
+                        rep_dict = as_record(primary_r)
+                    else:
+                        rep_dict = {**rep_dict, **patched_p}
+            elif not is_generic_member_name(cur_rep_member):
+                # Even if examinee_name wasn't stored separately, if user manually edited member_name on the family card
+                # (e.g. edited `母亲` -> `张秀兰`), keep report titles in sync with the member's real name!
+                for fm in (cust.payload or {}).get('family_members') or []:
+                    if eff_payload.get('member_id') and fm.get('id') == eff_payload.get('member_id'):
+                        fm_nm = validate_examinee_name(str(fm.get('name') or ''))
+                        if fm_nm and fm_nm != cur_rep_member:
+                            up_td_fm, up_md_fm = normalize_or_upgrade_medical_timeline(
+                                {**eff_payload, 'member_name': fm_nm, 'examinee_name': fm_nm},
+                                customer_name=cust_name_for_med,
+                                extra_source_files=member_sfs,
+                                examinee_name=fm_nm,
+                            )
+                            eff_payload = {
+                                **eff_payload,
+                                'member_name': fm_nm,
+                                'examinee_name': fm_nm,
+                                'title': up_td_fm['headline'],
+                                'timeline_data': up_td_fm,
+                                'ai_summary': up_md_fm,
+                            }
+                            if cust_writable:
+                                primary_r.payload = eff_payload
+                                primary_r.updated_at = now()
+                                db.flush()
+                                rep_dict = as_record(primary_r)
+                            else:
+                                rep_dict = {**rep_dict, **eff_payload}
+                        break
+            else:
+                # Also check if the user manually renamed the family member card in `cust.payload['family_members']`
+                # while the report still had generic `member_name` (`母亲`)!
+                for fm in (cust.payload or {}).get('family_members') or []:
+                    fm_matched = (
+                        (eff_payload.get('member_id') and fm.get('id') == eff_payload.get('member_id'))
+                        or (cur_rep_rel != '本人' and str(fm.get('relation') or '').strip() == cur_rep_rel)
+                    )
+                    if fm_matched:
+                        fm_nm = validate_examinee_name(str(fm.get('name') or ''))
+                        if fm_nm and not is_generic_member_name(fm_nm):
+                            up_td_fm, up_md_fm = normalize_or_upgrade_medical_timeline(
+                                {**eff_payload, 'member_name': fm_nm, 'examinee_name': fm_nm},
+                                customer_name=cust_name_for_med,
+                                extra_source_files=member_sfs,
+                                examinee_name=fm_nm,
+                            )
+                            eff_payload = {
+                                **eff_payload,
+                                'member_id': fm.get('id') or eff_payload.get('member_id'),
+                                'member_name': fm_nm,
+                                'examinee_name': fm_nm,
+                                'title': up_td_fm['headline'],
+                                'timeline_data': up_td_fm,
+                                'ai_summary': up_md_fm,
+                            }
+                            if cust_writable:
+                                primary_r.payload = eff_payload
+                                primary_r.updated_at = now()
+                                db.flush()
+                                rep_dict = as_record(primary_r)
+                            else:
+                                rep_dict = {**rep_dict, **eff_payload}
+                        break
+
             needs_deep, cov_cnt, tot_cnt = _check_report_needs_deep_reanalysis(
                 db,
                 eff_payload,
@@ -1534,6 +1858,35 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             history_entries=history_entries,
         )
 
+        eff_examinee_up = str(ai_res.get('examinee_name') or '').strip()
+        resolved_member, resolved_relation, synced_mid_up = sync_family_member_real_name(
+            db,
+            cust,
+            member_id=member_id or None,
+            current_member_name=str(ai_res.get('member_name') or resolved_member),
+            relation=resolved_relation,
+            examinee_name=eff_examinee_up,
+        )
+        if synced_mid_up:
+            member_id = synced_mid_up
+        if eff_examinee_up:
+            up_td_u, up_md_u = normalize_or_upgrade_medical_timeline(
+                {
+                    'member_name': resolved_member,
+                    'examinee_name': eff_examinee_up,
+                    'relation': resolved_relation,
+                    'report_date': resolved_date,
+                    'file_names': merged_file_names or new_file_names,
+                    'source_files': merged_source_files,
+                    'timeline_data': ai_res.get('timeline_data'),
+                },
+                customer_name=cust_display_name,
+                extra_source_files=merged_source_files,
+                examinee_name=eff_examinee_up,
+            )
+            ai_res['timeline_data'] = up_td_u
+            ai_res['ai_summary'] = up_md_u
+
         wechat_name = cp.get('wechat_name') or cp.get('name') or '微信客户'
         med_extra: dict[str, Any] = {
             'file_category': 'medical',
@@ -1575,6 +1928,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 'customer_id': customer_id,
                 'member_id': member_id or old_p.get('member_id'),
                 'member_name': resolved_member,
+                'examinee_name': eff_examinee_up or old_p.get('examinee_name') or '',
                 'relation': resolved_relation,
                 'report_date': latest_eff_date,
                 'title': title.strip() or std_headline,
@@ -1613,6 +1967,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     'customer_id': customer_id,
                     'member_id': member_id or None,
                     'member_name': resolved_member,
+                    'examinee_name': eff_examinee_up,
                     'relation': resolved_relation,
                     'report_date': resolved_date,
                     'title': title.strip() or std_headline,

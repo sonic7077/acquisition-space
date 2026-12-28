@@ -263,7 +263,81 @@ function renderInlineMdNodes(raw: string): ReactNode {
   return nodes.length > 0 ? nodes : text;
 }
 
-function buildPersonDesignationFront(customerName: string, memberName: string, relation: string): string {
+const GENERIC_MEMBER_NAMES_FRONT = new Set([
+  "本人",
+  "自己",
+  "我的",
+  "客户",
+  "患者",
+  "病人",
+  "受检人",
+  "受检者",
+  "被检人",
+  "体检人",
+  "母亲",
+  "妈妈",
+  "老妈",
+  "婆婆",
+  "岳母",
+  "父亲",
+  "爸爸",
+  "老爸",
+  "公公",
+  "岳父",
+  "父母",
+  "老人",
+  "家人",
+  "家属",
+  "亲属",
+  "其他",
+  "配偶",
+  "老公",
+  "老婆",
+  "丈夫",
+  "妻子",
+  "爱人",
+  "先生",
+  "太太",
+  "儿子",
+  "女儿",
+  "孩子",
+  "小孩",
+  "宝宝",
+  "大宝",
+  "二宝",
+  "子女",
+]);
+
+function isGenericMemberNameFront(name: string): boolean {
+  const s = String(name || "").trim();
+  return !s || GENERIC_MEMBER_NAMES_FRONT.has(s);
+}
+
+function resolveRealExamineeNameFront(
+  customerName: string,
+  memberName: string,
+  relation: string,
+  examineeName?: string,
+): string {
+  const ex = String(examineeName || "").trim();
+  if (ex && !isGenericMemberNameFront(ex)) return ex;
+  const mName = String(memberName || "").trim();
+  const cName = String(customerName || "").trim();
+  const rel = String(relation || "本人").trim();
+  if (mName && !isGenericMemberNameFront(mName)) {
+    if (rel !== "本人" || mName !== cName) return mName;
+  }
+  return "";
+}
+
+function buildPersonDesignationFront(
+  customerName: string,
+  memberName: string,
+  relation: string,
+  examineeName?: string,
+): string {
+  const realNm = resolveRealExamineeNameFront(customerName, memberName, relation, examineeName);
+  if (realNm) return realNm;
   const cName = String(customerName || "客户").trim();
   const mName = String(memberName || "").trim();
   const rel = String(relation || "本人").trim();
@@ -275,7 +349,14 @@ function buildPersonDesignationFront(customerName: string, memberName: string, r
   return cName && cName !== shortRole ? `${cName} ${shortRole}` : shortRole;
 }
 
-function buildDocTitleFront(customerName: string, memberName: string, relation: string): string {
+function buildDocTitleFront(
+  customerName: string,
+  memberName: string,
+  relation: string,
+  examineeName?: string,
+): string {
+  const realNm = resolveRealExamineeNameFront(customerName, memberName, relation, examineeName);
+  if (realNm) return `${realNm}的异常分析总结`;
   const cName = String(customerName || "客户").trim();
   const mName = String(memberName || "").trim();
   const rel = String(relation || "本人").trim();
@@ -398,8 +479,10 @@ function buildMedicalTimelineView(rep: Row, customerName?: string, memberMedDocs
   const cName = customerName || "客户";
   const mName = String(rep.member_name || "");
   const mRel = String(rep.relation || "本人");
-  const personLabel = buildPersonDesignationFront(cName, mName, mRel);
-  const defaultDocTitle = buildDocTitleFront(cName, mName, mRel);
+  const tdObj = rep.timeline_data && typeof rep.timeline_data === "object" ? rep.timeline_data : {};
+  const exName = String(rep.examinee_name || tdObj.examinee_name || "").trim();
+  const personLabel = buildPersonDesignationFront(cName, mName, mRel, exName);
+  const defaultDocTitle = buildDocTitleFront(cName, mName, mRel, exName);
   const repDate = String(rep.report_date || "").trim() || "未注明日期";
 
   // Merge source file metadata from `rep.source_files` and `memberMedDocs`
@@ -657,12 +740,17 @@ function doesSingleReportMatchMember(rep: Row, member: Row, allMembers: Row[], c
   }
   const mName = String(member.name || "").trim();
   const mRel = String(member.relation || "本人").trim();
+  const mAliases: string[] = Array.isArray(member.alias_names)
+    ? member.alias_names.map((x: any) => String(x || "").trim()).filter(Boolean)
+    : [];
   const rName = String(rep.member_name || "").trim();
+  const rExName = String(rep.examinee_name || "").trim();
   const rRel = String(rep.relation || "本人").trim();
 
-  if (mName && rName && mName === rName) return true;
+  if (mName && (mName === rName || mName === rExName)) return true;
+  if (mAliases.length > 0 && (mAliases.includes(rName) || (rExName && mAliases.includes(rExName)))) return true;
   if (
-    buildPersonDesignationFront(customerName, rName, rRel) ===
+    buildPersonDesignationFront(customerName, rName, rRel, rExName) ===
     buildPersonDesignationFront(customerName, mName, mRel)
   ) {
     return true;
@@ -700,13 +788,17 @@ function doesReportBelongToMember(rep: Row, member: Row, allMembers: Row[], cust
 function memberDocMatchTokens(member: Row): string[] {
   const mName = String(member.name || "").trim();
   const mRel = String(member.relation || "").trim();
+  const aliases: string[] = Array.isArray(member.alias_names)
+    ? member.alias_names.map((x: any) => String(x || "").trim()).filter(Boolean)
+    : [];
   const rawTokens = [
     mName,
+    ...aliases,
     mRel !== "本人" && mRel !== "父母" && mRel !== "家人" && mRel !== "其他" ? mRel : "",
-    isMotherLike(mName, mRel) ? "妈妈" : "",
-    isMotherLike(mName, mRel) ? "母亲" : "",
-    isFatherLike(mName, mRel) ? "爸爸" : "",
-    isFatherLike(mName, mRel) ? "父亲" : "",
+    isMotherLike(mName, mRel) || aliases.some((a) => isMotherLike(a, mRel)) ? "妈妈" : "",
+    isMotherLike(mName, mRel) || aliases.some((a) => isMotherLike(a, mRel)) ? "母亲" : "",
+    isFatherLike(mName, mRel) || aliases.some((a) => isFatherLike(a, mRel)) ? "爸爸" : "",
+    isFatherLike(mName, mRel) || aliases.some((a) => isFatherLike(a, mRel)) ? "父亲" : "",
     mRel === "配偶" ? "配偶" : "",
     mRel === "配偶" ? "老公" : "",
     mRel === "配偶" ? "老婆" : "",
@@ -714,8 +806,17 @@ function memberDocMatchTokens(member: Row): string[] {
   return Array.from(new Set(rawTokens.map((t) => t.trim().toLowerCase()).filter((t) => t.length >= 2)));
 }
 
-function doesMedicalDocBelongToMember(doc: Row, member: Row, allMembers: Row[]): boolean {
-  const hay = [doc.title, doc.file_name, doc.context_note, doc.text_preview]
+function doesMedicalDocBelongToMember(
+  doc: Row,
+  member: Row,
+  allMembers: Row[],
+  linkedReportFileIds?: Set<string>,
+): boolean {
+  const docFid = String(doc.crm_file_id || "").trim();
+  if (docFid && linkedReportFileIds && linkedReportFileIds.has(docFid)) {
+    return true;
+  }
+  const hay = [doc.title, doc.file_name, doc.path, doc.sender_label, doc.context_note, doc.text_preview]
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
@@ -2213,8 +2314,17 @@ export default function CrmCustomers(
                         const memberReports = reports.filter((rep) =>
                           doesReportBelongToMember(rep, m, displayMembers, custDisplayName),
                         );
+                        const cardRepFids = new Set<string>();
+                        for (const rep of memberReports) {
+                          if (Array.isArray(rep.file_ids)) {
+                            rep.file_ids.forEach((fid: any) => fid && cardRepFids.add(String(fid)));
+                          }
+                          if (Array.isArray(rep.source_files)) {
+                            rep.source_files.forEach((sf: any) => sf?.file_id && cardRepFids.add(String(sf.file_id)));
+                          }
+                        }
                         const memberMedDocs = medicalItemDocs.filter((doc) =>
-                          doesMedicalDocBelongToMember(doc, m, displayMembers),
+                          doesMedicalDocBelongToMember(doc, m, displayMembers, cardRepFids),
                         );
                         const issueCount = memberReports.reduce((acc, rep) => {
                           const v = buildMedicalTimelineView(rep, custDisplayName);
@@ -2773,13 +2883,22 @@ export default function CrmCustomers(
         const memberReports = reports.filter((rep) =>
           doesReportBelongToMember(rep, activeMedMember, displayMembers, custDisplayName),
         );
+        const modalRepFids = new Set<string>();
+        for (const rep of memberReports) {
+          if (Array.isArray(rep.file_ids)) {
+            rep.file_ids.forEach((fid: any) => fid && modalRepFids.add(String(fid)));
+          }
+          if (Array.isArray(rep.source_files)) {
+            rep.source_files.forEach((sf: any) => sf?.file_id && modalRepFids.add(String(sf.file_id)));
+          }
+        }
         const medicalKbDocs = kbDocs.filter((d) => String(d.file_category || "") === "medical");
         const memberZipDocs = medicalKbDocs
           .filter((d) => String(d.file_ext || "").toLowerCase() === ".zip")
-          .filter((d) => doesMedicalDocBelongToMember(d, activeMedMember, displayMembers));
+          .filter((d) => doesMedicalDocBelongToMember(d, activeMedMember, displayMembers, modalRepFids));
         const memberItemDocs = medicalKbDocs
           .filter((d) => String(d.file_ext || "").toLowerCase() !== ".zip" && d.crm_doc_type !== "medical_report")
-          .filter((d) => doesMedicalDocBelongToMember(d, activeMedMember, displayMembers));
+          .filter((d) => doesMedicalDocBelongToMember(d, activeMedMember, displayMembers, modalRepFids));
         const memberImgDocs = memberItemDocs.filter((d) => d.media_kind === "image");
         const memberFileDocs = memberItemDocs.filter((d) => d.media_kind !== "image");
 
