@@ -1033,6 +1033,7 @@ export default function CrmCustomers(
     id: string;
     appendText: string;
     reextractVision?: boolean;
+    totalFiles?: number;
   } | null>(null);
   const [medWritingModeIds, setMedWritingModeIds] = useState<Record<string, boolean>>({});
   const [reanalyzingMedId, setReanalyzingMedId] = useState<string>("");
@@ -1479,17 +1480,29 @@ export default function CrmCustomers(
   }
 
   async function submitRefreshMedical() {
-    if (!refreshMedModal || !customer) return;
-    await c.run(
-      () =>
-        post(`/crm/medical-reports/${encodeURIComponent(refreshMedModal.id)}/refresh-summary`, {
-          append_text: refreshMedModal.appendText,
-          reextract_vision: Boolean(refreshMedModal.reextractVision),
-        }),
-      "已全量重读归档体检原件并按标准 PDF 结构刷新异常问题时间线总结",
-    );
+    if (!refreshMedModal || !customer || reanalyzingMedId) return;
+    const targetId = String(refreshMedModal.id);
+    const appendText = refreshMedModal.appendText;
+    const reextractVision = Boolean(refreshMedModal.reextractVision);
+    const totalFiles = Number(refreshMedModal.totalFiles || 0);
     setRefreshMedModal(null);
-    loadDetail(customer.id, { silent: true });
+    setReanalyzingMedId(targetId);
+    try {
+      await c.run(
+        () =>
+          post(`/crm/medical-reports/${encodeURIComponent(targetId)}/refresh-summary`, {
+            append_text: appendText,
+            reextract_vision: reextractVision,
+          }),
+        reextractVision && !appendText.trim() && totalFiles > 0
+          ? `已对全部 ${totalFiles} 份体检与病历原件完成高清视觉全量识别与时间线总结更新`
+          : "已更新复查记录并按标准结构刷新体检异常时间线总结",
+      );
+      loadList();
+      loadDetail(customer.id, { silent: true });
+    } finally {
+      setReanalyzingMedId("");
+    }
   }
 
   async function runFullDeepReanalysis(rep: Row, totalFiles: number) {
@@ -3039,26 +3052,26 @@ export default function CrmCustomers(
 
                             {!customer.read_only && (
                               <>
-                                {totalSrcCount > 0 && (
-                                  <button
-                                    type="button"
-                                    onClick={() => void runFullDeepReanalysis(rep, totalSrcCount)}
-                                    disabled={isThisReanalyzing}
-                                    data-testid={`crm-med-full-reanalyze-${rep.id}`}
-                                    title="对全部已归档原件（含超长拼接截图全分段）重新执行视觉大模型识别并全量归并总结"
-                                  >
-                                    <Sparkles size={12} />{" "}
-                                    {isThisReanalyzing ? "全量重读中…" : `全量重读原件 (${totalSrcCount}份)`}
-                                  </button>
-                                )}
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    setRefreshMedModal({ id: rep.id, appendText: "", reextractVision: true })
+                                    setRefreshMedModal({
+                                      id: rep.id,
+                                      appendText: "",
+                                      reextractVision: totalSrcCount > 0,
+                                      totalFiles: totalSrcCount,
+                                    })
                                   }
-                                  title="追加最新复查记录或重新结构化分析"
+                                  disabled={isThisReanalyzing}
+                                  data-testid={`crm-med-full-reanalyze-${rep.id}`}
+                                  title="重读全部已归档原件或追加最新复查记录，并刷新体检异常时间线总结"
                                 >
-                                  <RefreshCw size={12} /> 追加复查
+                                  <RefreshCw size={12} className={isThisReanalyzing ? "crm-spin-icon" : undefined} />{" "}
+                                  {isThisReanalyzing
+                                    ? "分析更新中…"
+                                    : totalSrcCount > 0
+                                      ? `重读原件 / 追加复查 (${totalSrcCount}份)`
+                                      : "重读 / 追加复查"}
                                 </button>
                                 <button
                                   type="button"
@@ -3912,36 +3925,42 @@ export default function CrmCustomers(
       )}
 
 
-      {/* Modal: Incremental Refresh Medical Report */}
+      {/* Modal: Unified Re-read Originals & Incremental Follow-up Refresh */}
       {refreshMedModal && (
         <Modal
-          title="追加复查记录 / 重新结构化分析体检时间线"
+          title="重读原件 / 追加复查"
           onClose={() => setRefreshMedModal(null)}
           className="crm-topmost-modal"
         >
           <div style={{ display: "grid", gap: 10 }}>
-            <Field label="补充最新复查 / 体检变化内容（可选；若留空则基于全部已归档原件重新生成标准结构总结）">
+            <Field label="追加最新复查 / 体检变化记录（选填；留空则直接重读现有归档原件并刷新时间线总结）">
               <textarea
                 rows={4}
                 value={refreshMedModal.appendText}
-                placeholder="例如：2026-12 复查 B 超，甲状腺结节大小无变化，TI-RADS 降为 2 级…"
+                placeholder="例如：2026-12 复查 B 超，甲状腺结节大小无变化，TI-RADS 降为 2 级…（如仅需全量重读原件可留空）"
                 onChange={(e) => setRefreshMedModal({ ...refreshMedModal, appendText: e.target.value })}
               />
             </Field>
-            <label className="crm-checkbox-label" style={{ fontSize: 12.5, color: "#334155" }}>
-              <input
-                type="checkbox"
-                checked={Boolean(refreshMedModal.reextractVision)}
-                onChange={(e) => setRefreshMedModal({ ...refreshMedModal, reextractVision: e.target.checked })}
-              />
-              <span>重新对全部归档体检图片执行视觉大模型高清文字识别（适用于早期图片识别不全时深度重分析）</span>
-            </label>
+            {(refreshMedModal.totalFiles ?? 0) > 0 && (
+              <label className="crm-checkbox-label" style={{ fontSize: 12.5, color: "#334155" }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(refreshMedModal.reextractVision)}
+                  onChange={(e) => setRefreshMedModal({ ...refreshMedModal, reextractVision: e.target.checked })}
+                />
+                <span>
+                  全量重读全部 {refreshMedModal.totalFiles} 份已归档原件（含超长拼接截图全分段视觉识别；若仅追加文字且旧原件已完整识别，可取消勾选提速）
+                </span>
+              </label>
+            )}
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button type="button" onClick={() => setRefreshMedModal(null)}>
                 取消
               </button>
               <button type="button" className="primary" onClick={() => void submitRefreshMedical()}>
-                重新归纳并更新知识库
+                {!refreshMedModal.appendText.trim() && refreshMedModal.reextractVision && (refreshMedModal.totalFiles ?? 0) > 0
+                  ? `全量重读原件 (${refreshMedModal.totalFiles}份) 并刷新`
+                  : "更新复查并刷新总结"}
               </button>
             </div>
           </div>
