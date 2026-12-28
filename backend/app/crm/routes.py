@@ -27,18 +27,23 @@ from .ai_pipeline import (
     generate_product_recommendation,
     get_llm_config,
     get_vision_llm_configs,
+    is_raw_chat_markdown_summary,
     is_same_family_member_report,
     normalize_conversation_item,
     parse_virtual_export_files,
     parse_wechat_upload_files,
     scan_local_wechat_export_dir,
     summarize_medical_report,
+    synthesize_clean_followup_summary,
 )
 from .archive_dispatcher import (
     _ensure_family_member_on_customer,
+    _extract_coverage_from_policy_text,
+    _heuristic_extract_policies_from_text,
     _parse_float_amount,
     _sync_member_health_notes,
     extract_policies_from_document,
+    supplement_policy_pdf_with_vision,
     sync_family_member_real_name,
 )
 from .auto_import import (
@@ -1229,8 +1234,16 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         ]
         followups.sort(key=lambda x: (x.get('contact_date') or '', x.get('created_at') or ''), reverse=True)
         cust_writable = can_record(db, user, cust, write=True)
+        cust_disp_nm = str((cust.payload or {}).get('name') or (cust.payload or {}).get('wechat_name') or '客户')
         for idx, fu_item in enumerate(followups):
             fu_item['can_edit'] = bool(idx == 0 and cust_writable)
+            cur_sum = str(fu_item.get('summary') or '').strip()
+            if cur_sum and is_raw_chat_markdown_summary(cur_sum):
+                fu_item['summary'] = synthesize_clean_followup_summary(
+                    str(fu_item.get('raw_content') or cur_sum),
+                    wechat_name=cust_disp_nm,
+                    message_count=int(fu_item.get('message_count') or 0),
+                )
         raw_report_rows = [
             r for r in visible_crm(db, user, 'crm_medical_report')
             if (r.payload or {}).get('customer_id') == customer_id
@@ -1534,10 +1547,86 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             if member_sfs and not rep_dict.get('source_files'):
                 rep_dict['source_files'] = member_sfs
             reports.append(rep_dict)
-        policies = [
-            as_record(r) for r in visible_crm(db, user, 'crm_policy')
+        policy_rows = [
+            r for r in visible_crm(db, user, 'crm_policy')
             if (r.payload or {}).get('customer_id') == customer_id
         ]
+        policies = []
+        for prow in policy_rows:
+            pp_pol = dict(prow.payload or {})
+            pol_fid = str(pp_pol.get('file_id') or '').strip()
+            needs_pol_backfill = bool(
+                pol_fid
+                and (
+                    not str(pp_pol.get('coverage_amount') or '').strip()
+                    or not str(pp_pol.get('insurer') or '').strip()
+                    or not str(pp_pol.get('policy_no') or '').strip()
+                    or _parse_float_amount(pp_pol.get('annual_premium')) <= 0
+                )
+            )
+            if needs_pol_backfill:
+                try:
+                    f_row = db.get(Record, pol_fid)
+                    if live_record(f_row, 'crm_file'):
+                        fp_pol = dict(f_row.payload or {})
+                        pol_fname = str(fp_pol.get('file_name') or pp_pol.get('file_name') or '电子保单.pdf')
+                        pol_txt = str(fp_pol.get('extracted_text') or '').strip()
+                        if len(pol_txt) <= 16500 and PurePosixPath(pol_fname.replace('\\', '/')).suffix.lower() == '.pdf':
+                            raw_b = _read_crm_file_raw_bytes(db, fp_pol)
+                            if raw_b:
+                                ex_fast = extract_attachment_text(
+                                    app,
+                                    db,
+                                    filename=pol_fname,
+                                    raw_bytes=raw_b,
+                                    enable_vision=False,
+                                    max_chars=30000,
+                                )
+                                fast_t = str(ex_fast.get('text') or '').strip()
+                                if len(fast_t) > len(pol_txt):
+                                    pol_txt = fast_t
+                                    if cust_writable:
+                                        cache_crm_file_extraction(
+                                            db,
+                                            pol_fid,
+                                            text=pol_txt,
+                                            method=str(ex_fast.get('method') or 'pdf_text'),
+                                            inner_files=[],
+                                        )
+                        if pol_txt:
+                            heur_list = _heuristic_extract_policies_from_text(
+                                file_name=pol_fname,
+                                extracted_text=pol_txt,
+                                default_member_name=str(pp_pol.get('member_name') or '本人'),
+                                relation_hint=str(pp_pol.get('relation') or '本人'),
+                            )
+                            heur0 = heur_list[0] if heur_list else {}
+                            changed = False
+                            if not str(pp_pol.get('coverage_amount') or '').strip():
+                                cov_new = str(heur0.get('coverage_amount') or '').strip() or _extract_coverage_from_policy_text(
+                                    pol_txt,
+                                    category=str(pp_pol.get('category') or ''),
+                                )
+                                if cov_new:
+                                    pp_pol['coverage_amount'] = cov_new[:40]
+                                    changed = True
+                            for fk in ('insurer', 'policy_no', 'payment_years', 'effective_date', 'renewal_date'):
+                                if not str(pp_pol.get(fk) or '').strip() and str(heur0.get(fk) or '').strip():
+                                    pp_pol[fk] = str(heur0[fk])[:80]
+                                    changed = True
+                            if _parse_float_amount(pp_pol.get('annual_premium')) <= 0 and _parse_float_amount(heur0.get('annual_premium')) > 0:
+                                pp_pol['annual_premium'] = _parse_float_amount(heur0['annual_premium'])
+                                changed = True
+                            if changed:
+                                if cust_writable:
+                                    prow.payload = pp_pol
+                                    prow.updated_at = now()
+                                    db.flush()
+                                policies.append({**as_record(prow), **pp_pol})
+                                continue
+                except Exception:
+                    pass
+            policies.append(as_record(prow))
         proposals = [
             as_record(r) for r in visible_crm(db, user, 'crm_proposal')
             if (r.payload or {}).get('customer_id') == customer_id
@@ -2630,7 +2719,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     filename=file_name,
                     raw_bytes=raw_bytes,
                     enable_vision=True,
-                    max_chars=16000,
+                    max_chars=30000,
                 )
                 text = str(ex_res.get('text') or '').strip()
                 ex_method = str(ex_res.get('method') or '').strip()
@@ -2658,17 +2747,34 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             except Exception:
                 return [], ''
         try:
-            parsed_items = extract_policies_from_document(
-                app,
-                db,
-                file_name=file_name,
-                extracted_text=text,
-                default_member_name=default_member_name,
-                relation_hint=relation_hint,
+            parsed_items = list(
+                extract_policies_from_document(
+                    app,
+                    db,
+                    file_name=file_name,
+                    extracted_text=text,
+                    default_member_name=default_member_name,
+                    relation_hint=relation_hint,
+                )
+                or []
             )
-            return list(parsed_items or []), text
         except Exception:
-            return [], text
+            parsed_items = []
+
+        # Multi-page full-text + Hybrid PDF Vision OCR safety net when coverage_amount or core fields are missing
+        parsed_items, text = supplement_policy_pdf_with_vision(
+            app,
+            db,
+            file_name=file_name,
+            raw_bytes=raw_bytes,
+            file_id=file_id,
+            current_text=text,
+            parsed_items=parsed_items,
+            default_member_name=default_member_name,
+            relation_hint=relation_hint,
+            cache_fn=cache_crm_file_extraction,
+        )
+        return parsed_items, text
 
     def _has_recognized_policy_fields(parsed: dict[str, Any] | None) -> bool:
         if not isinstance(parsed, dict):
@@ -3024,9 +3130,11 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             updated_fields.append('annual_premium')
 
         new_mem = str(parsed.get('member_name') or '').strip()
-        if new_mem and new_mem not in ('本人', '未知', '客户') and (not str(p.get('member_name') or '').strip() or str(p.get('member_name') or '').strip() == '本人'):
-            p['member_name'] = new_mem[:40]
-            updated_fields.append('member_name')
+        cur_mem = str(p.get('member_name') or '').strip()
+        if new_mem and new_mem not in ('本人', '未知', '客户'):
+            if not cur_mem or cur_mem == '本人' or (force and cur_mem != new_mem and validate_examinee_name(new_mem)):
+                p['member_name'] = new_mem[:40]
+                updated_fields.append('member_name')
 
         if parsed.get('notes') and not str(p.get('notes') or '').strip():
             p['notes'] = str(parsed['notes'])[:1000]

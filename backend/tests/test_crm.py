@@ -3861,6 +3861,141 @@ def test_workbuddy_auto_pulls_customer_folder_files_images_and_member_attributio
         assert all('周安乐' in (str(d.get('context_note') or '') + str(d.get('file_name') or '')) for d in med_kb_docs)
 
 
+def test_crm_policy_upload_auto_recognizes_pingan_multipage_coverage_and_backfills_legacy(tmp_path):
+    """Verify million-medical policies (Ping An e生保 / 互联网长期医疗) auto-extract coverage_amount on upload AND backfill legacy empty rows on GET."""
+    app = create_app(tmp_path)
+    with TestClient(app) as admin:
+        _login(admin)
+        cid = admin.post(
+            '/api/crm/customers',
+            json={'name': '花花', 'source': '缘故', 'follow_level': 'S', 'customer_type': '新客户'},
+        ).json()['id']
+
+        pingan_text = (
+            '电子保险单\n'
+            '保险公司：平安健康保险股份有限公司\n'
+            '保单号：9200630116996810\n'
+            '被保险人：花花\n'
+            '险种名称：平安e生保2025医疗保险\n'
+            '基本保险金额：详见保障计划\n'
+            '保险费合计：2239.00元\n'
+            '保险期间自 2026-06-08 00时起至 2027-06-07 24时止\n'
+            + ('条款说明略。\n' * 300)
+            + '\n保障计划与保险责任表\n'
+            + '一般医疗保险金（含住院及特殊门诊） 免赔额1万元 200万元\n'
+            + '特定疾病医疗保险金（120种特定疾病） 200万元\n'
+            + '保单年度内累计给付限额：400万元\n'
+        ).encode('utf-8')
+
+        up = admin.post(
+            f'/api/crm/customers/{cid}/policies',
+            data={'member_name': '花花', 'relation': '本人', 'category': '医疗险'},
+            files=[('files', ('平安e生保2025医疗保险.txt', pingan_text, 'text/plain'))],
+        )
+        assert up.status_code == 200, up.text
+        pol = up.json()
+        assert pol['product_name'] == '平安e生保2025医疗保险'
+        assert pol['insurer'] == '平安健康保险股份有限公司'
+        assert pol['policy_no'] == '9200630116996810'
+        assert pol['coverage_amount'] == '400万'
+        assert float(pol['annual_premium']) == 2239.0
+        assert pol['renewal_date'] == '2027-06-07'
+
+        # Simulate a legacy policy row saved earlier with blank coverage_amount (like 图3/图5) -> GET auto-backfills!
+        from backend.app.db import Record
+        with app.state.Session() as db:
+            prow = db.get(Record, pol['id'])
+            assert prow is not None
+            prow.payload = {**(prow.payload or {}), 'coverage_amount': ''}
+            db.commit()
+
+        detail = admin.get(f'/api/crm/customers/{cid}').json()
+        p_after = next(x for x in detail['policies'] if x['id'] == pol['id'])
+        assert p_after['coverage_amount'] == '400万'
+
+        # Verify recognize endpoint also works on force=True
+        rec = admin.post(f'/api/crm/policies/{pol["id"]}/recognize', json={'force': True})
+        assert rec.status_code == 200, rec.text
+        assert rec.json()['coverage_amount'] == '400万'
+
+
+def test_crm_followup_summary_never_leaks_raw_wechat_markdown_and_sanitizes_legacy(tmp_path):
+    """Verify multi-day WeChat follow-up summaries never leak raw **sender** `HH:MM:SS` / [文件:...] syntax and legacy rows sanitize on GET."""
+    from backend.app.crm.ai_pipeline import (
+        analyze_customer_mindset_and_daily_logs,
+        is_raw_chat_markdown_summary,
+        synthesize_clean_followup_summary,
+    )
+    from backend.app.db import Record
+
+    raw_leaked = (
+        '**花花💋(CCC)** `10:24:35` 早上好，辛苦看看体检报告；；'
+        '**花花💋(CCC)** `10:24:35` [文件·体检与医疗: 娄底市中心医院健康管理中心体检报告.pdf](files/体检与医疗/娄底市中心医院健康管理中心体检报告.pdf)'
+    )
+    assert is_raw_chat_markdown_summary(raw_leaked) is True
+    cleaned = synthesize_clean_followup_summary(raw_leaked, wechat_name='花花💋(CCC)', message_count=2)
+    assert is_raw_chat_markdown_summary(cleaned) is False
+    assert '**' not in cleaned and '`' not in cleaned and '；；' not in cleaned
+    assert '娄底市中心医院健康管理中心体检报告.pdf' in cleaned
+
+    # Also test multi-day analysis (heuristic fallback when no LLM configured) never leaks raw markdown
+    buckets = [
+        {'date': f'2026-12-{15 + i:02d}', 'message_count': 40, 'raw_text': ('**花花💋(CCC)** `09:00:00` 咨询家庭医疗险保单和体检核保问题\n' * 40)}
+        for i in range(10)
+    ]
+    buckets.append({
+        'date': '2026-12-28',
+        'message_count': 2,
+        'raw_text': (
+            '**花花💋(CCC)** `10:24:35` 早上好，辛苦看看体检报告\n'
+            '**花花💋(CCC)** `10:24:35` [文件·体检与医疗: 娄底市中心医院健康管理中心体检报告.pdf](files/体检与医疗/娄底市中心医院健康管理中心体检报告.pdf)'
+        ),
+    })
+    app = create_app(tmp_path)
+    with app.state.Session() as db:
+        res = analyze_customer_mindset_and_daily_logs(
+            app,
+            db,
+            None,
+            wechat_name='花花💋(CCC)',
+            daily_buckets=buckets,
+        )
+    day28 = res['daily_notes']['2026-12-28']['summary']
+    assert is_raw_chat_markdown_summary(day28) is False
+    assert '**' not in day28 and '；；' not in day28
+
+    # End-to-end GET /api/crm/customers/{cid} sanitizes legacy raw-markdown summary cleanly
+    with TestClient(app) as admin:
+        _login(admin)
+        cid = admin.post(
+            '/api/crm/customers',
+            json={'name': '花花💋(CCC)', 'source': '缘故', 'follow_level': 'A', 'customer_type': '新客户'},
+        ).json()['id']
+        fu = admin.post(
+            f'/api/crm/customers/{cid}/followups',
+            json={
+                'record_type': 'wechat_daily',
+                'contact_date': '2026-12-28',
+                'summary': raw_leaked,
+                'raw_content': buckets[-1]['raw_text'],
+                'message_count': 2,
+            },
+        ).json()
+        # Force the raw leaked summary in DB to simulate legacy stored record
+        with app.state.Session() as db:
+            frow = db.get(Record, fu['id'])
+            assert frow is not None
+            frow.payload = {**(frow.payload or {}), 'summary': raw_leaked}
+            db.commit()
+
+        detail = admin.get(f'/api/crm/customers/{cid}').json()
+        got_sum = detail['followups'][0]['summary']
+        assert is_raw_chat_markdown_summary(got_sum) is False
+        assert '**' not in got_sum and '`' not in got_sum and '；；' not in got_sum
+        assert '体检报告' in got_sum
+
+
+
 
 
 

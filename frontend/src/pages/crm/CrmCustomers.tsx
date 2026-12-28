@@ -20,7 +20,6 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
-  MessageSquare,
   X,
 } from "lucide-react";
 import {
@@ -855,100 +854,38 @@ function doesMedicalDocBelongToMember(
   return !matchedOtherNonSelf;
 }
 
-interface ParsedChatMessage {
-  sender: string;
-  time: string;
-  body: string;
-  isSelf: boolean;
-  voiceLabel: string;
-  imageFileName: string;
-  fileTitle: string;
-  fileCategory: string;
-  fileRelName: string;
-}
+function formatFollowupSummary(raw: unknown): string {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const hasRawChatSyntax =
+    /\*\*[^*]{1,40}\*\*\s*`\d{1,2}:\d{2}/.test(s) ||
+    /\[(?:文件|视频)(?:·[^\]]+)?[：:]/.test(s) ||
+    /；{1,2}\s*\*\*[^*]{1,40}\*\*/.test(s);
+  if (!hasRawChatSyntax) return s;
 
-function parseFollowupChatTranscript(rawContent: string): ParsedChatMessage[] {
-  const lines = String(rawContent || "").replace(/\r\n/g, "\n").split("\n");
-  const out: Array<{ sender: string; time: string; rawBodyLines: string[] }> = [];
-
-  for (const rawLn of lines) {
-    const ln = rawLn.trimEnd();
-    const trimmed = ln.trim();
-    if (!trimmed) {
-      if (out.length > 0) out[out.length - 1].rawBodyLines.push("");
-      continue;
-    }
-    if (/^#{1,4}\s*20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\s*$/.test(trimmed)) {
-      continue;
-    }
-    // Format 1: `**sender** \`12:15:19\`  message` (`wechat-4x-decrypt`)
-    const mDecrypt = /^\*\*(.+?)\*\*\s+`(\d{1,2}:\d{2}(?::\d{2})?)`\s*(.*)$/.exec(trimmed);
-    if (mDecrypt) {
-      out.push({
-        sender: mDecrypt[1].trim(),
-        time: mDecrypt[2].trim(),
-        rawBodyLines: mDecrypt[3] ? [mDecrypt[3]] : [],
-      });
-      continue;
-    }
-    // Format 2: `[2026-12-18 10:05] sender: message` (`wx4-chat-reader`)
-    const mBracket = /^\[(?:20\d{2}[-/]\d{1,2}[-/]\d{1,2}\s+)?(\d{1,2}:\d{2}(?::\d{2})?)\]\s*([^:：]{1,30})[：:]\s*(.*)$/.exec(
-      trimmed,
-    );
-    if (mBracket) {
-      out.push({
-        sender: mBracket[2].trim(),
-        time: mBracket[1].trim(),
-        rawBodyLines: mBracket[3] ? [mBracket[3]] : [],
-      });
-      continue;
-    }
-    if (out.length > 0) {
-      out[out.length - 1].rawBodyLines.push(ln);
-    }
-  }
-
-  return out.map((item) => {
-    const rawBody = item.rawBodyLines.join("\n").trim();
-    const sLow = item.sender.toLowerCase();
-    const isSelf = item.sender === "我" || item.sender === "本人" || sLow === "me";
-
-    let body = rawBody;
-    let voiceLabel = "";
-    const mVoice = /^\[语音\s*([^\]]*)\]\s*(?:转写[：:]\s*)?([\s\S]*)$/.exec(body);
-    if (mVoice) {
-      voiceLabel = mVoice[1] ? `语音 ${mVoice[1].trim()}` : "语音转写";
-      body = mVoice[2].trim() || "（语音消息）";
-    }
-
-    let imageFileName = "";
-    const mImg = /^!\[[^\]]*\]\(((?:images|files)\/[^)]+)\)\s*$/.exec(body);
-    if (mImg) {
-      imageFileName = mImg[1].replace(/\\/g, "/").split("/").pop() || mImg[1];
-    }
-
-    let fileTitle = "";
-    let fileCategory = "";
-    let fileRelName = "";
-    const mFile = /^\[(?:文件|视频)(?:·([^:\]：]+))?[：:]\s*([^\]]+)\]\(((?:files|images)\/[^)]+)\)\s*$/.exec(body);
+  const parts = s.split(/(?:\r?\n|；{1,2}(?=\s*\*\*))/).map((p) => p.trim()).filter(Boolean);
+  const files: string[] = [];
+  const msgs: string[] = [];
+  for (const part of parts) {
+    let body = part
+      .replace(/^\*\*[^*]{1,40}\*\*\s*`\d{1,2}:\d{2}(?::\d{2})?`\s*/, "")
+      .replace(/^\[[^\]]+\]\s*/, "")
+      .trim();
+    if (!body) continue;
+    const mFile = /\[(?:文件|视频)(?:·[^:\]：]+)?[：:]\s*([^\]]+?)(?:\]\([^)]*\)|\.{2,}|…|$)/.exec(body);
     if (mFile) {
-      fileCategory = (mFile[1] || "").trim();
-      fileTitle = mFile[2].trim();
-      fileRelName = mFile[3].replace(/\\/g, "/").split("/").pop() || mFile[3];
+      const fn = mFile[1].trim().replace(/[.…]+$/, "");
+      if (fn && !files.includes(fn)) files.push(fn);
+      continue;
     }
-
-    return {
-      sender: item.sender,
-      time: item.time,
-      body,
-      isSelf,
-      voiceLabel,
-      imageFileName,
-      fileTitle,
-      fileCategory,
-      fileRelName,
-    };
-  });
+    if (/^!\[[^\]]*\]\([^)]*\)$/.test(body) || body === "[图片]") continue;
+    body = body.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/\*\*/g, "").replace(/`/g, "").trim();
+    if (body && body.length >= 2) msgs.push(body);
+  }
+  const bits: string[] = [];
+  if (files.length) bits.push(`发送了《${files[0].slice(0, 30)}》${files.length > 1 ? `等 ${files.length} 份资料` : ""}`);
+  if (msgs.length) bits.push(msgs[0].replace(/^(?:早上好|下午好|晚上好|你好|您好)[，,！!\s]*/, "").slice(0, 60));
+  return bits.length ? `当日${bits.join("，")}。` : s.replace(/\*\*[^*]{1,40}\*\*\s*`\d{1,2}:\d{2}(?::\d{2})?`\s*/g, "").trim();
 }
 
 function buildEmptyCustomerForm(): Row {
@@ -1012,12 +949,10 @@ export default function CrmCustomers(
   // Duplicate name warnings returned from WorkBuddy chat sync
   const [syncDupWarnings, setSyncDupWarnings] = useState<string[]>([]);
 
-  // Followup form, default-collapsed state & popup chat transcript modal
+  // Followup form & default-collapsed timeline state
   const [followupsExpanded, setFollowupsExpanded] = useState(false);
   const followupFormRef = useRef<HTMLDivElement>(null);
-  const [chatModalFuId, setChatModalFuId] = useState<string>("");
-  const [chatViewMode, setChatViewMode] = useState<"bubbles" | "raw">("bubbles");
-  const [chatSearchQuery, setChatSearchQuery] = useState<string>("");
+  const followupSummaryInputRef = useRef<HTMLInputElement>(null);
   const [fuType, setFuType] = useState("manual");
   const [fuSummary, setFuSummary] = useState("");
   const [fuRaw, setFuRaw] = useState("");
@@ -1155,8 +1090,6 @@ export default function CrmCustomers(
   useEffect(() => {
     setFollowupsExpanded(false);
     setActiveMedMemberId("");
-    setChatModalFuId("");
-    setChatSearchQuery("");
   }, [selectedId]);
 
   useEffect(() => {
@@ -2621,10 +2554,9 @@ export default function CrmCustomers(
                 );
               })()}
 
-              {/* CARD 2: 客户跟进与沟通纪要卡片（默认折叠；去掉知识库同步复选框；仅最近一次沟通记录 idx === 0 可编辑/追加） */}
+              {/* CARD 2: 客户跟进与沟通纪要卡片（历史纪要默认折叠，下方新增跟进表单常驻不折叠；仅最近一次沟通记录 idx === 0 可编辑/追加） */}
               <Card
                 title={`客户跟进与沟通纪要（${followups.length}）`}
-                subtitle="微信聊天记录按日期（YYYY-MM-DD）自动分天归档于此，同时支持手工跟进与会议纪要；仅最近一次沟通记录支持编辑或追加"
                 action={
                   <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                     {!customer.read_only && !followupsExpanded && (
@@ -2633,30 +2565,24 @@ export default function CrmCustomers(
                         className="primary"
                         data-testid="crm-expand-add-followup-btn"
                         onClick={() => {
-                          setFollowupsExpanded(true);
                           requestAnimationFrame(() => {
                             followupFormRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                            followupSummaryInputRef.current?.focus();
                           });
                         }}
                       >
                         <Plus size={13} /> 新增跟进
                       </button>
                     )}
-                    <button
-                      type="button"
-                      data-testid="crm-toggle-followups-btn"
-                      onClick={() => setFollowupsExpanded((prev) => !prev)}
-                    >
-                      {followupsExpanded ? (
-                        <>
-                          <ChevronUp size={14} /> 收起纪要
-                        </>
-                      ) : (
-                        <>
-                          <ChevronDown size={14} /> 展开纪要（{followups.length}）
-                        </>
-                      )}
-                    </button>
+                    {followupsExpanded && (
+                      <button
+                        type="button"
+                        data-testid="crm-toggle-followups-btn"
+                        onClick={() => setFollowupsExpanded(false)}
+                      >
+                        <ChevronUp size={14} /> 收起纪要
+                      </button>
+                    )}
                   </div>
                 }
               >
@@ -2681,12 +2607,12 @@ export default function CrmCustomers(
                             最近沟通：{followups[0].contact_date || fmt(followups[0].created_at)}
                           </span>
                           <span className="crm-followup-collapsed-text">
-                            {followups[0].summary || "点击展开查看完整沟通纪要"}
+                            {formatFollowupSummary(followups[0].summary) || "点击展开查看完整沟通纪要"}
                           </span>
                         </>
                       ) : (
                         <span className="crm-row-sub" style={{ margin: 0 }}>
-                          暂无跟进记录，点击展开录入沟通跟进或同步本地聊天记录
+                          暂无跟进记录，可在下方直接录入沟通跟进或同步本地聊天记录
                         </span>
                       )}
                     </div>
@@ -2694,171 +2620,145 @@ export default function CrmCustomers(
                       展开全部 {followups.length} 条纪要 <ChevronDown size={14} />
                     </span>
                   </div>
-                ) : (
-                  <>
-                    {followups.length ? (
-                      <div className="crm-timeline">
-                        {followups.map((fu, idx) => {
-                          const canEditThisFollowup = !customer.read_only && idx === 0 && fu.can_edit !== false;
-                          return (
-                            <div className="crm-timeline-item" key={fu.id}>
-                              <div className="crm-timeline-head">
-                                <div className="crm-row-title">
-                                  <strong>{fu.contact_date || fmt(fu.created_at)}</strong>
-                                  <span className="crm-chip teal">
-                                    {fu.record_type === "wechat_daily"
-                                      ? `微信按天记录${fu.message_count ? ` · ${fu.message_count}条` : ""}`
-                                      : fu.record_type === "wechat_ai"
-                                        ? "微信AI归纳"
-                                        : fu.record_type === "meeting_minutes"
-                                          ? "会议/录音纪要"
-                                          : fu.record_type === "proposal_comm"
-                                            ? "方案沟通"
-                                            : "人工跟进"}
-                                  </span>
-                                  {idx === 0 && <span className="crm-chip good">最近一次</span>}
-                                  {fu.source_ref && <span className="crm-row-sub">{fu.source_ref}</span>}
-                                </div>
-                                <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                                  {fu.kb_doc_id && (
-                                    <button
-                                      type="button"
-                                      className="text-button"
-                                      onClick={() => void openKbDocPreview(fu.kb_doc_id)}
-                                    >
-                                      查看知识库归档
-                                    </button>
-                                  )}
-                                  {canEditThisFollowup && (
-                                    <button
-                                      type="button"
-                                      className="text-button"
-                                      data-testid={`crm-edit-followup-${fu.id}`}
-                                      onClick={() => setEditingFu({ ...fu })}
-                                      title="编辑或追加最近一次沟通记录"
-                                    >
-                                      编辑/追加
-                                    </button>
-                                  )}
-                                  {!customer.read_only && (
-                                    <button
-                                      type="button"
-                                      className="text-button"
-                                      onClick={async () => {
-                                        await c.run(
-                                          () => del(`/crm/followups/${encodeURIComponent(fu.id)}`),
-                                          "已删除跟进记录",
-                                        );
-                                        loadList();
-                                        loadDetail(customer.id);
-                                      }}
-                                    >
-                                      删除
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-                              <p className="crm-timeline-summary">{fu.summary}</p>
-                              {(fu.thought_analysis || fu.intent_analysis) && (
-                                <div
-                                  style={{
-                                    fontSize: 12.5,
-                                    background: "#f8fafc",
-                                    border: "1px solid #e2e8f0",
-                                    borderRadius: 8,
-                                    padding: "8px 10px",
-                                    marginBottom: 6,
-                                    display: "grid",
-                                    gap: 4,
+                ) : followups.length ? (
+                  <div className="crm-timeline">
+                    {followups.map((fu, idx) => {
+                      const canEditThisFollowup = !customer.read_only && idx === 0 && fu.can_edit !== false;
+                      return (
+                        <div className="crm-timeline-item" key={fu.id}>
+                          <div className="crm-timeline-head">
+                            <div className="crm-row-title">
+                              <strong>{fu.contact_date || fmt(fu.created_at)}</strong>
+                              <span className="crm-chip teal">
+                                {fu.record_type === "wechat_daily"
+                                  ? `微信按天记录${fu.message_count ? ` · ${fu.message_count}条` : ""}`
+                                  : fu.record_type === "wechat_ai"
+                                    ? "微信AI归纳"
+                                    : fu.record_type === "meeting_minutes"
+                                      ? "会议/录音纪要"
+                                      : fu.record_type === "proposal_comm"
+                                        ? "方案沟通"
+                                        : "人工跟进"}
+                              </span>
+                              {idx === 0 && <span className="crm-chip good">最近一次</span>}
+                              {fu.source_ref && <span className="crm-row-sub">{fu.source_ref}</span>}
+                            </div>
+                            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                              {fu.kb_doc_id && (
+                                <button
+                                  type="button"
+                                  className="text-button"
+                                  onClick={() => void openKbDocPreview(fu.kb_doc_id)}
+                                >
+                                  查看知识库归档
+                                </button>
+                              )}
+                              {canEditThisFollowup && (
+                                <button
+                                  type="button"
+                                  className="text-button"
+                                  data-testid={`crm-edit-followup-${fu.id}`}
+                                  onClick={() => setEditingFu({ ...fu })}
+                                  title="编辑或追加最近一次沟通记录"
+                                >
+                                  编辑/追加
+                                </button>
+                              )}
+                              {!customer.read_only && (
+                                <button
+                                  type="button"
+                                  className="text-button"
+                                  onClick={async () => {
+                                    await c.run(
+                                      () => del(`/crm/followups/${encodeURIComponent(fu.id)}`),
+                                      "已删除跟进记录",
+                                    );
+                                    loadList();
+                                    loadDetail(customer.id);
                                   }}
                                 >
-                                  {fu.thought_analysis && (
-                                    <div>
-                                      <strong>当日客户想法：</strong>
-                                      {fu.thought_analysis}
-                                    </div>
-                                  )}
-                                  {fu.intent_analysis && (
-                                    <div>
-                                      <strong>当日客户意图：</strong>
-                                      {fu.intent_analysis}
-                                    </div>
-                                  )}
+                                  删除
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <p className="crm-timeline-summary">{formatFollowupSummary(fu.summary)}</p>
+                          {(fu.thought_analysis || fu.intent_analysis) && (
+                            <div
+                              style={{
+                                fontSize: 12.5,
+                                background: "#f8fafc",
+                                border: "1px solid #e2e8f0",
+                                borderRadius: 8,
+                                padding: "8px 10px",
+                                marginBottom: 6,
+                                display: "grid",
+                                gap: 4,
+                              }}
+                            >
+                              {fu.thought_analysis && (
+                                <div>
+                                  <strong>当日客户想法：</strong>
+                                  {fu.thought_analysis}
                                 </div>
                               )}
-                              {fu.next_action && <p className="crm-row-sub">下一步建议：{fu.next_action}</p>}
-                              {fu.raw_content && (
-                                <div style={{ marginTop: 6 }}>
-                                  <button
-                                    type="button"
-                                    className="crm-chat-popup-trigger"
-                                    data-testid={`crm-open-chat-modal-${fu.id}`}
-                                    onClick={() => {
-                                      setChatModalFuId(String(fu.id));
-                                      setChatSearchQuery("");
-                                      setChatViewMode("bubbles");
-                                    }}
-                                  >
-                                    <MessageSquare size={13} />
-                                    <span>
-                                      {fu.record_type === "wechat_daily"
-                                        ? `查看 ${fu.contact_date || "当日"} 完整微信聊天记录（含语音转写）`
-                                        : "查看原始沟通纪要 / 聊天记录"}
-                                    </span>
-                                    <ChevronRight size={13} />
-                                  </button>
+                              {fu.intent_analysis && (
+                                <div>
+                                  <strong>当日客户意图：</strong>
+                                  {fu.intent_analysis}
                                 </div>
                               )}
                             </div>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <Empty
-                        title="暂无跟进记录"
-                        body="可在客户列表点击「同步本地聊天」按天导入微信聊天记录，或在下方表单录入沟通跟进。"
-                      />
-                    )}
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <Empty
+                    title="暂无跟进记录"
+                    body="可在客户列表点击「同步本地聊天」按天导入微信聊天记录，或在下方表单录入沟通跟进。"
+                  />
+                )}
 
-                    {!customer.read_only && (
-                      <div
-                        className="crm-subform"
-                        ref={followupFormRef}
-                        data-testid="crm-followup-form"
-                        style={{ marginTop: followups.length ? 12 : 8 }}
-                      >
-                        <div className="crm-form-row-2">
-                          <select value={fuType} onChange={(e) => setFuType(e.target.value)}>
-                            <option value="manual">日常人工跟进</option>
-                            <option value="meeting_minutes">腾讯会议 / 飞书录音豆沟通纪要</option>
-                            <option value="proposal_comm">产品方案沟通记录</option>
-                          </select>
-                          <input
-                            type="date"
-                            value={fuNextDate}
-                            onChange={(e) => setFuNextDate(e.target.value)}
-                            title="下次跟进日期（可选）"
-                          />
-                        </div>
-                        <input
-                          placeholder="一句话结论性总结（例如：1.0方案已沟通，客户重点关注配偶甲状腺结节核保）"
-                          value={fuSummary}
-                          onChange={(e) => setFuSummary(e.target.value)}
-                        />
-                        <textarea
-                          rows={3}
-                          placeholder="详细沟通记录 / 粘贴腾讯会议或飞书录音豆 Markdown 纪要（可选）…"
-                          value={fuRaw}
-                          onChange={(e) => setFuRaw(e.target.value)}
-                        />
-                        <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                          <button type="button" className="primary" onClick={() => void submitFollowup()}>
-                            <Plus size={14} /> 保存跟进 / 纪要
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </>
+                {!customer.read_only && (
+                  <div
+                    className="crm-subform"
+                    ref={followupFormRef}
+                    data-testid="crm-followup-form"
+                    style={{ marginTop: 12 }}
+                  >
+                    <div className="crm-form-row-2">
+                      <select value={fuType} onChange={(e) => setFuType(e.target.value)}>
+                        <option value="manual">日常人工跟进</option>
+                        <option value="meeting_minutes">腾讯会议 / 飞书录音豆沟通纪要</option>
+                        <option value="proposal_comm">产品方案沟通记录</option>
+                      </select>
+                      <input
+                        type="date"
+                        value={fuNextDate}
+                        onChange={(e) => setFuNextDate(e.target.value)}
+                        title="下次跟进日期（可选）"
+                      />
+                    </div>
+                    <input
+                      ref={followupSummaryInputRef}
+                      placeholder="一句话结论性总结（例如：1.0方案已沟通，客户重点关注配偶甲状腺结节核保）"
+                      value={fuSummary}
+                      onChange={(e) => setFuSummary(e.target.value)}
+                    />
+                    <textarea
+                      rows={3}
+                      placeholder="详细沟通记录 / 粘贴腾讯会议或飞书录音豆 Markdown 纪要（可选）…"
+                      value={fuRaw}
+                      onChange={(e) => setFuRaw(e.target.value)}
+                    />
+                    <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                      <button type="button" className="primary" onClick={() => void submitFollowup()}>
+                        <Plus size={14} /> 保存跟进 / 纪要
+                      </button>
+                    </div>
+                  </div>
                 )}
               </Card>
 
@@ -4590,243 +4490,6 @@ export default function CrmCustomers(
         </Modal>
       )}
 
-
-      {/* POPUP MODAL: Daily WeChat Chat Transcript / Raw Follow-up Minutes (Opened on click) */}
-      {chatModalFuId && customer && (() => {
-        const followupsWithRaw = followups.filter((f) => Boolean(String(f.raw_content || "").trim()));
-        const activeFu = followups.find((f) => String(f.id) === chatModalFuId) || null;
-        if (!activeFu) return null;
-
-        const rawText = String(activeFu.raw_content || "").trim();
-        const parsedMsgs = parseFollowupChatTranscript(rawText);
-        const hasStructuredChat = parsedMsgs.length > 0;
-        const effectiveMode = hasStructuredChat ? chatViewMode : "raw";
-        const qTrim = chatSearchQuery.trim().toLowerCase();
-        const visibleMsgs = qTrim
-          ? parsedMsgs.filter(
-              (m) =>
-                m.body.toLowerCase().includes(qTrim) ||
-                m.sender.toLowerCase().includes(qTrim) ||
-                m.fileTitle.toLowerCase().includes(qTrim),
-            )
-          : parsedMsgs;
-
-        const findMatchedKbDoc = (targetName: string): Row | null => {
-          const clean = String(targetName || "").trim().toLowerCase();
-          if (!clean) return null;
-          return (
-            kbDocs.find((d) => {
-              const fn = String(d.file_name || "").trim().toLowerCase();
-              const pth = String(d.path || "").trim().toLowerCase();
-              return fn === clean || pth.endsWith(`/${clean}`) || (fn && clean.endsWith(fn));
-            }) || null
-          );
-        };
-
-        const modalTitle =
-          activeFu.record_type === "wechat_daily"
-            ? `${customer.name || customer.wechat_name} — ${activeFu.contact_date || "当日"} 完整微信聊天记录（含语音转写）`
-            : `${customer.name || customer.wechat_name} — ${activeFu.contact_date || fmt(activeFu.created_at)} 原始沟通纪要`;
-
-        return (
-          <Modal
-            title={modalTitle}
-            onClose={() => setChatModalFuId("")}
-            closeOnBackdrop={true}
-            className="crm-customer-detail-modal crm-chat-record-modal"
-          >
-            <div style={{ display: "grid", gap: 12 }} data-testid="crm-chat-transcript-modal">
-              {followupsWithRaw.length > 1 && (
-                <div className="crm-chat-day-pills" role="tablist" aria-label="切换日期聊天记录">
-                  <span className="crm-row-sub" style={{ margin: 0 }}>
-                    切换日期：
-                  </span>
-                  {followupsWithRaw.slice(0, 12).map((f) => {
-                    const isCur = String(f.id) === String(activeFu.id);
-                    return (
-                      <button
-                        key={f.id}
-                        type="button"
-                        className={`crm-med-member-pill ${isCur ? "is-active" : ""}`}
-                        onClick={() => setChatModalFuId(String(f.id))}
-                      >
-                        {f.contact_date || fmt(f.created_at)}
-                        {f.message_count ? `（${f.message_count}条）` : ""}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              <div className="crm-chat-modal-toolbar">
-                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", flex: "1 1 240px" }}>
-                  <span className="crm-chip teal">
-                    {activeFu.contact_date || fmt(activeFu.created_at)}
-                    {hasStructuredChat ? ` · 共 ${parsedMsgs.length} 条消息` : ""}
-                  </span>
-                  {hasStructuredChat && effectiveMode === "bubbles" && (
-                    <div className="crm-search-box" style={{ minWidth: 200, flex: "1 1 180px", maxWidth: 300 }}>
-                      <Search size={13} />
-                      <input
-                        placeholder="搜索聊天内容 / 关键词…"
-                        value={chatSearchQuery}
-                        onChange={(e) => setChatSearchQuery(e.target.value)}
-                      />
-                    </div>
-                  )}
-                </div>
-
-                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  {hasStructuredChat && (
-                    <div className="crm-med-view-switch" role="group" aria-label="聊天记录展示视图">
-                      <button
-                        type="button"
-                        className={effectiveMode === "bubbles" ? "is-active" : ""}
-                        onClick={() => setChatViewMode("bubbles")}
-                      >
-                        对话视图
-                      </button>
-                      <button
-                        type="button"
-                        className={effectiveMode === "raw" ? "is-active" : ""}
-                        onClick={() => setChatViewMode("raw")}
-                      >
-                        原始文本
-                      </button>
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void navigator.clipboard?.writeText(rawText);
-                      c.notify(`已复制 ${activeFu.contact_date || "该次"} 完整记录`);
-                    }}
-                  >
-                    <Copy size={12} /> 复制全文
-                  </button>
-                </div>
-              </div>
-
-              {activeFu.summary && (
-                <div
-                  style={{
-                    fontSize: 12.5,
-                    background: "#f0fdfa",
-                    border: "1px solid #ccfbf1",
-                    borderRadius: 8,
-                    padding: "8px 12px",
-                    color: "#0f766e",
-                  }}
-                >
-                  <strong>当日沟通摘要：</strong>
-                  {activeFu.summary}
-                </div>
-              )}
-
-              {effectiveMode === "bubbles" && hasStructuredChat ? (
-                visibleMsgs.length > 0 ? (
-                  <div className="crm-chat-stream" data-testid="crm-chat-bubble-stream">
-                    {visibleMsgs.map((msg, mIdx) => {
-                      const matchedImgDoc = msg.imageFileName ? findMatchedKbDoc(msg.imageFileName) : null;
-                      const matchedFileDoc = msg.fileRelName
-                        ? findMatchedKbDoc(msg.fileRelName) || findMatchedKbDoc(msg.fileTitle)
-                        : null;
-                      const avatarChar = msg.isSelf ? "我" : Array.from(msg.sender || "客")[0] || "客";
-
-                      return (
-                        <div className={`crm-chat-msg ${msg.isSelf ? "is-self" : "is-peer"}`} key={mIdx}>
-                          <div className="crm-chat-avatar" title={msg.sender}>
-                            {avatarChar}
-                          </div>
-                          <div className="crm-chat-content-col">
-                            <div className="crm-chat-meta">
-                              <strong>{msg.sender}</strong>
-                              <span>{msg.time}</span>
-                            </div>
-                            <div className="crm-chat-bubble">
-                              {msg.imageFileName ? (
-                                matchedImgDoc?.crm_file_id ? (
-                                  <div className="crm-chat-media-card">
-                                    <button
-                                      type="button"
-                                      onClick={() => void openKbDocPreview(matchedImgDoc.id)}
-                                      style={{ padding: 0, border: 0, background: "transparent", boxShadow: "none" }}
-                                      title="点击查看大图"
-                                    >
-                                      <img
-                                        src={`/api/crm/files/${encodeURIComponent(matchedImgDoc.crm_file_id)}?inline=1&thumb=1`}
-                                        alt={msg.imageFileName}
-                                        loading="lazy"
-                                      />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="text-button"
-                                      style={{ padding: 0, fontSize: 11.5, alignSelf: "flex-start" }}
-                                      onClick={() => void openKbDocPreview(matchedImgDoc.id)}
-                                    >
-                                      查看大图
-                                    </button>
-                                  </div>
-                                ) : (
-                                  <span className="crm-chat-file-pill">[图片] {msg.imageFileName}</span>
-                                )
-                              ) : msg.fileTitle ? (
-                                <div className="crm-chat-media-card">
-                                  <div className="crm-chat-file-pill">
-                                    <FileText size={14} />
-                                    <span>
-                                      {msg.fileCategory ? `[${msg.fileCategory}] ` : ""}
-                                      {msg.fileTitle}
-                                    </span>
-                                  </div>
-                                  {matchedFileDoc && (
-                                    <div style={{ display: "flex", gap: 8, fontSize: 11.5 }}>
-                                      <button
-                                        type="button"
-                                        className="text-button"
-                                        style={{ padding: 0, fontSize: 11.5 }}
-                                        onClick={() => void openKbDocPreview(matchedFileDoc.id)}
-                                      >
-                                        查看内容
-                                      </button>
-                                      {matchedFileDoc.crm_file_id && (
-                                        <a
-                                          className="crm-med-src-link"
-                                          href={`/api/crm/files/${encodeURIComponent(matchedFileDoc.crm_file_id)}`}
-                                          download
-                                        >
-                                          下载文件
-                                        </a>
-                                      )}
-                                    </div>
-                                  )}
-                                </div>
-                              ) : (
-                                <>
-                                  {msg.voiceLabel && <span className="crm-chat-voice-badge">{msg.voiceLabel}</span>}
-                                  {msg.body}
-                                </>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <Empty title="未找到匹配的聊天内容" body="请尝试更换搜索关键词，或清空搜索框查看当日全部消息。" />
-                )
-              ) : (
-                <pre className="crm-code-pre" style={{ maxHeight: "62vh", overflowY: "auto", margin: 0 }}>
-                  {rawText}
-                </pre>
-              )}
-            </div>
-          </Modal>
-        );
-      })()}
 
       {/* Frameless Pure-Image Lightbox with Prev / Next Navigation */}
       {medImgLightbox && medImgLightbox.items[medImgLightbox.index] && (

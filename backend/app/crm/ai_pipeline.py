@@ -1560,6 +1560,142 @@ def _heuristic_analyze_mindset_and_daily(
     }
 
 
+def is_raw_chat_markdown_summary(text: str) -> bool:
+    """Return True if a follow-up summary accidentally contains un-summarized raw WeChat export markdown syntax."""
+    s = str(text or '').strip()
+    if not s:
+        return True
+    if re.search(r'\*\*[^*]{1,40}\*\*\s*`\d{1,2}:\d{2}', s):
+        return True
+    if re.search(r'\[(?:文件|视频)(?:·[^\]]+)?[：:]\s*[^\]]+(?:\]\([^)]*\)|\.\.\.|…|$)', s):
+        return True
+    if re.search(r'!\[图片\]\([^)]*\)', s):
+        return True
+    if re.search(r'；{1,2}\s*\*\*[^*]{1,40}\*\*', s):
+        return True
+    if '；；' in s and ('`' in s or '**' in s):
+        return True
+    return False
+
+
+def _clean_single_chat_line(raw_line: str) -> tuple[str, str, str]:
+    """Parse one raw WeChat export line into `(role, kind, clean_text)`.
+    `role` is `'self' | 'customer' | ''`; `kind` is `'file' | 'image' | 'text'`.
+    """
+    ln = str(raw_line or '').strip()
+    if not ln or ln.startswith('#') or ln.startswith('>'):
+        return '', 'text', ''
+    role = ''
+    m_dec = re.match(r'^\*\*(.+?)\*\*\s+`\d{1,2}:\d{2}(?::\d{2})?`\s*(.*)$', ln)
+    if m_dec:
+        sender = m_dec.group(1).strip()
+        role = 'self' if sender in ('我', '本人', 'me', 'Me') else 'customer'
+        body = m_dec.group(2).strip()
+    else:
+        m_br = re.match(r'^\[(?:20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\s+)?\d{1,2}:\d{2}(?::\d{2})?\]\s*([^:：]{1,30})[：:]\s*(.*)$', ln)
+        if m_br:
+            sender = m_br.group(1).strip()
+            role = 'self' if sender in ('我', '本人', 'me', 'Me') else 'customer'
+            body = m_br.group(2).strip()
+        else:
+            body = re.sub(r'^\[[^\]]+\]\s*', '', ln).strip('-• ')
+    body = re.sub(r'^\[语音\s*[^\]]*\]\s*(?:转写[：:]\s*)?', '', body).strip()
+    if not body or body in ('[表情]', '[语音]', '（语音消息）'):
+        return role, 'text', ''
+
+    m_file = re.search(r'\[(?:文件|视频)(?:·([^:\]：]+))?[：:]\s*([^\]]+?)(?:\]\([^)]*\)|$)', body)
+    if m_file:
+        fname = m_file.group(2).strip().rstrip('.…')
+        return role, 'file', fname
+    m_file_plain = re.match(r'^\[(?:文件|视频)(?:·([^\]：:]+))?\]\s*(.+)$', body)
+    if m_file_plain:
+        fname = re.sub(r'\s+\([^)]*\)\s*$', '', m_file_plain.group(2)).strip()
+        return role, 'file', fname
+    if re.match(r'^!\[[^\]]*\]\([^)]*\)$', body) or body == '[图片]':
+        return role, 'image', '图片'
+    # Strip any inline markdown links/bold
+    body = re.sub(r'\[([^\]]+)\]\([^)]*\)', r'\1', body)
+    body = body.replace('**', '').replace('`', '').strip(' ；;，,')
+    return role, 'text', body
+
+
+def synthesize_clean_followup_summary(
+    raw_text: str,
+    *,
+    wechat_name: str = '',
+    message_count: int = 0,
+) -> str:
+    """Build a clean, concise Chinese analytical summary from raw chat lines (never leaking raw Markdown or timestamps)."""
+    text = str(raw_text or '').strip()
+    if not text:
+        return f'与 {wechat_name or "客户"} 进行了微信沟通。'
+    # Split either by newlines OR legacy `；` / `；；` joined raw lines
+    raw_lines: list[str] = []
+    for ln in text.splitlines():
+        if re.search(r'；{1,2}\s*\*\*', ln):
+            raw_lines.extend(p.strip() for p in re.split(r'；{1,2}(?=\s*\*\*)', ln) if p.strip())
+        else:
+            raw_lines.append(ln)
+
+    sent_files: list[str] = []
+    img_count = 0
+    cust_msgs: list[str] = []
+    self_msgs: list[str] = []
+    other_msgs: list[str] = []
+    for ln in raw_lines:
+        role, kind, body = _clean_single_chat_line(ln)
+        if not body:
+            continue
+        if kind == 'file':
+            if body not in sent_files:
+                sent_files.append(body)
+        elif kind == 'image':
+            img_count += 1
+        else:
+            if role == 'customer':
+                cust_msgs.append(body)
+            elif role == 'self':
+                self_msgs.append(body)
+            else:
+                other_msgs.append(body)
+
+    all_clean_text = ' '.join([*cust_msgs, *self_msgs, *other_msgs, *sent_files])
+    topics: list[str] = []
+    for label, kws in (
+        ('体检报告与体况评估', ('体检', '病历', '化验', '检验', '住院', '结节', '囊肿', '超声', '复查', '健康管理')),
+        ('既有保单检视与续保', ('保单', '续保', '理赔', '条款', 'e生保', '医疗险', '长相安', '好医保', '蓝医保')),
+        ('保障方案与核保规划', ('方案', '计划书', '报价', '预算', '核保', '重疾', '配置', '对比')),
+    ):
+        if any(k in all_clean_text for k in kws):
+            topics.append(label)
+
+    parts: list[str] = []
+    if sent_files:
+        f_preview = '、'.join(f'《{f[:32]}》' for f in sent_files[:2])
+        more = f'等 {len(sent_files)} 份资料' if len(sent_files) > 2 else ''
+        parts.append(f'发送了 {f_preview}{more}')
+    elif img_count > 0:
+        parts.append(f'发送了 {img_count} 张图片资料')
+
+    # Pick most substantive customer statement (skip pure greetings like "早上好" / "好的")
+    greetings = {'你好', '您好', '早上好', '下午好', '晚上好', '好的', '嗯', '嗯嗯', '收到', '谢谢', '辛苦了', 'ok', 'OK'}
+    substantive = [
+        m for m in [*cust_msgs, *other_msgs, *self_msgs]
+        if m.strip('，。！!？? ') not in greetings and len(m) >= 4
+    ]
+    if topics:
+        parts.append(f'主要围绕{"、".join(topics[:2])}沟通')
+    if substantive:
+        key_pt = re.sub(r'^(?:早上好|下午好|晚上好|你好|您好)[，,！!\s]*', '', substantive[0]).strip()
+        if key_pt:
+            parts.append(f'核心诉求：{key_pt[:55]}{"…" if len(key_pt) > 55 else ""}')
+
+    if parts:
+        return ('当日' + '，'.join(parts) + '。')[:280]
+    cnt_txt = f'（共 {message_count} 条消息）' if message_count else ''
+    return f'当日与{wechat_name or "客户"}进行了常规微信沟通{cnt_txt}。'
+
+
 def analyze_customer_mindset_and_daily_logs(
     app,
     db,
@@ -1575,7 +1711,13 @@ def analyze_customer_mindset_and_daily_logs(
 ) -> dict[str, Any]:
     """Analyze a customer's overall thought process, true intent, concerns, AND per-day follow-up summaries (combining chat + archived files/images)."""
     cfg = config or {}
-    full_text = '\n'.join(f"=== {b['date']} ({b['message_count']}条) ===\n{b['raw_text'][:2500]}" for b in daily_buckets[-14:])
+    recent_buckets = daily_buckets[-14:]
+    # Dynamically budget chars per day so the NEWEST day (at the end of `recent_buckets`) is NEVER truncated off the prompt!
+    per_day_cap = max(550, min(2200, 10800 // max(1, len(recent_buckets))))
+    full_text = '\n'.join(
+        f"=== {b['date']} ({b['message_count']}条) ===\n{b['raw_text'][:per_day_cap]}"
+        for b in recent_buckets
+    )
     media_block, analyzed_media_count = _format_media_excerpts_block(media_excerpts, max_chars=4200)
     source_guess = infer_source_from_text(
         wechat_name=wechat_name,
@@ -1586,7 +1728,7 @@ def analyze_customer_mindset_and_daily_logs(
     )
     fallback = _heuristic_analyze_mindset_and_daily(wechat_name, daily_buckets, source_guess, media_excerpts=media_excerpts)
 
-    days_list_str = ', '.join(b['date'] for b in daily_buckets[-14:])
+    days_list_str = ', '.join(b['date'] for b in recent_buckets)
     media_prompt_section = (
         f"\n\n【往来文件与图片识别内容（共 {analyzed_media_count} 份，含体检报告/保单/方案/表格/压缩包/截图 OCR）】\n"
         f"{media_block}\n"
@@ -1596,9 +1738,9 @@ def analyze_customer_mindset_and_daily_logs(
     llm_prompt = (
         f"你是一位顶尖的私域客户心理与沟通意图分析师。请根据以下与客户「{wechat_name}」按天整理的微信聊天记录（包含语音转写文本）"
         f"{'，并结合双方往来文件与图片文字识别内容（如保单续保截图、体检报告异常项、保障方案、证件/表格资料等）' if media_block else ''}，"
-        f"深入剖析客户的【真实想法与决策思路】、【客户沟通意图与购买阶段】、【核心顾虑卡点】，并为每一天生成简洁结论性的 CRM 跟进摘要。\n\n"
+        f"深入剖析客户的【真实想法与决策思路】、【客户沟通意图与购买阶段】、【核心顾虑卡点】，并为【每一个日期】生成简洁结论性的 CRM 跟进摘要。\n\n"
         f"【业务背景】\n{owner_manual_text or '家庭保障规划、保险咨询与长期客户经营'}\n\n"
-        f"【按天聊天记录（涵盖日期：{days_list_str}）】\n{full_text[:9500]}"
+        f"【按天聊天记录（涵盖日期：{days_list_str}）】\n{full_text[:11500]}"
         f"{media_prompt_section}\n"
         f"请只返回严格合法的 JSON 对象（不要 Markdown 代码围栏），结构如下：\n"
         f'{{\n'
@@ -1614,7 +1756,7 @@ def analyze_customer_mindset_and_daily_logs(
         f'  "suggested_next_follow_up": "YYYY-MM-DD（基于今日 {business_today()}）",\n'
         f'  "daily_notes": {{\n'
         f'    "YYYY-MM-DD": {{\n'
-        f'      "summary": "当日沟通要点结论（1-2句）",\n'
+        f'      "summary": "当日沟通要点结论（1-2句自然中文总结，严禁照抄原始聊天时间戳、**昵称**或 [文件:...] 链接语法）",\n'
         f'      "thought_analysis": "当日客户的想法与关注点",\n'
         f'      "intent_analysis": "当日客户的意图信号与态度变化",\n'
         f'      "next_action": "当日对应的后续动作建议"\n'
@@ -1627,7 +1769,7 @@ def analyze_customer_mindset_and_daily_logs(
         db,
         system_prompt='你是严谨、洞察力极强的 CRM 客户心理与意图分析专家。只输出合法 JSON，严格忠于聊天记录与往来文件/图片识别事实，不编造信息。',
         user_prompt=llm_prompt,
-        max_tokens=1800,
+        max_tokens=2600,
         temperature=0.2,
     )
     parsed = extract_json_object(llm_raw)
@@ -1637,13 +1779,23 @@ def analyze_customer_mindset_and_daily_logs(
     merged_daily = dict(fallback['daily_notes'])
     raw_daily = parsed.get('daily_notes')
     if isinstance(raw_daily, dict):
-        for day_key, note in raw_daily.items():
-            if isinstance(note, dict) and day_key in merged_daily:
-                merged_daily[day_key] = {
-                    'summary': str(note.get('summary') or merged_daily[day_key]['summary']).strip()[:360],
-                    'thought_analysis': str(note.get('thought_analysis') or merged_daily[day_key]['thought_analysis']).strip()[:300],
-                    'intent_analysis': str(note.get('intent_analysis') or merged_daily[day_key]['intent_analysis']).strip()[:300],
-                    'next_action': str(note.get('next_action') or merged_daily[day_key]['next_action']).strip()[:240],
+        for raw_dk, note in raw_daily.items():
+            if not isinstance(note, dict):
+                continue
+            dk = str(raw_dk or '').strip()
+            if dk not in merged_daily:
+                m_dk = re.search(r'(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})', dk)
+                if m_dk:
+                    dk = f'{int(m_dk.group(1)):04d}-{int(m_dk.group(2)):02d}-{int(m_dk.group(3)):02d}'
+            if dk in merged_daily:
+                cand_summary = str(note.get('summary') or '').strip()
+                if not cand_summary or is_raw_chat_markdown_summary(cand_summary):
+                    cand_summary = merged_daily[dk]['summary']
+                merged_daily[dk] = {
+                    'summary': cand_summary[:360],
+                    'thought_analysis': str(note.get('thought_analysis') or merged_daily[dk]['thought_analysis']).strip()[:300],
+                    'intent_analysis': str(note.get('intent_analysis') or merged_daily[dk]['intent_analysis']).strip()[:300],
+                    'next_action': str(note.get('next_action') or merged_daily[dk]['next_action']).strip()[:240],
                 }
 
     raw_concerns = parsed.get('key_concerns')
@@ -1713,18 +1865,18 @@ def _heuristic_business_filter(conv: dict[str, Any], config: dict[str, Any]) -> 
 
 def _heuristic_summarize_chat(conv: dict[str, Any], source_guess: str) -> dict[str, Any]:
     text = conv.get('raw_text', '')
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith('#')]
-    # Pick informative business lines
-    key_lines = [ln for ln in lines if any(kw in ln for kw in DEFAULT_BUSINESS_KEYWORDS)]
-    selected = key_lines[:6] if key_lines else lines[-5:]
-    summary_bits = []
-    for ln in selected[:3]:
-        clean = re.sub(r'^\[[^\]]+\]\s*', '', ln).strip('-• ')
-        if len(clean) > 90:
-            clean = clean[:87] + '...'
-        if clean:
-            summary_bits.append(clean)
-    summary = '；'.join(summary_bits) if summary_bits else f'与 {conv["wechat_name"]} 进行了微信沟通（共 {conv["message_count"]} 条消息）。'
+    summary = synthesize_clean_followup_summary(
+        text,
+        wechat_name=str(conv.get('wechat_name') or '客户'),
+        message_count=int(conv.get('message_count') or 0),
+    )
+    cleaned_lines = [
+        body
+        for _, kind, body in (_clean_single_chat_line(ln) for ln in text.splitlines())
+        if body and kind == 'text'
+    ]
+    key_lines = [ln for ln in cleaned_lines if any(kw in ln for kw in DEFAULT_BUSINESS_KEYWORDS)]
+    selected = key_lines[:6] if key_lines else cleaned_lines[-5:]
 
     # Detect health mentions (match compound terms first)
     health_kws = ('甲状腺结节', '乳腺结节', '肺结节', '结节', '体检', '高血压', '糖尿病', '息肉', '囊肿', '甲亢', '甲减', '脂肪肝', '住院', '手术', '异常', '乙肝', '既往症', '乳腺', '甲状腺')

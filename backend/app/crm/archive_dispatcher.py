@@ -241,6 +241,261 @@ def _parse_float_amount(raw: Any) -> float:
         return 0.0
 
 
+def _format_coverage_amount_str(num_str: str, unit: str = '') -> str:
+    """Format a policy coverage amount cleanly (e.g. `4000000` + `元` -> `400万`, `200` + `万元` -> `200万`)."""
+    clean_num = str(num_str or '').replace(',', '').strip()
+    u = str(unit or '').strip()
+    try:
+        val = float(clean_num)
+    except ValueError:
+        return ''
+    if val <= 0:
+        return ''
+    if '万' in u:
+        if val >= 100000:
+            return ''
+        formatted = f'{int(val)}' if val.is_integer() else f'{val:g}'
+        return f'{formatted}万'
+    if val >= 10000:
+        wan = val / 10000.0
+        formatted = f'{int(wan)}' if wan.is_integer() else f'{wan:.2f}'.rstrip('0').rstrip('.')
+        return f'{formatted}万'
+    if val < 100:
+        return ''
+    formatted = f'{int(val)}' if val.is_integer() else f'{val:g}'
+    return f'{formatted}元'
+
+
+def _is_placeholder_coverage(val: str) -> bool:
+    s = str(val or '').strip()
+    if not s:
+        return True
+    if s in ('-', '—', '--', '无', '暂无', '不详', '未知', '详见条款', '详见保障计划', '详见保单', '详见责任表', '见附表'):
+        return True
+    if any(k in s for k in ('详见', '见保单', '见条款', '见责任', '见附表')) and not re.search(r'\d+\s*万', s):
+        return True
+    return False
+
+
+def _extract_coverage_from_policy_text(full_text: str, category: str = '') -> str:
+    """Extract policy coverage amount (including million-medical annual/benefit limits like `400万` on Page 2-5)."""
+    scan = (full_text or '')[:35000]
+    if not scan:
+        return ''
+
+    paren = r'(?:[（(][^）)\n]{1,36}[）)])?'
+    sep = r'[\s：:|｜（()）人民币￥¥]{0,20}'
+    amt = r'([\d,]{1,12}(?:\.\d{1,2})?)\s*(万元|万|元)?'
+    primary_labels = (
+        r'年度总赔付限额|年度最高赔付限额|年度最高给付限额|年度总给付限额|年度累计给付限额|'
+        r'保单年度内累计给付限额|保单年度累计给付限额|每个保单年度给付限额|保单年度给付限额|'
+        r'年累计给付限额|年累计赔付限额|每年最高给付限额|每年总限额|年给付限额|年赔付限额|'
+        r'年度给付限额|年度赔付限额|年度总保额|年度保额|保险期间内累计给付限额|保证续保期间内累计给付限额|'
+        r'总给付限额|总赔付限额|累计给付限额|最高给付限额|最高保额|总保额|年度限额|保障限额|'
+        r'基本保险金额|保险金额|基本保额|保障额度|保障金额|保额上限|保额'
+    )
+    primary_hits: list[tuple[float, str]] = []
+    for m in re.finditer(rf'(?:{primary_labels}){paren}{sep}{amt}', scan):
+        num_s, unit_s = m.group(1), m.group(2) or ''
+        # Skip deductible / waiting-period amounts
+        ctx_before = scan[max(0, m.start(1) - 10):m.start(1)]
+        if any(k in ctx_before for k in ('免赔', '起付', '等待期', '赔付比例')):
+            continue
+        raw_digits = num_s.replace(',', '').split('.')[0]
+        if len(raw_digits) >= 9:
+            continue
+        if not unit_s and re.fullmatch(r'20\d{2}', raw_digits):
+            continue
+        fmt = _format_coverage_amount_str(num_s, unit_s)
+        if fmt:
+            val_wan = float(fmt[:-1]) if fmt.endswith('万') else float(fmt[:-1]) / 10000.0
+            primary_hits.append((val_wan, fmt))
+    if primary_hits:
+        primary_hits.sort(key=lambda x: x[0], reverse=True)
+        return primary_hits[0][1]
+
+    if category == '医疗险' or any(k in scan[:4000] for k in ('医疗保险', 'e生保', '好医保', '蓝医保', '长相安', '百万医疗', '住院医疗', '长期医疗')):
+        med_general = 0.0
+        med_critical = 0.0
+        med_max = 0.0
+        # Allow parenthetical explanation or short intermediate table cell (e.g. deductible) before `200万元`
+        med_gap = r'(?:[（(][^）)\n]{1,36}[）)])?[^\n]{0,36}?'
+        med_amt = r'([\d,]{1,9}(?:\.\d{1,2})?)\s*(万元|万|0000元)'
+        for pat, bucket in (
+            (rf'(?:一般医疗(?:保险金|费用保险金)?|住院医疗(?:保险金)?){med_gap}{med_amt}', 'gen'),
+            (rf'(?:重大疾病医疗(?:保险金)?|特定疾病医疗(?:保险金)?|恶性肿瘤[^\n|：:]{0,14}医疗(?:保险金)?|重疾医疗(?:保险金)?){med_gap}{med_amt}', 'crit'),
+            (rf'(?:质子重离子[^\n|：:]{0,14}(?:保险金|限额)|院外[^\n|：:]{0,12}(?:特药|药品)[^\n|：:]{0,10}(?:保险金|限额)|医疗费用补偿[^\n|：:]{0,12}(?:限额|保额)|给付限额|赔付限额){med_gap}{med_amt}', 'max'),
+        ):
+            for m in re.finditer(pat, scan):
+                ctx_before = scan[max(0, m.start(1) - 10):m.start(1)]
+                if any(k in ctx_before for k in ('免赔', '起付', '等待期', '赔付比例')):
+                    continue
+                num_s, unit_s = m.group(1), m.group(2) or ''
+                if unit_s == '0000元':
+                    num_s = f'{num_s}0000'
+                    unit_s = '元'
+                fmt = _format_coverage_amount_str(num_s, unit_s)
+                if not fmt:
+                    continue
+                v_wan = float(fmt[:-1]) if fmt.endswith('万') else float(fmt[:-1]) / 10000.0
+                if v_wan < 5.0:
+                    continue
+                if bucket == 'gen':
+                    med_general = max(med_general, v_wan)
+                elif bucket == 'crit':
+                    med_critical = max(med_critical, v_wan)
+                else:
+                    med_max = max(med_max, v_wan)
+        best_wan = max(med_max, med_general + med_critical if (med_general and med_critical and med_general <= 300 and med_critical <= 400) else max(med_general, med_critical))
+        if best_wan >= 5.0:
+            return f'{int(best_wan)}万' if best_wan.is_integer() else f'{best_wan:g}万'
+
+    return ''
+
+
+def supplement_policy_pdf_with_vision(
+    app,
+    db,
+    *,
+    file_name: str,
+    raw_bytes: bytes | None,
+    file_id: str | None = None,
+    current_text: str = '',
+    parsed_items: list[dict[str, Any]] | None = None,
+    default_member_name: str = '本人',
+    relation_hint: str = '本人',
+    cache_fn=None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Ensure multi-page & hybrid-image policy PDFs get full 30k text extraction and Vision OCR fallback when coverage/core fields are missing."""
+    from .ai_pipeline import get_vision_llm_configs
+    from .file_extractor import _rasterize_pdf_pages_pdftoppm, extract_attachment_text, extract_image_text
+
+    items = list(parsed_items or [])
+    text = str(current_text or '').strip()
+    ext_low = PurePosixPath(str(file_name or '').replace('\\', '/')).suffix.lower()
+    if ext_low != '.pdf' or not raw_bytes:
+        return items, text
+
+    def _is_weak(lst: list[dict[str, Any]]) -> bool:
+        if not lst:
+            return True
+        p0 = lst[0] if isinstance(lst[0], dict) else {}
+        if not str(p0.get('coverage_amount') or '').strip():
+            return True
+        if not (
+            str(p0.get('insurer') or '').strip()
+            or str(p0.get('policy_no') or '').strip()
+            or _parse_float_amount(p0.get('annual_premium')) > 0
+            or str(p0.get('renewal_date') or '').strip()
+        ):
+            return True
+        return False
+
+    if not _is_weak(items):
+        return items, text
+
+    # Step 1: Fast pure-text re-read up to 30,000 chars if cached text may have been truncated at 16k
+    if len(text) <= 16500:
+        try:
+            fast_res = extract_attachment_text(
+                app,
+                db,
+                filename=file_name,
+                raw_bytes=raw_bytes,
+                enable_vision=False,
+                max_chars=30000,
+            )
+            fast_txt = str(fast_res.get('text') or '').strip()
+            if len(fast_txt) > len(text) + 200:
+                text = fast_txt
+                if cache_fn and file_id:
+                    cache_fn(db, file_id, text=text, method=str(fast_res.get('method') or 'pdf_text'), inner_files=[])
+                retry1 = list(
+                    extract_policies_from_document(
+                        app,
+                        db,
+                        file_name=file_name,
+                        extracted_text=text,
+                        default_member_name=default_member_name,
+                        relation_hint=relation_hint,
+                    )
+                    or []
+                )
+                if retry1:
+                    items = retry1
+                if not _is_weak(items):
+                    return items, text
+        except Exception:
+            pass
+
+    # Step 2: Hybrid PDF Vision OCR fallback (first 5 pages) for image-based benefit/coverage tables
+    if _is_weak(items) and app is not None and db is not None and get_vision_llm_configs(app, db):
+        try:
+            raster_pages = _rasterize_pdf_pages_pdftoppm(raw_bytes, 5)
+            if raster_pages:
+                vis_chunks: list[str] = []
+                for p_idx, png_b in raster_pages:
+                    vres = extract_image_text(
+                        app,
+                        db,
+                        raw_bytes=png_b,
+                        filename=f'{file_name}#第{p_idx}页.png',
+                        enable_vision=True,
+                        prefer_vision=True,
+                        max_chars=5000,
+                    )
+                    vtxt = str(vres.get('text') or '').strip()
+                    if vtxt:
+                        vis_chunks.append(f'### 第 {p_idx} 页（保单视觉识别）\n{vtxt}')
+                if vis_chunks:
+                    enriched = (text + '\n\n' + '\n\n'.join(vis_chunks)).strip()[:36000]
+                    if cache_fn and file_id:
+                        cache_fn(db, file_id, text=enriched, method='pdf_vision', inner_files=[])
+                    retry2 = list(
+                        extract_policies_from_document(
+                            app,
+                            db,
+                            file_name=file_name,
+                            extracted_text=enriched,
+                            default_member_name=default_member_name,
+                            relation_hint=relation_hint,
+                        )
+                        or []
+                    )
+                    if retry2:
+                        items = retry2
+                        text = enriched
+        except Exception:
+            pass
+
+    return items, text
+
+
+def _build_policy_llm_sample(extracted_text: str, *, max_chars: int = 18000) -> str:
+    """Keep the first 12,000 chars PLUS any later benefit/coverage limit tables so Page 2-6 limits are never truncated."""
+    text = (extracted_text or '').strip()
+    if len(text) <= max_chars:
+        return text
+    head_len = 12000
+    head = text[:head_len]
+    tail = text[head_len:]
+    extra_chunks: list[str] = []
+    used = 0
+    budget = max_chars - head_len - 200
+    for m in re.finditer(r'(?:保障计划|保险责任|保险金额|给付限额|赔付限额|一般医疗保险金|重大疾病医疗|年度保额|总保额)', tail):
+        start = max(0, m.start() - 150)
+        end = min(len(tail), m.end() + 900)
+        snippet = tail[start:end].strip()
+        if snippet and snippet not in extra_chunks:
+            if used + len(snippet) > budget:
+                break
+            extra_chunks.append(snippet)
+            used += len(snippet)
+    if extra_chunks:
+        return head + '\n\n--- 后续页面保障责任与保额摘录 ---\n' + '\n...\n'.join(extra_chunks)
+    return text[:max_chars]
+
+
 def unpack_zip_entries(
     raw_bytes: bytes,
     *,
@@ -436,14 +691,13 @@ def _heuristic_extract_policies_from_text(
     )
     ren_date = _normalize_date_str(m_ren.group(1)) if m_ren else ''
 
-    m_cov = re.search(r'(?:基本保险金额|保险金额|基本保额|年度保额|一般医疗保险金|保额)\s*[：:]?\s*([\d,]+(?:\.\d+)?\s*(?:万元|万|元)?)', head)
-    coverage = m_cov.group(1).strip() if m_cov else ''
+    cat = _infer_policy_category(f'{file_name} {product_name} {head[:1000]}')
+    coverage = _extract_coverage_from_policy_text(text, category=cat)
     m_prem = re.search(r'(?:保险费(?:合计|总计|小计)?|首期保险费|应交保费|实交保费|年交保费|总保费|保费)\s*[：:]?\s*(?:人民币|￥|¥)?\s*([\d,]+(?:\.\d{1,2})?)', head)
     premium = _parse_float_amount(m_prem.group(1)) if m_prem else 0.0
     m_pay = re.search(r'(?:交费期间|缴费年期|缴费期间)\s*[：:]?\s*([0-9一二三四五六七八九十]+年|一次缴清|趸交|终身)', head)
     pay_years = m_pay.group(1).strip() if m_pay else ''
 
-    cat = _infer_policy_category(f'{file_name} {product_name} {head[:1000]}')
     return [{
         'member_name': member_name[:40],
         'relation': relation_hint,
@@ -477,21 +731,23 @@ def extract_policies_from_document(
         default_member_name=default_member_name,
         relation_hint=relation_hint,
     )
-    sample = (extracted_text or '').strip()[:7500]
+    sample = _build_policy_llm_sample(extracted_text, max_chars=18000)
     if not sample or app is None or db is None:
         return fallback
 
     prompt = (
         f"请从以下保险文件「{file_name}」的正文中提取结构化家庭保单记录。\n"
-        f"注意：如果这是一份《家庭保险明细表》/Excel 汇总表，可能包含多条保单，请逐条列出；"
+        f"注意：\n"
+        f"1. 如果这是一份《家庭保险明细表》/Excel 汇总表，可能包含多条保单，请逐条列出；"
         f"如果是一份电子保单合同 PDF，通常为 1 条主险保单（若有明确主险名优先取主险，附险可写入 notes）。\n"
-        f"默认被保人参考：{default_member_name}（关系：{relation_hint}；若正文中写有真实被保险人姓名如“马小娜”，优先使用正文中的真实姓名）。\n\n"
+        f"2. 默认被保人参考：{default_member_name}（关系：{relation_hint}；若正文中写有真实被保险人姓名如“马小娜”“周莹花”，优先使用正文中的真实姓名）。\n"
+        f"3. 关于保额（coverage_amount）：对于百万医疗险/医疗险（如平安e生保、平安互联网长期医疗、好医保、蓝医保、长相安等），若首页基本保额写“详见保障计划/见责任表”或留空，务必从保障责任表/保险责任明细中提取最高年度保额或年度总给付限额（如“400万”、“200万”、“800万累计”），绝不要返回“详见保障计划”或留空！\n\n"
         f"【文件正文】\n{sample}\n\n"
         f"请只返回严格合法 JSON 对象（不要代码围栏）：\n"
         f'{{"policies": [{{"member_name": "被保人姓名", "relation": "本人|配偶|子女|父母|其他", '
         f'"category": "医疗险|重疾险|意外险|定期寿险|终身寿险|年金险|护理险|财产险|其他", '
         f'"product_name": "产品全称", "insurer": "保险公司名称", "policy_no": "保单号，无则空字符串", '
-        f'"coverage_amount": "保额（如50万、400万、100万），无则空字符串", "annual_premium": 0, '
+        f'"coverage_amount": "保额（如50万、200万、400万，医疗险请提取年度最高保额/总给付限额），无则空字符串", "annual_premium": 0, '
         f'"payment_years": "缴费期（如20年、30年、1年/年交），无则空字符串", '
         f'"effective_date": "YYYY-MM-DD，无则空字符串", "renewal_date": "YYYY-MM-DD，无则空字符串", '
         f'"status": "生效中|已满期|已退保|宽限期", "notes": "保障重点或附加险简要备注（不超过120字）"}}]}}'
@@ -530,6 +786,9 @@ def extract_policies_from_document(
         ren = _normalize_date_str(str(item.get('renewal_date') or ''))
         if not ren and eff:
             ren = _compute_next_renewal_date(eff, cat)
+        raw_cov = str(item.get('coverage_amount') or '').strip()
+        if _is_placeholder_coverage(raw_cov):
+            raw_cov = ''
         cleaned.append({
             'member_name': (str(item.get('member_name') or '').strip() or default_member_name)[:40],
             'relation': (str(item.get('relation') or '').strip() or relation_hint)[:20],
@@ -537,7 +796,7 @@ def extract_policies_from_document(
             'product_name': prod[:120],
             'insurer': str(item.get('insurer') or '').strip()[:80],
             'policy_no': str(item.get('policy_no') or '').strip()[:80],
-            'coverage_amount': str(item.get('coverage_amount') or '').strip()[:40],
+            'coverage_amount': raw_cov[:40],
             'annual_premium': _parse_float_amount(item.get('annual_premium')),
             'payment_years': str(item.get('payment_years') or '').strip()[:30],
             'effective_date': eff,
@@ -545,6 +804,21 @@ def extract_policies_from_document(
             'status': str(item.get('status') or '生效中').strip()[:20] or '生效中',
             'notes': str(item.get('notes') or f'自动解析自：{file_name}').strip()[:500],
         })
+    # Backfill any missing fields on single-policy LLM extraction from deterministic full-text parser (e.g. Page 2-5 coverage!)
+    if len(cleaned) == 1 and fallback:
+        fb = fallback[0]
+        c0 = cleaned[0]
+        for fk in ('insurer', 'policy_no', 'coverage_amount', 'payment_years', 'effective_date', 'renewal_date'):
+            if not str(c0.get(fk) or '').strip() and str(fb.get(fk) or '').strip():
+                c0[fk] = fb[fk]
+        if not c0.get('coverage_amount'):
+            c0['coverage_amount'] = _extract_coverage_from_policy_text(extracted_text, category=c0.get('category') or '')[:40]
+        if _parse_float_amount(c0.get('annual_premium')) <= 0 and _parse_float_amount(fb.get('annual_premium')) > 0:
+            c0['annual_premium'] = fb['annual_premium']
+    elif cleaned:
+        for c_it in cleaned:
+            if not c_it.get('coverage_amount') and len(cleaned) == 1:
+                c_it['coverage_amount'] = _extract_coverage_from_policy_text(extracted_text, category=c_it.get('category') or '')[:40]
     return cleaned or fallback
 
 
@@ -1316,6 +1590,35 @@ def dispatch_single_file_to_crm_modules(
             default_member_name=default_member,
             relation_hint=relation_hint,
         )
+        # Hybrid PDF safety net for WorkBuddy/ZIP/KB synced policy PDFs missing coverage_amount
+        if PurePosixPath(file_name.replace('\\', '/')).suffix.lower() == '.pdf' and (
+            not policies or not str(policies[0].get('coverage_amount') or '').strip()
+        ):
+            try:
+                fid = file_meta.get('file_id')
+                f_row = db.get(Record, fid) if fid else None
+                if f_row and f_row.kind == 'crm_file':
+                    fp_disk = dict(f_row.payload or {})
+                    folder = Path(app.state.data_dir) / 'crm-files'
+                    disk_p = folder / str(fp_disk.get('disk_name') or '')
+                    storage = getattr(app.state, 'storage', None)
+                    pdf_raw = storage.read_bytes(fp_disk, disk_p, db=db) if storage is not None else (disk_p.read_bytes() if disk_p.is_file() else None)
+                    if pdf_raw:
+                        from .service import cache_crm_file_extraction
+                        policies, _ = supplement_policy_pdf_with_vision(
+                            app,
+                            db,
+                            file_name=file_name,
+                            raw_bytes=pdf_raw,
+                            file_id=fid,
+                            current_text=extracted_text,
+                            parsed_items=policies,
+                            default_member_name=default_member,
+                            relation_hint=relation_hint,
+                            cache_fn=cache_crm_file_extraction,
+                        )
+            except Exception:
+                pass
         for pol in policies:
             _, created = upsert_auto_policy_record(
                 db,

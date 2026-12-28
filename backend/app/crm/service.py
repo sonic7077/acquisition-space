@@ -37,6 +37,7 @@ from .ai_pipeline import (
     generate_product_recommendation,
     get_owner_manual_context,
     infer_source_from_tags,
+    is_raw_chat_markdown_summary,
     normalize_conversation_item,
     parse_media_filename_meta,
     process_wechat_conversation,
@@ -1086,6 +1087,9 @@ def archive_customer_exchange_media(
         is_med_hint = category_hint == 'medical' or 'medical' in doc_type or any(
             k in safe_fname.lower() for k in ('体检', '病历', '化验', '检验', '超声', '病理', '住院', '出院', '门诊')
         )
+        is_pol_hint = category_hint == 'policy' or 'policy' in doc_type or any(
+            k in safe_fname.lower() for k in ('保单', '保险合同', '电子保单', '医疗保险', 'e生保')
+        )
         ex_res = extract_attachment_text(
             app,
             db,
@@ -1093,7 +1097,7 @@ def archive_customer_exchange_media(
             raw_bytes=raw_bytes,
             enable_vision=True,
             prefer_vision=is_med_hint,
-            max_chars=36000 if is_med_hint else 16000,
+            max_chars=36000 if is_med_hint else (30000 if is_pol_hint else 16000),
         )
         extracted_excerpt = str(ex_res.get('text') or '').strip()[:36000]
         extract_method = str(ex_res.get('method') or '').strip()
@@ -2915,6 +2919,27 @@ def reanalyze_customer_intent(app, db, user, customer_row: Record, *, audit_fn=N
     cp['ai_insight'] = insight_obj
     customer_row.payload = cp
     customer_row.updated_at = ts_now
+    # Also repair/upgrade any `wechat_daily` / `wechat_ai` follow-up rows whose summary still leaked raw chat markdown
+    daily_notes = analysis.get('daily_notes') or {}
+    for fu_row in followups:
+        fp = dict(fu_row.payload or {})
+        if fp.get('record_type') not in ('wechat_daily', 'wechat_ai'):
+            continue
+        day_k = str(fp.get('contact_date') or '')[:10]
+        d_note = daily_notes.get(day_k)
+        if not isinstance(d_note, dict):
+            continue
+        cur_sum = str(fp.get('summary') or '').strip()
+        if is_raw_chat_markdown_summary(cur_sum) or (analysis.get('ai_mode') == 'llm' and not fp.get('thought_analysis')):
+            fp['summary'] = str(d_note.get('summary') or cur_sum).strip()[:360]
+            if d_note.get('thought_analysis'):
+                fp['thought_analysis'] = str(d_note['thought_analysis']).strip()[:300]
+            if d_note.get('intent_analysis'):
+                fp['intent_analysis'] = str(d_note['intent_analysis']).strip()[:300]
+            if d_note.get('next_action'):
+                fp['next_action'] = str(d_note['next_action']).strip()[:240]
+            fu_row.payload = fp
+            fu_row.updated_at = ts_now
     purge_duplicate_chat_kb_docs(db, user, customer_id=customer_row.id, category_id=cp.get('kb_category_id'))
     db.flush()
     if audit_fn:
