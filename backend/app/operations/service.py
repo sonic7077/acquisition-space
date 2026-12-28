@@ -1914,6 +1914,26 @@ class VcatOperationsService:
         if info.get("source") == "external_url" and info.get("external_url"):
             return {"mode": "redirect", "url": info["external_url"], "filename": info["filename"]}
         local_file = find_local_gui_installer(data_dir, os_key)
+        # Prefer Tencent COS 302 direct download when COS is active and synced with matching size
+        if data_dir is not None:
+            try:
+                from pathlib import Path as _Path
+                from ..local_workshop.packs import resolve_cos_agent_installer_redirect
+
+                cos_url = resolve_cos_agent_installer_redirect(
+                    _Path(data_dir),
+                    os_key,
+                    local_file=local_file,
+                )
+                if cos_url:
+                    return {
+                        "mode": "redirect",
+                        "url": cos_url,
+                        "filename": spec["filename"],
+                        "storage_mode": "oss",
+                    }
+            except Exception:
+                pass
         if local_file is not None:
             return {
                 "mode": "file",

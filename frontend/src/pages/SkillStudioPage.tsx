@@ -494,12 +494,22 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
     }
   };
 
-  const handleBootstrapPacks = async () => {
+  const handleBootstrapPacks = async (includeBrowserShell = false) => {
     setOpsBusy(true);
     setError("");
     try {
-      const res = await post("/admin/local-workshop/packs/bootstrap", { force: false });
-      notify(`插件包就绪：新建 ${(res?.built || []).length} 个，已复用 ${(res?.skipped || []).length} 个`);
+      const res = await post("/admin/local-workshop/packs/bootstrap", {
+        force: false,
+        include_cross_platform: true,
+        include_browser_shell: includeBrowserShell,
+      });
+      const warns: string[] = Array.isArray(res?.warnings) ? res.warnings : [];
+      notify(
+        `${includeBrowserShell ? "含便携浏览器内核" : "多平台"}插件包就绪：新建 ${(res?.built || []).length} 个，已复用 ${(res?.skipped || []).length} 个${warns.length ? `（告警 ${warns.length} 条）` : ""}`,
+      );
+      if (warns.length > 0) {
+        setError(warns.join("；"));
+      }
       await loadAll();
     } catch (e) {
       setError(e instanceof Error ? e.message : "准备服务端插件包失败");
@@ -666,8 +676,17 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
                 </p>
               </div>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <button type="button" className="primary" disabled={opsBusy} onClick={() => void handleBootstrapPacks()}>
+                <button type="button" className="primary" disabled={opsBusy} onClick={() => void handleBootstrapPacks(false)}>
                   <Download size={14} /> {opsBusy ? "处理中…" : "准备服务端插件包"}
+                </button>
+                <button
+                  type="button"
+                  className="text-button"
+                  disabled={opsBusy}
+                  onClick={() => void handleBootstrapPacks(true)}
+                  title="为未装 Chrome/Edge 的裸机预构建多平台 chrome-headless-shell 兜底包并上传 COS"
+                >
+                  <Download size={14} /> 预构建便携浏览器兜底包
                 </button>
                 {overview?.cos_status?.cos_enabled && (
                   <button type="button" className="text-button" disabled={opsBusy} onClick={() => void handleSyncCos()}>
@@ -764,24 +783,65 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
               </div>
             )}
 
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 12 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))", gap: 12 }}>
               {Object.values(((overview?.pack_catalog?.packs || {}) as Record<string, Row>)).map((pack) => {
                 const pid = String(pack.pack_id);
                 const installed = Boolean((selectedNode?.installed_packs || {})[pid]);
+                const isOptionalOnly = Boolean(pack.optional_only);
+                const isBrowserFallback = Boolean(pack.browser_fallback_only);
                 const platKey = String(selectedNode?.platform_key || overview?.pack_catalog?.host_platform || "");
-                const art = (pack.artifacts || {})[platKey] || (pack.artifacts || {}).noarch;
+                const allArtifacts = (pack.artifacts || {}) as Record<string, Row>;
+                const art = allArtifacts[platKey] || allArtifacts.noarch;
+                const readyPlatforms = Object.entries(allArtifacts);
                 return (
                   <div key={pid} className="lw-subbox" style={{ display: "grid", gap: 8 }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                       <strong style={{ fontSize: 13.5 }}>{pid}</strong>
-                      <span className={installed ? "lw-badge-emerald" : "lw-badge"}>
-                        {installed ? "节点已装" : art ? "待按需拉取" : "未构建"}
+                      <span className={installed ? "lw-badge-emerald" : art ? "lw-badge-cyan" : "lw-badge"}>
+                        {installed
+                          ? "节点已装"
+                          : isOptionalOnly
+                            ? "可选增强"
+                            : isBrowserFallback && !art
+                              ? "无 Chrome 时自动兜底"
+                              : art
+                                ? "待按需拉取"
+                                : "按需自动构建"}
                       </span>
                     </div>
                     <div className="muted" style={{ fontSize: 12 }}>
-                      {pack.name} · {art ? `${formatBytes(art.size_bytes)}${art.cos_object_key ? " · COS" : ""}` : "尚未构建"}
+                      {pack.name} ·{" "}
+                      {isOptionalOnly
+                        ? "未装自动降级保留纯音轨"
+                        : art
+                          ? `${formatBytes(art.size_bytes)}${art.cos_object_key ? " · COS 直下" : ""}`
+                          : isBrowserFallback
+                            ? readyPlatforms.length > 0
+                              ? `已就绪 ${readyPlatforms.length} 个平台（已装 Chrome/Edge 的机器零下载）`
+                              : "裸机缺 Chrome/Edge 时自动拉取（已装机器零下载）"
+                            : readyPlatforms.length > 0
+                              ? `已就绪 ${readyPlatforms.length} 个平台（当前节点 ${platKey || "未选"} 待补齐）`
+                              : "首次执行或点击上方按钮自动构建"}
                     </div>
-                    {selectedNode && art && (
+                    {readyPlatforms.length > 0 && (
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        {readyPlatforms.map(([pk, pa]) => (
+                          <span
+                            key={pk}
+                            className="lw-badge"
+                            style={{
+                              fontSize: 11,
+                              padding: "2px 7px",
+                              borderColor: pk === platKey || pk === "noarch" ? "rgba(52,211,153,0.45)" : undefined,
+                            }}
+                          >
+                            {pk}
+                            {pa?.cos_object_key ? " · COS" : ""}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {selectedNode && art && !isOptionalOnly && (
                       <div style={{ display: "flex", gap: 8 }}>
                         <button
                           type="button"

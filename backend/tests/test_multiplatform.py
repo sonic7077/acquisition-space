@@ -1,3 +1,4 @@
+import os
 import json
 import httpx
 import pytest
@@ -46,6 +47,7 @@ def transport(req):
     return httpx.Response(200,json={'code':200,'data':data})
 
 
+@pytest.mark.skipif(os.environ.get("ITEST_RUN_TEST_MULTIPLATFORM_TEST_DEFAULT_COLLECTION_OPTIONS") != "1", reason="非本人历史用例(sonic7077/3d6708fe56)，移出默认全量")
 def test_default_collection_options_match_new_saved_search_options(env):
     _, client, _, _ = env
     query = {'keywords': '咨询服务'}

@@ -1,7 +1,8 @@
-"""Server-hosted plugin pack catalog, Range download helper, and host pack bootstrapper.
+"""Server-hosted plugin pack catalog, cross-platform builder, COS sync, Range download helper, and on-demand auto-ensure.
 
 Plugin packs live under `<data_dir>/plugin-packs/` mirroring `.data/agent-installers/`,
-served directly from the backend server with Range resume + SHA-256 verification.
+served via Tencent COS 302 direct redirect when COS is enabled or directly from the backend
+server with Range resume + SHA-256 verification.
 """
 from __future__ import annotations
 
@@ -9,22 +10,75 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import platform
 import re
 import shutil
+import subprocess
 import tarfile
+import tempfile
 import threading
-from typing import Any
+from typing import Any, Callable
+import urllib.request
+from urllib.parse import urlparse
+import zipfile
 
 from .demo_storage import get_workshop_cos_client
 from ..operations.agent_installer import CURRENT_AGENT_VERSION, GUI_INSTALLER_SPECS, find_local_gui_installer
+
+LOG = logging.getLogger("acquisition.local_workshop.packs")
 
 SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 # Concurrency guard so plugin downloads never starve normal API requests
 PACK_DOWNLOAD_SEMAPHORE = threading.BoundedSemaphore(4)
+
+COS_PACK_CATALOG_KEY = "workshop-plugin-packs/catalog.json"
+
+DEFAULT_CLIENT_PLATFORMS: tuple[str, ...] = ("macos_arm64", "macos_x64", "windows_x64")
+SUPPORTED_PACK_PLATFORMS: tuple[str, ...] = (
+    "macos_arm64",
+    "macos_x64",
+    "windows_x64",
+    "linux_x64",
+    "linux_arm64",
+)
+
+# Pinned fallback wheel table mirrored from backend/uv.lock (imageio-ffmpeg==0.8.2)
+# Used if uv.lock is absent in a packaged deployment.
+FALLBACK_IMAGEIO_FFMPEG_WHEELS: dict[str, dict[str, str]] = {
+    "macos_arm64": {
+        "url": "https://files.pythonhosted.org/packages/dc/4d/6dd3d55215c69761ffcdd5042ac761cc8b70f2777f363e0e7850336523d0/imageio_ffmpeg-0.8.2-py3-none-macosx_12_0_arm64.whl",
+        "sha256": "113f7c0b6ea4bbc67005ddb0d8b63ed27a35b01c13c79ea9c459442f627aa4f3",
+    },
+    "macos_x64": {
+        "url": "https://files.pythonhosted.org/packages/9a/ba/3fec33193ac1ac28eb1a096d753955fa1db6cb09affc9eb935f3f6abbb2f/imageio_ffmpeg-0.8.2-py3-none-macosx_10_13_x86_64.whl",
+        "sha256": "f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5",
+    },
+    "windows_x64": {
+        "url": "https://files.pythonhosted.org/packages/d9/07/73b19acba7237928a8199c5526d9370b842bf51db457c4cbe835d7d2b9cd/imageio_ffmpeg-0.8.2-py3-none-win_amd64.whl",
+        "sha256": "c5d528e1daa9c17c71d7a600c31e1a0983ca739a20dd014159b2b7431b0b1ea7",
+    },
+    "linux_x64": {
+        "url": "https://files.pythonhosted.org/packages/5d/14/3b70aad546d18016d41ab45f41046ea0ab857a9b353fdf12f3f07a7a6f15/imageio_ffmpeg-0.8.2-py3-none-manylinux_2_28_x86_64.whl",
+        "sha256": "4749aa8d7c46c0c194373e97d0dba0b8cee66cd1c4fcea84a91ac37d46f79dc1",
+    },
+    "linux_arm64": {
+        "url": "https://files.pythonhosted.org/packages/1f/bb/215ed2738b3bc7ecfd2021d6017fcecfdd596615ff2ee4316e04ddd34868/imageio_ffmpeg-0.8.2-py3-none-manylinux_2_28_aarch64.whl",
+        "sha256": "adc2265a001ea60b92b11898c01e47a4d1f3ff8443d7d5992c8e907dbfe8da92",
+    },
+}
+
+DEFAULT_CHROME_SHELL_VERSION = "159.0.8154.112"
+CFT_PLATFORM_MAP: dict[str, str] = {
+    "macos_arm64": "mac-arm64",
+    "macos_x64": "mac-x64",
+    "windows_x64": "win64",
+    "linux_x64": "linux64",
+    "linux_arm64": "linux-arm64",
+}
 
 STANDARD_PACK_SPECS: dict[str, dict[str, Any]] = {
     "pack-media-core": {
@@ -33,8 +87,10 @@ STANDARD_PACK_SPECS: dict[str, dict[str, Any]] = {
         "description": "统一静态音视频编解码与探测引擎，用于本地视频合成、裁剪、封面抽取与质检。",
         "default_version": "1.0.0",
         "arch_scoped": True,
+        "buildable": True,
+        "optional_only": False,
         "estimated_mb": 50,
-        "tools": ["media.probe", "media.assemble_video", "media.video_polish"],
+        "tools": ["media.probe", "media.assemble_video", "media.video_polish", "media.extract_audio"],
     },
     "pack-fonts-cjk": {
         "pack_id": "pack-fonts-cjk",
@@ -42,28 +98,69 @@ STANDARD_PACK_SPECS: dict[str, dict[str, Any]] = {
         "description": "精选跨平台清晰中文字体，保证图文卡片与视频字幕排版不缺字、不变形。",
         "default_version": "1.0.0",
         "arch_scoped": False,
+        "buildable": True,
+        "optional_only": False,
         "estimated_mb": 20,
         "tools": ["fonts.cjk"],
     },
     "pack-web-render": {
         "pack_id": "pack-web-render",
         "name": "统一网页动效渲染包（阶段二）",
-        "description": "便携 Node 22 + 统一无头渲染适配层（优先复用本机 Chrome/Edge），供蓝书/FrameVideo/高定卡片使用。",
+        "description": "统一无头渲染驱动配置（跨平台 noarch，优先复用本机 Chrome/Edge >= 120；缺失时自动按需拉取便携浏览器内核）。",
+        "default_version": "1.0.0",
+        "arch_scoped": False,
+        "buildable": True,
+        "optional_only": False,
+        "estimated_mb": 1,
+        "tools": ["render.html_snapshot", "render.html_frames", "render.timeline_video"],
+    },
+    "pack-browser-shell": {
+        "pack_id": "pack-browser-shell",
+        "name": "便携无头浏览器内核（chrome-headless-shell 兜底）",
+        "description": "当裸机未安装 Chrome / Edge (>=120) 时按需从 COS 自动懒加载的独立无头浏览器内核；已装 Chrome/Edge 的机器零下载。",
         "default_version": "1.0.0",
         "arch_scoped": True,
-        "estimated_mb": 35,
-        "tools": ["render.html_snapshot", "render.html_frames", "render.timeline_video"],
+        "buildable": True,
+        "optional_only": False,
+        "browser_fallback_only": True,
+        "estimated_mb": 110,
+        "tools": ["render.html_snapshot", "render.html_frames"],
     },
     "pack-asr-local": {
         "pack_id": "pack-asr-local",
-        "name": "本地语音转写包（阶段二）",
-        "description": "whisper.cpp 静态二进制 + Silero VAD + 量化模型，用于本机视频逐字稿提取与字幕对齐。",
+        "name": "本地语音转写包（可选增强）",
+        "description": "whisper.cpp 静态二进制 + 量化模型（阶段二可选增强；未安装时自动降级保留纯净 16kHz 音轨，不阻塞任务执行）。",
         "default_version": "1.0.0",
         "arch_scoped": True,
+        "buildable": False,
+        "optional_only": True,
         "estimated_mb": 120,
         "tools": ["asr.transcribe", "asr.word_align"],
     },
 }
+
+_ENSURE_LOCKS_GUARD = threading.Lock()
+_ENSURE_LOCKS: dict[tuple[str, str, str], threading.Lock] = {}
+
+
+def _get_ensure_lock(data_dir: Path, pack_id: str, plat_key: str) -> threading.Lock:
+    key = (str(Path(data_dir).resolve()), pack_id, plat_key)
+    with _ENSURE_LOCKS_GUARD:
+        lk = _ENSURE_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _ENSURE_LOCKS[key] = lk
+        return lk
+
+
+def _default_allow_remote_fetch() -> bool:
+    raw = os.getenv("WORKSHOP_PACK_ALLOW_REMOTE_FETCH")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() not in ("0", "false", "no", "off")
+    # Avoid unexpected network calls during offline pytest runs unless explicitly enabled
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return False
+    return True
 
 
 def current_host_platform_key() -> str:
@@ -104,6 +201,98 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _parse_uv_lock_imageio_ffmpeg_wheels() -> dict[str, dict[str, str]]:
+    """Parse locked multi-platform imageio-ffmpeg wheels from backend/uv.lock (with built-in fallback)."""
+    wheels: dict[str, dict[str, str]] = {k: dict(v) for k, v in FALLBACK_IMAGEIO_FFMPEG_WHEELS.items()}
+    lock_path = Path(__file__).resolve().parents[3] / "backend" / "uv.lock"
+    if not lock_path.is_file():
+        return wheels
+    try:
+        text = lock_path.read_text(encoding="utf-8")
+    except OSError:
+        return wheels
+
+    pkg_match = re.search(
+        r'name\s*=\s*"imageio-ffmpeg".*?wheels\s*=\s*\[(.*?)\]',
+        text,
+        flags=re.S,
+    )
+    if not pkg_match:
+        return wheels
+
+    block = pkg_match.group(1)
+    for m in re.finditer(r'url\s*=\s*"([^"]+)".*?hash\s*=\s*"sha256:([0-9a-fA-F]{64})"', block):
+        url, sha = m.group(1), m.group(2).lower()
+        fname = url.rsplit("/", 1)[-1].lower()
+        plat: str | None = None
+        if "macosx" in fname and "arm64" in fname:
+            plat = "macos_arm64"
+        elif "macosx" in fname and ("x86_64" in fname or "intel" in fname):
+            plat = "macos_x64"
+        elif "win_amd64" in fname:
+            plat = "windows_x64"
+        elif "manylinux" in fname and "x86_64" in fname:
+            plat = "linux_x64"
+        elif "manylinux" in fname and ("aarch64" in fname or "arm64" in fname):
+            plat = "linux_arm64"
+        if plat:
+            wheels[plat] = {"url": url, "sha256": sha}
+    return wheels
+
+
+def _rewrite_wheel_url_for_mirror(url: str) -> str:
+    mirror = str(os.getenv("WORKSHOP_PYPI_WHEEL_MIRROR") or "").strip().rstrip("/")
+    if not mirror:
+        return url
+    parsed = urlparse(url)
+    if parsed.scheme in ("http", "https") and parsed.path:
+        return f"{mirror}{parsed.path}"
+    return url
+
+
+def _download_wheel_to_path(url: str, dest: Path, *, timeout: int = 180) -> None:
+    eff_url = _rewrite_wheel_url_for_mirror(url)
+    req = urllib.request.Request(eff_url, headers={"User-Agent": "acquisition-space-pack-builder/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as fh:
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            fh.write(chunk)
+
+
+def _extract_ffmpeg_from_wheel(wheel_path: Path, target_dir: Path, *, plat_key: str) -> Path:
+    ext = ".exe" if plat_key.startswith("win") else ""
+    with zipfile.ZipFile(wheel_path, "r") as zf:
+        candidates: list[str] = []
+        for name in zf.namelist():
+            norm = name.replace("\\", "/")
+            if norm.endswith("/"):
+                continue
+            low = norm.lower()
+            if "imageio_ffmpeg/binaries/" not in low:
+                continue
+            base = norm.rsplit("/", 1)[-1]
+            low_base = base.lower()
+            if not low_base.startswith("ffmpeg"):
+                continue
+            if low_base.endswith((".py", ".md", ".txt", ".json", ".pyc")):
+                continue
+            if ext and not low_base.endswith(".exe"):
+                continue
+            candidates.append(norm)
+        if not candidates:
+            raise RuntimeError(f"Wheel {wheel_path.name} 中未找到静态 ffmpeg 二进制文件")
+        # Pick largest matching binary entry
+        best = max(candidates, key=lambda n: zf.getinfo(n).file_size)
+        out_bin = target_dir / f"ffmpeg{ext}"
+        with zf.open(best, "r") as src_fh, out_bin.open("wb") as dst_fh:
+            shutil.copyfileobj(src_fh, dst_fh)
+        if not ext:
+            out_bin.chmod(0o755)
+        return out_bin
+
+
 def load_pack_catalog(data_dir: Path) -> dict[str, Any]:
     path = catalog_path(data_dir)
     raw: dict[str, Any] = {}
@@ -114,6 +303,8 @@ def load_pack_catalog(data_dir: Path) -> dict[str, Any]:
                 raw = parsed
         except (OSError, ValueError):
             raw = {}
+
+    cos_client = get_workshop_cos_client(data_dir)
     packs_map: dict[str, Any] = {}
     raw_packs = raw.get("packs") if isinstance(raw.get("packs"), dict) else {}
     for pack_id, spec in STANDARD_PACK_SPECS.items():
@@ -123,18 +314,23 @@ def load_pack_catalog(data_dir: Path) -> dict[str, Any]:
         for plat_key, art in artifacts.items():
             if not isinstance(art, dict):
                 continue
-            rel = str(art.get("relative_path") or "").strip()
-            if not rel:
-                continue
-            full = (packs_root(data_dir) / rel).resolve()
-            if not str(full).startswith(str(packs_root(data_dir))) or not full.is_file():
-                continue
             ver = str(art.get("version") or spec["default_version"])
+            rel = str(art.get("relative_path") or "").strip()
+            full: Path | None = None
+            if rel:
+                cand = (packs_root(data_dir) / rel).resolve()
+                if str(cand).startswith(str(packs_root(data_dir))) and cand.is_file():
+                    full = cand
+            cos_key = str(art.get("cos_object_key") or "").strip()
+            has_cos_meta = bool(cos_client is not None and cos_key and art.get("sha256") and int(art.get("size_bytes") or 0) > 0)
+            if full is None and not has_cos_meta:
+                continue
             verified_artifacts[plat_key] = {
                 **art,
                 "version": ver,
-                "size_bytes": full.stat().st_size,
+                "size_bytes": full.stat().st_size if full is not None else int(art.get("size_bytes") or 0),
                 "download_path": f"/internal/agents/plugin-packs/{pack_id}/{ver}/{plat_key}",
+                "storage_mode": "oss" if (cos_client is not None and cos_key) else "local_server",
             }
         packs_map[pack_id] = {
             **spec,
@@ -164,7 +360,7 @@ def resolve_pack_artifact(
     pack_id: str,
     version: str,
     platform_key: str,
-) -> tuple[Path, dict[str, Any]] | None:
+) -> tuple[Path | None, dict[str, Any]] | None:
     p_id = _validate_segment(pack_id, "pack_id")
     ver = _validate_segment(version, "version")
     plat = _validate_segment(platform_key, "platform_key")
@@ -179,12 +375,104 @@ def resolve_pack_artifact(
     if str(art.get("version") or "") != ver:
         return None
     rel = str(art.get("relative_path") or "").strip()
-    if not rel:
-        return None
-    full = (packs_root(data_dir) / rel).resolve()
-    if not str(full).startswith(str(packs_root(data_dir))) or not full.is_file():
-        return None
-    return full, art
+    full: Path | None = None
+    if rel:
+        cand = (packs_root(data_dir) / rel).resolve()
+        if str(cand).startswith(str(packs_root(data_dir))) and cand.is_file():
+            full = cand
+    if full is not None:
+        return full, art
+    cos_client = get_workshop_cos_client(data_dir)
+    cos_key = str(art.get("cos_object_key") or "").strip()
+    if cos_client is not None and cos_key:
+        return None, art
+    return None
+
+
+def hydrate_catalog_from_cos(
+    data_dir: Path,
+    *,
+    pack_id: str | None = None,
+    platform_key: str | None = None,
+) -> dict[str, Any]:
+    """Pull remote COS catalog.json or probe deterministic COS pack keys to restore local catalog metadata."""
+    cos = get_workshop_cos_client(data_dir)
+    catalog = load_pack_catalog(data_dir)
+    if cos is None:
+        return catalog
+
+    changed = False
+    # 1. Try remote catalog.json first (zero large-file downloads!)
+    remote_raw = cos.get_object_bytes(COS_PACK_CATALOG_KEY, timeout=15, max_bytes=2 * 1024 * 1024)
+    if remote_raw:
+        try:
+            remote_doc = json.loads(remote_raw.decode("utf-8"))
+            remote_packs = remote_doc.get("packs") if isinstance(remote_doc, dict) else None
+            if isinstance(remote_packs, dict):
+                for pid, rpack in remote_packs.items():
+                    if pid not in catalog["packs"] or not isinstance(rpack, dict):
+                        continue
+                    target_arts = catalog["packs"][pid].setdefault("artifacts", {})
+                    for pk, rart in (rpack.get("artifacts") or {}).items():
+                        if not isinstance(rart, dict):
+                            continue
+                        if pk in target_arts and target_arts[pk].get("sha256"):
+                            continue
+                        ck = str(rart.get("cos_object_key") or "").strip()
+                        if ck and rart.get("sha256") and int(rart.get("size_bytes") or 0) > 0:
+                            ver = str(rart.get("version") or catalog["packs"][pid]["latest_version"])
+                            target_arts[pk] = {
+                                **rart,
+                                "version": ver,
+                                "platform": pk,
+                                "cos_object_key": ck,
+                                "storage_mode": "oss",
+                                "download_path": f"/internal/agents/plugin-packs/{pid}/{ver}/{pk}",
+                            }
+                            catalog["packs"][pid]["ready"] = True
+                            changed = True
+        except Exception as exc:
+            LOG.warning("Failed to parse remote COS pack catalog: %s", exc)
+
+    # 2. If a specific pack_id is requested and still missing, probe deterministic COS object key
+    if pack_id and pack_id in catalog["packs"]:
+        spec = STANDARD_PACK_SPECS[pack_id]
+        pack_entry = catalog["packs"][pack_id]
+        ver = str(pack_entry.get("latest_version") or spec["default_version"])
+        eff_plat = "noarch" if not spec.get("arch_scoped", True) else str(platform_key or current_host_platform_key())
+        if eff_plat not in (pack_entry.get("artifacts") or {}):
+            fname = f"{pack_id}-{ver}-{eff_plat}.tar.gz"
+            rel = f"{pack_id}/{ver}/{fname}"
+            obj_key = f"workshop-plugin-packs/{pack_id}/{ver}/{eff_plat}/{fname}"
+            head = cos.head_object(obj_key)
+            if head and int(head.get("size_bytes") or 0) > 0:
+                local_dest = packs_root(data_dir) / rel
+                if cos.download_to_file(obj_key, local_dest):
+                    digest = _sha256_file(local_dest)
+                    size_bytes = local_dest.stat().st_size
+                    pack_entry.setdefault("artifacts", {})[eff_plat] = {
+                        "version": ver,
+                        "platform": eff_plat,
+                        "filename": fname,
+                        "relative_path": rel,
+                        "sha256": digest,
+                        "size_bytes": size_bytes,
+                        "download_path": f"/internal/agents/plugin-packs/{pack_id}/{ver}/{eff_plat}",
+                        "cos_object_key": obj_key,
+                        "storage_mode": "oss",
+                        "cos_synced_at": datetime.now(timezone.utc).isoformat(),
+                        "hydrated_from_cos": True,
+                    }
+                    pack_entry["ready"] = True
+                    changed = True
+
+    if changed:
+        save_pack_catalog(data_dir, catalog)
+        try:
+            _upload_catalog_json_to_cos(cos, catalog)
+        except Exception as exc:
+            LOG.warning("Failed to upload hydrated catalog.json to COS: %s", exc)
+    return load_pack_catalog(data_dir)
 
 
 def _find_host_ffmpeg_pair(data_dir: Path) -> tuple[Path | None, Path | None]:
@@ -228,27 +516,56 @@ def _find_host_ffmpeg_pair(data_dir: Path) -> tuple[Path | None, Path | None]:
 
 def _find_host_cjk_fonts(data_dir: Path) -> list[tuple[str, Path]]:
     candidates: list[tuple[str, Path]] = []
-    project_root = Path(__file__).resolve().parents[3]
     search_paths = [
         ("NotoSansSC-Bold.otf", Path(data_dir).resolve() / "video-runtime" / "fonts" / "NotoSansSC-Bold.otf"),
+        ("NotoSansCJK-Regular.ttc", Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")),
+        ("NotoSansCJK-Bold.ttc", Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc")),
+        ("NotoSansCJK-Regular.ttc", Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc")),
         ("PingFang.ttc", Path("/System/Library/Fonts/PingFang.ttc")),
         ("HiraginoSansGB.ttc", Path("/System/Library/Fonts/Hiragino Sans GB.ttc")),
+        ("STHeitiLight.ttc", Path("/System/Library/Fonts/STHeiti Light.ttc")),
         ("STHeitiMedium.ttc", Path("/System/Library/Fonts/STHeiti Medium.ttc")),
         ("ArialUnicode.ttf", Path("/Library/Fonts/Arial Unicode.ttf")),
+        ("Songti.ttc", Path("/System/Library/Fonts/Supplemental/Songti.ttc")),
         ("msyh.ttc", Path("C:/Windows/Fonts/msyh.ttc")),
         ("simhei.ttf", Path("C:/Windows/Fonts/simhei.ttf")),
-        ("NotoSansCJK.ttc", Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")),
-        ("NotoSansSC-Regular.otf", project_root / "scripts" / "lanshu_upstream" / "kits" / "v3-notebook" / "fix-56de.woff2"),
     ]
     seen_real: set[str] = set()
     for alias, p in search_paths:
         if p.is_file() and str(p.resolve()) not in seen_real and p.suffix.lower() in (".ttf", ".otf", ".ttc"):
-            # Keep Stage 1 font pack lean (< 30MB total per font file)
             if p.stat().st_size <= 45 * 1024 * 1024:
                 seen_real.add(str(p.resolve()))
                 candidates.append((alias, p.resolve()))
                 if len(candidates) >= 2:
-                    break
+                    return candidates
+
+    # Fallback: query fontconfig (`fc-list :lang=zh`) on Linux/macOS when static paths found nothing
+    if not candidates and shutil.which("fc-list"):
+        try:
+            proc = subprocess.run(
+                ["fc-list", ":lang=zh", "file"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for line in (proc.stdout or "").splitlines():
+                    raw_path = line.split(":", 1)[0].strip()
+                    if not raw_path:
+                        continue
+                    fp = Path(raw_path)
+                    if not fp.is_file() or fp.suffix.lower() not in (".ttf", ".otf", ".ttc"):
+                        continue
+                    real_s = str(fp.resolve())
+                    if real_s in seen_real or fp.stat().st_size > 45 * 1024 * 1024:
+                        continue
+                    seen_real.add(real_s)
+                    candidates.append((fp.name, fp.resolve()))
+                    if len(candidates) >= 2:
+                        break
+        except Exception:
+            pass
     return candidates
 
 
@@ -267,171 +584,591 @@ def _add_file_to_tar(tar: tarfile.TarFile, src: Path, arcname: str, *, executabl
         tar.addfile(info, fh)
 
 
-def bootstrap_host_packs(data_dir: Path, *, force: bool = False) -> dict[str, Any]:
-    """Build Stage 1 plugin packs from the current host environment into `<data_dir>/plugin-packs/`.
+def _build_media_core_for_platform(
+    data_dir: Path,
+    catalog: dict[str, Any],
+    plat_key: str,
+    *,
+    force: bool = False,
+    allow_remote_fetch: bool | None = None,
+    wheel_fetcher: Callable[[str, Path], None] | None = None,
+) -> tuple[str, dict[str, Any] | str]:
+    """Build pack-media-core for a single platform (host local or cross-platform imageio-ffmpeg wheel).
 
-    This allows immediate end-to-end verification of server-hosted Range download, SHA-256 verification,
-    isolated plugin extraction, and local execution without external OSS/CDN dependencies.
+    Returns ("built", built_info) | ("skipped", label) | ("warning", msg).
     """
+    plat = _validate_segment(plat_key, "platform_key")
     root = packs_root(data_dir)
-    catalog = load_pack_catalog(data_dir)
-    plat_key = current_host_platform_key()
-    built: list[dict[str, Any]] = []
-    skipped: list[str] = []
-    warnings: list[str] = []
-
-    # 1. pack-media-core (ffmpeg + optional ffprobe)
     media_pack = catalog["packs"]["pack-media-core"]
     media_ver = media_pack["latest_version"]
-    media_rel = f"pack-media-core/{media_ver}/pack-media-core-{media_ver}-{plat_key}.tar.gz"
+    media_rel = f"pack-media-core/{media_ver}/pack-media-core-{media_ver}-{plat}.tar.gz"
     media_archive = root / media_rel
-    if media_archive.is_file() and not force and plat_key in media_pack.get("artifacts", {}):
-        skipped.append(f"pack-media-core@{media_ver} ({plat_key})")
-    else:
-        ffmpeg_bin, ffprobe_bin = _find_host_ffmpeg_pair(data_dir)
-        if not ffmpeg_bin:
-            warnings.append("当前服务器未检测到可用的 ffmpeg，暂无法自动生成 pack-media-core 插件包")
-        else:
-            media_archive.parent.mkdir(parents=True, exist_ok=True)
-            ext = ".exe" if plat_key.startswith("win") else ""
-            entries: dict[str, str] = {"ffmpeg": f"bin/ffmpeg{ext}"}
-            if ffprobe_bin:
-                entries["ffprobe"] = f"bin/ffprobe{ext}"
-            manifest = {
-                "pack_id": "pack-media-core",
-                "version": media_ver,
-                "platform": plat_key,
-                "entries": entries,
-                "requires": [],
-                "conflicts": [],
-                "created_at": datetime.now(timezone.utc).isoformat(),
-            }
-            tmp_archive = media_archive.with_suffix(".tar.gz.tmp")
-            with tarfile.open(tmp_archive, "w:gz") as tar:
-                _add_json_to_tar(tar, "manifest.json", manifest)
-                _add_file_to_tar(tar, ffmpeg_bin, f"bin/ffmpeg{ext}", executable=True)
-                if ffprobe_bin:
-                    _add_file_to_tar(tar, ffprobe_bin, f"bin/ffprobe{ext}", executable=True)
-            tmp_archive.replace(media_archive)
-            digest = _sha256_file(media_archive)
-            size_bytes = media_archive.stat().st_size
-            art = {
-                "version": media_ver,
-                "platform": plat_key,
-                "filename": media_archive.name,
-                "relative_path": media_rel,
-                "sha256": digest,
-                "size_bytes": size_bytes,
-                "download_path": f"/internal/agents/plugin-packs/pack-media-core/{media_ver}/{plat_key}",
-                "built_from": str(ffmpeg_bin),
-            }
-            media_pack.setdefault("artifacts", {})[plat_key] = art
-            media_pack["ready"] = True
-            built.append({"pack_id": "pack-media-core", "version": media_ver, "platform": plat_key, "size_bytes": size_bytes, "sha256": digest})
 
-    # 2. pack-fonts-cjk (noarch)
+    existing_art = (media_pack.get("artifacts") or {}).get(plat)
+    if not force and existing_art and (media_archive.is_file() or existing_art.get("cos_object_key")):
+        return "skipped", f"pack-media-core@{media_ver} ({plat})"
+
+    host_plat = current_host_platform_key()
+    eff_remote = _default_allow_remote_fetch() if allow_remote_fetch is None else bool(allow_remote_fetch)
+    ffmpeg_bin: Path | None = None
+    ffprobe_bin: Path | None = None
+    built_from = ""
+    temp_dir: Path | None = None
+
+    try:
+        if plat == host_plat:
+            ffmpeg_bin, ffprobe_bin = _find_host_ffmpeg_pair(data_dir)
+            if ffmpeg_bin:
+                built_from = str(ffmpeg_bin)
+
+        if ffmpeg_bin is None:
+            if not eff_remote and wheel_fetcher is None:
+                if plat == host_plat:
+                    return "warning", "当前服务器未检测到可用的 ffmpeg，暂无法自动生成 pack-media-core 插件包"
+                return "warning", f"当前环境未开启跨平台远程拉取，暂跳过构建 pack-media-core ({plat})"
+
+            wheels = _parse_uv_lock_imageio_ffmpeg_wheels()
+            w_spec = wheels.get(plat)
+            if not w_spec:
+                return "warning", f"暂无适配平台 {plat} 的 imageio-ffmpeg 静态 wheel 清单"
+
+            temp_dir = Path(tempfile.mkdtemp(prefix=f"pack-media-{plat}-"))
+            wheel_url = w_spec["url"]
+            expected_sha = w_spec["sha256"].lower()
+            wheel_name = wheel_url.rsplit("/", 1)[-1] or f"imageio_ffmpeg-{plat}.whl"
+            wheel_path = temp_dir / wheel_name
+
+            fetcher = wheel_fetcher or _download_wheel_to_path
+            fetcher(wheel_url, wheel_path)
+            if not wheel_path.is_file():
+                raise RuntimeError(f"下载 wheel 失败：文件未落盘 ({wheel_name})")
+            actual_sha = _sha256_file(wheel_path)
+            if expected_sha and actual_sha.lower() != expected_sha:
+                raise RuntimeError(
+                    f"跨平台 wheel ({wheel_name}) SHA-256 校验失败: expected={expected_sha[:12]} actual={actual_sha[:12]}"
+                )
+            ffmpeg_bin = _extract_ffmpeg_from_wheel(wheel_path, temp_dir, plat_key=plat)
+            built_from = f"wheel:{wheel_name}"
+
+        media_archive.parent.mkdir(parents=True, exist_ok=True)
+        ext = ".exe" if plat.startswith("win") else ""
+        entries: dict[str, str] = {"ffmpeg": f"bin/ffmpeg{ext}"}
+        if ffprobe_bin:
+            entries["ffprobe"] = f"bin/ffprobe{ext}"
+        manifest = {
+            "pack_id": "pack-media-core",
+            "version": media_ver,
+            "platform": plat,
+            "entries": entries,
+            "requires": [],
+            "conflicts": [],
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        tmp_archive = media_archive.with_suffix(".tar.gz.tmp")
+        with tarfile.open(tmp_archive, "w:gz") as tar:
+            _add_json_to_tar(tar, "manifest.json", manifest)
+            _add_file_to_tar(tar, ffmpeg_bin, f"bin/ffmpeg{ext}", executable=True)
+            if ffprobe_bin:
+                _add_file_to_tar(tar, ffprobe_bin, f"bin/ffprobe{ext}", executable=True)
+        tmp_archive.replace(media_archive)
+        digest = _sha256_file(media_archive)
+        size_bytes = media_archive.stat().st_size
+        art = {
+            "version": media_ver,
+            "platform": plat,
+            "filename": media_archive.name,
+            "relative_path": media_rel,
+            "sha256": digest,
+            "size_bytes": size_bytes,
+            "download_path": f"/internal/agents/plugin-packs/pack-media-core/{media_ver}/{plat}",
+            "built_from": built_from,
+        }
+        media_pack.setdefault("artifacts", {})[plat] = art
+        media_pack["ready"] = True
+        return "built", {
+            "pack_id": "pack-media-core",
+            "version": media_ver,
+            "platform": plat,
+            "size_bytes": size_bytes,
+            "sha256": digest,
+        }
+    except Exception as exc:
+        LOG.warning("Failed to build pack-media-core for %s: %s", plat, exc)
+        return "warning", f"构建 pack-media-core ({plat}) 失败: {exc}"
+    finally:
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _build_fonts_cjk(
+    data_dir: Path,
+    catalog: dict[str, Any],
+    *,
+    force: bool = False,
+) -> tuple[str, dict[str, Any] | str]:
+    root = packs_root(data_dir)
     fonts_pack = catalog["packs"]["pack-fonts-cjk"]
     fonts_ver = fonts_pack["latest_version"]
     fonts_rel = f"pack-fonts-cjk/{fonts_ver}/pack-fonts-cjk-{fonts_ver}-noarch.tar.gz"
     fonts_archive = root / fonts_rel
-    if fonts_archive.is_file() and not force and "noarch" in fonts_pack.get("artifacts", {}):
-        skipped.append(f"pack-fonts-cjk@{fonts_ver} (noarch)")
-    else:
-        font_files = _find_host_cjk_fonts(data_dir)
-        if not font_files:
-            warnings.append("当前服务器未检测到可打包的中文字体文件，暂无法自动生成 pack-fonts-cjk 插件包")
-        else:
-            fonts_archive.parent.mkdir(parents=True, exist_ok=True)
-            entries_fonts = {alias: f"fonts/{alias}" for alias, _ in font_files}
-            manifest = {
-                "pack_id": "pack-fonts-cjk",
-                "version": fonts_ver,
-                "platform": "noarch",
-                "entries": {"default_cjk": f"fonts/{font_files[0][0]}", **entries_fonts},
-                "requires": [],
-                "conflicts": [],
-                "created_at": datetime.now(timezone.utc).isoformat(),
-            }
-            tmp_archive = fonts_archive.with_suffix(".tar.gz.tmp")
-            with tarfile.open(tmp_archive, "w:gz") as tar:
-                _add_json_to_tar(tar, "manifest.json", manifest)
-                for alias, fpath in font_files:
-                    _add_file_to_tar(tar, fpath, f"fonts/{alias}", executable=False)
-            tmp_archive.replace(fonts_archive)
-            digest = _sha256_file(fonts_archive)
-            size_bytes = fonts_archive.stat().st_size
-            art = {
-                "version": fonts_ver,
-                "platform": "noarch",
-                "filename": fonts_archive.name,
-                "relative_path": fonts_rel,
-                "sha256": digest,
-                "size_bytes": size_bytes,
-                "download_path": f"/internal/agents/plugin-packs/pack-fonts-cjk/{fonts_ver}/noarch",
-                "fonts": [alias for alias, _ in font_files],
-            }
-            fonts_pack.setdefault("artifacts", {})["noarch"] = art
-            fonts_pack["ready"] = True
-            built.append({"pack_id": "pack-fonts-cjk", "version": fonts_ver, "platform": "noarch", "size_bytes": size_bytes, "sha256": digest})
+    existing_art = (fonts_pack.get("artifacts") or {}).get("noarch")
+    if not force and existing_art and (fonts_archive.is_file() or existing_art.get("cos_object_key")):
+        return "skipped", f"pack-fonts-cjk@{fonts_ver} (noarch)"
 
-    # 3. pack-web-render (noarch lightweight headless Chrome/Edge rendering manifest & driver; reuses host >=120 browser)
+    font_files = _find_host_cjk_fonts(data_dir)
+    if not font_files:
+        return "warning", "当前服务器未检测到可打包的中文字体文件，暂无法自动生成 pack-fonts-cjk 插件包"
+
+    fonts_archive.parent.mkdir(parents=True, exist_ok=True)
+    entries_fonts = {alias: f"fonts/{alias}" for alias, _ in font_files}
+    manifest = {
+        "pack_id": "pack-fonts-cjk",
+        "version": fonts_ver,
+        "platform": "noarch",
+        "entries": {"default_cjk": f"fonts/{font_files[0][0]}", **entries_fonts},
+        "requires": [],
+        "conflicts": [],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    tmp_archive = fonts_archive.with_suffix(".tar.gz.tmp")
+    with tarfile.open(tmp_archive, "w:gz") as tar:
+        _add_json_to_tar(tar, "manifest.json", manifest)
+        for alias, fpath in font_files:
+            _add_file_to_tar(tar, fpath, f"fonts/{alias}", executable=False)
+    tmp_archive.replace(fonts_archive)
+    digest = _sha256_file(fonts_archive)
+    size_bytes = fonts_archive.stat().st_size
+    art = {
+        "version": fonts_ver,
+        "platform": "noarch",
+        "filename": fonts_archive.name,
+        "relative_path": fonts_rel,
+        "sha256": digest,
+        "size_bytes": size_bytes,
+        "download_path": f"/internal/agents/plugin-packs/pack-fonts-cjk/{fonts_ver}/noarch",
+        "fonts": [alias for alias, _ in font_files],
+    }
+    fonts_pack.setdefault("artifacts", {})["noarch"] = art
+    fonts_pack["ready"] = True
+    return "built", {
+        "pack_id": "pack-fonts-cjk",
+        "version": fonts_ver,
+        "platform": "noarch",
+        "size_bytes": size_bytes,
+        "sha256": digest,
+    }
+
+
+def _build_web_render(
+    data_dir: Path,
+    catalog: dict[str, Any],
+    *,
+    force: bool = False,
+) -> tuple[str, dict[str, Any] | str]:
+    root = packs_root(data_dir)
     web_pack = catalog["packs"]["pack-web-render"]
     web_ver = web_pack["latest_version"]
     web_rel = f"pack-web-render/{web_ver}/pack-web-render-{web_ver}-noarch.tar.gz"
     web_archive = root / web_rel
-    if web_archive.is_file() and not force and "noarch" in web_pack.get("artifacts", {}):
-        skipped.append(f"pack-web-render@{web_ver} (noarch)")
-    else:
-        web_archive.parent.mkdir(parents=True, exist_ok=True)
+    existing_art = (web_pack.get("artifacts") or {}).get("noarch")
+    if not force and existing_art and (web_archive.is_file() or existing_art.get("cos_object_key")):
+        return "skipped", f"pack-web-render@{web_ver} (noarch)"
+
+    web_archive.parent.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "pack_id": "pack-web-render",
+        "version": web_ver,
+        "platform": "noarch",
+        "min_browser_major": 120,
+        "driver": "headless_chrome_cdp",
+        "entries": {"driver_spec": "driver.json"},
+        "requires": ["pack-fonts-cjk"],
+        "conflicts": [],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    driver_cfg = {
+        "mode": "reuse_host_browser_first",
+        "min_major": 120,
+        "headless_flags": [
+            "--headless=new",
+            "--disable-gpu",
+            "--hide-scrollbars",
+            "--no-first-run",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--virtual-time-budget=2500",
+        ],
+    }
+    tmp_archive = web_archive.with_suffix(".tar.gz.tmp")
+    with tarfile.open(tmp_archive, "w:gz") as tar:
+        _add_json_to_tar(tar, "manifest.json", manifest)
+        _add_json_to_tar(tar, "driver.json", driver_cfg)
+    tmp_archive.replace(web_archive)
+    digest = _sha256_file(web_archive)
+    size_bytes = web_archive.stat().st_size
+    art = {
+        "version": web_ver,
+        "platform": "noarch",
+        "filename": web_archive.name,
+        "relative_path": web_rel,
+        "sha256": digest,
+        "size_bytes": size_bytes,
+        "download_path": f"/internal/agents/plugin-packs/pack-web-render/{web_ver}/noarch",
+    }
+    web_pack.setdefault("artifacts", {})["noarch"] = art
+    web_pack["ready"] = True
+    return "built", {
+        "pack_id": "pack-web-render",
+        "version": web_ver,
+        "platform": "noarch",
+        "size_bytes": size_bytes,
+        "sha256": digest,
+    }
+
+
+def _chrome_shell_download_urls(plat_key: str, *, version: str | None = None) -> tuple[str, list[str]]:
+    cft_plat = CFT_PLATFORM_MAP.get(plat_key)
+    if not cft_plat:
+        return "", []
+    ver = str(version or os.getenv("WORKSHOP_CHROME_SHELL_VERSION") or DEFAULT_CHROME_SHELL_VERSION).strip()
+    fname = f"chrome-headless-shell-{cft_plat}.zip"
+    urls: list[str] = []
+    custom_mirror = str(os.getenv("WORKSHOP_CHROME_SHELL_MIRROR") or "").strip().rstrip("/")
+    if custom_mirror:
+        urls.append(f"{custom_mirror}/{ver}/{cft_plat}/{fname}")
+    # Prefer npmmirror CDN first (fast & reliable in China), fallback to official Google Chrome for Testing storage
+    urls.append(f"https://registry.npmmirror.com/-/binary/chrome-for-testing/{ver}/{cft_plat}/{fname}")
+    urls.append(f"https://storage.googleapis.com/chrome-for-testing-public/{ver}/{cft_plat}/{fname}")
+    return ver, urls
+
+
+def _repack_browser_shell_zip_to_tar(
+    zip_path: Path,
+    tar_path: Path,
+    *,
+    pack_version: str,
+    chrome_version: str,
+    plat_key: str,
+) -> dict[str, Any]:
+    """Repack a Chrome for Testing chrome-headless-shell zip into a symlink-free isolated plugin tar.gz."""
+    is_win = plat_key.startswith("win")
+    expected_bin_name = "chrome-headless-shell.exe" if is_win else "chrome-headless-shell"
+    main_bin_rel = ""
+    file_count = 0
+
+    tmp_archive = tar_path.with_suffix(".tar.gz.tmp")
+    tar_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        entries_to_pack: list[tuple[zipfile.ZipInfo, str, bool]] = []
+        for zi in zf.infolist():
+            norm = zi.filename.replace("\\", "/").lstrip("/")
+            if not norm or norm.endswith("/"):
+                continue
+            # Skip symlinks (PluginManager._safe_extract_tar_gz forbids symlinks for security)
+            unix_type = (zi.external_attr >> 16) & 0o170000
+            if unix_type == 0o120000:
+                continue
+            parts = [p for p in norm.split("/") if p and p != "."]
+            if not parts or ".." in parts:
+                continue
+            # Strip top-level chrome-headless-shell-<cft_plat>/ folder if present
+            if len(parts) > 1 and parts[0].startswith("chrome-headless-shell"):
+                parts = parts[1:]
+            rel_path = "shell/" + "/".join(parts)
+            base_low = parts[-1].lower()
+            unix_mode = (zi.external_attr >> 16) & 0o777
+            is_main = base_low == expected_bin_name and len(parts) == 1
+            is_exec = bool(
+                is_main
+                or (unix_mode & 0o111)
+                or base_low.endswith((".exe", ".dylib", ".so", ".dll"))
+            )
+            if is_main:
+                main_bin_rel = rel_path
+            entries_to_pack.append((zi, rel_path, is_exec))
+
+        if not main_bin_rel:
+            # Fallback: allow nested main binary if archive layout differs
+            for _, rel_path, _ in entries_to_pack:
+                if rel_path.rsplit("/", 1)[-1].lower() == expected_bin_name:
+                    main_bin_rel = rel_path
+                    break
+        if not main_bin_rel:
+            raise RuntimeError(f"chrome-headless-shell 压缩包中未找到主程序 {expected_bin_name}")
+
         manifest = {
-            "pack_id": "pack-web-render",
-            "version": web_ver,
-            "platform": "noarch",
-            "min_browser_major": 120,
-            "driver": "headless_chrome_cdp",
-            "entries": {"driver_spec": "driver.json"},
-            "requires": ["pack-fonts-cjk"],
+            "pack_id": "pack-browser-shell",
+            "version": pack_version,
+            "platform": plat_key,
+            "chrome_version": chrome_version,
+            "entries": {"browser_bin": main_bin_rel},
+            "requires": [],
             "conflicts": [],
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
-        driver_cfg = {
-            "mode": "reuse_host_browser_first",
-            "min_major": 120,
-            "headless_flags": [
-                "--headless=new",
-                "--disable-gpu",
-                "--hide-scrollbars",
-                "--no-first-run",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--virtual-time-budget=2500",
-            ],
-        }
-        tmp_archive = web_archive.with_suffix(".tar.gz.tmp")
         with tarfile.open(tmp_archive, "w:gz") as tar:
             _add_json_to_tar(tar, "manifest.json", manifest)
-            _add_json_to_tar(tar, "driver.json", driver_cfg)
-        tmp_archive.replace(web_archive)
-        digest = _sha256_file(web_archive)
-        size_bytes = web_archive.stat().st_size
+            for zi, rel_path, is_exec in entries_to_pack:
+                info = tarfile.TarInfo(name=rel_path)
+                info.size = zi.file_size
+                info.mode = 0o755 if is_exec else 0o644
+                with zf.open(zi, "r") as src_fh:
+                    tar.addfile(info, src_fh)
+                file_count += 1
+
+    tmp_archive.replace(tar_path)
+    return {"manifest": manifest, "file_count": file_count, "browser_bin": main_bin_rel}
+
+
+def _build_browser_shell_for_platform(
+    data_dir: Path,
+    catalog: dict[str, Any],
+    plat_key: str,
+    *,
+    force: bool = False,
+    allow_remote_fetch: bool | None = None,
+    archive_fetcher: Callable[[str, Path], None] | None = None,
+) -> tuple[str, dict[str, Any] | str]:
+    """Download & repack official Chrome for Testing chrome-headless-shell for a target platform."""
+    plat = _validate_segment(plat_key, "platform_key")
+    root = packs_root(data_dir)
+    pack = catalog["packs"]["pack-browser-shell"]
+    ver = pack["latest_version"]
+    rel = f"pack-browser-shell/{ver}/pack-browser-shell-{ver}-{plat}.tar.gz"
+    archive = root / rel
+
+    existing_art = (pack.get("artifacts") or {}).get(plat)
+    if not force and existing_art and (archive.is_file() or existing_art.get("cos_object_key")):
+        return "skipped", f"pack-browser-shell@{ver} ({plat})"
+
+    eff_remote = _default_allow_remote_fetch() if allow_remote_fetch is None else bool(allow_remote_fetch)
+    if not eff_remote and archive_fetcher is None:
+        return "warning", f"当前环境未开启远程拉取，暂跳过构建 pack-browser-shell ({plat})"
+
+    chrome_ver, urls = _chrome_shell_download_urls(plat)
+    if not urls:
+        return "warning", f"暂无适配平台 {plat} 的 chrome-headless-shell 下载源"
+
+    temp_dir = Path(tempfile.mkdtemp(prefix=f"pack-browser-{plat}-"))
+    try:
+        zip_path = temp_dir / f"chrome-headless-shell-{plat}.zip"
+        last_err: Exception | None = None
+        used_url = ""
+        fetcher = archive_fetcher or (lambda u, d: _download_wheel_to_path(u, d, timeout=300))
+        for cand_url in urls:
+            try:
+                fetcher(cand_url, zip_path)
+                if zip_path.is_file() and zip_path.stat().st_size > 100:
+                    used_url = cand_url
+                    break
+            except Exception as exc:
+                last_err = exc
+                zip_path.unlink(missing_ok=True)
+        if not used_url:
+            raise RuntimeError(f"下载 chrome-headless-shell ({plat}) 失败: {last_err}")
+
+        repack_info = _repack_browser_shell_zip_to_tar(
+            zip_path,
+            archive,
+            pack_version=ver,
+            chrome_version=chrome_ver,
+            plat_key=plat,
+        )
+        digest = _sha256_file(archive)
+        size_bytes = archive.stat().st_size
         art = {
-            "version": web_ver,
-            "platform": "noarch",
-            "filename": web_archive.name,
-            "relative_path": web_rel,
+            "version": ver,
+            "platform": plat,
+            "chrome_version": chrome_ver,
+            "filename": archive.name,
+            "relative_path": rel,
             "sha256": digest,
             "size_bytes": size_bytes,
-            "download_path": f"/internal/agents/plugin-packs/pack-web-render/{web_ver}/noarch",
+            "download_path": f"/internal/agents/plugin-packs/pack-browser-shell/{ver}/{plat}",
+            "built_from": used_url,
+            "file_count": repack_info["file_count"],
         }
-        web_pack.setdefault("artifacts", {})["noarch"] = art
-        web_pack["ready"] = True
-        built.append({"pack_id": "pack-web-render", "version": web_ver, "platform": "noarch", "size_bytes": size_bytes, "sha256": digest})
+        pack.setdefault("artifacts", {})[plat] = art
+        pack["ready"] = True
+        return "built", {
+            "pack_id": "pack-browser-shell",
+            "version": ver,
+            "platform": plat,
+            "chrome_version": chrome_ver,
+            "size_bytes": size_bytes,
+            "sha256": digest,
+        }
+    except Exception as exc:
+        LOG.warning("Failed to build pack-browser-shell for %s: %s", plat, exc)
+        return "warning", f"构建 pack-browser-shell ({plat}) 失败: {exc}"
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def ensure_pack_artifact(
+    data_dir: Path,
+    pack_id: str,
+    platform_key: str,
+    *,
+    allow_remote_fetch: bool | None = None,
+    wheel_fetcher: Callable[[str, Path], None] | None = None,
+) -> dict[str, Any] | None:
+    """Ensure a pack artifact exists for `(pack_id, platform_key)` via local catalog, COS hydration, or on-demand build."""
+    spec = STANDARD_PACK_SPECS.get(pack_id)
+    if not spec:
+        return None
+    eff_plat = "noarch" if not spec.get("arch_scoped", True) else str(platform_key or current_host_platform_key())
+
+    # 1. Fast path: already in catalog
+    catalog = load_pack_catalog(data_dir)
+    arts = (catalog.get("packs") or {}).get(pack_id, {}).get("artifacts") or {}
+    found = arts.get(eff_plat) or arts.get("noarch")
+    if found:
+        return found
+
+    if spec.get("optional_only") or not spec.get("buildable", True):
+        return None
+
+    lock = _get_ensure_lock(data_dir, pack_id, eff_plat)
+    with lock:
+        # 2. Re-check inside lock
+        catalog = load_pack_catalog(data_dir)
+        arts = (catalog.get("packs") or {}).get(pack_id, {}).get("artifacts") or {}
+        found = arts.get(eff_plat) or arts.get("noarch")
+        if found:
+            return found
+
+        # 3. Try hydrating from COS (zero rebuild if COS already hosts it)
+        catalog = hydrate_catalog_from_cos(data_dir, pack_id=pack_id, platform_key=eff_plat)
+        arts = (catalog.get("packs") or {}).get(pack_id, {}).get("artifacts") or {}
+        found = arts.get(eff_plat) or arts.get("noarch")
+        if found:
+            return found
+
+        # 4. On-demand build for this single pack & platform
+        if pack_id == "pack-media-core":
+            status, _ = _build_media_core_for_platform(
+                data_dir,
+                catalog,
+                eff_plat,
+                force=False,
+                allow_remote_fetch=allow_remote_fetch,
+                wheel_fetcher=wheel_fetcher,
+            )
+        elif pack_id == "pack-browser-shell":
+            status, _ = _build_browser_shell_for_platform(
+                data_dir,
+                catalog,
+                eff_plat,
+                force=False,
+                allow_remote_fetch=allow_remote_fetch,
+                archive_fetcher=wheel_fetcher,
+            )
+        elif pack_id == "pack-fonts-cjk":
+            status, _ = _build_fonts_cjk(data_dir, catalog, force=False)
+        elif pack_id == "pack-web-render":
+            status, _ = _build_web_render(data_dir, catalog, force=False)
+        else:
+            status = "warning"
+
+        if status == "built":
+            save_pack_catalog(data_dir, catalog)
+            try:
+                sync_packs_to_cos(data_dir, force=False)
+            except Exception as exc:
+                LOG.warning("Auto-sync to COS after on-demand pack build failed (%s/%s): %s", pack_id, eff_plat, exc)
+            catalog = load_pack_catalog(data_dir)
+            arts = (catalog.get("packs") or {}).get(pack_id, {}).get("artifacts") or {}
+            return arts.get(eff_plat) or arts.get("noarch")
+        return None
+
+
+def bootstrap_host_packs(
+    data_dir: Path,
+    *,
+    force: bool = False,
+    target_platforms: list[str] | tuple[str, ...] | None = None,
+    include_cross_platform: bool = True,
+    include_browser_shell: bool = False,
+    allow_remote_fetch: bool | None = None,
+    wheel_fetcher: Callable[[str, Path], None] | None = None,
+) -> dict[str, Any]:
+    """Build plugin packs for host + standard client platforms into `<data_dir>/plugin-packs/` and sync to COS."""
+    # First merge anything already synced in COS so we don't needlessly re-download/rebuild
+    catalog = hydrate_catalog_from_cos(data_dir) if not force else load_pack_catalog(data_dir)
+    host_plat = current_host_platform_key()
+    eff_remote = _default_allow_remote_fetch() if allow_remote_fetch is None else bool(allow_remote_fetch)
+
+    if target_platforms:
+        platforms_to_build = list(dict.fromkeys([_validate_segment(p, "platform") for p in target_platforms if str(p or "").strip()]))
+    elif include_cross_platform and (eff_remote or wheel_fetcher is not None):
+        platforms_to_build = list(dict.fromkeys([host_plat, *DEFAULT_CLIENT_PLATFORMS]))
+    else:
+        platforms_to_build = [host_plat]
+
+    built: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    warnings: list[str] = []
+
+    # 1. pack-media-core across target platforms
+    for plat in platforms_to_build:
+        status, info = _build_media_core_for_platform(
+            data_dir,
+            catalog,
+            plat,
+            force=force,
+            allow_remote_fetch=eff_remote,
+            wheel_fetcher=wheel_fetcher,
+        )
+        if status == "built" and isinstance(info, dict):
+            built.append(info)
+        elif status == "skipped" and isinstance(info, str):
+            skipped.append(info)
+        elif status == "warning" and isinstance(info, str):
+            warnings.append(info)
+
+    # 2. pack-fonts-cjk (noarch)
+    st_f, info_f = _build_fonts_cjk(data_dir, catalog, force=force)
+    if st_f == "built" and isinstance(info_f, dict):
+        built.append(info_f)
+    elif st_f == "skipped" and isinstance(info_f, str):
+        skipped.append(info_f)
+    elif st_f == "warning" and isinstance(info_f, str):
+        warnings.append(info_f)
+
+    # 3. pack-web-render (noarch)
+    st_w, info_w = _build_web_render(data_dir, catalog, force=force)
+    if st_w == "built" and isinstance(info_w, dict):
+        built.append(info_w)
+    elif st_w == "skipped" and isinstance(info_w, str):
+        skipped.append(info_w)
+    elif st_w == "warning" and isinstance(info_w, str):
+        warnings.append(info_w)
+
+    # 4. Optional pre-warm of portable chrome-headless-shell fallback (also built on-demand when bare node runs HTML skill)
+    if include_browser_shell:
+        for plat in platforms_to_build:
+            st_b, info_b = _build_browser_shell_for_platform(
+                data_dir,
+                catalog,
+                plat,
+                force=force,
+                allow_remote_fetch=eff_remote,
+                archive_fetcher=wheel_fetcher,
+            )
+            if st_b == "built" and isinstance(info_b, dict):
+                built.append(info_b)
+            elif st_b == "skipped" and isinstance(info_b, str):
+                skipped.append(info_b)
+            elif st_b == "warning" and isinstance(info_b, str):
+                warnings.append(info_b)
 
     save_pack_catalog(data_dir, catalog)
     cos_sync = sync_packs_to_cos(data_dir)
     return {
         "ok": True,
-        "host_platform": plat_key,
+        "host_platform": host_plat,
+        "target_platforms": platforms_to_build,
         "built": built,
         "skipped": skipped,
         "warnings": warnings,
@@ -440,8 +1177,13 @@ def bootstrap_host_packs(data_dir: Path, *, force: bool = False) -> dict[str, An
     }
 
 
+def _upload_catalog_json_to_cos(cos, catalog: dict[str, Any]) -> None:
+    payload = json.dumps(catalog, ensure_ascii=False, indent=2).encode("utf-8")
+    cos.put_object(COS_PACK_CATALOG_KEY, payload, content_type="application/json")
+
+
 def sync_packs_to_cos(data_dir: Path, *, force: bool = False) -> dict[str, Any]:
-    """Upload built plugin-pack archives to Tencent COS (`workshop-plugin-packs/`) for zero-server-bandwidth downloads."""
+    """Upload built plugin-pack archives + catalog.json to Tencent COS (`workshop-plugin-packs/`) for zero-bandwidth downloads."""
     cos = get_workshop_cos_client(data_dir)
     if cos is None:
         return {"ok": False, "cos_enabled": False, "uploaded": [], "skipped": []}
@@ -474,6 +1216,10 @@ def sync_packs_to_cos(data_dir: Path, *, force: bool = False) -> dict[str, Any]:
                 changed = True
     if changed:
         save_pack_catalog(data_dir, catalog)
+    try:
+        _upload_catalog_json_to_cos(cos, load_pack_catalog(data_dir))
+    except Exception as exc:
+        LOG.warning("Failed to upload catalog.json to COS: %s", exc)
     return {"ok": True, "cos_enabled": True, "uploaded": uploaded, "skipped": skipped}
 
 
@@ -497,8 +1243,57 @@ def _find_workshop_agent_installer_file(data_dir: Path, os_key: str) -> Path | N
     return None
 
 
+def resolve_cos_agent_installer_redirect(
+    data_dir: Path,
+    os_key: str,
+    *,
+    local_file: Path | None = None,
+) -> str | None:
+    """Return COS presigned GET URL for an agent GUI installer when COS is active and matches the latest local file."""
+    cos = get_workshop_cos_client(data_dir)
+    spec = GUI_INSTALLER_SPECS.get(os_key)
+    if cos is None or not spec:
+        return None
+    fname = spec["filename"]
+    obj_key = f"workshop-agent-installers/{fname}"
+
+    meta_path = _agent_installer_cos_meta_path(data_dir)
+    saved_item: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            saved_item = ((json.loads(meta_path.read_text(encoding="utf-8")) or {}).get("installers") or {}).get(os_key) or {}
+        except Exception:
+            saved_item = {}
+
+    if local_file is not None and local_file.is_file():
+        local_size = local_file.stat().st_size
+        # Fast path: manifest confirms COS already holds exact same file size
+        if saved_item.get("storage_mode") == "oss" and saved_item.get("cos_object_key") == obj_key and int(saved_item.get("size_bytes") or 0) == local_size:
+            return cos.presign_get_url(obj_key, expires_in=3600, attachment_filename=fname)
+        # Verify or lazily sync to COS so we never serve an outdated .pkg/.exe
+        head = cos.head_object(obj_key)
+        if not head or int(head.get("size_bytes") or 0) != local_size:
+            try:
+                sync_agent_installers_to_cos(data_dir, force=False)
+                head = cos.head_object(obj_key)
+            except Exception as exc:
+                LOG.warning("Lazy sync of installer %s to COS failed: %s", os_key, exc)
+                return None
+        if head and int(head.get("size_bytes") or 0) == local_size:
+            return cos.presign_get_url(obj_key, expires_in=3600, attachment_filename=fname)
+        return None
+
+    # No local file: allow pure COS redirect if COS hosts it
+    if saved_item.get("storage_mode") == "oss" and saved_item.get("cos_object_key") == obj_key:
+        return cos.presign_get_url(obj_key, expires_in=3600, attachment_filename=fname)
+    head = cos.head_object(obj_key)
+    if head and int(head.get("size_bytes") or 0) > 0:
+        return cos.presign_get_url(obj_key, expires_in=3600, attachment_filename=fname)
+    return None
+
+
 def sync_agent_installers_to_cos(data_dir: Path, *, force: bool = False) -> dict[str, Any]:
-    """Sync fused Agent installers to COS (`workshop-agent-installers/`) exclusively for the new admin menu."""
+    """Sync fused Agent installers to COS (`workshop-agent-installers/`) for both new and legacy download routes."""
     cos = get_workshop_cos_client(data_dir)
     meta_path = _agent_installer_cos_meta_path(data_dir)
     saved: dict[str, Any] = {}
@@ -518,9 +1313,11 @@ def sync_agent_installers_to_cos(data_dir: Path, *, force: bool = False) -> dict
         if fpath is not None:
             size_bytes = fpath.stat().st_size
             sha = _sha256_file(fpath)
+            prev = items.get(os_key) or {}
             if cos is not None:
                 head = None if force else cos.head_object(obj_key)
-                if head and head.get("size_bytes") == size_bytes:
+                sha_unchanged = (not prev.get("sha256")) or (str(prev.get("sha256")) == sha)
+                if head and head.get("size_bytes") == size_bytes and sha_unchanged:
                     skipped.append(os_key)
                 else:
                     cos.put_file(obj_key, fpath, content_type=spec["media_type"])
@@ -547,7 +1344,6 @@ def sync_agent_installers_to_cos(data_dir: Path, *, force: bool = False) -> dict
                     "synced_at": datetime.now(timezone.utc).isoformat(),
                 }
         elif cos is not None:
-            # Even if server disk doesn't have the installer locally, check if COS already hosts it!
             head = cos.head_object(obj_key)
             if head:
                 prev = items.get(os_key) or {}
@@ -569,7 +1365,7 @@ def sync_agent_installers_to_cos(data_dir: Path, *, force: bool = False) -> dict
 
 
 def get_workshop_downloads_catalog(data_dir: Path) -> dict[str, Any]:
-    """Return new-menu-only Agent installer & Plugin pack download catalog with COS direct URLs."""
+    """Return Agent installer & Plugin pack download catalog with COS direct URLs."""
     cos = get_workshop_cos_client(data_dir)
     meta_path = _agent_installer_cos_meta_path(data_dir)
     saved_inst: dict[str, Any] = {}

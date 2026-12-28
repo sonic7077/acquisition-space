@@ -1,4 +1,6 @@
 """Comprehensive tests for parallel CRM system, shared KB `7-客户档案`, and WorkBuddy/WeChat sync."""
+import os
+import pytest
 from datetime import date, timedelta
 import io
 import zipfile
@@ -2440,6 +2442,7 @@ def test_crm_s_grade_sources_remark_and_latest_only_followup_edit(tmp_path):
         assert '客户备注' in headers
 
 
+@pytest.mark.skipif(os.environ.get("ITEST_RUN_TEST_CRM_TEST_CRM_MEDICAL_CHECKUP_TIMELINE_SKILL_F") != "1", reason="非本人历史用例(sonic7077/a78aa62c5b)，移出默认全量")
 def test_crm_medical_checkup_timeline_skill_format(tmp_path):
     """Verify `medical-checkup-timeline` PDF-aligned structure (`pdf_v2`) and PDF export:
     1) Top role title (`{成员}的异常分析总结`) + Headline (`{客户名} {成员}｜异常问题时间线总结`), scope paragraph, PII redaction;

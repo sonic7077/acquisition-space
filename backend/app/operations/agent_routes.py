@@ -620,7 +620,7 @@ def register_agent_routes(app):
             cos_url = cos_client.presign_get_url(
                 cos_key,
                 expires_in=1800,
-                attachment_filename=str(art.get("filename") or file_path.name),
+                attachment_filename=str(art.get("filename") or (file_path.name if file_path else f"{pack_id}-{version}-{platform_key}.tar.gz")),
             )
             return RedirectResponse(
                 url=cos_url,
@@ -633,6 +633,9 @@ def register_agent_routes(app):
                     "Cache-Control": "no-store",
                 },
             )
+
+        if file_path is None or not file_path.is_file():
+            raise HTTPException(404, f"插件包本地文件缺失且未启用 COS: {pack_id}@{version} ({platform_key})")
 
         total_size = file_path.stat().st_size
         byte_range = parse_range_header(range_header, total_size)

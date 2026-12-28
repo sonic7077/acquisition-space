@@ -35,7 +35,8 @@ from .studio import (
 
 MAX_AUTO_ESCORT_ROUNDS = 3
 
-ALLOWED_PACKS = {"pack-media-core", "pack-fonts-cjk", "pack-web-render", "pack-asr-local"}
+ALLOWED_PACKS = {"pack-media-core", "pack-fonts-cjk", "pack-web-render", "pack-browser-shell", "pack-asr-local"}
+REQUIRED_ALLOWED_PACKS = {"pack-media-core", "pack-fonts-cjk", "pack-web-render"}
 ALLOWED_MODES = {"cloud_only", "client_hybrid"}
 ALLOWED_COMPILERS = {
     "cloud_writer",
@@ -96,10 +97,10 @@ HARD_BLOCK_PATTERNS: list[tuple[str, str, list[str]]] = [
     ),
     (
         "server_pack_missing",
-        r"服务端尚未构建适配本机平台",
+        r"服务端尚未构建适配|服务端暂未就绪适配",
         [
             "当前服务端尚未构建该平台对应的插件包压缩包",
-            "请切换到「Skill 准入中心 → 节点、插件包与 COS 分发」点击「一键准备服务端插件包」后再试跑",
+            "请切换到「Skill 准入中心 → 节点、插件包与 COS 分发」点击「准备服务端插件包」后再试跑",
         ],
     ),
 ]
@@ -206,9 +207,9 @@ def _deterministic_repair_proposal(
         if re.search(r"font|cjk|中文|乱码|pack-fonts-cjk", low) and "pack-fonts-cjk" not in new_packs:
             new_packs.append("pack-fonts-cjk")
             changes.append("补齐依赖插件包 pack-fonts-cjk（中文字体包）")
-        if re.search(r"whisper|asr|转写|pack-asr-local", low) and "pack-asr-local" not in new_packs:
-            new_packs.append("pack-asr-local")
-            changes.append("补齐依赖插件包 pack-asr-local（离线语音转写）")
+        if re.search(r"whisper|asr|转写|pack-asr-local", low) and "pack-media-core" not in new_packs:
+            new_packs.append("pack-media-core")
+            changes.append("补齐抽轨基础依赖包 pack-media-core（pack-asr-local 为可选增强，缺失时自动降级保留纯音轨）")
         if not new_packs and cur_mode == "client_hybrid":
             new_packs.append("pack-fonts-cjk")
             changes.append("补齐默认字体插件包 pack-fonts-cjk 并开启自动补装")
@@ -437,7 +438,7 @@ def sanitize_escort_patch(raw_patch: dict[str, Any]) -> dict[str, Any]:
     if raw_patch.get("compiler_kind") in ALLOWED_COMPILERS:
         clean["compiler_kind"] = str(raw_patch["compiler_kind"])
     if isinstance(raw_patch.get("required_packs"), list):
-        packs = [str(pk) for pk in raw_patch["required_packs"] if str(pk) in ALLOWED_PACKS]
+        packs = [str(pk) for pk in raw_patch["required_packs"] if str(pk) in REQUIRED_ALLOWED_PACKS]
         clean["required_packs"] = list(dict.fromkeys(packs))
     if isinstance(raw_patch.get("auto_install_packs"), bool):
         clean["auto_install_packs"] = raw_patch["auto_install_packs"]

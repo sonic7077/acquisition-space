@@ -212,6 +212,7 @@ export default function WorkshopCreatePage({ me, notify }: Ctx) {
   const [uploadingRef, setUploadingRef] = useState(false);
   const [upfrontIdea, setUpfrontIdea] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [actionError, setActionError] = useState("");
 
   // Template Selector Modal State (uses shared WorkshopTemplatePickerModal)
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -714,8 +715,9 @@ export default function WorkshopCreatePage({ me, notify }: Ctx) {
       if (data.primary_color) setPrimaryColor(String(data.primary_color));
       if (data.tone_mode === "dark" || data.tone_mode === "light") setToneMode(data.tone_mode);
       notify("已提取参考图风格配色");
+      setActionError("");
     } catch (err) {
-      notify(err instanceof Error ? err.message : "参考图解析失败");
+      setActionError(err instanceof Error ? err.message : "参考图解析失败");
     } finally {
       setUploadingRef(false);
     }
@@ -723,16 +725,17 @@ export default function WorkshopCreatePage({ me, notify }: Ctx) {
 
   const handleGenerateDemo = async () => {
     if (!selectedTemplate) return;
+    setActionError("");
     if (contentType === "text" && !sourceText.trim() && !title.trim()) {
-      notify("请先输入一段要创作的内容");
+      setActionError("请先输入一段要创作的内容");
       return;
     }
     if (contentType === "video" && !selectedMediaRefId) {
-      notify("请先选择一段已有视频或音频素材");
+      setActionError("请先选择一段已有视频或音频素材");
       return;
     }
     if (contentType === "image" && !styleRef?.ref_id && !selectedMediaRefId && !sourceText.trim()) {
-      notify("请先上传参考图片或选择已有图片素材");
+      setActionError("请先上传参考图片或选择已有图片素材");
       return;
     }
     setSubmitting(true);
@@ -761,7 +764,7 @@ export default function WorkshopCreatePage({ me, notify }: Ctx) {
       notify("已加入本机队列，正在快速生成预览（可继续新建下一条）");
       void refreshQueue();
     } catch (err) {
-      notify(err instanceof Error ? err.message : "提交任务失败");
+      setActionError(err instanceof Error ? err.message : "提交任务失败");
     } finally {
       setSubmitting(false);
     }
@@ -769,6 +772,7 @@ export default function WorkshopCreatePage({ me, notify }: Ctx) {
 
   const handleRefine = async () => {
     if (!activeJob?.job_id || !refineText.trim()) return;
+    setActionError("");
     setRefining(true);
     try {
       const res = await post(`/admin/local-workshop/jobs/${encodeURIComponent(String(activeJob.job_id))}/refine`, {
@@ -786,7 +790,7 @@ export default function WorkshopCreatePage({ me, notify }: Ctx) {
       notify("已按修改意见加入队列重新生成");
       void refreshQueue();
     } catch (err) {
-      notify(err instanceof Error ? err.message : "重新生成失败");
+      setActionError(err instanceof Error ? err.message : "重新生成失败");
     } finally {
       setRefining(false);
     }
@@ -1031,6 +1035,36 @@ function cleanTemplateDesc(tpl: Row | null | undefined): string {
           </button>
         </div>
       </div>
+
+      {actionError && (
+        <div
+          role="alert"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            padding: "10px 14px",
+            borderRadius: 10,
+            background: "rgba(239, 68, 68, 0.14)",
+            border: "1px solid rgba(248, 113, 113, 0.45)",
+            color: "#fecaca",
+            fontSize: 13,
+            lineHeight: 1.5,
+          }}
+        >
+          <span>⚠️ {actionError}</span>
+          <button
+            type="button"
+            className="wc-btn-ghost"
+            style={{ padding: "2px 6px", color: "#fecaca", flexShrink: 0 }}
+            onClick={() => setActionError("")}
+            aria-label="关闭错误提示"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       {/* Expandable Local Async Queue Drawer */}
       {queueOpen && (
