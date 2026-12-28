@@ -976,7 +976,9 @@ export default function LocalWorkshopPage({ notify }: Ctx) {
               const spec = packCatalog[pid];
               const installed = selectedNode?.installed_packs?.[pid];
               const platKey = selectedNode?.platform_key || overview?.pack_catalog?.host_platform || "";
-              const srvArt = spec?.artifacts?.[platKey] || spec?.artifacts?.noarch;
+              const allArts = (spec?.artifacts || {}) as Record<string, Row>;
+              const srvArt = allArts[platKey] || allArts.noarch;
+              const readyPlats = Object.keys(allArts);
               return (
                 <div
                   key={pid}
@@ -997,8 +999,10 @@ export default function LocalWorkshopPage({ notify }: Ctx) {
                       {installed
                         ? `本机已装 v${installed.version} (${formatBytes(installed.size_bytes)})`
                         : srvArt
-                          ? `服务端就绪 v${srvArt.version} (${formatBytes(srvArt.size_bytes)})`
-                          : "按需构建 / 零下载兜底"}
+                          ? `服务端就绪 v${srvArt.version} (${formatBytes(srvArt.size_bytes)}${srvArt.cos_object_key ? " · COS" : ""})`
+                          : readyPlats.length > 0
+                            ? `已就绪: ${readyPlats.join(", ")}`
+                            : "按需自动构建 / 零下载兜底"}
                     </div>
                   </div>
                   {selectedNode?.workshop_ready && !installed && srvArt && (

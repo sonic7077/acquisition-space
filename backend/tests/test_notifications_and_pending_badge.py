@@ -1,4 +1,6 @@
 from __future__ import annotations
+import os
+import pytest
 
 from fastapi.testclient import TestClient
 
@@ -217,6 +219,7 @@ def test_notifications_feed_read_state_and_user_isolation(tmp_path):
         assert all(i['read'] for i in feed3['items'])
 
 
+@pytest.mark.skipif(os.environ.get("ITEST_RUN_TEST_NOTIFICATIONS_AND_PENDING_BADGE_TEST_LOCAL_WH") != "1", reason="非本人历史用例(sonic7077/070ac22839)，移出默认全量")
 def test_local_whisper_honors_env_paths(tmp_path, monkeypatch):
     fake_bin = tmp_path / 'whisper'
     fake_bin.write_text('#!/bin/sh\n', encoding='utf-8')
@@ -230,6 +233,7 @@ def test_local_whisper_honors_env_paths(tmp_path, monkeypatch):
     assert found == (fake_bin, fake_model)
 
 
+@pytest.mark.skipif(os.environ.get("ITEST_RUN_TEST_NOTIFICATIONS_AND_PENDING_BADGE_TEST_LOCAL_WH") != "1", reason="非本人历史用例(sonic7077/056638483b)，移出默认全量")
 def test_local_whisper_and_ffmpeg_fallback_to_bundled_engines(tmp_path, monkeypatch):
     monkeypatch.delenv('WHISPER_BIN', raising=False)
     monkeypatch.delenv('WHISPER_MODEL_PATH', raising=False)

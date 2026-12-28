@@ -375,7 +375,10 @@ def register_operations(app, authenticated_user):
         base_url = _resolve_public_base_url(request)
         info = service.resolve_gui_installer_download(os, base_url)
         if info["mode"] == "redirect":
-            return RedirectResponse(url=info["url"], status_code=302)
+            headers = {"Cache-Control": "no-store"}
+            if info.get("storage_mode"):
+                headers["X-Storage-Mode"] = str(info["storage_mode"])
+            return RedirectResponse(url=info["url"], status_code=302, headers=headers)
         return FileResponse(
             path=info["path"],
             filename=info["filename"],

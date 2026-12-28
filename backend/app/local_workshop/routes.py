@@ -43,7 +43,9 @@ from .demos import (
 )
 from .packs import (
     bootstrap_host_packs,
+    ensure_pack_artifact,
     get_workshop_downloads_catalog,
+    hydrate_catalog_from_cos,
     load_pack_catalog,
     sync_agent_installers_to_cos,
     sync_packs_to_cos,
@@ -99,6 +101,9 @@ from .studio import (
 
 class BootstrapPacksInput(BaseModel):
     force: bool = False
+    platforms: list[str] | None = None
+    include_cross_platform: bool = True
+    include_browser_shell: bool = False
 
 
 class InstallPackInput(BaseModel):
@@ -407,9 +412,14 @@ def register_local_workshop(app, get_db, current, audit):
 
         storage_inst = get_demo_storage(app.state.data_dir)
         is_adm = user.role == "admin"
+        pack_cat: dict[str, Any] = {}
+        if is_adm:
+            pack_cat = load_pack_catalog(app.state.data_dir)
+            if not any((p or {}).get("ready") for p in (pack_cat.get("packs") or {}).values()):
+                pack_cat = hydrate_catalog_from_cos(app.state.data_dir)
         return {
             "nodes": nodes,
-            "pack_catalog": load_pack_catalog(app.state.data_dir) if is_adm else {},
+            "pack_catalog": pack_cat,
             "downloads_catalog": get_workshop_downloads_catalog(app.state.data_dir) if is_adm else {},
             "cos_status": storage_inst.describe() if is_adm else {"storage_mode": storage_inst.storage_mode},
             "skills": platform_skills,
@@ -846,7 +856,13 @@ def register_local_workshop(app, get_db, current, audit):
 
     @app.post("/api/admin/local-workshop/packs/bootstrap")
     def workshop_bootstrap_packs(data: BootstrapPacksInput, user: User = Depends(require_admin), db=Depends(get_db)):
-        res = bootstrap_host_packs(app.state.data_dir, force=bool(data.force))
+        res = bootstrap_host_packs(
+            app.state.data_dir,
+            force=bool(data.force),
+            target_platforms=data.platforms,
+            include_cross_platform=bool(data.include_cross_platform),
+            include_browser_shell=bool(data.include_browser_shell),
+        )
         audit(db, user, "workshop.packs.bootstrap", f"plugin-packs:built={len(res.get('built') or [])}")
         db.commit()
         return res
@@ -866,6 +882,8 @@ def register_local_workshop(app, get_db, current, audit):
         plat_key = node_info["platform_key"] or catalog.get("host_platform") or ""
         artifacts = pack.get("artifacts") or {}
         art = artifacts.get(plat_key) or artifacts.get("noarch")
+        if not art:
+            art = ensure_pack_artifact(app.state.data_dir, data.pack_id, plat_key)
         if not art:
             raise HTTPException(409, f"服务端尚无适配 {plat_key} 的 {data.pack_id}，请先点击「准备服务端插件包」")
         action_id = f"ws-pack-{uid()[:12]}"

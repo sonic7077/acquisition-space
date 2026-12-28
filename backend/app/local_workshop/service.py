@@ -17,7 +17,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from ..db import AgentCommand, ExecutorNode, Record, User, now, uid
 from ..knowledge import search_documents, verified_document, writer_knowledge_documents
 from ..operations.transport import classify_command_routing, sanitize_summary
-from .packs import load_pack_catalog
+from .packs import STANDARD_PACK_SPECS, ensure_pack_artifact, load_pack_catalog
 from .render_profiles import (
     infer_plan_primary_modality,
     resolve_render_spec,
@@ -794,13 +794,37 @@ def create_hybrid_workshop_job(
     plat_key = node_info["platform_key"] or catalog.get("host_platform") or ""
     needed_packs: list[dict[str, Any]] = []
     optional_packs = list(plan.get("optional_packs") or [])
-    for pack_id in list((plan.get("pack_requirements") or {}).keys()) + optional_packs:
-        is_required = pack_id in (plan.get("pack_requirements") or {})
+    req_pack_map = dict(plan.get("pack_requirements") or {})
+    # Never let optional_only packs (e.g. pack-asr-local) hard-block dispatch
+    for pid in list(req_pack_map.keys()):
+        if (STANDARD_PACK_SPECS.get(pid) or {}).get("optional_only"):
+            req_pack_map.pop(pid, None)
+            if pid not in optional_packs:
+                optional_packs.append(pid)
+    # Bare-machine portable browser fallback: only lazy-load pack-browser-shell when node lacks Chrome/Edge >= 120
+    has_eligible_browser = any(
+        isinstance(b, dict) and b.get("eligible")
+        for b in (node_info.get("system_browsers") or [])
+    )
+    if (
+        "pack-web-render" in req_pack_map
+        and not has_eligible_browser
+        and "pack-browser-shell" not in installed_packs
+        and "pack-browser-shell" not in optional_packs
+    ):
+        optional_packs.append("pack-browser-shell")
+    plan["pack_requirements"] = req_pack_map
+    plan["optional_packs"] = optional_packs
+
+    for pack_id in list(req_pack_map.keys()) + optional_packs:
+        is_required = pack_id in req_pack_map
         if pack_id in installed_packs:
             continue
         pack_entry = (catalog.get("packs") or {}).get(pack_id) or {}
         artifacts = pack_entry.get("artifacts") or {}
         art = artifacts.get(plat_key) or artifacts.get("noarch")
+        if not art and not (STANDARD_PACK_SPECS.get(pack_id) or {}).get("optional_only"):
+            art = ensure_pack_artifact(app.state.data_dir, pack_id, plat_key)
         if art:
             needed_packs.append({
                 "pack_id": pack_id,
@@ -812,10 +836,17 @@ def create_hybrid_workshop_job(
                 "required": is_required,
             })
         elif is_required:
-            raise HTTPException(
-                409,
-                f"服务端尚未构建适配本机平台 ({plat_key or 'unknown'}) 的插件包 {pack_id}，请先点击顶部「一键准备服务端插件包」",
-            )
+            if user.role == "admin":
+                msg = (
+                    f"服务端尚未构建适配目标平台 ({plat_key or 'unknown'}) 的插件包 {pack_id}，"
+                    "请前往「Skill 准入中心 → 节点、插件包与 COS 分发」点击「准备服务端插件包」"
+                )
+            else:
+                msg = (
+                    f"服务端暂未就绪适配当前设备 ({plat_key or 'unknown'}) 的运行组件 {pack_id}，"
+                    "请联系管理员在「Skill 准入中心」准备多平台插件包后重试"
+                )
+            raise HTTPException(409, msg)
 
     action_id = f"workshop-{job_id}"
     ts = now()
@@ -1286,13 +1317,35 @@ def render_final_from_job(
     plat_key = node_info["platform_key"] or catalog.get("host_platform") or ""
     needed_packs: list[dict[str, Any]] = []
     optional_packs = list(retargeted_plan.get("optional_packs") or [])
-    for pack_id in list((retargeted_plan.get("pack_requirements") or {}).keys()) + optional_packs:
-        is_required = pack_id in (retargeted_plan.get("pack_requirements") or {})
+    req_pack_map = dict(retargeted_plan.get("pack_requirements") or {})
+    for pid in list(req_pack_map.keys()):
+        if (STANDARD_PACK_SPECS.get(pid) or {}).get("optional_only"):
+            req_pack_map.pop(pid, None)
+            if pid not in optional_packs:
+                optional_packs.append(pid)
+    has_eligible_browser = any(
+        isinstance(b, dict) and b.get("eligible")
+        for b in (node_info.get("system_browsers") or [])
+    )
+    if (
+        "pack-web-render" in req_pack_map
+        and not has_eligible_browser
+        and "pack-browser-shell" not in installed_packs
+        and "pack-browser-shell" not in optional_packs
+    ):
+        optional_packs.append("pack-browser-shell")
+    retargeted_plan["pack_requirements"] = req_pack_map
+    retargeted_plan["optional_packs"] = optional_packs
+
+    for pack_id in list(req_pack_map.keys()) + optional_packs:
+        is_required = pack_id in req_pack_map
         if pack_id in installed_packs:
             continue
         pack_entry = (catalog.get("packs") or {}).get(pack_id) or {}
         artifacts = pack_entry.get("artifacts") or {}
         art = artifacts.get(plat_key) or artifacts.get("noarch")
+        if not art and not (STANDARD_PACK_SPECS.get(pack_id) or {}).get("optional_only"):
+            art = ensure_pack_artifact(app.state.data_dir, pack_id, plat_key)
         if art:
             needed_packs.append({
                 "pack_id": pack_id,
@@ -1304,7 +1357,17 @@ def render_final_from_job(
                 "required": is_required,
             })
         elif is_required:
-            raise HTTPException(409, f"服务端尚无适配 {plat_key} 的插件包 {pack_id}")
+            if user.role == "admin":
+                msg = (
+                    f"服务端尚未构建适配目标平台 ({plat_key or 'unknown'}) 的插件包 {pack_id}，"
+                    "请前往「Skill 准入中心 → 节点、插件包与 COS 分发」点击「准备服务端插件包」"
+                )
+            else:
+                msg = (
+                    f"服务端暂未就绪适配当前设备 ({plat_key or 'unknown'}) 的运行组件 {pack_id}，"
+                    "请联系管理员在「Skill 准入中心」准备多平台插件包后重试"
+                )
+            raise HTTPException(409, msg)
 
     action_id = f"workshop-{new_job_id}"
     ts = now()

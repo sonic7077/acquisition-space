@@ -708,6 +708,53 @@ class S3CompatibleOssDemoStorage:
             LOG.warning("COS head_object error key=%s err=%s", clean_key, exc)
             return None
 
+    def get_object_bytes(self, object_key: str, *, timeout: int = 60, max_bytes: int | None = None) -> bytes | None:
+        clean_key = object_key.lstrip("/")
+        get_url = self.presign_url("GET", clean_key, expires_in=max(120, timeout + 60))
+        req = urllib.request.Request(get_url, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if max_bytes is not None:
+                    data = resp.read(max_bytes + 1)
+                    if len(data) > max_bytes:
+                        LOG.warning("COS get_object_bytes exceeded max_bytes=%s key=%s", max_bytes, clean_key)
+                        return None
+                    return data
+                return resp.read()
+        except HTTPError as exc:
+            if exc.code == 404:
+                return None
+            LOG.warning("COS get_object_bytes status=%s key=%s", exc.code, clean_key)
+            return None
+        except Exception as exc:
+            LOG.warning("COS get_object_bytes error key=%s err=%s", clean_key, exc)
+            return None
+
+    def download_to_file(self, object_key: str, dest_path: Path, *, timeout: int = 180) -> bool:
+        clean_key = object_key.lstrip("/")
+        get_url = self.presign_url("GET", clean_key, expires_in=max(300, timeout + 60))
+        req = urllib.request.Request(get_url, method="GET")
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest_path.with_suffix(dest_path.suffix + ".cos.tmp")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp, tmp.open("wb") as fh:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+            tmp.replace(dest_path)
+            return True
+        except HTTPError as exc:
+            tmp.unlink(missing_ok=True)
+            if exc.code != 404:
+                LOG.warning("COS download_to_file status=%s key=%s", exc.code, clean_key)
+            return False
+        except Exception as exc:
+            tmp.unlink(missing_ok=True)
+            LOG.warning("COS download_to_file error key=%s err=%s", clean_key, exc)
+            return False
+
     def put_bytes(self, skill_id: str, filename: str, data: bytes, *, content_type: str = "") -> dict[str, Any]:
         key = self.make_object_key(skill_id, filename)
         ct = content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
@@ -838,11 +885,36 @@ def _b64url_decode(s: str) -> bytes:
 def _resolve_cos_env() -> dict[str, Any] | None:
     """Resolve COS/OSS config from environment variables (or optional private registry file path)."""
     mode = str(os.getenv("WORKSHOP_DEMO_STORAGE") or "").strip().lower()
-    bucket = str(os.getenv("WORKSHOP_OSS_BUCKET") or os.getenv("ACQ_COS_BUCKET") or "").strip()
-    region = str(os.getenv("WORKSHOP_OSS_REGION") or os.getenv("ACQ_COS_REGION") or "ap-beijing").strip()
-    endpoint = str(os.getenv("WORKSHOP_OSS_ENDPOINT") or os.getenv("ACQ_COS_ENDPOINT") or "").strip()
-    ak = str(os.getenv("WORKSHOP_OSS_ACCESS_KEY") or os.getenv("ACQ_COS_SECRET_ID") or "").strip()
-    sk = str(os.getenv("WORKSHOP_OSS_SECRET_KEY") or os.getenv("ACQ_COS_SECRET_KEY") or "").strip()
+    bucket = str(
+        os.getenv("WORKSHOP_OSS_BUCKET")
+        or os.getenv("ACQ_COS_BUCKET")
+        or os.getenv("COS_BUCKET")
+        or ""
+    ).strip()
+    region = str(
+        os.getenv("WORKSHOP_OSS_REGION")
+        or os.getenv("ACQ_COS_REGION")
+        or os.getenv("COS_REGION")
+        or "ap-beijing"
+    ).strip()
+    endpoint = str(
+        os.getenv("WORKSHOP_OSS_ENDPOINT")
+        or os.getenv("ACQ_COS_ENDPOINT")
+        or os.getenv("COS_ENDPOINT")
+        or ""
+    ).strip()
+    ak = str(
+        os.getenv("WORKSHOP_OSS_ACCESS_KEY")
+        or os.getenv("ACQ_COS_SECRET_ID")
+        or os.getenv("COS_SECRET_ID")
+        or ""
+    ).strip()
+    sk = str(
+        os.getenv("WORKSHOP_OSS_SECRET_KEY")
+        or os.getenv("ACQ_COS_SECRET_KEY")
+        or os.getenv("COS_SECRET_KEY")
+        or ""
+    ).strip()
 
     # Optional local private-config loader (explicit opt-in via env var; never hardcoded secrets in repo)
     priv_cfg_path = str(os.getenv("WORKSHOP_COS_PRIVATE_CONFIG") or "").strip()

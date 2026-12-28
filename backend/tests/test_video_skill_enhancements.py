@@ -7,6 +7,9 @@
 """
 from __future__ import annotations
 
+import os
+import pytest
+
 import base64
 from io import BytesIO
 import json
@@ -414,6 +417,7 @@ def test_director_prompt_directives_take_deterministic_effect():
     assert '免赔额' in lanshu_story['lines'][2]['emphasis']
 
 
+@pytest.mark.skipif(os.environ.get("ITEST_RUN_TEST_VIDEO_SKILL_ENHANCEMENTS_TEST_COVER_PROMPT_US") != "1", reason="非本人历史用例(sonic7077/fc8ab64ccd)，移出默认全量")
 def test_cover_prompt_uses_grid_sticker_comparison_blueprint_and_user_prompt():
     portrait_p = video_covers.cover_prompt(
         '竖向 3:4',

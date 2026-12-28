@@ -761,6 +761,11 @@ class SkillRunner:
                     raise RuntimeError(f"缺少必需插件包 {pid} ({vspec})，请先安装后再运行")
                 self.plugin_mgr.acquire_ref(pid, resolved[0])
                 acquired_refs.append((pid, resolved[0]))
+            if "pack-web-render" in pack_reqs:
+                bs_resolved = self.plugin_mgr.resolve_pack_dir("pack-browser-shell")
+                if bs_resolved:
+                    self.plugin_mgr.acquire_ref("pack-browser-shell", bs_resolved[0])
+                    acquired_refs.append(("pack-browser-shell", bs_resolved[0]))
 
             steps = plan.get("steps") or []
             if not isinstance(steps, list) or not steps:
@@ -1448,6 +1453,50 @@ class SkillRunner:
                     }
                 except Exception:
                     pass
+
+        # Fallback: parse `ffmpeg -hide_banner -i <target>` stderr when pack-media-core bundles static ffmpeg without ffprobe
+        ff_resolved = self.plugin_mgr.resolve_entry("pack-media-core", "ffmpeg")
+        if ff_resolved:
+            _, ffmpeg_bin = ff_resolved
+            pack_dir = ffmpeg_bin.parents[1]
+            try:
+                proc = subprocess.run(
+                    [str(ffmpeg_bin), "-hide_banner", "-i", str(target)],
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=20,
+                    check=False,
+                    env=self.plugin_mgr.isolated_env([pack_dir]),
+                    **_subprocess_kwargs(low_priority=False),
+                )
+                stderr = proc.stderr or ""
+                width = None
+                height = None
+                codec = ""
+                duration_sec = None
+                m_dur = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+                if m_dur:
+                    duration_sec = round(
+                        int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + float(m_dur.group(3)),
+                        2,
+                    )
+                m_vid = re.search(r"Video:\s*([A-Za-z0-9_.-]+).*?,\s*(\d{2,5})x(\d{2,5})(?:\s|,|\[)", stderr)
+                if m_vid:
+                    codec = m_vid.group(1).lower()
+                    width = int(m_vid.group(2))
+                    height = int(m_vid.group(3))
+                if width or height or codec or duration_sec is not None:
+                    return {
+                        "ok": True,
+                        "size_bytes": target.stat().st_size,
+                        "width": width,
+                        "height": height,
+                        "codec": codec,
+                        "duration_sec": duration_sec,
+                    }
+            except Exception:
+                pass
         return {"ok": True, "size_bytes": target.stat().st_size}
 
     def _select_eligible_browser(self, min_major: int = 120) -> str | None:
@@ -1457,6 +1506,16 @@ class SkillRunner:
             return None
         eligible.sort(key=lambda b: int(b.get("major") or 0), reverse=True)
         return str(eligible[0]["path"])
+
+    def _select_render_browser(self, min_major: int = 120) -> tuple[str, bool] | None:
+        """Select host Chrome/Edge (>=min_major) first; fall back to isolated portable chrome-headless-shell pack."""
+        host_bin = self._select_eligible_browser(min_major=min_major)
+        if host_bin:
+            return host_bin, False
+        portable = self.plugin_mgr.resolve_entry("pack-browser-shell", "browser_bin")
+        if portable:
+            return str(portable[1]), True
+        return None
 
     def _render_html_to_png(
         self,
@@ -1468,18 +1527,20 @@ class SkillRunner:
         scratch_dir: Path,
         cancel_ev: threading.Event,
     ) -> str:
-        """Render one-shot HTML into PNG via isolated headless Chrome/Edge, then shred temp HTML."""
+        """Render one-shot HTML into PNG via host Chrome/Edge or portable chrome-headless-shell, then shred temp HTML."""
         self._check_cancelled(cancel_ev)
         tmp_html = scratch_dir / f"render-{secrets.token_hex(6)}.html"
         profile_dir = scratch_dir / f"chrome-profile-{secrets.token_hex(4)}"
         tmp_html.write_text(str(html_content or ""), encoding="utf-8")
         try:
-            browser_bin = self._select_eligible_browser(min_major=120)
-            if browser_bin:
+            selected = self._select_render_browser(min_major=120)
+            if selected:
+                browser_bin, is_portable_shell = selected
                 profile_dir.mkdir(parents=True, exist_ok=True)
+                headless_flag = "--headless" if is_portable_shell else "--headless=new"
                 cmd = [
                     browser_bin,
-                    "--headless=new",
+                    headless_flag,
                     "--disable-gpu",
                     "--no-sandbox",
                     "--hide-scrollbars",
@@ -1510,7 +1571,7 @@ class SkillRunner:
                             im.convert("RGB").crop((0, 0, min(im.width, width), min(im.height, height))).resize(
                                 (width, height)
                             ).save(out_png, format="PNG")
-                    return "headless_chrome"
+                    return "portable_headless_shell" if is_portable_shell else "headless_chrome"
 
             # Deterministic fallback if host has no Chrome/Edge (e.g., minimal CI container)
             from PIL import Image, ImageDraw
