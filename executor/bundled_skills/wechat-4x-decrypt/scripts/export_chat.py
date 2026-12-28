@@ -609,7 +609,14 @@ def main():
             rel_in_files = f_ent.get("rel_path") or f_ent.get("file") or ""
             is_vid = f_ent.get("msg_kind") == "video"
             prefix_tag = (f"视频·{file_cat}" if file_cat else "视频") if is_vid else (f"文件·{file_cat}" if file_cat else "文件")
-            if f_ent.get("cached") and rel_in_files:
+            if f_ent.get("unpacked") and isinstance(f_ent.get("unpacked_files"), list) and f_ent["unpacked_files"]:
+                u_list = f_ent["unpacked_files"]
+                u_by_cat = f_ent.get("unpacked_by_category") or {}
+                u_summary = "、".join(f"{ck} {cv}份" for ck, cv in u_by_cat.items()) if u_by_cat else f"{len(u_list)}份"
+                file_rel = "files/文件分类归档清单.md"
+                text = f"[文件·压缩包已解压归类: {file_orig}（共 {len(u_list)} 份：{u_summary}）]({file_rel})"
+                kind = "file"
+            elif f_ent.get("cached") and rel_in_files:
                 file_rel = f"files/{rel_in_files}"
                 text = f"[{prefix_tag}: {file_orig or rel_in_files}]({file_rel})"
                 kind = "file"

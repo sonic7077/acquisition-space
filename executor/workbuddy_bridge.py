@@ -25,8 +25,8 @@ import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
-WORKBUDDY_SKILL_VERSION = "2.1.0"
-WECHAT_DECRYPT_SKILL_VERSION = "1.2.5"
+WORKBUDDY_SKILL_VERSION = "2.1.1"
+WECHAT_DECRYPT_SKILL_VERSION = "1.2.6"
 
 
 def _parse_semver(version: str) -> tuple[int, ...]:
@@ -460,8 +460,8 @@ import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
-SKILL_VERSION = "2.1.0"
-TARGET_DECRYPT_VERSION = "1.2.5"
+SKILL_VERSION = "2.1.1"
+TARGET_DECRYPT_VERSION = "1.2.6"
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 SKILLS_ROOT = SKILL_DIR.parent
@@ -1735,7 +1735,7 @@ import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
-SERVER_INFO = {"name": "crm-wechat-sync", "version": "2.1.0"}
+SERVER_INFO = {"name": "crm-wechat-sync", "version": "2.1.1"}
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SKILL_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = SKILL_DIR / "config.json"
@@ -1788,7 +1788,7 @@ TOOLS_SPEC = [
     },
     {
         "name": "crm_install_wechat_decrypt_skill",
-        "description": "当本机 WorkBuddy 尚未安装或需要升级 crm-wechat-sync（v2.1.0 编排技能）或 wechat-4x-decrypt（v1.2.5：支持增量合并导出不覆盖历史、按微信标签+备注模糊匹配筛选、语音转写、图片解密导出、往来文件十类分类归档）时，直接通过 MCP 从 CRM 服务端拉取最新技能包并落盘到 ~/.workbuddy/skills/（自动补齐 zstandard/pycryptodome/pysilk 依赖）。",
+        "description": "当本机 WorkBuddy 尚未安装或需要升级 crm-wechat-sync（v2.1.1 编排技能）或 wechat-4x-decrypt（v1.2.6：支持聊天 .zip 压缩包自动解压并逐个按十类文件分类归档、增量合并导出不覆盖历史、按微信标签+备注模糊匹配筛选、语音转写、图片解密导出）时，直接通过 MCP 从 CRM 服务端拉取最新技能包并落盘到 ~/.workbuddy/skills/（自动补齐 zstandard/pycryptodome/pysilk 依赖）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1894,9 +1894,9 @@ def _handle_tool_call(name: str, args: dict) -> dict:
             (decrypt_dir / "SKILL.md").is_file()
             and (decrypt_dir / "scripts" / "export_chat.py").is_file()
             and prep_f.is_file()
-            and 'SKILL_VERSION = "1.2.5"' in prep_f.read_text(encoding="utf-8", errors="ignore")
+            and 'SKILL_VERSION = "1.2.6"' in prep_f.read_text(encoding="utf-8", errors="ignore")
             and ORCHESTRATOR_SCRIPT_PATH.is_file()
-            and 'SKILL_VERSION = "2.1.0"' in ORCHESTRATOR_SCRIPT_PATH.read_text(encoding="utf-8", errors="ignore")
+            and 'SKILL_VERSION = "2.1.1"' in ORCHESTRATOR_SCRIPT_PATH.read_text(encoding="utf-8", errors="ignore")
         )
         written_count = 0
         crm_written = 0
@@ -1961,15 +1961,15 @@ def _handle_tool_call(name: str, args: dict) -> dict:
         return {
             "ok": True,
             "installed": True,
-            "version": "1.2.5",
-            "crm_skill_version": "2.1.0",
+            "version": "1.2.6",
+            "crm_skill_version": "2.1.1",
             "already_existed": already_latest,
             "skill_dir": str(decrypt_dir),
             "crm_skill_dir": str(SKILL_DIR),
             "written_count": written_count,
             "crm_written_count": crm_written,
             "deps_installed": deps_installed,
-            "message": f"crm-wechat-sync v2.1.0 与 wechat-4x-decrypt v1.2.5 技能已就绪（{SKILL_DIR}），支持自动拉取 CRM 最新标签/时间/目录配置、增量导出、语音转写、图片解密、往来文件十类归档与按客户分块自动同步本地文件。",
+            "message": f"crm-wechat-sync v2.1.1 与 wechat-4x-decrypt v1.2.6 技能已就绪（{SKILL_DIR}），支持自动拉取 CRM 最新标签/时间/目录配置、聊天压缩包自动解压分类归档、增量导出、语音转写、图片解密与按客户分块自动同步本地文件。",
         }
 
     if name == "crm_pull_pending_commands":
@@ -2263,7 +2263,7 @@ python3 scripts/run_crm_export.py --phase export --json
 
 单条命令自动完成全部确定性操作：
 1. 严格调用 `query_contacts_by_tag.py` 从 `contact.db` 的「标签 + 备注」模糊匹配**个人联系人**（严禁搜聊天正文、严禁导出任何群聊 `*@chatroom`），自动检测完全重名联系人并分配 `export_folder_name`；
-2. 对每位命中联系人依次执行 `prepare_images.py`（解密 `.dat` 图片）、`prepare_files.py`（十类智能分类归档，严禁 `--flat`）、`prepare_voices.py`（准备语音）、`export_chat.py`（增量合并去重，严禁 `--overwrite` 或 `--no-files`）；
+2. 对每位命中联系人依次执行 `prepare_images.py`（解密 `.dat` 图片）、`prepare_files.py`（自动解压聊天 `.zip` 压缩包并按十类智能分类归档，严禁 `--flat` 或 `--no-unzip`）、`prepare_voices.py`（准备语音）、`export_chat.py`（增量合并去重，严禁 `--overwrite` 或 `--no-files`）；
 3. 若无待转写语音，默认自动将导出的客户聊天记录、图片与分类文件增量推送导入 CRM「客户档案与跟进」与知识库「客户档案」。若自动同步失败，脚本将返回 `ok: false` 与 `auto_sync_failed: true`，此时必须向用户**明确抛出失败提示与原因**，严禁报喜不报忧。
 
 ### 4. 语音转写回填（仅当有待转写语音时执行）& 自动导入汇报
@@ -2832,7 +2832,7 @@ def build_simple_workbuddy_schedule_prompt(
         f"3. 【三大媒体完整处理：语音转写 + 图片解密 + 其他文件分类归档】对每位命中的个人联系人，依次完成：\n"
         f"   - 语音：运行 prepare_voices.py 并调用 AudioTranscribe 逐天转写回填；\n"
         f"   - 图片：运行 prepare_images.py 解密 .dat(V2) 图片到 `<客户目录>/images/`；\n"
-        f"   - 其他文件分类整理：运行 prepare_files.py 提取 PDF/Office/视频/压缩包/分享链接，自动按十类业务与文件形态归入 `<客户目录>/files/<分类目录>/` 并生成 `files/文件分类归档清单.md`；\n"
+        f"   - 其他文件与压缩包分类整理：运行 prepare_files.py 提取 PDF/Office/视频/压缩包/分享链接，自动解压客户聊天中的 `.zip` 压缩包并将每份文件按十类业务与文件形态归入 `<客户目录>/files/<分类目录>/`，生成 `files/文件分类归档清单.md`；\n"
         f"4. 每位命中的个人客户单独存放在导出根目录 \"{out_dir}\" 下的子文件夹中（若存在完全重名联系人，使用返回的 `export_folder_name` 区分目录；调用 export_chat.py 时传 {since_arg_hint} --out-dir \"{out_dir}/<export_folder_name>\" --name \"<客户显示名>\" --tags \"<该客户微信标签>\" --remark \"<该客户微信备注>\"）；\n"
         f"5. 【增量保存不覆盖历史】export_chat.py / prepare_files.py 默认把本次新消息与该客户目录里以前导出的记录和文件去重合并，只追加新增内容；严禁删除或清空客户目录、严禁传 --overwrite；\n"
         f"6. 导出完成后简要汇报本次通过「标签 + 备注」模糊匹配命中的个人客户名称、重名提醒（如有）、微信标签/备注、消息条数以及分类归档的图片与文件概况即可。"

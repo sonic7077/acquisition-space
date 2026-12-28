@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""聊天往来文件提取与智能分类归档（prepare_files.py · v1.2.0）：
+"""聊天往来文件提取与智能分类归档（prepare_files.py · v1.2.6）：
 定位会话中互发的文件消息、视频消息与分享链接 -> 按「业务语义 + 文件类型」双层规则自动分类 ->
 从 xwechat_files/<账号>/msg/{file,video}/ 提取本地已缓存原件 ->
-按类别归入 <out-dir>/files/<分类目录>/，并产出 <out-dir>/files/manifest.json 与 <out-dir>/files/文件分类归档清单.md。
+针对聊天中的客户资料 .zip 压缩包自动安全解压（兼容 Windows GBK 中文文件名与一层嵌套压缩包），将压缩包内每份文件单独识别并按真实类别归入 <out-dir>/files/<分类目录>/ ->
+产出 <out-dir>/files/manifest.json 与 <out-dir>/files/文件分类归档清单.md。
 
 原理（微信 4.x Windows / macOS 通用）：
   * 文件消息：(local_type & 0xFFFFFFFF) == 49 且 (local_type >> 32) == 6
@@ -33,14 +34,32 @@ import datetime as dt
 import glob
 import hashlib
 import html
+import io
 import json
 import os
 import re
 import shutil
 import sqlite3
 import sys
+import zipfile
 
-SKILL_VERSION = "1.2.5"
+SKILL_VERSION = "1.2.6"
+
+ZIP_MAX_FILES = 60
+ZIP_MAX_SINGLE_BYTES = 30 * 1024 * 1024
+ZIP_MAX_TOTAL_BYTES = 120 * 1024 * 1024
+ZIP_CODE_EXTS = {
+    ".py", ".js", ".ts", ".tsx", ".jsx", ".sh", ".bat", ".cmd", ".ps1",
+    ".go", ".rs", ".java", ".c", ".cpp", ".h", ".hpp", ".rb", ".php",
+    ".css", ".scss", ".yaml", ".yml", ".toml", ".ini", ".lock", ".gitignore",
+}
+ZIP_DOC_MEDIA_EXTS = {
+    ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".csv", ".pptx", ".ppt",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".heic", ".tif", ".tiff",
+    ".mp4", ".mov", ".mp3", ".m4a", ".wav", ".ofd", ".rtf", ".wps",
+    ".pages", ".numbers", ".key",
+}
+BUSINESS_CATEGORY_KEYS = {"medical", "policy", "proposal", "identity_cert", "contract_finance"}
 
 try:
     import zstandard
@@ -69,34 +88,37 @@ CATEGORY_LABELS: dict[str, str] = dict(CATEGORY_ORDER)
 
 BUSINESS_KEYWORD_RULES: list[tuple[str, tuple[str, ...]]] = [
     (
-        "medical",
-        (
-            "体检", "病历", "门诊", "住院", "出院", "小结", "超声", "b超", "彩超",
-            "核磁", "mri", "病理", "胃镜", "肠镜", "血常规", "尿常规", "生化",
-            "肝功", "肾功", "甲功", "甲状腺", "乳腺", "肺结节", "结节", "囊肿",
-            "息肉", "肌瘤", "心电图", "化验", "检查单", "检查报告", "影像报告",
-            "健康报告", "医学报告", "复查", "诊断", "处方", "就诊", "美年",
-            "爱康", "慈铭", "瑞慈", "胸部ct", "头颅ct", "低剂量ct",
-        ),
-    ),
-    (
-        "policy",
-        (
-            "保单", "电子保单", "保险合同", "批单", "保全", "理赔", "核保",
-            "投保单", "投保确认", "健告", "健康告知", "免责", "保险条款",
-            "产品条款", "条款", "费率表", "现金价值", "退保", "续保", "回执",
-            "受益人", "赔付", "拒赔", "除外", "加费", "平安e生保", "蓝医保",
-            "好医保", "长相安", "尊享e生", "金医保", "人寿", "太平洋保险",
-            "友邦", "同方全球", "中意人寿", "复星联合", "众安", "泰康",
-            "新华保险", "人保",
-        ),
-    ),
-    (
         "proposal",
         (
             "方案", "计划书", "建议书", "保障配置", "家庭配置", "配置表",
             "测算", "保费测算", "对比表", "产品对比", "保障清单", "保障规划",
             "家庭保障", "报价方案", "预算规划", "1.0方案", "2.0方案", "配置建议",
+        ),
+    ),
+    (
+        "policy",
+        (
+            "保单", "电子保单", "电子保险单", "保险合同", "保险明细", "家庭保险",
+            "医疗保险", "百万医疗", "长期医疗", "重大疾病保险", "重疾险", "意外险",
+            "意外伤害保险", "定期寿险", "终身寿险", "年金保险", "批单", "保全",
+            "理赔", "核保", "投保单", "投保确认", "健告", "健康告知", "免责",
+            "保险条款", "产品条款", "条款", "费率表", "现金价值", "退保", "续保",
+            "回执", "受益人", "赔付", "拒赔", "除外", "加费", "平安e生保", "e生保",
+            "蓝医保", "好医保", "长相安", "尊享e生", "金医保", "人寿", "太平洋保险",
+            "友邦", "同方全球", "中意人寿", "复星联合", "众安", "泰康", "信泰",
+            "弘康", "大白", "新华保险", "人保",
+        ),
+    ),
+    (
+        "medical",
+        (
+            "体检", "病历", "门诊", "住院", "入院记录", "出院记录", "出院小结", "小结",
+            "超声", "b超", "彩超", "核磁", "mri", "病理", "胃镜", "肠镜",
+            "血常规", "尿常规", "生化", "肝功", "肾功", "甲功", "甲状腺", "乳腺",
+            "乳癌", "肿瘤", "肺结节", "结节", "囊肿", "息肉", "肌瘤", "心电图",
+            "化验", "检验报告", "检查单", "检查报告", "影像报告", "健康报告",
+            "健康管理", "医学报告", "复查", "诊断", "处方", "就诊", "美年",
+            "爱康", "慈铭", "瑞慈", "胸部ct", "头颅ct", "低剂量ct",
         ),
     ),
     (
@@ -365,6 +387,246 @@ def safe_filename(name: str) -> str:
     return cleaned[:100] or "attachment.bin"
 
 
+def _decode_zip_member_name(info: zipfile.ZipInfo) -> str:
+    """Decode ZIP member names accurately (handling both UTF-8 flag and Windows GBK/GB18030 Chinese archives)."""
+    raw_name = info.filename
+    if info.flag_bits & 0x800:
+        return raw_name
+    try:
+        raw_bytes = raw_name.encode("cp437")
+    except UnicodeEncodeError:
+        return raw_name
+    for enc in ("utf-8", "gb18030", "gbk"):
+        try:
+            return raw_bytes.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw_name
+
+
+def _is_junk_zip_entry(rel_path: str) -> bool:
+    norm = (rel_path or "").replace("\\", "/").strip("/")
+    if not norm:
+        return True
+    parts = [p for p in norm.split("/") if p]
+    if not parts or any(p == ".." for p in parts):
+        return True
+    for p in parts:
+        pl = p.lower()
+        if pl in ("__macosx", ".ds_store", "thumbs.db", "desktop.ini", ".git"):
+            return True
+        if p.startswith("._") or p.startswith("~$"):
+            return True
+    return False
+
+
+def _is_software_code_zip(valid_entries: list[tuple[str, int]]) -> bool:
+    """Keep software/skill/source-code ZIPs intact in `压缩包与附件` instead of exploding source code files."""
+    if not valid_entries:
+        return False
+    code_hits = 0
+    for rel, _sz in valid_entries:
+        base = os.path.basename(rel).lower()
+        ext = os.path.splitext(base)[1].lower()
+        if ext in ZIP_DOC_MEDIA_EXTS:
+            return False
+        if ext in ZIP_CODE_EXTS or base in ("skill.md", "package.json", "license", "readme.md", ".gitignore", "pyproject.toml"):
+            code_hits += 1
+    return code_hits > 0 and (code_hits / len(valid_entries)) >= 0.5
+
+
+def _classify_zip_inner_file(
+    inner_rel_path: str,
+    inner_fname: str,
+    *,
+    zip_cat_key: str,
+    zip_cat_label: str,
+    desc: str = "",
+    context: str = "",
+) -> tuple[str, str]:
+    """Classify one file unpacked from a chat ZIP archive.
+
+    Priority:
+      1. Inner filename's own business domain keywords (e.g. `平安e生保.pdf` -> policy, `病理1.jpg` -> medical)
+      2. Inner subfolder path business keywords (e.g. `妈妈体检报告/IMG_01.jpg` -> medical, `本人保单/信泰.pdf` -> policy)
+      3. Parent ZIP's business category when inner name is generic (e.g. `微信图片_001.jpg` inside `本人体检报告.zip` -> medical)
+      4. Chat context & file extension fallback
+    """
+    k1, l1 = classify_wechat_file(inner_fname, desc="", context="", msg_kind="file")
+    if k1 in BUSINESS_CATEGORY_KEYS:
+        return k1, l1
+
+    inner_dir = os.path.dirname(inner_rel_path.replace("\\", "/"))
+    if inner_dir:
+        k2, l2 = classify_wechat_file(inner_dir, desc="", context="", msg_kind="file")
+        if k2 in BUSINESS_CATEGORY_KEYS:
+            return k2, l2
+
+    if zip_cat_key in BUSINESS_CATEGORY_KEYS:
+        return zip_cat_key, zip_cat_label
+
+    return classify_wechat_file(inner_fname, desc=desc, context=context, msg_kind="file")
+
+
+def _build_unpacked_dest_name(ts_prefix: str, who: str, zip_stem: str, inner_rel: str, dest_dir: str) -> str:
+    """Create a collision-safe filename preserving date, sender, parent zip/member hint, and original extension."""
+    norm_rel = inner_rel.replace("\\", "/").strip("/")
+    base_name = os.path.basename(norm_rel)
+    stem_only, ext = os.path.splitext(base_name)
+    parent_parts = [p for p in os.path.dirname(norm_rel).split("/") if p]
+    slug_parts = [*parent_parts[-2:], stem_only]
+    inner_slug = safe_filename("_".join(p for p in slug_parts if p))
+    z_stem_clean = safe_filename(zip_stem)[:32]
+    prefix = f"{ts_prefix}_{who}_{z_stem_clean}__" if z_stem_clean else f"{ts_prefix}_{who}_"
+    max_inner = max(16, 118 - len(prefix) - len(ext))
+    cand = f"{prefix}{inner_slug[:max_inner]}{ext}"
+    if not os.path.exists(os.path.join(dest_dir, cand)):
+        return cand
+    for n in range(2, 200):
+        suffix = f"_{n}{ext}"
+        c2 = f"{prefix}{inner_slug[:max(10, 118 - len(prefix) - len(suffix))]}{suffix}"
+        if not os.path.exists(os.path.join(dest_dir, c2)):
+            return c2
+    return f"{prefix}{hashlib.md5(norm_rel.encode('utf-8', 'ignore')).hexdigest()[:10]}{ext}"
+
+
+def _unpack_zip_into_categories(
+    zip_source: str | bytes,
+    *,
+    out_files_dir: str,
+    flat: bool,
+    ts_prefix: str,
+    who: str,
+    zip_title: str,
+    zip_cat_key: str,
+    zip_cat_label: str,
+    desc: str = "",
+    context: str = "",
+    _depth: int = 0,
+) -> tuple[list[dict], str]:
+    """Safely unpack a customer `.zip` archive and place every inner file into its matched category subfolder."""
+    if _depth > 1:
+        return [], "max_depth"
+    zip_stem = os.path.splitext(os.path.basename(zip_title or "archive.zip"))[0]
+    try:
+        zf_cm = zipfile.ZipFile(io.BytesIO(zip_source)) if isinstance(zip_source, (bytes, bytearray)) else zipfile.ZipFile(zip_source)
+    except zipfile.BadZipFile:
+        return [], "corrupt"
+    except OSError:
+        return [], "io_error"
+
+    unpacked: list[dict] = []
+    total_written = 0
+    encrypted_hit = False
+    try:
+        with zf_cm as zf:
+            infos = [info for info in zf.infolist() if not info.is_dir()]
+            valid_meta: list[tuple[zipfile.ZipInfo, str, int]] = []
+            for info in infos:
+                rel = _decode_zip_member_name(info).replace("\\", "/").lstrip("/")
+                if _is_junk_zip_entry(rel):
+                    continue
+                if int(info.file_size or 0) <= 0:
+                    continue
+                valid_meta.append((info, rel, int(info.file_size or 0)))
+
+            if not valid_meta:
+                return [], "empty"
+            if _depth == 0 and _is_software_code_zip([(rel, sz) for _, rel, sz in valid_meta]):
+                return [], "software_package"
+
+            for info, rel, _decl_sz in valid_meta:
+                if len(unpacked) >= ZIP_MAX_FILES:
+                    break
+                remaining = ZIP_MAX_TOTAL_BYTES - total_written
+                if remaining <= 0:
+                    break
+                cap = min(ZIP_MAX_SINGLE_BYTES, remaining)
+                try:
+                    with zf.open(info) as stream:
+                        data = stream.read(cap + 1)
+                except RuntimeError as exc:
+                    if "encrypted" in str(exc).lower() or "password" in str(exc).lower():
+                        encrypted_hit = True
+                    continue
+                except Exception:
+                    continue
+                if not data or len(data) > cap:
+                    continue
+
+                inner_fname = os.path.basename(rel)
+                inner_ext = os.path.splitext(inner_fname)[1].lower()
+                if inner_ext == ".zip" and _depth == 0:
+                    nested_k, nested_l = _classify_zip_inner_file(
+                        rel,
+                        inner_fname,
+                        zip_cat_key=zip_cat_key,
+                        zip_cat_label=zip_cat_label,
+                        desc=desc,
+                        context=context,
+                    )
+                    nested_items, _ = _unpack_zip_into_categories(
+                        data,
+                        out_files_dir=out_files_dir,
+                        flat=flat,
+                        ts_prefix=ts_prefix,
+                        who=who,
+                        zip_title=inner_fname,
+                        zip_cat_key=nested_k,
+                        zip_cat_label=nested_l,
+                        desc=desc,
+                        context=context,
+                        _depth=_depth + 1,
+                    )
+                    if nested_items:
+                        for ni in nested_items:
+                            if len(unpacked) >= ZIP_MAX_FILES:
+                                break
+                            ni["from_zip"] = f"{zip_title}/{inner_fname}"
+                            unpacked.append(ni)
+                            total_written += int(ni.get("bytes") or 0)
+                        continue
+
+                c_key, c_label = _classify_zip_inner_file(
+                    rel,
+                    inner_fname,
+                    zip_cat_key=zip_cat_key,
+                    zip_cat_label=zip_cat_label,
+                    desc=desc,
+                    context=context,
+                )
+                dest_dir = out_files_dir if flat else os.path.join(out_files_dir, c_label)
+                os.makedirs(dest_dir, exist_ok=True)
+                dest_name = _build_unpacked_dest_name(ts_prefix, who, zip_stem, rel, dest_dir)
+                dest_path = os.path.join(dest_dir, dest_name)
+                try:
+                    with open(dest_path, "wb") as out_f:
+                        out_f.write(data)
+                except OSError:
+                    continue
+                total_written += len(data)
+                rel_out = dest_name if flat else f"{c_label}/{dest_name}"
+                unpacked.append({
+                    "file": dest_name,
+                    "rel_path": rel_out,
+                    "orig_name": inner_fname,
+                    "inner_path": rel,
+                    "ext": inner_ext,
+                    "category_key": c_key,
+                    "category_label": c_label,
+                    "bytes": len(data),
+                    "from_zip": zip_title,
+                })
+    except zipfile.BadZipFile:
+        return [], "corrupt"
+    except Exception:
+        return [], "error"
+
+    if not unpacked:
+        return [], ("encrypted" if encrypted_hit else "empty")
+    return unpacked, "ok"
+
+
 def file_md5(path: str) -> str:
     h = hashlib.md5()
     with open(path, "rb") as f:
@@ -449,15 +711,21 @@ def _cleanup_previous_manifest_files(
         for ent in (old_doc.get("files") or {}).values():
             if not _in_window(ent, t_from, t_to):
                 continue
+            rels_to_remove: list[str] = []
             for key in ("rel_path", "file"):
                 rel = ent.get(key)
                 if rel:
-                    p = os.path.join(out_files_dir, rel)
-                    if os.path.isfile(p):
-                        try:
-                            os.remove(p)
-                        except OSError:
-                            pass
+                    rels_to_remove.append(rel)
+            for u_it in ent.get("unpacked_files") or []:
+                if isinstance(u_it, dict) and u_it.get("rel_path"):
+                    rels_to_remove.append(str(u_it["rel_path"]))
+            for rel in rels_to_remove:
+                p = os.path.join(out_files_dir, rel)
+                if os.path.isfile(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
         # Remove any empty category directories left behind
         for entry in os.listdir(out_files_dir):
             sub_p = os.path.join(out_files_dir, entry)
@@ -480,11 +748,14 @@ def _write_categorized_index_md(
     stats: dict[str, int],
 ) -> str:
     """Write `<out-dir>/files/文件分类归档清单.md` summarizing all categorized files, videos & shared links."""
+    zip_unpacked_archives = int(stats.get("zip_unpacked_archives") or 0)
+    zip_unpacked_files = int(stats.get("zip_unpacked_files") or 0)
     lines = [
         f"# 会话往来文件分类归档清单（{session}）",
         "",
         f"> 生成时间：{dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ｜ Skill 版本：v{SKILL_VERSION}",
         f"> 往来文件/视频总数：{stats['file_msgs'] + stats['video_msgs']} 份（已提取原件 {stats['exported']} 份，本地未缓存 {stats['no_local_cache']} 份）"
+        + (f" ｜ 压缩包自动解压归类：{zip_unpacked_archives} 个压缩包 → {zip_unpacked_files} 份文件" if zip_unpacked_files else "")
         + (f" ｜ 分享链接/转发：{stats['link_msgs']} 条" if stats["link_msgs"] else ""),
         "",
     ]
@@ -503,10 +774,24 @@ def _write_categorized_index_md(
             )
         lines.append("")
 
-    # Group file entries by category order
+    # Group file entries (expanding unpacked ZIP members into their exact target category!)
     grouped: dict[str, list[dict]] = {}
     for item in manifest_files.values():
-        grouped.setdefault(item["category_label"], []).append(item)
+        if item.get("unpacked") and isinstance(item.get("unpacked_files"), list) and item["unpacked_files"]:
+            for u in item["unpacked_files"]:
+                grouped.setdefault(u["category_label"], []).append({
+                    "sender": item.get("sender", "对方"),
+                    "time": item.get("time", ""),
+                    "orig_name": u.get("orig_name") or u.get("file") or "",
+                    "rel_path": u.get("rel_path") or "",
+                    "bytes": int(u.get("bytes") or 0),
+                    "cached": True,
+                    "context": item.get("context") or "",
+                    "from_zip": u.get("from_zip") or item.get("orig_name") or "",
+                    "inner_path": u.get("inner_path") or "",
+                })
+        else:
+            grouped.setdefault(item["category_label"], []).append(item)
 
     for _, cat_label in CATEGORY_ORDER:
         items = grouped.get(cat_label)
@@ -519,7 +804,8 @@ def _write_categorized_index_md(
             sz_str = _format_size(int(it.get("bytes") or 0))
             if it.get("cached") and it.get("rel_path"):
                 link_part = f"[{it['orig_name']}]({it['rel_path']})"
-                status_part = f"已归档原件（{sz_str}）"
+                zip_note = f" · 解压自 `{it['from_zip']}`" if it.get("from_zip") else ""
+                status_part = f"已归档原件（{sz_str}{zip_note}）"
             else:
                 link_part = f"**{it['orig_name']}**"
                 status_part = f"微信未下载缓存（记录大小：{sz_str}）"
@@ -560,6 +846,7 @@ def main() -> int:
     ap.add_argument("--until", default="", help="结束日期 YYYY-MM-DD（可选）")
     ap.add_argument("--max-video-mb", type=int, default=50, help="单个缓存视频提取上限 MB（默认 50MB，0 跳过视频提取）")
     ap.add_argument("--flat", action="store_true", help="禁用子目录分类，平铺到 files/ 根目录")
+    ap.add_argument("--no-unzip", action="store_true", help="禁用聊天 .zip 压缩包自动解压与内含文件逐个分类存放")
     ap.add_argument(
         "--overwrite",
         action="store_true",
@@ -740,14 +1027,62 @@ def main() -> int:
 
             ctx = _neighbor_text(idx)
             cat_key, cat_label = classify_wechat_file(title, desc=desc, context=ctx, msg_kind="file")
-            cat_stat = by_category.setdefault(cat_label, {"total": 0, "exported": 0, "uncached": 0})
-            cat_stat["total"] += 1
 
             matched_src = _match_cached_binary(
                 title, want_md5, want_len, candidates_by_size, candidates_by_name, all_cached_files
             )
             ext_low = os.path.splitext(title)[1].lower()
             if matched_src:
+                # v1.2.6: Automatically unpack customer `.zip` archives and place every inner file into its matched category folder!
+                unpack_reason = ""
+                if ext_low == ".zip" and not args.no_unzip:
+                    unpacked_items, unpack_reason = _unpack_zip_into_categories(
+                        matched_src,
+                        out_files_dir=out_files_dir,
+                        flat=bool(args.flat),
+                        ts_prefix=ts_prefix,
+                        who=who,
+                        zip_title=title,
+                        zip_cat_key=cat_key,
+                        zip_cat_label=cat_label,
+                        desc=desc,
+                        context=ctx,
+                    )
+                    if unpacked_items:
+                        actual_zip_bytes = os.path.getsize(matched_src) if os.path.isfile(matched_src) else want_len
+                        sub_cat_counts: dict[str, int] = {}
+                        for u_it in unpacked_items:
+                            u_lbl = u_it["category_label"]
+                            sub_cat_counts[u_lbl] = sub_cat_counts.get(u_lbl, 0) + 1
+                            c_st = by_category.setdefault(u_lbl, {"total": 0, "exported": 0, "uncached": 0})
+                            c_st["total"] += 1
+                            c_st["exported"] += 1
+                            exported_count += 1
+                        primary_lbl = max(sub_cat_counts.items(), key=lambda kv: kv[1])[0]
+                        primary_key = next((k for k, l in CATEGORY_ORDER if l == primary_lbl), cat_key)
+                        manifest_files[str(lid)] = {
+                            "file": unpacked_items[0]["file"],
+                            "rel_path": unpacked_items[0]["rel_path"],
+                            "orig_name": title,
+                            "ext": ".zip",
+                            "category_key": primary_key,
+                            "category_label": primary_lbl,
+                            "msg_kind": "file",
+                            "cached": True,
+                            "unpacked": True,
+                            "unpacked_count": len(unpacked_items),
+                            "unpacked_by_category": sub_cat_counts,
+                            "unpacked_files": unpacked_items,
+                            "sender": who,
+                            "time": time_str,
+                            "bytes": actual_zip_bytes,
+                            "md5": want_md5,
+                            "context": ctx,
+                        }
+                        continue
+
+                cat_stat = by_category.setdefault(cat_label, {"total": 0, "exported": 0, "uncached": 0})
+                cat_stat["total"] += 1
                 dest_dir = out_files_dir if args.flat else os.path.join(out_files_dir, cat_label)
                 os.makedirs(dest_dir, exist_ok=True)
                 dest_name = f"{ts_prefix}_{who}_{safe_filename(title)}"
@@ -758,7 +1093,7 @@ def main() -> int:
                     actual_bytes = os.path.getsize(dest_path)
                     exported_count += 1
                     cat_stat["exported"] += 1
-                    manifest_files[str(lid)] = {
+                    entry_doc = {
                         "file": dest_name,
                         "rel_path": rel_path,
                         "orig_name": title,
@@ -773,9 +1108,15 @@ def main() -> int:
                         "md5": want_md5,
                         "context": ctx,
                     }
+                    if unpack_reason:
+                        entry_doc["zip_unpack_skipped"] = unpack_reason
+                    manifest_files[str(lid)] = entry_doc
                     continue
                 except OSError:
                     pass
+            else:
+                cat_stat = by_category.setdefault(cat_label, {"total": 0, "exported": 0, "uncached": 0})
+                cat_stat["total"] += 1
 
             # Record uncached file metadata + classification so manifest & index remain complete
             cat_stat["uncached"] += 1
@@ -881,12 +1222,66 @@ def main() -> int:
                 "context": ctx,
             }
 
-    # v1.2.3 incremental merge: keep earlier archived entries outside this run's time window
+    # v1.2.6 incremental merge: keep earlier archived entries outside this run's time window,
+    # AND automatically upgrade/unpack any legacy raw customer `.zip` files exported before v1.2.6!
     if prev_manifest:
         kept_files = {
-            k: v for k, v in (prev_manifest.get("files") or {}).items()
+            k: dict(v) for k, v in (prev_manifest.get("files") or {}).items()
             if isinstance(v, dict) and k not in manifest_files and not _in_window(v, t_from, t_to)
         }
+        if not args.no_unzip:
+            for k_old, ent_old in kept_files.items():
+                if ent_old.get("unpacked") or not ent_old.get("cached"):
+                    continue
+                rel_old = str(ent_old.get("rel_path") or ent_old.get("file") or "")
+                if not rel_old.lower().endswith(".zip"):
+                    continue
+                old_zip_abs = os.path.join(out_files_dir, rel_old)
+                if not os.path.isfile(old_zip_abs):
+                    continue
+                old_title = str(ent_old.get("orig_name") or os.path.basename(old_zip_abs))
+                old_ts_p = re.sub(r"[^0-9]", "", str(ent_old.get("time") or ""))[:14]
+                old_ts_prefix = f"{old_ts_p[:8]}_{old_ts_p[8:14]}" if len(old_ts_p) >= 14 else "legacy"
+                old_who = str(ent_old.get("sender") or "对方")
+                old_ck = str(ent_old.get("category_key") or "archive_other")
+                old_cl = str(ent_old.get("category_label") or "压缩包与附件")
+                up_items, up_reason = _unpack_zip_into_categories(
+                    old_zip_abs,
+                    out_files_dir=out_files_dir,
+                    flat=bool(args.flat),
+                    ts_prefix=old_ts_prefix,
+                    who=old_who,
+                    zip_title=old_title,
+                    zip_cat_key=old_ck,
+                    zip_cat_label=old_cl,
+                    context=str(ent_old.get("context") or ""),
+                )
+                if up_items:
+                    sub_cc: dict[str, int] = {}
+                    for u_it in up_items:
+                        sub_cc[u_it["category_label"]] = sub_cc.get(u_it["category_label"], 0) + 1
+                    p_lbl = max(sub_cc.items(), key=lambda kv: kv[1])[0]
+                    p_key = next((ck for ck, cl in CATEGORY_ORDER if cl == p_lbl), old_ck)
+                    ent_old.update({
+                        "file": up_items[0]["file"],
+                        "rel_path": up_items[0]["rel_path"],
+                        "category_key": p_key,
+                        "category_label": p_lbl,
+                        "unpacked": True,
+                        "unpacked_count": len(up_items),
+                        "unpacked_by_category": sub_cc,
+                        "unpacked_files": up_items,
+                    })
+                    try:
+                        os.remove(old_zip_abs)
+                        parent_d = os.path.dirname(old_zip_abs)
+                        if os.path.isdir(parent_d) and parent_d != out_files_dir and not os.listdir(parent_d):
+                            os.rmdir(parent_d)
+                    except OSError:
+                        pass
+                elif up_reason:
+                    ent_old["zip_unpack_skipped"] = up_reason
+
         kept_links = {
             k: v for k, v in (prev_manifest.get("links") or {}).items()
             if isinstance(v, dict) and k not in manifest_links and not _in_window(v, t_from, t_to)
@@ -894,32 +1289,47 @@ def main() -> int:
         if kept_files or kept_links:
             manifest_files = {**kept_files, **manifest_files}
             manifest_links = {**kept_links, **manifest_links}
-            by_category = {}
-            total_file_msgs = total_video_msgs = exported_count = 0
-            for ent in manifest_files.values():
-                c_lbl = ent.get("category_label") or "压缩包与附件"
-                c_stat = by_category.setdefault(c_lbl, {"total": 0, "exported": 0, "uncached": 0})
-                c_stat["total"] += 1
-                if ent.get("cached"):
-                    c_stat["exported"] += 1
-                    exported_count += 1
-                else:
-                    c_stat["uncached"] += 1
-                if ent.get("msg_kind") == "video":
-                    total_video_msgs += 1
-                else:
-                    total_file_msgs += 1
-            total_link_msgs = len(manifest_links)
         manifest_files = dict(sorted(manifest_files.items(), key=lambda kv: str(kv[1].get("time") or "")))
         manifest_links = dict(sorted(manifest_links.items(), key=lambda kv: str(kv[1].get("time") or "")))
 
-    total_tracked = total_file_msgs + total_video_msgs
+    # Recompute canonical stats & per-category counters (counting unpacked inner files under their actual categories)
+    by_category = {}
+    total_file_msgs = total_video_msgs = exported_count = uncached_count = 0
+    zip_unpacked_archives = zip_unpacked_files = 0
+    for ent in manifest_files.values():
+        if ent.get("msg_kind") == "video":
+            total_video_msgs += 1
+        else:
+            total_file_msgs += 1
+        if ent.get("unpacked") and isinstance(ent.get("unpacked_files"), list) and ent["unpacked_files"]:
+            zip_unpacked_archives += 1
+            for u_it in ent["unpacked_files"]:
+                u_lbl = u_it.get("category_label") or "文档与资料"
+                c_stat = by_category.setdefault(u_lbl, {"total": 0, "exported": 0, "uncached": 0})
+                c_stat["total"] += 1
+                c_stat["exported"] += 1
+                exported_count += 1
+                zip_unpacked_files += 1
+        else:
+            c_lbl = ent.get("category_label") or "压缩包与附件"
+            c_stat = by_category.setdefault(c_lbl, {"total": 0, "exported": 0, "uncached": 0})
+            c_stat["total"] += 1
+            if ent.get("cached"):
+                c_stat["exported"] += 1
+                exported_count += 1
+            else:
+                c_stat["uncached"] += 1
+                uncached_count += 1
+    total_link_msgs = len(manifest_links)
+
     stats = {
         "file_msgs": total_file_msgs,
         "video_msgs": total_video_msgs,
         "link_msgs": total_link_msgs,
         "exported": exported_count,
-        "no_local_cache": max(0, total_tracked - exported_count),
+        "no_local_cache": uncached_count,
+        "zip_unpacked_archives": zip_unpacked_archives,
+        "zip_unpacked_files": zip_unpacked_files,
     }
 
     manifest = {
@@ -954,6 +1364,7 @@ def main() -> int:
     print(
         f"文件消息: {total_file_msgs} | 缓存视频: {total_video_msgs} | 分享链接/转发: {total_link_msgs} | "
         f"已分类提取原件: {exported_count} | 本地未下载缓存: {stats['no_local_cache']}"
+        + (f" | 压缩包自动解压归类: {zip_unpacked_archives} 个压缩包 -> {zip_unpacked_files} 份文件" if zip_unpacked_files else "")
         + (f"\n分类归档明细: {cat_summary}" if cat_summary else "")
     )
     if idx_md_path:

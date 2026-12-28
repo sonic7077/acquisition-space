@@ -1293,7 +1293,7 @@ def test_wechat_decrypt_skill_v12_categorized_file_archiving_and_crm_classificat
     with TestClient(app) as admin:
         _login(admin)
         b_info = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
-        assert b_info['decrypt_skill_version'] == '1.2.5'
+        assert b_info['decrypt_skill_version'] == '1.2.6'
 
         sync_res = admin.post('/api/crm/wechat-sync/sync-daily', json={'files': bridged['files'], 'required_tags': ['抖音']})
         assert sync_res.status_code == 200, sync_res.text
@@ -2104,7 +2104,7 @@ def test_incremental_sync_watermark_merge_and_skill_incremental_export(tmp_path)
     spec2 = importlib.util.spec_from_file_location('prepare_files_mod', scripts_dir / 'prepare_files.py')
     pf = importlib.util.module_from_spec(spec2)
     spec2.loader.exec_module(pf)
-    assert pf.SKILL_VERSION == '1.2.5'
+    assert pf.SKILL_VERSION == '1.2.6'
     from datetime import datetime as _dt
     t_from = int(_dt(2026, 12, 21).timestamp())
     assert pf._in_window({'time': '2026-12-21 09:00:00'}, t_from, None) is True
@@ -3090,8 +3090,8 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
 
         bundle = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
         token = bundle['sync_token']
-        assert bundle['crm_skill_version'] == '2.1.0'
-        assert bundle['decrypt_skill_version'] == '1.2.5'
+        assert bundle['crm_skill_version'] == '2.1.1'
+        assert bundle['decrypt_skill_version'] == '1.2.6'
         assert 'scripts/run_crm_export.py' in bundle['files']
         assert 'crm-wechat-sync' in bundle['skill_trigger_prompt']
         assert token not in bundle['skill_trigger_prompt']
@@ -3113,7 +3113,7 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
             assert cfg_json['tags'] == ['抖音', '保险顾问']
             assert cfg_json['lookback_days'] == 3
             assert cfg_json['auto_push_after_export'] is True
-            assert cfg_json['crm_skill_version'] == '2.1.0'
+            assert cfg_json['crm_skill_version'] == '2.1.1'
 
             dual_r = bot.get('/api/crm/wechat-sync/crm-skill-bundle', headers={'X-CRM-Sync-Token': token})
             assert dual_r.status_code == 200, dual_r.text
@@ -3189,7 +3189,7 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
     assert inst['mcp_verified'] is True
     assert 'crm_get_export_config' in inst['mcp_tool_names']
     st = workbuddy_bridge.get_workbuddy_local_status()
-    assert st['crm_skill_version'] == '2.1.0'
+    assert st['crm_skill_version'] == '2.1.1'
     assert st['crm_orchestrator_ready'] is True
     assert st['crm_skill_needs_update'] is False
 
@@ -3213,7 +3213,7 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
         encoding='utf-8',
     )
     (dec_scripts / 'prepare_files.py').write_text(
-        'SKILL_VERSION = "1.2.5"\n'
+        'SKILL_VERSION = "1.2.6"\n'
         f'import json, sys\nopen({str(inv_log)!r}, "a").write(json.dumps(["files", sys.argv[1:]]) + "\\n")\nprint("[OK] files=2")\n',
         encoding='utf-8',
     )
@@ -3993,6 +3993,186 @@ def test_crm_followup_summary_never_leaks_raw_wechat_markdown_and_sanitizes_lega
         assert is_raw_chat_markdown_summary(got_sum) is False
         assert '**' not in got_sum and '`' not in got_sum and '；；' not in got_sum
         assert '体检报告' in got_sum
+
+
+def test_prepare_files_v126_unpacks_and_classifies_chat_zip_archives(tmp_path):
+    """Verify `wechat-4x-decrypt` v1.2.6 `prepare_files.py` automatically unpacks chat `.zip` archives into per-category folders,
+    preserves software/code ZIPs intact, upgrades legacy raw `.zip` entries on incremental runs, and renders cleanly in `export_chat.py`."""
+    import hashlib
+    import json
+    import sqlite3
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    scripts_dir = Path(__file__).resolve().parents[2] / 'executor' / 'bundled_skills' / 'wechat-4x-decrypt' / 'scripts'
+    prep_script = scripts_dir / 'prepare_files.py'
+    exp_script = scripts_dir / 'export_chat.py'
+
+    sess = 'wxid_zip_customer'
+    self_wxid = 'wxid_advisor_self'
+    dec_dir = tmp_path / 'decrypted'
+    (dec_dir / 'message').mkdir(parents=True)
+    (dec_dir / 'contact').mkdir(parents=True)
+
+    # Create mock contact.db
+    c_con = sqlite3.connect(dec_dir / 'contact' / 'contact.db')
+    c_con.execute('CREATE TABLE contact (username TEXT, nick_name TEXT, remark TEXT, alias TEXT, extra_buffer BLOB)')
+    c_con.execute('INSERT INTO contact VALUES (?, ?, ?, ?, ?)', (sess, '周女士', '抖音客户', '', b''))
+    c_con.commit()
+    c_con.close()
+
+    # Build 2 realistic ZIP files in WeChat file cache:
+    # (1) Mixed customer資料 ZIP (`家庭资料.zip`) with Windows GBK filenames, policies + medical photos + junk + 0-byte file
+    # (2) Software/code ZIP (`tool-pkg.zip`) that MUST stay intact in `压缩包与附件/`
+    cache_dir = tmp_path / 'wechat_root' / 'xwechat_files' / f'{self_wxid}_1a2b' / 'msg' / 'file' / '2026-12'
+    cache_dir.mkdir(parents=True)
+
+    cust_zip_path = cache_dir / '家庭资料.zip'
+    with zipfile.ZipFile(cust_zip_path, 'w') as zf:
+        class _GbkZipInfo(zipfile.ZipInfo):
+            def __init__(self, gbk_name: str):
+                super().__init__(gbk_name)
+                self._gbk_bytes = gbk_name.encode('gb18030')
+
+            def _encodeFilenameFlags(self):
+                return self._gbk_bytes, self.flag_bits & ~0x800
+
+        def _add_gbk(name: str, data: bytes):
+            zf.writestr(_GbkZipInfo(name), data)
+
+        _add_gbk('本人保单/平安e生保2025医疗保险.pdf', b'%PDF-1.4 mock policy pdf content')
+        _add_gbk('本人保单/家庭保险明细.xlsx', b'PK\x03\x04mock xlsx')
+        _add_gbk('妈妈体检报告/2025-02-06超声检查.jpg', b'\xff\xd8\xff\xe0mock-jpg-1')
+        _add_gbk('妈妈体检报告/微信图片_20260901.jpg', b'\xff\xd8\xff\xe0mock-jpg-2')
+        _add_gbk('家庭保障方案1.0.docx', b'PK\x03\x04mock proposal docx')
+        _add_gbk('__MACOSX/._junk.pdf', b'junk')
+        _add_gbk('妈妈体检报告/空白说明.txt', b'')
+
+    code_zip_path = cache_dir / 'tool-pkg.zip'
+    with zipfile.ZipFile(code_zip_path, 'w') as zf:
+        zf.writestr('tool/README.md', '# Tool')
+        zf.writestr('tool/main.py', 'print(1)')
+        zf.writestr('tool/SKILL.md', '---')
+
+    # Build mock message_0.db containing both ZIP file messages
+    tbl = 'Msg_' + hashlib.md5(sess.encode()).hexdigest()
+    m_con = sqlite3.connect(dec_dir / 'message' / 'message_0.db')
+    m_con.execute('CREATE TABLE Name2Id (user_name TEXT)')
+    m_con.execute('INSERT INTO Name2Id VALUES (?)', (sess,))
+    m_con.execute('INSERT INTO Name2Id VALUES (?)', (self_wxid,))
+    m_con.execute(
+        f'CREATE TABLE "{tbl}" (local_id INTEGER, create_time INTEGER, local_type INTEGER, real_sender_id INTEGER, message_content TEXT, WCDB_CT_message_content INTEGER)'
+    )
+    ts1 = 1798430400  # 2026-12-28 12:00:00
+    ts2 = 1798430500
+    lt_file = (6 << 32) | 49
+    xml1 = f'<msg><appmsg><title>家庭资料.zip</title><appattach><totallen>{cust_zip_path.stat().st_size}</totallen><fileext>zip</fileext></appattach></appmsg></msg>'
+    xml2 = f'<msg><appmsg><title>tool-pkg.zip</title><appattach><totallen>{code_zip_path.stat().st_size}</totallen><fileext>zip</fileext></appattach></appmsg></msg>'
+    m_con.execute(f'INSERT INTO "{tbl}" VALUES (1, ?, ?, 1, ?, 0)', (ts1, lt_file, xml1))
+    m_con.execute(f'INSERT INTO "{tbl}" VALUES (2, ?, ?, 1, ?, 0)', (ts2, lt_file, xml2))
+    m_con.commit()
+    m_con.close()
+
+    out_dir = tmp_path / 'out_zhou'
+    r = subprocess.run(
+        [
+            sys.executable, str(prep_script),
+            '--decrypted-dir', str(dec_dir),
+            '--session', sess,
+            '--out-dir', str(out_dir),
+            '--self-wxid', self_wxid,
+            '--wechat-root', str(tmp_path / 'wechat_root'),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert '压缩包自动解压归类' in r.stdout, r.stdout
+
+    files_dir = out_dir / 'files'
+    # 1. Mixed customer ZIP was unpacked & classified into exact business subfolders (and raw ZIP NOT left behind!)
+    pol_files = list((files_dir / '保单与核保理赔').glob('*'))
+    med_files = list((files_dir / '体检与医疗').glob('*'))
+    prop_files = list((files_dir / '方案与计划书').glob('*'))
+    arch_files = list((files_dir / '压缩包与附件').glob('*'))
+
+    assert len(pol_files) == 2, pol_files
+    assert any('平安e生保2025医疗保险.pdf' in p.name for p in pol_files)
+    assert any('家庭保险明细.xlsx' in p.name for p in pol_files)
+    assert len(med_files) == 2, med_files
+    assert any('超声检查.jpg' in p.name for p in med_files)
+    assert any('微信图片_20260901.jpg' in p.name for p in med_files)
+    assert len(prop_files) == 1, prop_files
+    assert any('家庭保障方案1.0.docx' in p.name for p in prop_files)
+    # 2. Software/code ZIP stayed intact in `压缩包与附件/`, and customer ZIP was NOT copied raw!
+    assert len(arch_files) == 1 and arch_files[0].name.endswith('tool-pkg.zip'), arch_files
+    assert not list(files_dir.rglob('*家庭资料.zip'))
+
+    # 3. Verify manifest & index markdown
+    man = json.loads((files_dir / 'manifest.json').read_text(encoding='utf-8'))
+    assert man['skill_version'] == '1.2.6'
+    assert man['stats']['zip_unpacked_archives'] == 1
+    assert man['stats']['zip_unpacked_files'] == 5
+    idx_md = (files_dir / '文件分类归档清单.md').read_text(encoding='utf-8')
+    assert '解压自 `家庭资料.zip`' in idx_md
+    assert '平安e生保2025医疗保险.pdf' in idx_md
+
+    # 4. Verify `export_chat.py` renders unpacked ZIP message cleanly
+    subprocess.run(
+        [
+            sys.executable, str(exp_script),
+            '--decrypted-dir', str(dec_dir),
+            '--session', sess,
+            '--out-dir', str(out_dir),
+            '--name', '周女士',
+            '--self-wxid', self_wxid,
+            '--no-files',
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    chat_md = (out_dir / '与周女士聊天记录.md').read_text(encoding='utf-8')
+    assert '文件·压缩包已解压归类: 家庭资料.zip' in chat_md
+    assert 'files/文件分类归档清单.md' in chat_md
+
+    # 5. Verify legacy un-unpacked customer `.zip` in `prev_manifest` outside `--since` window auto-upgrades on incremental run!
+    legacy_zip = files_dir / '压缩包与附件' / '20261220_100000_对方_历史保单包.zip'
+    with zipfile.ZipFile(legacy_zip, 'w') as zf:
+        zf.writestr('信泰重疾保单.pdf', b'%PDF-1.4 legacy policy')
+    man['files']['legacy:99'] = {
+        'file': legacy_zip.name,
+        'rel_path': f'压缩包与附件/{legacy_zip.name}',
+        'orig_name': '历史保单包.zip',
+        'ext': '.zip',
+        'category_key': 'archive_other',
+        'category_label': '压缩包与附件',
+        'msg_kind': 'file',
+        'cached': True,
+        'sender': '对方',
+        'time': '2026-12-20 10:00:00',
+        'bytes': legacy_zip.stat().st_size,
+    }
+    (files_dir / 'manifest.json').write_text(json.dumps(man, ensure_ascii=False, indent=2), encoding='utf-8')
+
+    subprocess.run(
+        [
+            sys.executable, str(prep_script),
+            '--decrypted-dir', str(dec_dir),
+            '--session', sess,
+            '--out-dir', str(out_dir),
+            '--self-wxid', self_wxid,
+            '--wechat-root', str(tmp_path / 'wechat_root'),
+            '--since', '2026-12-28',
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert not legacy_zip.exists(), 'legacy raw zip should be removed after automatic unpacking'
+    assert any('信泰重疾保单.pdf' in p.name for p in (files_dir / '保单与核保理赔').glob('*'))
+
 
 
 
