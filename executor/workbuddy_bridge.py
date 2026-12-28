@@ -25,7 +25,7 @@ import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
-WORKBUDDY_SKILL_VERSION = "1.6.0"
+WORKBUDDY_SKILL_VERSION = "2.0.0"
 WECHAT_DECRYPT_SKILL_VERSION = "1.2.4"
 
 
@@ -423,6 +423,904 @@ if __name__ == "__main__":
 '''
 
 
+RUN_CRM_EXPORT_SCRIPT = r'''#!/usr/bin/env python3
+"""CRM <-> WorkBuddy v2.0 Orchestrator (`crm-wechat-sync`).
+
+Encapsulates the entire 6-step WeChat 4.x client export workflow into deterministic Python phases:
+  --phase check    : Pull live CRM export config (tags, lookback/since, archive_dir, auto_push),
+                     auto-install/upgrade wechat-4x-decrypt v1.2.4 & deps, locate WeChat 4.x & wcdb-key-tool.
+  --phase decrypt  : Always extract fresh keys + decrypt a new decrypted/ snapshot (never reuse stale snapshots).
+  --phase export   : Filter personal contacts strictly by WeChat Contact Tags + Remark (`query_contacts_by_tag.py`),
+                     run image decryption (`prepare_images.py`), 10-category file archive (`prepare_files.py`),
+                     voice preparation (`prepare_voices.py`), and incremental merge export (`export_chat.py`).
+                     Optionally auto-pushes exported folders to CRM when no pending voice transcriptions remain.
+  --phase finalize : Re-run incremental `export_chat.py --trans-dir` after WorkBuddy completes AudioTranscribe,
+                     and push exported folders to CRM if enabled.
+  --phase push     : Push exported customer folders (markdown + images + classified files) directly to CRM.
+
+Zero third-party dependencies (Python 3.9+ stdlib only).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+from datetime import date, datetime, timedelta
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+from urllib.parse import urlparse
+import urllib.request
+
+SKILL_VERSION = "2.0.0"
+TARGET_DECRYPT_VERSION = "1.2.4"
+
+SKILL_DIR = Path(__file__).resolve().parent.parent
+SKILLS_ROOT = SKILL_DIR.parent
+DECRYPT_SKILL_DIR = SKILLS_ROOT / "wechat-4x-decrypt"
+CONFIG_PATH = SKILL_DIR / "config.json"
+DEFAULT_WORK_DIR = Path.home() / ".workbuddy" / "crm_export_work"
+
+_IGNORED_SCAN_DIRS = {
+    "decrypted", "wcdb-key-tool", "voice_wav", "voice_days", "images", "files",
+    ".git", "__pycache__", ".venv", "venv", "node_modules",
+}
+_IGNORED_SCAN_FILES = {
+    ".chat_history.json", "index.html", "search.html", "split_index.json",
+    "readme.md", "汇总_按人统计.csv", "转写统计.txt", "待转录清单.txt",
+    "文件分类归档清单.md", "all_keys.json", "manifest.json",
+}
+_MEDIA_EXTS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".gif",
+    ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
+    ".csv", ".txt", ".md", ".rtf", ".ofd",
+    ".mp4", ".mov", ".mp3", ".m4a", ".wav",
+    ".zip", ".rar", ".7z",
+}
+
+
+def _urlopen(req: urllib.request.Request, *, timeout: int = 120):
+    host = (urlparse(req.full_url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _load_local_cfg() -> dict:
+    if not CONFIG_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_local_cfg_cache(patch_fields: dict) -> None:
+    cfg = _load_local_cfg()
+    if not cfg:
+        return
+    changed = False
+    for k, v in patch_fields.items():
+        if v is not None and cfg.get(k) != v:
+            cfg[k] = v
+            changed = True
+    if changed:
+        try:
+            CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.chmod(CONFIG_PATH, 0o600)
+        except OSError:
+            pass
+
+
+def _api_json(method: str, path: str, payload: dict | None = None, *, timeout: int = 90) -> dict:
+    cfg = _load_local_cfg()
+    server = str(cfg.get("server_url") or "").strip().rstrip("/")
+    token = str(cfg.get("sync_token") or "").strip()
+    if not server or not token or token.startswith("<"):
+        raise RuntimeError(f"尚未配置 CRM 连接密钥：{CONFIG_PATH}")
+    url = server + path
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers = {"X-CRM-Sync-Token": token}
+    if body is not None:
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with _urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_text = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"CRM 服务端返回 HTTP {exc.code}: {err_text[:400]}") from exc
+
+
+def _parse_semver(v: str) -> tuple[int, ...]:
+    cleaned = str(v or "").strip().lstrip("vV")
+    if not cleaned:
+        return (0,)
+    out = []
+    for seg in cleaned.split("."):
+        m = re.match(r"(\d+)", seg.strip())
+        out.append(int(m.group(1)) if m else 0)
+    return tuple(out) or (0,)
+
+
+def _is_older(installed: str, target: str) -> bool:
+    a, b = _parse_semver(installed), _parse_semver(target)
+    n = max(len(a), len(b))
+    return (a + (0,) * (n - len(a))) < (b + (0,) * (n - len(b)))
+
+
+def _today_str() -> str:
+    return date.today().isoformat()
+
+
+def _clamp_since(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return ""
+    today = _today_str()
+    return today if s > today else s
+
+
+def _resolve_plan(args: argparse.Namespace) -> dict:
+    """Resolve live export plan: CRM live config -> local config.json cache -> CLI overrides."""
+    local_cfg = _load_local_cfg()
+    remote_cfg: dict = {}
+    remote_error = ""
+    if not getattr(args, "offline", False):
+        try:
+            remote_cfg = _api_json("GET", "/api/crm/bot/export-config", timeout=20)
+            if isinstance(remote_cfg, dict) and remote_cfg.get("ok"):
+                _save_local_cfg_cache({
+                    "archive_dir": remote_cfg.get("archive_dir") or local_cfg.get("archive_dir"),
+                    "tags": remote_cfg.get("tags"),
+                    "time_mode": remote_cfg.get("time_mode"),
+                    "lookback_days": remote_cfg.get("lookback_days"),
+                    "export_since_date": remote_cfg.get("export_since_date"),
+                    "auto_push_after_export": remote_cfg.get("auto_push_after_export"),
+                })
+        except Exception as exc:
+            remote_error = str(exc)
+
+    src = remote_cfg if (isinstance(remote_cfg, dict) and remote_cfg.get("ok")) else local_cfg
+    config_source = "crm_live" if (isinstance(remote_cfg, dict) and remote_cfg.get("ok")) else "local_cache"
+
+    default_dir = "D:\\wx_archive" if os.name == "nt" and Path("D:/").exists() else str(Path.home() / "wx_archive")
+    out_dir_raw = str(getattr(args, "out_dir", "") or src.get("archive_dir") or local_cfg.get("archive_dir") or default_dir).strip()
+    out_dir = str(Path(out_dir_raw).expanduser())
+
+    if getattr(args, "tags", None) is not None:
+        raw_tags = str(args.tags).strip()
+        tags = [t.strip() for t in re.split(r"[,，、;；]+", raw_tags) if t.strip()] if raw_tags else []
+    else:
+        raw_tags_src = src.get("tags")
+        if isinstance(raw_tags_src, list):
+            tags = [str(t).strip() for t in raw_tags_src if str(t).strip()]
+        else:
+            tags = []
+
+    time_mode = str(src.get("time_mode") or "recent_days").strip()
+    lookback_days = max(1, int(src.get("lookback_days") or 1))
+    since_date = ""
+
+    if getattr(args, "since", ""):
+        time_mode = "since_date"
+        since_date = _clamp_since(args.since)
+    elif getattr(args, "days", None):
+        time_mode = "recent_days"
+        lookback_days = max(1, int(args.days))
+        since_date = (date.today() - timedelta(days=lookback_days)).isoformat()
+    elif src.get("since_date") and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(src.get("since_date"))):
+        since_date = _clamp_since(str(src.get("since_date")))
+    elif time_mode == "since_date" and src.get("export_since_date"):
+        since_date = _clamp_since(str(src.get("export_since_date")))
+    else:
+        since_date = (date.today() - timedelta(days=lookback_days)).isoformat()
+
+    auto_push = bool(src.get("auto_push_after_export", False))
+    if getattr(args, "push", False):
+        auto_push = True
+    elif getattr(args, "no_push", False):
+        auto_push = False
+
+    work_dir = Path(getattr(args, "work_dir", "") or DEFAULT_WORK_DIR).expanduser()
+    decrypted_dir = Path(getattr(args, "decrypted_dir", "") or (work_dir / "decrypted")).expanduser()
+
+    return {
+        "config_source": config_source,
+        "remote_error": remote_error,
+        "server_url": str(local_cfg.get("server_url") or ""),
+        "out_dir": out_dir,
+        "tags": tags,
+        "time_mode": time_mode,
+        "lookback_days": lookback_days,
+        "since_date": since_date,
+        "include_groups": False,
+        "auto_push_after_export": auto_push,
+        "work_dir": str(work_dir),
+        "decrypted_dir": str(decrypted_dir),
+        "target_decrypt_version": str(remote_cfg.get("decrypt_skill_version") or TARGET_DECRYPT_VERSION),
+    }
+
+
+def _get_installed_decrypt_version() -> str:
+    pf = DECRYPT_SKILL_DIR / "scripts" / "prepare_files.py"
+    if not pf.is_file():
+        return ""
+    try:
+        m = re.search(r'SKILL_VERSION\s*=\s*"([^"]+)"', pf.read_text(encoding="utf-8", errors="ignore"))
+        return m.group(1) if m else "1.1.0"
+    except Exception:
+        return ""
+
+
+def _ensure_decrypt_skill_and_deps(target_ver: str, *, auto_install: bool = True) -> dict:
+    installed_ver = _get_installed_decrypt_version()
+    scripts_ok = all(
+        (DECRYPT_SKILL_DIR / "scripts" / fn).is_file()
+        for fn in ("find_wechat.py", "query_contacts_by_tag.py", "prepare_images.py", "prepare_files.py", "prepare_voices.py", "export_chat.py")
+    )
+    upgraded = False
+    upgrade_error = ""
+    if (not scripts_ok or _is_older(installed_ver, target_ver)) and auto_install:
+        try:
+            bundle = _api_json("GET", "/api/crm/wechat-sync/decrypt-skill-bundle", timeout=60)
+            files_map = bundle.get("files") if isinstance(bundle.get("files"), dict) else {}
+            if files_map:
+                for rel_path, content in files_map.items():
+                    clean_rel = str(rel_path).replace("\\", "/").lstrip("/")
+                    if not clean_rel or ".." in clean_rel.split("/"):
+                        continue
+                    target = DECRYPT_SKILL_DIR / clean_rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(str(content), encoding="utf-8")
+                    if clean_rel.endswith(".py"):
+                        try:
+                            os.chmod(target, os.stat(target).st_mode | stat.S_IXUSR | stat.S_IXGRP)
+                        except OSError:
+                            pass
+                upgraded = True
+                installed_ver = _get_installed_decrypt_version()
+                scripts_ok = True
+        except Exception as exc:
+            upgrade_error = str(exc)
+
+    missing_pkgs = []
+    for mod_name, pkg_name in (("zstandard", "zstandard"), ("Crypto", "pycryptodome"), ("pysilk", "pysilk")):
+        try:
+            __import__(mod_name)
+        except ImportError:
+            missing_pkgs.append(pkg_name)
+    installed_deps = []
+    if missing_pkgs and auto_install:
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--quiet", "--no-cache-dir", *missing_pkgs],
+                capture_output=True, text=True, timeout=120,
+            )
+            if proc.returncode == 0:
+                installed_deps = list(missing_pkgs)
+                missing_pkgs = []
+        except Exception:
+            pass
+
+    return {
+        "decrypt_skill_dir": str(DECRYPT_SKILL_DIR),
+        "installed_version": installed_ver,
+        "target_version": target_ver,
+        "scripts_ok": scripts_ok,
+        "upgraded": upgraded,
+        "upgrade_error": upgrade_error,
+        "missing_deps": missing_pkgs,
+        "installed_deps": installed_deps,
+    }
+
+
+def _find_wcdb_key_tool(work_dir: Path) -> Path | None:
+    is_win = platform.system().lower().startswith("win")
+    fname = "wcdb_key_tool_windows.py" if is_win else "wcdb_key_tool_macos.py"
+    candidates = [
+        work_dir / "wcdb-key-tool" / fname,
+        DECRYPT_SKILL_DIR / "wcdb-key-tool" / fname,
+        SKILL_DIR / "wcdb-key-tool" / fname,
+        Path.home() / "wcdb-key-tool" / fname,
+        Path.cwd() / "wcdb-key-tool" / fname,
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def _run_find_wechat() -> dict:
+    script = DECRYPT_SKILL_DIR / "scripts" / "find_wechat.py"
+    if not script.is_file():
+        return {"ok": False, "db_dir": "", "raw": "未找到 find_wechat.py"}
+    try:
+        proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=30)
+        out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        db_dir = ""
+        m = re.search(r'--db-dir\s+"([^"]+)"', out) or re.search(r"--db-dir\s+'([^']+)'", out) or re.search(r"--db-dir\s+(\S+)", out)
+        if m:
+            db_dir = m.group(1).strip()
+        return {"ok": proc.returncode == 0, "returncode": proc.returncode, "db_dir": db_dir, "raw": out.strip()[-1200:]}
+    except Exception as exc:
+        return {"ok": False, "db_dir": "", "raw": str(exc)}
+
+
+def _build_decrypt_hint(tool_path: Path | None, db_dir: str, work_dir: Path, decrypted_dir: Path) -> str:
+    is_win = platform.system().lower().startswith("win")
+    keys_file = work_dir / "all_keys.json"
+    db_arg = db_dir or "<db_storage路径>"
+    if not tool_path:
+        return (
+            f'git clone --depth 1 https://github.com/TANGandXUE/wcdb-key-tool.git "{work_dir / "wcdb-key-tool"}"'
+        )
+    if is_win:
+        return (
+            f'"{sys.executable}" "{tool_path}" extract --db-dir "{db_arg}" --output "{keys_file}" && '
+            f'"{sys.executable}" "{tool_path}" decrypt --keys "{keys_file}" --output "{decrypted_dir}"'
+        )
+    return (
+        f'sudo "{sys.executable}" "{tool_path}" extract --db-dir "{db_arg}" --output "{keys_file}" && '
+        f'sudo "{sys.executable}" "{tool_path}" decrypt --keys "{keys_file}" --output "{decrypted_dir}"'
+    )
+
+
+def _check_decrypted_freshness(decrypted_dir: Path) -> dict:
+    contact_db = decrypted_dir / "contact" / "contact.db"
+    if not contact_db.is_file():
+        return {"exists": False, "age_minutes": None, "is_fresh": False, "contact_db": str(contact_db)}
+    latest_mtime = contact_db.stat().st_mtime
+    msg_dir = decrypted_dir / "message"
+    if msg_dir.is_dir():
+        for fp in msg_dir.glob("message_*.db"):
+            try:
+                latest_mtime = max(latest_mtime, fp.stat().st_mtime)
+            except OSError:
+                pass
+    age_min = round(max(0.0, (time.time() - latest_mtime) / 60.0), 1)
+    return {
+        "exists": True,
+        "age_minutes": age_min,
+        "is_fresh": age_min <= 45.0,
+        "updated_at": datetime.fromtimestamp(latest_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+        "contact_db": str(contact_db),
+    }
+
+
+def _collect_pending_voices(contact_dir: Path, since_date: str) -> list[dict]:
+    voice_days = contact_dir / "voice_days"
+    if not voice_days.is_dir():
+        return []
+    pending = []
+    manifest: dict = {}
+    mf_path = voice_days / "manifest.json"
+    if mf_path.is_file():
+        try:
+            manifest = json.loads(mf_path.read_text(encoding="utf-8"))
+        except Exception:
+            manifest = {}
+    for wav_fp in sorted(voice_days.glob("20??-??-??.wav")):
+        day = wav_fp.stem
+        if since_date and day < since_date:
+            continue
+        trans_fp = voice_days / f"trans_{day}.txt"
+        needs_trans = (
+            not trans_fp.is_file()
+            or trans_fp.stat().st_size == 0
+            or wav_fp.stat().st_mtime > trans_fp.stat().st_mtime + 2
+        )
+        if needs_trans:
+            info = manifest.get(day) if isinstance(manifest, dict) else None
+            pending.append({
+                "day": day,
+                "wav_path": str(wav_fp),
+                "trans_path": str(trans_fp),
+                "count": int(info.get("count") or 0) if isinstance(info, dict) else 0,
+                "duration_sec": float(info.get("duration") or 0) if isinstance(info, dict) else 0.0,
+            })
+    return pending
+
+
+def _collect_virtual_files_for_push(out_dir: Path, *, max_files: int = 150) -> list[dict]:
+    """Package exported customer markdown/csv + images/files into virtual payload for CRM /sync-daily."""
+    if not out_dir.is_dir():
+        return []
+    candidates: list[Path] = []
+    for fp in sorted(out_dir.rglob("*")):
+        if not fp.is_file():
+            continue
+        rel_parts = fp.relative_to(out_dir).parts
+        if any(p.startswith(".") or p in _IGNORED_SCAN_DIRS for p in rel_parts):
+            continue
+        if any(p in ("群聊", "公众号", "系统", "系统消息") for p in rel_parts):
+            continue
+        low = fp.name.lower()
+        if low in _IGNORED_SCAN_FILES or low.startswith("trans_"):
+            continue
+        if fp.suffix.lower() not in {".md", ".txt", ".csv", ".json"}:
+            continue
+        if fp.suffix.lower() == ".json" and low != "matches.json" and "chat" not in low and "msg" not in low:
+            continue
+        candidates.append(fp)
+
+    md_stems = {(fp.parent, fp.stem) for fp in candidates if fp.suffix.lower() == ".md"}
+    files_out: list[dict] = []
+    for fp in candidates:
+        if fp.suffix.lower() in {".csv", ".txt"} and (fp.parent, fp.stem) in md_stems:
+            continue
+        try:
+            raw = fp.read_bytes()
+        except OSError:
+            continue
+        if not raw or len(raw) > 5 * 1024 * 1024:
+            continue
+        text = ""
+        for enc in ("utf-8-sig", "utf-8", "gb18030"):
+            try:
+                text = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if not text:
+            text = raw.decode("utf-8", errors="replace")
+        if not text.strip():
+            continue
+        files_out.append({
+            "rel_path": fp.relative_to(out_dir).as_posix(),
+            "content": text,
+            "mtime": int(fp.stat().st_mtime),
+        })
+        if len(files_out) >= max_files:
+            break
+
+    seen_dirs = {fp.parent for fp in candidates if fp.parent != out_dir}
+    total_media_bytes = 0
+    for cdir in sorted(seen_dirs):
+        for sub_name in ("files", "images"):
+            sub_dir = cdir / sub_name
+            if not sub_dir.is_dir():
+                continue
+            sub_files = [mp for mp in sorted(sub_dir.rglob("*")) if mp.is_file() and not mp.name.startswith(".")]
+            sub_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            for mp in sub_files[:25]:
+                if mp.name.lower() in _IGNORED_SCAN_FILES or mp.suffix.lower() not in _MEDIA_EXTS:
+                    continue
+                try:
+                    sz = mp.stat().st_size
+                except OSError:
+                    continue
+                if sz <= 0 or sz > 6 * 1024 * 1024 or total_media_bytes + sz > 35 * 1024 * 1024:
+                    continue
+                try:
+                    raw_b = mp.read_bytes()
+                except OSError:
+                    continue
+                total_media_bytes += len(raw_b)
+                files_out.append({
+                    "rel_path": mp.relative_to(out_dir).as_posix(),
+                    "content_b64": base64.b64encode(raw_b).decode("ascii"),
+                    "is_binary": True,
+                    "mtime": int(mp.stat().st_mtime),
+                })
+    return files_out
+
+
+def _push_folder_to_crm(plan: dict, *, force: bool = False) -> dict:
+    out_dir = Path(plan["out_dir"]).expanduser()
+    vfiles = _collect_virtual_files_for_push(out_dir)
+    if not vfiles:
+        return {"ok": True, "pushed": False, "customers_synced": 0, "message": f"目录 {out_dir} 下暂无可推送的客户聊天文件"}
+    res = _api_json(
+        "POST",
+        "/api/crm/wechat-sync/sync-daily",
+        {
+            "dir_path": str(out_dir),
+            "files": vfiles,
+            "since_date": plan.get("since_date") or "",
+            "required_tags": plan.get("tags") or [],
+            "include_groups": False,
+            "strict_tag_only": True,
+            "force": bool(force),
+        },
+        timeout=180,
+    )
+    return {"ok": True, "pushed": True, "file_count": len(vfiles), **res}
+
+
+def _run_py(script: Path, argv: list[str], *, timeout: int = 180) -> tuple[int, str, str]:
+    proc = subprocess.run([sys.executable, str(script), *argv], capture_output=True, text=True, timeout=timeout)
+    return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+
+
+def phase_check(args: argparse.Namespace) -> dict:
+    plan = _resolve_plan(args)
+    Path(plan["out_dir"]).mkdir(parents=True, exist_ok=True)
+    work_dir = Path(plan["work_dir"])
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    skill_check = _ensure_decrypt_skill_and_deps(plan["target_decrypt_version"], auto_install=not args.offline)
+    wechat = _run_find_wechat()
+    tool_path = _find_wcdb_key_tool(work_dir)
+    freshness = _check_decrypted_freshness(Path(plan["decrypted_dir"]))
+    hint = _build_decrypt_hint(tool_path, wechat.get("db_dir") or "", work_dir, Path(plan["decrypted_dir"]))
+
+    return {
+        "ok": True,
+        "phase": "check",
+        "skill_version": SKILL_VERSION,
+        "os": platform.system(),
+        "python": sys.executable,
+        "plan": plan,
+        "decrypt_skill": skill_check,
+        "wechat": wechat,
+        "wcdb_key_tool": str(tool_path) if tool_path else "",
+        "decrypted_snapshot": freshness,
+        "decrypt_command_hint": hint,
+    }
+
+
+def phase_decrypt(args: argparse.Namespace) -> dict:
+    plan = _resolve_plan(args)
+    work_dir = Path(plan["work_dir"])
+    work_dir.mkdir(parents=True, exist_ok=True)
+    decrypted_dir = Path(plan["decrypted_dir"])
+    wechat = _run_find_wechat()
+    db_dir = str(args.db_dir or wechat.get("db_dir") or "").strip()
+    tool_path = _find_wcdb_key_tool(work_dir)
+    hint = _build_decrypt_hint(tool_path, db_dir, work_dir, decrypted_dir)
+
+    if not db_dir:
+        return {"ok": False, "phase": "decrypt", "error": "未检测到已登录的微信 4.x 数据库目录，请确认微信处于运行并已登录状态。", "wechat": wechat}
+    if not tool_path:
+        return {"ok": False, "phase": "decrypt", "error": "未找到 wcdb-key-tool，请先克隆或下载 wcdb-key-tool。", "install_hint": hint}
+
+    keys_file = work_dir / "all_keys.json"
+    is_win = platform.system().lower().startswith("win")
+    if is_win:
+        rc1, out1, err1 = _run_py(tool_path, ["extract", "--db-dir", db_dir, "--output", str(keys_file)], timeout=120)
+        if rc1 != 0:
+            return {"ok": False, "phase": "decrypt", "step": "extract", "error": (err1 or out1)[-600:], "command_hint": hint}
+        rc2, out2, err2 = _run_py(tool_path, ["decrypt", "--keys", str(keys_file), "--output", str(decrypted_dir)], timeout=180)
+        if rc2 != 0:
+            return {"ok": False, "phase": "decrypt", "step": "decrypt", "error": (err2 or out2)[-600:], "command_hint": hint}
+        return {
+            "ok": True,
+            "phase": "decrypt",
+            "decrypted_dir": str(decrypted_dir),
+            "snapshot": _check_decrypted_freshness(decrypted_dir),
+            "message": "已完成最新微信 4.x 密钥提取与全库解密。",
+        }
+
+    # macOS requires sudo for lldb/task_for_pid; try non-interactive sudo -n first, else return exact command
+    try:
+        p1 = subprocess.run(
+            ["sudo", "-n", sys.executable, str(tool_path), "extract", "--db-dir", db_dir, "--output", str(keys_file)],
+            capture_output=True, text=True, timeout=180,
+        )
+        if p1.returncode == 0:
+            p2 = subprocess.run(
+                ["sudo", "-n", sys.executable, str(tool_path), "decrypt", "--keys", str(keys_file), "--output", str(decrypted_dir)],
+                capture_output=True, text=True, timeout=180,
+            )
+            if p2.returncode == 0:
+                return {
+                    "ok": True,
+                    "phase": "decrypt",
+                    "decrypted_dir": str(decrypted_dir),
+                    "snapshot": _check_decrypted_freshness(decrypted_dir),
+                    "message": "已完成 macOS 微信 4.x 密钥提取与全库解密。",
+                }
+            return {"ok": False, "phase": "decrypt", "step": "decrypt", "error": (p2.stderr or p2.stdout)[-600:], "needs_sudo_command": hint}
+    except Exception:
+        pass
+    return {
+        "ok": False,
+        "phase": "decrypt",
+        "needs_sudo": True,
+        "needs_sudo_command": hint,
+        "message": "macOS 提取微信 4.x 密钥需要 sudo 权限，请执行 needs_sudo_command 生成最新 decrypted 快照后再继续 --phase export。",
+    }
+
+
+def _export_single_contact(
+    *,
+    contact: dict,
+    decrypted_dir: Path,
+    out_root: Path,
+    since_date: str,
+    run_media: bool = True,
+) -> dict:
+    wxid = str(contact.get("username") or "").strip()
+    display_name = str(contact.get("display_name") or wxid).strip()
+    folder_name = str(contact.get("export_folder_name") or display_name or wxid).strip()
+    tags_list = contact.get("tags") if isinstance(contact.get("tags"), list) else []
+    remark = str(contact.get("remark") or "").strip()
+    contact_dir = out_root / folder_name
+    contact_dir.mkdir(parents=True, exist_ok=True)
+
+    scripts_dir = DECRYPT_SKILL_DIR / "scripts"
+    entry: dict = {
+        "wxid": wxid,
+        "display_name": display_name,
+        "export_folder_name": folder_name,
+        "contact_dir": str(contact_dir),
+        "tags": tags_list,
+        "remark": remark,
+        "steps": {},
+        "pending_voices": [],
+    }
+
+    if run_media:
+        rc_img, out_img, err_img = _run_py(
+            scripts_dir / "prepare_images.py",
+            ["--decrypted-dir", str(decrypted_dir), "--session", wxid, "--out-dir", str(contact_dir)],
+            timeout=180,
+        )
+        entry["steps"]["images"] = {"ok": rc_img == 0, "summary": (out_img or err_img).splitlines()[-1] if (out_img or err_img) else ""}
+
+        file_argv = ["--decrypted-dir", str(decrypted_dir), "--session", wxid, "--out-dir", str(contact_dir)]
+        if since_date:
+            file_argv += ["--since", since_date]
+        rc_file, out_file, err_file = _run_py(scripts_dir / "prepare_files.py", file_argv, timeout=180)
+        entry["steps"]["files"] = {"ok": rc_file == 0, "summary": (out_file or err_file).splitlines()[-1] if (out_file or err_file) else ""}
+
+        rc_vc, out_vc, err_vc = _run_py(
+            scripts_dir / "prepare_voices.py",
+            ["--decrypted-dir", str(decrypted_dir), "--session", wxid, "--out-dir", str(contact_dir)],
+            timeout=180,
+        )
+        entry["steps"]["voices"] = {"ok": rc_vc == 0, "summary": (out_vc or err_vc).splitlines()[-1] if (out_vc or err_vc) else ""}
+
+    pending_voices = _collect_pending_voices(contact_dir, since_date)
+    entry["pending_voices"] = pending_voices
+
+    exp_argv = [
+        "--decrypted-dir", str(decrypted_dir),
+        "--session", wxid,
+        "--out-dir", str(contact_dir),
+        "--name", display_name,
+    ]
+    if since_date:
+        exp_argv += ["--since", since_date]
+    if tags_list:
+        exp_argv += ["--tags", ",".join(str(t) for t in tags_list if str(t).strip())]
+    if remark:
+        exp_argv += ["--remark", remark]
+    voice_days_dir = contact_dir / "voice_days"
+    if voice_days_dir.is_dir():
+        exp_argv += ["--trans-dir", str(voice_days_dir)]
+
+    rc_exp, out_exp, err_exp = _run_py(scripts_dir / "export_chat.py", exp_argv, timeout=180)
+    entry["steps"]["export"] = {"ok": rc_exp == 0, "output": (out_exp or err_exp)[-500:]}
+    entry["ok"] = rc_exp == 0
+    return entry
+
+
+def phase_export(args: argparse.Namespace) -> dict:
+    plan = _resolve_plan(args)
+    out_root = Path(plan["out_dir"])
+    out_root.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(plan["work_dir"])
+    work_dir.mkdir(parents=True, exist_ok=True)
+    decrypted_dir = Path(plan["decrypted_dir"])
+
+    skill_check = _ensure_decrypt_skill_and_deps(plan["target_decrypt_version"], auto_install=not args.offline)
+    if not skill_check["scripts_ok"]:
+        return {"ok": False, "phase": "export", "error": "wechat-4x-decrypt 技能未就绪，请先运行 --phase check 或安装技能。", "decrypt_skill": skill_check}
+
+    fresh = _check_decrypted_freshness(decrypted_dir)
+    if not fresh["exists"]:
+        return {
+            "ok": False,
+            "phase": "export",
+            "needs_decrypt": True,
+            "error": f"未找到解密目录 {decrypted_dir}/contact/contact.db，请先执行重新解密（--phase decrypt）。",
+        }
+    if not args.allow_stale and fresh["age_minutes"] is not None and fresh["age_minutes"] > 120:
+        return {
+            "ok": False,
+            "phase": "export",
+            "needs_decrypt": True,
+            "decrypted_snapshot": fresh,
+            "error": f"解密快照已过期（距今 {fresh['age_minutes']} 分钟，生成于 {fresh['updated_at']}），为避免漏掉当日最新消息，请先重新解密后再导出（如确认复用请加 --allow-stale）。",
+        }
+
+    query_script = DECRYPT_SKILL_DIR / "scripts" / "query_contacts_by_tag.py"
+    q_argv = ["--decrypted-dir", str(decrypted_dir), "--json"]
+    if plan["tags"]:
+        q_argv += ["--tags", ",".join(plan["tags"])]
+    else:
+        q_argv.append("--all-tagged")
+
+    rc_q, out_q, err_q = _run_py(query_script, q_argv, timeout=60)
+    if rc_q != 0:
+        return {"ok": False, "phase": "export", "error": f"按标签+备注查询联系人失败: {(err_q or out_q)[-500:]}"}
+
+    try:
+        q_data = json.loads(out_q)
+    except json.JSONDecodeError as exc:
+        return {"ok": False, "phase": "export", "error": f"query_contacts_by_tag.py 返回非 JSON: {exc}", "raw": out_q[:500]}
+
+    raw_contacts = q_data.get("contacts") if isinstance(q_data.get("contacts"), list) else []
+    # Hard safety guard: strictly personal contacts (never *@chatroom)
+    contacts = [c for c in raw_contacts if isinstance(c, dict) and "@chatroom" not in str(c.get("username") or "")]
+    dup_warnings = q_data.get("duplicate_display_names") if isinstance(q_data.get("duplicate_display_names"), list) else []
+
+    if not contacts:
+        return {
+            "ok": True,
+            "phase": "export",
+            "plan": plan,
+            "matched_count": 0,
+            "contacts": [],
+            "duplicate_display_names": [],
+            "pending_voice_contacts": [],
+            "message": f"本次按微信通讯录「标签 + 备注」未匹配到符合关键字「{'、'.join(plan['tags']) or '全部已打标签'}」的个人联系人。",
+        }
+
+    results = []
+    pending_voice_contacts = []
+    for c in contacts:
+        r = _export_single_contact(
+            contact=c,
+            decrypted_dir=decrypted_dir,
+            out_root=out_root,
+            since_date=plan["since_date"],
+            run_media=True,
+        )
+        results.append(r)
+        if r["pending_voices"]:
+            pending_voice_contacts.append({
+                "wxid": r["wxid"],
+                "display_name": r["display_name"],
+                "export_folder_name": r["export_folder_name"],
+                "voice_days_dir": str(Path(r["contact_dir"]) / "voice_days"),
+                "pending_voices": r["pending_voices"],
+            })
+
+    state_file = work_dir / "last_export_state.json"
+    state_obj = {
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "plan": plan,
+        "decrypted_dir": str(decrypted_dir),
+        "contacts": contacts,
+        "pending_voice_contacts": pending_voice_contacts,
+        "duplicate_display_names": dup_warnings,
+    }
+    state_file.write_text(json.dumps(state_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    crm_push_result = None
+    if plan["auto_push_after_export"] and not pending_voice_contacts and not args.offline:
+        try:
+            crm_push_result = _push_folder_to_crm(plan, force=False)
+        except Exception as exc:
+            crm_push_result = {"ok": False, "error": str(exc)}
+
+    return {
+        "ok": True,
+        "phase": "export",
+        "plan": plan,
+        "decrypted_snapshot": fresh,
+        "matched_count": len(results),
+        "duplicate_display_names": dup_warnings,
+        "contacts": results,
+        "pending_voice_contacts": pending_voice_contacts,
+        "needs_voice_transcribe": len(pending_voice_contacts) > 0,
+        "crm_push_result": crm_push_result,
+        "next_step": (
+            "检测到待转写语音，请对 pending_voice_contacts 中每个 wav_path 调用 AudioTranscribe 并写入对应的 trans_path，完成后运行 `python scripts/run_crm_export.py --phase finalize --json` 回填语音并收尾。"
+            if pending_voice_contacts
+            else "导出已完成，无需语音补录。"
+        ),
+    }
+
+
+def phase_finalize(args: argparse.Namespace) -> dict:
+    plan = _resolve_plan(args)
+    work_dir = Path(plan["work_dir"])
+    state_file = work_dir / "last_export_state.json"
+    if not state_file.is_file():
+        return {"ok": False, "phase": "finalize", "error": f"未找到上次导出状态文件：{state_file}"}
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    saved_plan = state.get("plan") if isinstance(state.get("plan"), dict) else plan
+    decrypted_dir = Path(args.decrypted_dir or state.get("decrypted_dir") or plan["decrypted_dir"]).expanduser()
+    out_root = Path(args.out_dir or saved_plan.get("out_dir") or plan["out_dir"]).expanduser()
+    since_date = args.since or saved_plan.get("since_date") or plan["since_date"]
+
+    pending_wxids = {str(x.get("wxid") or "") for x in (state.get("pending_voice_contacts") or []) if isinstance(x, dict)}
+    contacts = [c for c in (state.get("contacts") or []) if isinstance(c, dict)]
+    reexported = []
+    for c in contacts:
+        wxid = str(c.get("username") or "")
+        if pending_wxids and wxid not in pending_wxids:
+            continue
+        r = _export_single_contact(
+            contact=c,
+            decrypted_dir=decrypted_dir,
+            out_root=out_root,
+            since_date=since_date,
+            run_media=False,
+        )
+        reexported.append(r)
+
+    should_push = plan["auto_push_after_export"] or bool(saved_plan.get("auto_push_after_export"))
+    if args.push:
+        should_push = True
+    elif args.no_push:
+        should_push = False
+
+    crm_push_result = None
+    if should_push and not args.offline:
+        merged_plan = {**saved_plan, "out_dir": str(out_root), "since_date": since_date}
+        try:
+            crm_push_result = _push_folder_to_crm(merged_plan, force=False)
+        except Exception as exc:
+            crm_push_result = {"ok": False, "error": str(exc)}
+
+    return {
+        "ok": True,
+        "phase": "finalize",
+        "reexported_count": len(reexported),
+        "reexported": reexported,
+        "crm_push_result": crm_push_result,
+    }
+
+
+def phase_push(args: argparse.Namespace) -> dict:
+    plan = _resolve_plan(args)
+    res = _push_folder_to_crm(plan, force=bool(args.force))
+    return {"ok": bool(res.get("ok", True)), "phase": "push", "plan": plan, **res}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="CRM WeChat Daily Export Orchestrator (v2.0)")
+    ap.add_argument("--phase", choices=("check", "decrypt", "export", "finalize", "push"), default="check")
+    ap.add_argument("--decrypted-dir", default="", help="解密目录路径（默认 ~/.workbuddy/crm_export_work/decrypted）")
+    ap.add_argument("--work-dir", default="", help="临时工作目录（默认 ~/.workbuddy/crm_export_work）")
+    ap.add_argument("--db-dir", default="", help="微信 4.x db_storage 路径（仅 --phase decrypt 可选覆盖）")
+    ap.add_argument("--out-dir", default="", help="导出保存目录（留空自动读取 CRM 最新配置）")
+    ap.add_argument("--tags", default=None, help="标签/备注匹配关键字，逗号分隔（留空自动读取 CRM 最新配置）")
+    ap.add_argument("--days", type=int, default=None, help="最近 N 天（留空自动读取 CRM 最新配置）")
+    ap.add_argument("--since", default="", help="起始日期 YYYY-MM-DD（留空自动读取 CRM 最新配置）")
+    ap.add_argument("--push", action="store_true", help="导出完成后强制推送至 CRM 客户档案")
+    ap.add_argument("--no-push", action="store_true", help="本次仅导出到本地文件夹，不自动推送至 CRM")
+    ap.add_argument("--force", action="store_true", help="推送 CRM 时忽略增量游标强制刷新")
+    ap.add_argument("--allow-stale", action="store_true", help="允许复用超过 2 小时的旧 decrypted 快照")
+    ap.add_argument("--offline", action="store_true", help="离线模式（仅使用本地 config.json 缓存，不请求 CRM）")
+    ap.add_argument("--json", action="store_true", help="输出标准 JSON（WorkBuddy 推荐）")
+    args = ap.parse_args()
+
+    dispatch = {
+        "check": phase_check,
+        "decrypt": phase_decrypt,
+        "export": phase_export,
+        "finalize": phase_finalize,
+        "push": phase_push,
+    }
+    try:
+        result = dispatch[args.phase](args)
+    except Exception as exc:
+        result = {"ok": False, "phase": args.phase, "error": str(exc)}
+
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
 CRM_MCP_SERVER_SCRIPT = r'''#!/usr/bin/env python3
 """Zero-dependency official stdio MCP Server for Tencent WorkBuddy (`crm-wechat-sync`).
 
@@ -444,11 +1342,12 @@ import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
-SERVER_INFO = {"name": "crm-wechat-sync", "version": "1.4.0"}
+SERVER_INFO = {"name": "crm-wechat-sync", "version": "2.0.0"}
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SKILL_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = SKILL_DIR / "config.json"
 SYNC_SCRIPT_PATH = Path(__file__).resolve().parent / "sync_to_crm.py"
+ORCHESTRATOR_SCRIPT_PATH = Path(__file__).resolve().parent / "run_crm_export.py"
 
 
 def _urlopen(req: urllib.request.Request, *, timeout: int = 60):
@@ -490,8 +1389,13 @@ def _api_json(method: str, path: str, payload: dict | None = None, *, timeout: i
 
 TOOLS_SPEC = [
     {
+        "name": "crm_get_export_config",
+        "description": "实时获取 CRM 网页端「微信与 WorkBuddy 同步」保存的最新导出规则：导出目录(archive_dir)、标签+备注匹配关键字(tags)、时间范围(time_mode/lookback_days/since_date)及是否导出后自动推送 CRM(auto_push_after_export)。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "crm_install_wechat_decrypt_skill",
-        "description": "当本机 WorkBuddy 尚未安装或需要升级 wechat-4x-decrypt 微信 4.x 导出技能（v1.2.3：支持增量合并导出不覆盖历史、按微信标签包含关键字筛选、语音转写、图片解密导出、其他往来文件十类自动分类归档）时，直接通过 MCP 从 CRM 服务端拉取最新技能包并落盘到 ~/.workbuddy/skills/wechat-4x-decrypt/（自动补齐 zstandard/pycryptodome/pysilk 依赖）。",
+        "description": "当本机 WorkBuddy 尚未安装或需要升级 crm-wechat-sync（v2.0.0 编排技能）或 wechat-4x-decrypt（v1.2.4：支持增量合并导出不覆盖历史、按微信标签+备注模糊匹配筛选、语音转写、图片解密导出、往来文件十类分类归档）时，直接通过 MCP 从 CRM 服务端拉取最新技能包并落盘到 ~/.workbuddy/skills/（自动补齐 zstandard/pycryptodome/pysilk 依赖）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -587,6 +1491,9 @@ TOOLS_SPEC = [
 
 
 def _handle_tool_call(name: str, args: dict) -> dict:
+    if name == "crm_get_export_config":
+        return _api_json("GET", "/api/crm/bot/export-config", timeout=30)
+
     if name == "crm_install_wechat_decrypt_skill":
         decrypt_dir = SKILL_DIR.parent / "wechat-4x-decrypt"
         prep_f = decrypt_dir / "scripts" / "prepare_files.py"
@@ -594,13 +1501,19 @@ def _handle_tool_call(name: str, args: dict) -> dict:
             (decrypt_dir / "SKILL.md").is_file()
             and (decrypt_dir / "scripts" / "export_chat.py").is_file()
             and prep_f.is_file()
-            and 'SKILL_VERSION = "1.2.3"' in prep_f.read_text(encoding="utf-8", errors="ignore")
+            and 'SKILL_VERSION = "1.2.4"' in prep_f.read_text(encoding="utf-8", errors="ignore")
+            and ORCHESTRATOR_SCRIPT_PATH.is_file()
         )
         written_count = 0
+        crm_written = 0
         if not already_latest or bool(args.get("force", True)):
-            bundle = _api_json("GET", "/api/crm/wechat-sync/decrypt-skill-bundle", timeout=60)
-            files_map = bundle.get("files") if isinstance(bundle.get("files"), dict) else {}
-            if not files_map:
+            bundle = None
+            try:
+                bundle = _api_json("GET", "/api/crm/wechat-sync/crm-skill-bundle", timeout=60)
+            except Exception:
+                bundle = _api_json("GET", "/api/crm/wechat-sync/decrypt-skill-bundle", timeout=60)
+            files_map = bundle.get("decrypt_files") if isinstance(bundle.get("decrypt_files"), dict) else bundle.get("files")
+            if not isinstance(files_map, dict) or not files_map:
                 raise RuntimeError("CRM 服务端返回的 wechat-4x-decrypt 技能包为空")
             for rel_path, content in files_map.items():
                 clean_rel = str(rel_path).replace("\\", "/").lstrip("/")
@@ -615,6 +1528,20 @@ def _handle_tool_call(name: str, args: dict) -> dict:
                     except OSError:
                         pass
                 written_count += 1
+            crm_map = bundle.get("crm_files") if isinstance(bundle.get("crm_files"), dict) else {}
+            for rel_path, content in crm_map.items():
+                clean_rel = str(rel_path).replace("\\", "/").lstrip("/")
+                if not clean_rel or ".." in clean_rel.split("/") or clean_rel == "config.json":
+                    continue
+                target = SKILL_DIR / clean_rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(str(content), encoding="utf-8")
+                if clean_rel.endswith(".py"):
+                    try:
+                        os.chmod(target, os.stat(target).st_mode | stat.S_IXUSR | stat.S_IXGRP)
+                    except OSError:
+                        pass
+                crm_written += 1
 
         deps_installed = []
         if bool(args.get("install_deps", True)):
@@ -640,12 +1567,15 @@ def _handle_tool_call(name: str, args: dict) -> dict:
         return {
             "ok": True,
             "installed": True,
-            "version": "1.2.3",
+            "version": "1.2.4",
+            "crm_skill_version": "2.0.0",
             "already_existed": already_latest,
             "skill_dir": str(decrypt_dir),
+            "crm_skill_dir": str(SKILL_DIR),
             "written_count": written_count,
+            "crm_written_count": crm_written,
             "deps_installed": deps_installed,
-            "message": f"wechat-4x-decrypt v1.2.3 技能已就绪（{decrypt_dir}），支持增量合并导出（不覆盖历史聊天记录）、按微信标签包含关键字筛选个人客户、语音转写、图片导出与其他往来文件十类自动分类归档。",
+            "message": f"crm-wechat-sync v2.0.0 与 wechat-4x-decrypt v1.2.4 技能已就绪（{SKILL_DIR}），支持自动拉取 CRM 最新标签/时间/目录配置、增量导出、语音转写、图片解密、往来文件十类归档与可选自动推送。",
         }
 
     if name == "crm_pull_pending_commands":
@@ -881,44 +1811,93 @@ def build_workbuddy_recurring_mcp_prompt() -> str:
     )
 
 
+def build_skill_trigger_prompt() -> str:
+    """Return the clean 1-sentence WorkBuddy scheduled task / chat trigger for `crm-wechat-sync` v2.0."""
+    return (
+        "请使用 crm-wechat-sync 技能执行今天的 CRM 客户微信导出任务"
+        "（自动同步 CRM 最新保存的标签关键字、时间范围与导出目录，完整处理语音转写、图片解密与十类文件分类归档，按配置自动同步至 CRM）。"
+    )
+
+
 def build_skill_markdown(server_url: str, default_archive_dir: str = "") -> str:
     clean_url = (server_url or "http://127.0.0.1:8787").rstrip("/")
     sample_dir = default_archive_dir or ("D:\\wx_archive" if platform.system().lower().startswith("win") else "~/wx_archive")
     return f"""---
 name: crm-wechat-sync
-display_name: 微信聊天记录同步至CRM知识库
-display_name_en: WeChat Chat Sync to CRM Knowledge Base
-description: 配合本机 wx4-chat-reader 导出微信聊天记录，支持按微信标签、指定客户或群聊、起始日期筛选，自动保存至客户指定目录并增量推送至 CRM 共享知识库「7-客户档案/<微信名称>」。
+display_name: CRM 微信客户聊天定时导出与同步
+display_name_en: CRM WeChat Client Daily Export & Sync
+description: 一键编排执行 CRM 客户微信 4.x 聊天记录导出、语音转文字、图片解密与十类往来文件分类归档，并支持导出后自动增量推送至 CRM「客户档案与跟进」与共享知识库「7-客户档案」。当用户或定时任务说"执行今天的 CRM 客户微信导出任务"、"同步微信客户聊天到 CRM"、"按标签导出微信客户记录"时使用。
 version: {WORKBUDDY_SKILL_VERSION}
 ---
 
-# 微信聊天记录同步至 CRM 共享知识库（WorkBuddy 指挥技能）
+# CRM 微信客户聊天定时导出与同步（v{WORKBUDDY_SKILL_VERSION} 编排技能）
 
-本技能已由「获客空间一次性安装包 / 页面一键配置」自动部署，无需手动解压或编辑配置文件。
+本技能已封装完整的 6 步微信导出与 CRM 同步工作流，无需在定时任务里粘贴长指令。
+定时任务或对话中只需一句触发语即可自动读取 CRM 网页端最新保存的**标签关键字、时间范围、保存目录与自动推送开关**（也支持口头临时覆盖，如“导出最近 7 天带抖音标签的客户”）。
 
-## 支持的指挥参数
+---
 
-- `--archive-dir <目录>`：客户自选的本地保存目录（默认读取 `config.json` 中的 `archive_dir`，例如 `{sample_dir}`）
-- `--tags "抖音,VIP客户"`：按微信标签/备注筛选导出
-- `--contact "客户名或群名"`：按单个客户或群名定向导出
-- `--since YYYY-MM-DD`：仅导出该日期及之后的聊天记录
-- `--include-groups`：包含群聊记录（默认仅个人单聊）
-- `--file <文件> --wechat-name <名称>`：直接推送单个已导出文件
+## 标准执行流程（严格按顺序执行 4 步）
 
-## 标准调用示例
+> 本技能脚本位于同目录 `scripts/run_crm_export.py`（零第三方依赖），会自动联动本机 `~/.workbuddy/skills/wechat-4x-decrypt`（v{WECHAT_DECRYPT_SKILL_VERSION}）。
+
+### 第 1 步：拉取 CRM 最新配置 & 环境预检（自动补装/升级依赖）
 
 ```bash
-# 1. 验证连接与密钥
-python scripts/sync_to_crm.py --check
-
-# 2. 导出并同步指定标签、指定起始日期起的聊天记录
-python scripts/sync_to_crm.py --archive-dir "{sample_dir}" --tags "抖音,保险咨询" --since 2026-12-01 --force
-
-# 3. 导出并同步指定客户或群聊
-python scripts/sync_to_crm.py --archive-dir "{sample_dir}" --contact "悄咪搞系统小分队" --include-groups --since 2026-12-01 --force
+python3 scripts/run_crm_export.py --phase check --json
 ```
 
-服务地址：`{clean_url}`（完整鉴权密钥已安全保存在同目录 `config.json` 中）。
+- 脚本会自动从 CRM（`{clean_url}`）读取最新配置（若离线则回退本机 `config.json`），自动检查并升级 `wechat-4x-decrypt` 至 `v{WECHAT_DECRYPT_SKILL_VERSION}`，补齐 Python 依赖，并探测微信 4.x `db_storage` 路径。
+- 若用户本次口头指定了临时条件，可在命令中透传覆盖参数：`--tags "抖音,视频号"`、`--days 3`、`--since 2026-12-20`、`--out-dir "{sample_dir}"`、`--push` 或 `--no-push`。
+
+### 第 2 步：每次强制重新解密最新微信数据库快照
+
+> **硬性规则**：每次执行都必须重新「提取密钥 + 解密」生成最新 `decrypted/` 快照，**严禁复用旧快照**（旧快照不包含当日最新消息）。
+
+```bash
+python3 scripts/run_crm_export.py --phase decrypt --json
+```
+
+- **Windows**：自动完成密钥提取与全库解密。
+- **macOS**：若提示 `needs_sudo: true`，按返回的 `needs_sudo_command` 执行 `sudo` 解密（或参照 `wechat-4x-decrypt/SKILL.md` 第 3–4 节完成最新解密到 `plan.decrypted_dir`）。
+
+### 第 3 步：一键编排导出（标签+备注筛选 + 图片解密 + 十类文件归档 + 语音准备 + 增量合并）
+
+```bash
+python3 scripts/run_crm_export.py --phase export --json
+```
+
+单条命令自动完成全部确定性操作：
+1. 严格调用 `query_contacts_by_tag.py` 从 `contact.db` 的「标签 + 备注」模糊匹配**个人联系人**（严禁搜聊天正文、严禁导出任何群聊 `*@chatroom`），自动检测完全重名联系人并分配 `export_folder_name`；
+2. 对每位命中联系人依次执行 `prepare_images.py`（解密 `.dat` 图片）、`prepare_files.py`（十类智能分类归档，严禁 `--flat`）、`prepare_voices.py`（准备语音）、`export_chat.py`（增量合并去重，严禁 `--overwrite` 或 `--no-files`）；
+3. 若 CRM 配置开启了 `auto_push_after_export`（或传入 `--push`）且无待转写语音，将自动增量推送至 CRM 客户档案与知识库。
+
+### 第 4 步：语音转写回填（仅当有待转写语音时执行）& 汇报
+
+- 检查第 3 步 JSON 返回的 `pending_voice_contacts`：
+  - **若为空数组 `[]`**：直接跳过本步，向用户汇报结果即可。
+  - **若非空**：对每个待转写项中的 `wav_path` 调用 `AudioTranscribe` 工具转写，并将转写结果（保留 `[起,止,speaker]` 行首）写入对应的 `trans_path`（`trans_YYYY-MM-DD.txt`），全部写完后运行一次收尾命令回填语音并按配置自动推送 CRM：
+    ```bash
+    python3 scripts/run_crm_export.py --phase finalize --json
+    ```
+
+---
+
+## 汇报规范
+
+完成后用简洁中文向用户汇报：
+1. 本次生效的配置来源（CRM 实时配置 / 本地缓存）、匹配关键字、时间范围与导出目录；
+2. 命中的个人客户名称、微信标签/备注及重名提醒（如有）；
+3. 导出消息、图片解密、十类文件归档与语音转写概况；
+4. 若开启自动推送 CRM，汇报本次同步的客户数、新增/更新跟进天数及知识库归档数。
+
+## 硬性安全边界
+
+- **严禁删除或清空导出目录**，严禁向 `export_chat.py` 传递 `--overwrite`、`--no-files` 或 `--flat`；
+- **严禁按聊天正文关键词筛选**，严禁导出微信群聊（`*@chatroom`）；
+- 完整鉴权密钥安全保存在同目录 `config.json`（权限 `600`），请勿在汇报中打印 `sync_token`。
+
+服务地址：`{clean_url}` · 默认导出目录：`{sample_dir}`
 """
 
 
@@ -928,17 +1907,24 @@ def build_skill_files_dict(
     sync_token: str = "",
     token_prefix: str = "",
     archive_dir: str = "",
+    export_defaults: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     clean_url = (server_url or "http://127.0.0.1:8787").rstrip("/")
     default_dir = archive_dir or suggest_default_archive_dir()
     token_placeholder = sync_token or (
         f"<{token_prefix}...请粘贴您在CRM中生成的完整同步密钥>" if token_prefix else "<请粘贴您在CRM微信同步中心生成的同步密钥>"
     )
+    defaults = export_defaults if isinstance(export_defaults, dict) else {}
     config_example = json.dumps(
         {
             "server_url": clean_url,
             "sync_token": token_placeholder,
             "archive_dir": default_dir,
+            "tags": defaults.get("tags") if isinstance(defaults.get("tags"), list) else [],
+            "time_mode": str(defaults.get("time_mode") or "recent_days"),
+            "lookback_days": int(defaults.get("lookback_days") or 1),
+            "export_since_date": str(defaults.get("export_since_date") or ""),
+            "auto_push_after_export": bool(defaults.get("auto_push_after_export", False)),
             "notes": "本文件为模板；通过页面一键安装或一次性安装包安装后会自动生成 config.json。",
         },
         ensure_ascii=False,
@@ -946,6 +1932,7 @@ def build_skill_files_dict(
     ) + "\n"
     return {
         "SKILL.md": build_skill_markdown(clean_url, default_dir),
+        "scripts/run_crm_export.py": RUN_CRM_EXPORT_SCRIPT,
         "scripts/sync_to_crm.py": SYNC_TO_CRM_SCRIPT,
         "scripts/crm_mcp_server.py": CRM_MCP_SERVER_SCRIPT,
         "config.example.json": config_example,
@@ -1063,7 +2050,22 @@ def get_workbuddy_local_status() -> dict[str, Any]:
     skills_root = wb_root / "skills"
     crm_skill_dir = skills_root / "crm-wechat-sync"
     crm_script = crm_skill_dir / "scripts" / "sync_to_crm.py"
+    crm_orchestrator = crm_skill_dir / "scripts" / "run_crm_export.py"
+    crm_skill_md = crm_skill_dir / "SKILL.md"
     crm_cfg_path = crm_skill_dir / "config.json"
+    crm_installed_ver = ""
+    if crm_skill_md.is_file():
+        try:
+            m_cv = re.search(r"^version:\s*([^\s]+)", crm_skill_md.read_text(encoding="utf-8", errors="ignore"), re.M)
+            crm_installed_ver = m_cv.group(1).strip() if m_cv else ("1.5.0" if crm_script.is_file() else "")
+        except Exception:
+            crm_installed_ver = "1.5.0" if crm_script.is_file() else ""
+    crm_orchestrator_ready = bool(
+        crm_orchestrator.is_file()
+        and crm_installed_ver
+        and not is_semver_older(crm_installed_ver, WORKBUDDY_SKILL_VERSION)
+    )
+    crm_needs_update = bool(not crm_orchestrator_ready)
 
     wx4_dir = skills_root / "wx4-chat-reader"
     wx4_by_person = wx4_dir / "scripts" / "wx_by_person.py"
@@ -1132,8 +2134,11 @@ def get_workbuddy_local_status() -> dict[str, Any]:
         "wechat_4x_decrypt_latest_version": WECHAT_DECRYPT_SKILL_VERSION,
         "wechat_4x_decrypt_needs_update": decrypt_needs_update,
         "wechat_4x_decrypt_dir": str(decrypt_skill_dir),
-        "crm_skill_installed": crm_script.is_file(),
-        "crm_skill_version": WORKBUDDY_SKILL_VERSION if crm_script.is_file() else "",
+        "crm_skill_installed": crm_script.is_file() or crm_orchestrator.is_file(),
+        "crm_skill_version": crm_installed_ver,
+        "crm_skill_latest_version": WORKBUDDY_SKILL_VERSION,
+        "crm_skill_needs_update": crm_needs_update,
+        "crm_orchestrator_ready": crm_orchestrator_ready,
         "crm_skill_dir": str(crm_skill_dir),
         "crm_skill_configured": bool(crm_cfg_path.is_file() and has_token and cfg_data.get("server_url")),
         "configured_server_url": str(cfg_data.get("server_url") or ""),
@@ -1594,12 +2599,13 @@ def install_workbuddy_crm_skill(
     server_url: str = "",
     sync_token: str = "",
     archive_dir: str = "",
+    export_defaults: dict[str, Any] | None = None,
     files: dict[str, str] | None = None,
     decrypt_files: dict[str, str] | None = None,
     init_wx4_venv: bool = False,
     register_mcp: bool = True,
 ) -> dict[str, Any]:
-    """Install/update `~/.workbuddy/skills/crm-wechat-sync/` & write `config.json` in one step."""
+    """Install/update `~/.workbuddy/skills/crm-wechat-sync/` (v2.0) & write `config.json` in one step."""
     skills_root = Path.home() / ".workbuddy" / "skills"
     skill_dir = skills_root / "crm-wechat-sync"
     cfg_path = skill_dir / "config.json"
@@ -1614,11 +2620,13 @@ def install_workbuddy_crm_skill(
     final_server = (server_url or str(existing_cfg.get("server_url") or "") or "http://127.0.0.1:8787").strip().rstrip("/")
     final_token = (sync_token or str(existing_cfg.get("sync_token") or "")).strip()
     final_dir = (archive_dir or str(existing_cfg.get("archive_dir") or "") or suggest_default_archive_dir()).strip()
+    defaults = export_defaults if isinstance(export_defaults, dict) else {}
 
     skill_files = files or build_skill_files_dict(
         server_url=final_server,
         sync_token=final_token,
         archive_dir=final_dir,
+        export_defaults=defaults,
     )
     written: list[str] = []
     for rel_path, content in skill_files.items():
@@ -1643,6 +2651,8 @@ def install_workbuddy_crm_skill(
 
     if final_token and not final_token.startswith("<"):
         cfg_obj = {
+            **{k: v for k, v in existing_cfg.items() if k in ("tags", "time_mode", "lookback_days", "export_since_date", "auto_push_after_export")},
+            **{k: v for k, v in defaults.items() if k in ("tags", "time_mode", "lookback_days", "export_since_date", "auto_push_after_export") and v is not None},
             "server_url": final_server,
             "sync_token": final_token,
             "archive_dir": final_dir,
@@ -1700,7 +2710,19 @@ def ensure_bundled_skill_on_startup(server_url: str = "") -> None:
         skills_root = Path.home() / ".workbuddy" / "skills"
         skill_dir = skills_root / "crm-wechat-sync"
         skill_script = skill_dir / "scripts" / "sync_to_crm.py"
+        orchestrator_script = skill_dir / "scripts" / "run_crm_export.py"
         mcp_script = skill_dir / "scripts" / "crm_mcp_server.py"
+        crm_skill_md = skill_dir / "SKILL.md"
+        installed_crm_ver = ""
+        if crm_skill_md.is_file():
+            m_cv = re.search(r"^version:\s*([^\s]+)", crm_skill_md.read_text(encoding="utf-8", errors="ignore"), re.M)
+            if m_cv:
+                installed_crm_ver = m_cv.group(1).strip()
+        has_latest_crm = bool(
+            orchestrator_script.is_file()
+            and installed_crm_ver
+            and not is_semver_older(installed_crm_ver, WORKBUDDY_SKILL_VERSION)
+        )
         decrypt_script = skills_root / "wechat-4x-decrypt" / "scripts" / "export_chat.py"
         tag_script = skills_root / "wechat-4x-decrypt" / "scripts" / "query_contacts_by_tag.py"
         prep_files_script = skills_root / "wechat-4x-decrypt" / "scripts" / "prepare_files.py"
@@ -1719,6 +2741,8 @@ def ensure_bundled_skill_on_startup(server_url: str = "") -> None:
         )
         if (
             not skill_script.is_file()
+            or not orchestrator_script.is_file()
+            or not has_latest_crm
             or not mcp_script.is_file()
             or not decrypt_script.is_file()
             or not tag_script.is_file()

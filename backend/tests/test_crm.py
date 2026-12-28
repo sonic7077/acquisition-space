@@ -3043,6 +3043,227 @@ def test_delete_customer_medical_attachments_single_and_batch(tmp_path):
         ).status_code == 404
 
 
+def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, monkeypatch):
+    """Verify Option A (`crm-wechat-sync` v2.0 orchestrator skill):
+    1) Live export settings (`export_time_mode`, `export_lookback_days`, `whitelist_tags`, `local_export_dir`, `auto_push_after_export`)
+       persist via `PUT /api/crm/wechat-sync/config` and are served to Skill/MCP via `GET /api/crm/bot/export-config` & Remote MCP `crm_get_export_config`;
+    2) `crm-skill-bundle` and `install_workbuddy_crm_skill` deploy `crm-wechat-sync` v2.0.0 (`SKILL.md` + `scripts/run_crm_export.py` + `crm_mcp_server.py`);
+    3) `run_crm_export.py --phase export` enforces personal-only tag matching (strips `*@chatroom`), invokes images/files/voices/export
+       without `--overwrite`/`--flat`/`--no-files`, detects pending voice wavs, and `--phase finalize` completes voice backfill;
+    4) `POST /api/crm/wechat-sync/sync-daily` accepts `X-CRM-Sync-Token` with virtual `files` for Skill auto-push.
+    """
+    import json as _json
+    from pathlib import Path
+    import subprocess
+    import sys
+    from executor import workbuddy_bridge
+
+    app = create_app(tmp_path / 'wb_v2_data')
+    fake_home = tmp_path / 'fake_home'
+    fake_home.mkdir()
+    monkeypatch.setenv('HOME', str(fake_home))
+
+    with TestClient(app) as admin:
+        _login(admin)
+
+        # 1) Save live export rules via config PUT
+        out_dir = tmp_path / 'wx_out'
+        put_r = admin.put(
+            '/api/crm/wechat-sync/config',
+            json={
+                'local_export_dir': str(out_dir),
+                'whitelist_tags': ['抖音', '保险顾问'],
+                'export_time_mode': 'recent_days',
+                'export_lookback_days': 3,
+                'auto_push_after_export': True,
+            },
+        )
+        assert put_r.status_code == 200, put_r.text
+
+        bundle = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
+        token = bundle['sync_token']
+        assert bundle['crm_skill_version'] == '2.0.0'
+        assert bundle['decrypt_skill_version'] == '1.2.4'
+        assert 'scripts/run_crm_export.py' in bundle['files']
+        assert 'crm-wechat-sync' in bundle['skill_trigger_prompt']
+        assert token not in bundle['skill_trigger_prompt']
+
+        # Verify `scripts/run_crm_export.py` & `scripts/crm_mcp_server.py` compile cleanly
+        compile(bundle['files']['scripts/run_crm_export.py'], 'run_crm_export.py', 'exec')
+        compile(bundle['files']['scripts/crm_mcp_server.py'], 'crm_mcp_server.py', 'exec')
+
+        # 2) Token-authenticated live export config + crm-skill-bundle + Remote HTTP MCP `crm_get_export_config`
+        with TestClient(app) as bot:
+            cfg_r = bot.get('/api/crm/bot/export-config', headers={'X-CRM-Sync-Token': token})
+            assert cfg_r.status_code == 200, cfg_r.text
+            cfg_json = cfg_r.json()
+            assert cfg_json['ok'] is True
+            assert cfg_json['archive_dir'] == str(out_dir)
+            assert cfg_json['tags'] == ['抖音', '保险顾问']
+            assert cfg_json['lookback_days'] == 3
+            assert cfg_json['auto_push_after_export'] is True
+            assert cfg_json['crm_skill_version'] == '2.0.0'
+
+            dual_r = bot.get('/api/crm/wechat-sync/crm-skill-bundle', headers={'X-CRM-Sync-Token': token})
+            assert dual_r.status_code == 200, dual_r.text
+            dual_j = dual_r.json()
+            assert 'scripts/run_crm_export.py' in dual_j['crm_files']
+            assert 'SKILL.md' in dual_j['decrypt_files']
+
+            # Remote MCP tools/list & crm_get_export_config
+            tlist = bot.post(
+                f'/api/crm/mcp?token={token}',
+                json={'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list', 'params': {}},
+            ).json()
+            t_names = [t['name'] for t in tlist['result']['tools']]
+            assert 'crm_get_export_config' in t_names
+
+            tcall = bot.post(
+                f'/api/crm/mcp?token={token}',
+                json={'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'crm_get_export_config', 'arguments': {}}},
+            ).json()
+            mcp_cfg = _json.loads(tcall['result']['content'][0]['text'])
+            assert mcp_cfg['tags'] == ['抖音', '保险顾问']
+            assert mcp_cfg['auto_push_after_export'] is True
+
+            # 3) Token-authenticated `/api/crm/wechat-sync/sync-daily` with virtual `files`
+            sync_r = bot.post(
+                '/api/crm/wechat-sync/sync-daily',
+                headers={'X-CRM-Sync-Token': token},
+                json={
+                    'dir_path': str(out_dir),
+                    'strict_tag_only': True,
+                    'required_tags': ['抖音'],
+                    'files': [
+                        {
+                            'rel_path': '张女士/与张女士聊天记录.md',
+                            'content': (
+                                '# 与张女士的聊天记录\n'
+                                '> 微信标签：抖音客户\n'
+                                '> 微信备注：张女士-重疾咨询\n\n'
+                                '## 2026-12-27\n'
+                                '**张女士** `10:15`: 想了解重疾险和百万医疗险预算1万左右\n'
+                            ),
+                            'mtime': 1798350000,
+                        }
+                    ],
+                },
+            )
+            assert sync_r.status_code == 200, sync_r.text
+            assert sync_r.json()['customers_synced'] == 1
+
+    # 4) Install v2.0 Skill into isolated fake HOME and execute `run_crm_export.py` end-to-end against mocked decrypt scripts
+    inst = workbuddy_bridge.install_workbuddy_crm_skill(
+        server_url='http://127.0.0.1:8787',
+        sync_token=token,
+        archive_dir=str(out_dir),
+        export_defaults={'tags': ['抖音'], 'time_mode': 'recent_days', 'lookback_days': 2, 'auto_push_after_export': False},
+        register_mcp=True,
+    )
+    assert inst['ok'] is True
+    assert inst['mcp_verified'] is True
+    assert 'crm_get_export_config' in inst['mcp_tool_names']
+    st = workbuddy_bridge.get_workbuddy_local_status()
+    assert st['crm_skill_version'] == '2.0.0'
+    assert st['crm_orchestrator_ready'] is True
+    assert st['crm_skill_needs_update'] is False
+
+    # Prepare mocked decrypted/ and mocked wechat-4x-decrypt scripts to verify orchestrator pipeline & voice pending detection
+    dec_dir = tmp_path / 'mock_decrypted'
+    (dec_dir / 'contact').mkdir(parents=True)
+    (dec_dir / 'contact' / 'contact.db').write_bytes(b'sqlite')
+    inv_log = tmp_path / 'invocations.jsonl'
+    dec_scripts = fake_home / '.workbuddy' / 'skills' / 'wechat-4x-decrypt' / 'scripts'
+
+    (dec_scripts / 'query_contacts_by_tag.py').write_text(
+        'import json, sys\n'
+        'print(json.dumps({"contacts": ['
+        '{"username": "wxid_alice", "display_name": "张女士", "export_folder_name": "张女士", "tags": ["抖音客户"], "remark": "重疾"},'
+        '{"username": "12345@chatroom", "display_name": "测试群", "export_folder_name": "测试群", "tags": ["抖音"], "remark": ""}'
+        '], "duplicate_display_names": []}, ensure_ascii=False))\n',
+        encoding='utf-8',
+    )
+    (dec_scripts / 'prepare_images.py').write_text(
+        f'import json, sys\nopen({str(inv_log)!r}, "a").write(json.dumps(["images", sys.argv[1:]]) + "\\n")\nprint("[OK] images=1")\n',
+        encoding='utf-8',
+    )
+    (dec_scripts / 'prepare_files.py').write_text(
+        'SKILL_VERSION = "1.2.4"\n'
+        f'import json, sys\nopen({str(inv_log)!r}, "a").write(json.dumps(["files", sys.argv[1:]]) + "\\n")\nprint("[OK] files=2")\n',
+        encoding='utf-8',
+    )
+    (dec_scripts / 'prepare_voices.py').write_text(
+        'import argparse, json, pathlib, sys\n'
+        'ap = argparse.ArgumentParser()\n'
+        'ap.add_argument("--decrypted-dir"); ap.add_argument("--session"); ap.add_argument("--out-dir")\n'
+        'a = ap.parse_args()\n'
+        'vd = pathlib.Path(a.out_dir) / "voice_days"; vd.mkdir(parents=True, exist_ok=True)\n'
+        '(vd / "2026-12-27.wav").write_bytes(b"RIFF0000")\n'
+        '(vd / "manifest.json").write_text(json.dumps({"2026-12-27": {"count": 2, "duration": 18.5}}), encoding="utf-8")\n'
+        f'open({str(inv_log)!r}, "a").write(json.dumps(["voices", sys.argv[1:]]) + "\\n")\n'
+        'print("[OK] voices=2")\n',
+        encoding='utf-8',
+    )
+    (dec_scripts / 'export_chat.py').write_text(
+        'import argparse, json, pathlib, sys\n'
+        'ap = argparse.ArgumentParser()\n'
+        'ap.add_argument("--decrypted-dir"); ap.add_argument("--session"); ap.add_argument("--out-dir")\n'
+        'ap.add_argument("--name", default=""); ap.add_argument("--since", default="")\n'
+        'ap.add_argument("--tags", default=""); ap.add_argument("--remark", default=""); ap.add_argument("--trans-dir", default="")\n'
+        'a = ap.parse_args()\n'
+        f'open({str(inv_log)!r}, "a").write(json.dumps(["export", sys.argv[1:]]) + "\\n")\n'
+        'pathlib.Path(a.out_dir, "chat.md").write_text("# chat\\n", encoding="utf-8")\n'
+        'print("[OK] exported")\n',
+        encoding='utf-8',
+    )
+
+    orch = fake_home / '.workbuddy' / 'skills' / 'crm-wechat-sync' / 'scripts' / 'run_crm_export.py'
+    work_dir = tmp_path / 'work'
+    proc = subprocess.run(
+        [
+            sys.executable, str(orch),
+            '--phase', 'export',
+            '--decrypted-dir', str(dec_dir),
+            '--work-dir', str(work_dir),
+            '--since', '2026-12-26',
+            '--offline', '--allow-stale', '--json',
+        ],
+        capture_output=True, text=True, timeout=30,
+        env={**os.environ, 'HOME': str(fake_home)},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    exp_out = _json.loads(proc.stdout)
+    assert exp_out['ok'] is True
+    assert exp_out['matched_count'] == 1  # @chatroom group was stripped!
+    assert exp_out['contacts'][0]['wxid'] == 'wxid_alice'
+    assert exp_out['needs_voice_transcribe'] is True
+    assert len(exp_out['pending_voice_contacts']) == 1
+    pv = exp_out['pending_voice_contacts'][0]['pending_voices'][0]
+    assert pv['day'] == '2026-12-27'
+
+    invocations = [_json.loads(ln) for ln in inv_log.read_text(encoding='utf-8').splitlines() if ln.strip()]
+    steps_called = [x[0] for x in invocations]
+    assert steps_called == ['images', 'files', 'voices', 'export']
+    for _, argv in invocations:
+        assert '--overwrite' not in argv
+        assert '--flat' not in argv
+        assert '--no-files' not in argv
+
+    # Simulate WorkBuddy writing AudioTranscribe output and running --phase finalize
+    Path(pv['trans_path']).write_text('[0.0,3.2,speaker] 帮我看看方案\n', encoding='utf-8')
+    proc_fin = subprocess.run(
+        [sys.executable, str(orch), '--phase', 'finalize', '--work-dir', str(work_dir), '--offline', '--json'],
+        capture_output=True, text=True, timeout=30,
+        env={**os.environ, 'HOME': str(fake_home)},
+    )
+    assert proc_fin.returncode == 0, proc_fin.stdout + proc_fin.stderr
+    fin_out = _json.loads(proc_fin.stdout)
+    assert fin_out['ok'] is True
+    assert fin_out['reexported_count'] == 1
+    assert fin_out['reexported'][0]['pending_voices'] == []
+
+
+
 
 
 

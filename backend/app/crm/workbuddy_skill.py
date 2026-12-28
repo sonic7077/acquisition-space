@@ -26,13 +26,16 @@ def build_workbuddy_skill_zip(
     token_prefix: str = '',
     sync_token: str | None = None,
     archive_dir: str = '',
+    export_defaults: dict | None = None,
 ) -> bytes:
-    """Build a ready-to-install WorkBuddy Skill ZIP containing BOTH `wechat-4x-decrypt/` and `crm-wechat-sync/`."""
+    """Build a ready-to-install WorkBuddy Skill ZIP containing BOTH `wechat-4x-decrypt/` and `crm-wechat-sync/` (v2.0)."""
+    defaults = export_defaults if isinstance(export_defaults, dict) else {}
     files = build_skill_files_dict(
         server_url=server_url,
         sync_token=sync_token or '',
         token_prefix=token_prefix,
         archive_dir=archive_dir,
+        export_defaults=defaults,
     )
     decrypt_files = load_bundled_decrypt_skill_files()
     buf = io.BytesIO()
@@ -47,6 +50,11 @@ def build_workbuddy_skill_zip(
                     'server_url': (server_url or 'http://127.0.0.1:8787').rstrip('/'),
                     'sync_token': sync_token,
                     'archive_dir': archive_dir or suggest_default_archive_dir(),
+                    'tags': defaults.get('tags') if isinstance(defaults.get('tags'), list) else [],
+                    'time_mode': str(defaults.get('time_mode') or 'recent_days'),
+                    'lookback_days': int(defaults.get('lookback_days') or 1),
+                    'export_since_date': str(defaults.get('export_since_date') or ''),
+                    'auto_push_after_export': bool(defaults.get('auto_push_after_export', False)),
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -61,6 +69,7 @@ def build_oneclick_installer_script(
     server_url: str,
     sync_token: str,
     archive_dir: str = '',
+    export_defaults: dict | None = None,
 ) -> tuple[str, bytes]:
     """Generate a self-extracting one-click installer (.command for macOS or .bat for Windows).
 
@@ -73,6 +82,7 @@ def build_oneclick_installer_script(
         server_url=clean_url,
         sync_token=sync_token,
         archive_dir=default_dir,
+        export_defaults=export_defaults,
     )
     zip_b64 = base64.b64encode(zip_bytes).decode('ascii')
 
@@ -97,7 +107,7 @@ with zipfile.ZipFile(io.BytesIO(raw)) as zf:
     zf.extractall(skill_root)
 
 skill_dir = skill_root / "crm-wechat-sync"
-for rel_script in ("scripts/sync_to_crm.py", "scripts/crm_mcp_server.py"):
+for rel_script in ("scripts/run_crm_export.py", "scripts/sync_to_crm.py", "scripts/crm_mcp_server.py"):
     sp = skill_dir / rel_script
     if sp.is_file():
         os.chmod(sp, os.stat(sp).st_mode | stat.S_IXUSR | stat.S_IXGRP)
@@ -192,15 +202,17 @@ def build_workbuddy_bootstrap_python_script(
     server_url: str,
     sync_token: str,
     archive_dir: str = '',
+    export_defaults: dict | None = None,
 ) -> str:
     """Build a self-contained Python 3 bootstrap script that WorkBuddy can fetch & run in 1 command
-    whenever a customer has NOT installed `wechat-4x-decrypt` or configured MCP yet.
+    whenever a customer has NOT installed `crm-wechat-sync` v2.0 / `wechat-4x-decrypt` or configured MCP yet.
     """
     clean_url = (server_url or 'http://127.0.0.1:8787').rstrip('/')
     zip_bytes = build_workbuddy_skill_zip(
         server_url=clean_url,
         sync_token=sync_token,
         archive_dir=archive_dir,
+        export_defaults=export_defaults,
     )
     zip_b64 = base64.b64encode(zip_bytes).decode('ascii')
     remote_mcp_url = f'{clean_url}/api/crm/mcp'
@@ -308,10 +320,11 @@ def main() -> int:
         "ok": True,
         "wechat_4x_decrypt_dir": str(decrypt_dir),
         "crm_skill_dir": str(crm_dir),
+        "crm_skill_version": "{WORKBUDDY_SKILL_VERSION}",
         "archive_dir": str(arch_path),
         "mcp_config_path": str(mcp_cfg_path),
         "deps_installed": deps_installed,
-        "message": "已成功安装 wechat-4x-decrypt 与 crm-wechat-sync 技能并注册 WorkBuddy 官方 MCP！现在可直接读取 ~/.workbuddy/skills/wechat-4x-decrypt/SKILL.md 执行导出任务。",
+        "message": "已成功安装 crm-wechat-sync v{WORKBUDDY_SKILL_VERSION} 与 wechat-4x-decrypt 技能并注册 WorkBuddy 官方 MCP！现在只需对 WorkBuddy 说一句『使用 crm-wechat-sync 技能执行今天的 CRM 客户微信导出任务』即可。",
     }}, ensure_ascii=False))
     return 0
 

@@ -2818,9 +2818,52 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         return {'approved_count': len(approved)}
 
     # --- WorkBuddy / WeChat Sync Center ---
+    def _build_export_config_payload(cfg_payload: dict | None) -> dict:
+        from datetime import date as _date, timedelta as _td
+
+        p = cfg_payload if isinstance(cfg_payload, dict) else {}
+        today_s = business_today()
+        time_mode = str(p.get('export_time_mode') or 'recent_days').strip()
+        if time_mode not in ('recent_days', 'since_date'):
+            time_mode = 'recent_days'
+        try:
+            lookback_days = max(1, min(365, int(p.get('export_lookback_days') or 1)))
+        except (TypeError, ValueError):
+            lookback_days = 1
+        raw_since = str(p.get('export_since_date') or '').strip()
+        export_since_date = ''
+        if raw_since and re.fullmatch(r'\d{4}-\d{2}-\d{2}', raw_since):
+            export_since_date = today_s if raw_since > today_s else raw_since
+        if time_mode == 'since_date' and export_since_date:
+            computed_since = export_since_date
+        else:
+            computed_since = (_date.fromisoformat(today_s) - _td(days=lookback_days)).isoformat()
+        tags = [str(t).strip() for t in (p.get('whitelist_tags') or []) if str(t).strip()]
+        return {
+            'ok': True,
+            'archive_dir': str(p.get('local_export_dir') or '').strip(),
+            'tags': tags,
+            'time_mode': time_mode,
+            'lookback_days': lookback_days,
+            'since_date': computed_since,
+            'export_since_date': export_since_date,
+            'include_groups': False,
+            'auto_push_after_export': bool(p.get('auto_push_after_export', False)),
+            'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.0.0'),
+            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.4'),
+            'skill_trigger_prompt': workbuddy_bridge.build_skill_trigger_prompt(),
+        }
+
     @app.get('/api/crm/wechat-sync/config')
     def get_wechat_sync_config(user=Depends(current), db=Depends(get_db)):
         return public_sync_config(get_sync_config_row(db, user))
+
+    @app.get('/api/crm/bot/export-config')
+    def get_bot_export_config(request: Request, db=Depends(get_db)):
+        """Live export configuration readable by `crm-wechat-sync` v2.0 Skill & MCP via `X-CRM-Sync-Token`."""
+        user, _ = _auth_cookie_or_sync_token(request, db)
+        row = get_sync_config_row(db, user)
+        return {**_build_export_config_payload(row.payload or {}), 'updated_at': row.updated_at}
 
     @app.put('/api/crm/wechat-sync/config')
     def put_wechat_sync_config(data: dict, user=Depends(current), db=Depends(get_db)):
@@ -2828,6 +2871,17 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         p = dict(row.payload or {})
         if 'local_export_dir' in data:
             p['local_export_dir'] = str(data['local_export_dir'] or '').strip()[:300]
+        if 'export_time_mode' in data and data['export_time_mode'] in ('recent_days', 'since_date'):
+            p['export_time_mode'] = data['export_time_mode']
+        if 'export_lookback_days' in data:
+            try:
+                p['export_lookback_days'] = max(1, min(365, int(data['export_lookback_days'])))
+            except (TypeError, ValueError):
+                pass
+        if 'export_since_date' in data:
+            p['export_since_date'] = _validate_since_date(str(data['export_since_date'] or ''))
+        if 'auto_push_after_export' in data:
+            p['auto_push_after_export'] = bool(data['auto_push_after_export'])
         if 'filter_mode' in data and data['filter_mode'] in ('ai_business', 'label_whitelist', 'all'):
             p['filter_mode'] = data['filter_mode']
         if 'whitelist_tags' in data:
@@ -2905,11 +2959,13 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             cfg_row.updated_at = now()
             db.flush()
         base_url = str(request.base_url).rstrip('/')
+        export_defaults = _build_export_config_payload(cfg_row.payload or {})
         files = build_skill_files_dict(
             server_url=base_url,
             sync_token=tok['sync_token'],
             token_prefix=tok['sync_token_prefix'],
             archive_dir=archive_dir,
+            export_defaults=export_defaults,
         )
         decrypt_files = workbuddy_bridge.load_bundled_decrypt_skill_files()
         return {
@@ -2919,9 +2975,33 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             'archive_dir': archive_dir,
             'bootstrap_url': f"{base_url}/api/crm/wechat-sync/bootstrap.py?token={tok['sync_token']}",
             'remote_mcp_url': f"{base_url}/api/crm/mcp?token={tok['sync_token']}",
-            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.3'),
+            'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.0.0'),
+            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.4'),
+            'skill_trigger_prompt': workbuddy_bridge.build_skill_trigger_prompt(),
             'files': files,
             'decrypt_files': decrypt_files,
+        }
+
+    @app.get('/api/crm/wechat-sync/crm-skill-bundle')
+    def get_crm_and_decrypt_skill_bundle(request: Request, db=Depends(get_db)):
+        """Transmit BOTH `crm-wechat-sync` (v2.0) and `wechat-4x-decrypt` (v1.2.4) skill files via token/cookie."""
+        user, _ = _auth_cookie_or_sync_token(request, db)
+        cfg_row = get_sync_config_row(db, user)
+        export_defaults = _build_export_config_payload(cfg_row.payload or {})
+        base_url = str(request.base_url).rstrip('/')
+        crm_files = build_skill_files_dict(
+            server_url=base_url,
+            archive_dir=export_defaults['archive_dir'],
+            export_defaults=export_defaults,
+        )
+        decrypt_files = workbuddy_bridge.load_bundled_decrypt_skill_files()
+        return {
+            'ok': True,
+            'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.0.0'),
+            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.4'),
+            'crm_files': crm_files,
+            'decrypt_files': decrypt_files,
+            'files': decrypt_files,
         }
 
     @app.get('/api/crm/wechat-sync/decrypt-skill-bundle')
@@ -2932,7 +3012,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         return {
             'ok': True,
             'skill_name': 'wechat-4x-decrypt',
-            'version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.3'),
+            'version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.4'),
             'target_dir': '~/.workbuddy/skills/wechat-4x-decrypt',
             'pip_packages': ['zstandard', 'pycryptodome', 'pysilk'],
             'file_count': len(decrypt_files),
@@ -2941,7 +3021,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
 
     @app.get('/api/crm/wechat-sync/bootstrap.py')
     def get_workbuddy_bootstrap_script(request: Request, archive_dir: str = '', db=Depends(get_db)):
-        """Self-bootstrapping Python installer fetched by WorkBuddy when `wechat-4x-decrypt` is not yet installed."""
+        """Self-bootstrapping Python installer fetched by WorkBuddy when `crm-wechat-sync` v2.0 / `wechat-4x-decrypt` is not yet installed."""
         user, _ = _auth_cookie_or_sync_token(request, db)
         cfg_row = get_sync_config_row(db, user)
         tok = ensure_sync_token(app, db, user)
@@ -2951,6 +3031,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             server_url=base_url,
             sync_token=tok['sync_token'],
             archive_dir=resolved_dir,
+            export_defaults=_build_export_config_payload(cfg_row.payload or {}),
         )
         return Response(content=code.encode('utf-8'), media_type='text/x-python; charset=utf-8')
 
@@ -2972,6 +3053,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             server_url=base_url,
             sync_token=tok['sync_token'],
             archive_dir=resolved_dir,
+            export_defaults=_build_export_config_payload(cfg_row.payload or {}),
         )
         audit(db, user, f'下载WorkBuddy一键安装器（{os_type}）', user.id)
         return Response(
@@ -3031,6 +3113,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             server_url=base_url,
             sync_token=tok['sync_token'],
             archive_dir=archive_dir,
+            export_defaults=_build_export_config_payload(cfg_row.payload or {}),
             init_wx4_venv=bool(data.get('init_wx4_venv', False)),
         )
         saved_dir = str((res.get('status') or {}).get('saved_archive_dir') or archive_dir)
@@ -3138,7 +3221,8 @@ def register_crm(app, get_db, current, audit, authenticated_user):
 
     @app.get('/api/crm/wechat-sync/skill-package')
     def download_workbuddy_skill_package(request: Request, user=Depends(current), db=Depends(get_db)):
-        cfg = public_sync_config(get_sync_config_row(db, user))
+        cfg_row = get_sync_config_row(db, user)
+        cfg = public_sync_config(cfg_row)
         tok = ensure_sync_token(app, db, user)
         base_url = str(request.base_url).rstrip('/')
         zip_bytes = build_workbuddy_skill_zip(
@@ -3146,6 +3230,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             token_prefix=str(cfg.get('sync_token_prefix') or tok['sync_token_prefix']),
             sync_token=tok['sync_token'],
             archive_dir=str(cfg.get('local_export_dir') or ''),
+            export_defaults=_build_export_config_payload(cfg_row.payload or {}),
         )
         return Response(
             content=zip_bytes,
@@ -3190,8 +3275,11 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         return res
 
     @app.post('/api/crm/wechat-sync/sync-daily')
-    def sync_wechat_folder_daily(data: dict, user=Depends(current), db=Depends(get_db)):
-        """One-click real-time folder sync: parse customer folders, analyze thoughts/intent, and import BY DAY into Customer Follow-ups."""
+    def sync_wechat_folder_daily(request: Request, data: dict, db=Depends(get_db)):
+        """One-click real-time folder sync: parse customer folders, analyze thoughts/intent, and import BY DAY into Customer Follow-ups.
+        Callable by logged-in browser OR local WorkBuddy `crm-wechat-sync` v2.0 Skill (`X-CRM-Sync-Token` with virtual `files`).
+        """
+        user, auth_mode = _auth_cookie_or_sync_token(request, db)
         cfg_row = get_sync_config_row(db, user)
         dir_path = str(data.get('dir_path') or (cfg_row.payload or {}).get('local_export_dir') or '').strip()
         if dir_path:
@@ -3213,6 +3301,8 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         else:
             if not dir_path:
                 raise HTTPException(422, '请先选择本地微信聊天记录保存目录')
+            if auth_mode == 'token' and not server_can_read_dir(dir_path):
+                raise HTTPException(422, '远程 Token 推送请通过 files 字段提交已导出的聊天文件')
             root = Path(dir_path).expanduser()
             if not root.exists() or not root.is_dir():
                 return {
@@ -3574,14 +3664,19 @@ def register_crm(app, get_db, current, audit, authenticated_user):
     # with ZERO local scripts pre-installed, and transmit/install `wechat-4x-decrypt` over MCP!
     _REMOTE_MCP_TOOLS = [
         {
+            'name': 'crm_get_export_config',
+            'description': '实时拉取 CRM 网页端保存的最新微信导出规则：导出目录(archive_dir)、标签+备注匹配关键字(tags)、时间范围(time_mode/lookback_days/since_date)及导出后自动推送开关(auto_push_after_export)。',
+            'inputSchema': {'type': 'object', 'properties': {}},
+        },
+        {
             'name': 'crm_install_wechat_decrypt_skill',
-            'description': '当客户本机 WorkBuddy 尚未安装或需要升级 wechat-4x-decrypt 微信 4.x 导出技能（v1.2.3：含增量合并导出不覆盖历史、微信标签包含关键字筛选、语音转写、图片解密导出、其他往来文件十类智能分类归档）时，通过 MCP 传输完整的 wechat-4x-decrypt v1.2.3 技能文件包与一键自装命令，自动落盘安装到 ~/.workbuddy/skills/wechat-4x-decrypt/。',
+            'description': '当客户本机 WorkBuddy 尚未安装或需要升级 crm-wechat-sync（v2.0.0 编排技能）或 wechat-4x-decrypt（v1.2.4：含增量合并导出不覆盖历史、微信标签+备注模糊匹配筛选、语音转写、图片解密导出、往来文件十类分类归档）时，通过 MCP 传输完整技能包与一键自装命令，自动落盘安装到 ~/.workbuddy/skills/。',
             'inputSchema': {
                 'type': 'object',
                 'properties': {
                     'include_file_contents': {
                         'type': 'boolean',
-                        'description': '是否在 MCP 响应中直接附带全部 9 个技能文件源码（默认 true）',
+                        'description': '是否在 MCP 响应中直接附带技能文件源码（默认 true）',
                         'default': True,
                     },
                 },
@@ -3662,7 +3757,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 'result': {
                     'protocolVersion': client_ver,
                     'capabilities': {'tools': {'listChanged': False}},
-                    'serverInfo': {'name': 'crm-wechat-remote-mcp', 'version': '1.4.0'},
+                    'serverInfo': {'name': 'crm-wechat-remote-mcp', 'version': '2.0.0'},
                 },
             }
 
@@ -3676,30 +3771,43 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             tname = str(params.get('name') or '')
             targs = params.get('arguments') if isinstance(params.get('arguments'), dict) else {}
             try:
-                if tname == 'crm_install_wechat_decrypt_skill':
+                if tname == 'crm_get_export_config':
+                    cfg_row = get_sync_config_row(db, user)
+                    payload = {**_build_export_config_payload(cfg_row.payload or {}), 'updated_at': cfg_row.updated_at}
+                elif tname == 'crm_install_wechat_decrypt_skill':
                     tok = ensure_sync_token(app, db, user)
                     cfg_row = get_sync_config_row(db, user)
                     base_url = str(request.base_url).rstrip('/')
                     b_url = f"{base_url}/api/crm/wechat-sync/bootstrap.py?token={tok['sync_token']}"
+                    export_defaults = _build_export_config_payload(cfg_row.payload or {})
                     decrypt_files = workbuddy_bridge.load_bundled_decrypt_skill_files()
+                    crm_files = build_skill_files_dict(
+                        server_url=base_url,
+                        archive_dir=export_defaults['archive_dir'],
+                        export_defaults=export_defaults,
+                    )
                     include_files = bool(targs.get('include_file_contents', True))
                     payload = {
                         'ok': True,
                         'skill_name': 'wechat-4x-decrypt',
-                        'version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.3'),
+                        'version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.4'),
+                        'crm_skill_name': 'crm-wechat-sync',
+                        'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.0.0'),
                         'target_dir': '~/.workbuddy/skills/wechat-4x-decrypt',
-                        'configured_export_dir': (cfg_row.payload or {}).get('local_export_dir') or '~/wx_archive',
+                        'crm_target_dir': '~/.workbuddy/skills/crm-wechat-sync',
+                        'configured_export_dir': export_defaults['archive_dir'] or '~/wx_archive',
                         'pip_packages': ['zstandard', 'pycryptodome', 'pysilk'],
                         'recommended_one_line_install': {
                             'macos_linux': f'curl -fsSL "{b_url}" -o ~/.workbuddy/crm_bootstrap.py && python3 ~/.workbuddy/crm_bootstrap.py',
                             'windows': f'curl.exe -fsSL "{b_url}" -o "%USERPROFILE%\\.workbuddy\\crm_bootstrap.py" && python "%USERPROFILE%\\.workbuddy\\crm_bootstrap.py"',
                         },
                         'agent_instruction': (
-                            '请优先在本机执行 recommended_one_line_install 中的一条命令（3秒内自动将 wechat-4x-decrypt 与本地 MCP 完整落盘并安装依赖），'
-                            '或直接将下方 files 字典中的各个文件按相对路径写入 ~/.workbuddy/skills/wechat-4x-decrypt/ 目录后，读取 SKILL.md 继续导出聊天记录。'
+                            '请优先在本机执行 recommended_one_line_install 中的一条命令（3秒内自动将 crm-wechat-sync v2.0.0、wechat-4x-decrypt v1.2.4 与本地 MCP 完整落盘并安装依赖），'
+                            '完成后即可通过一句话触发 crm-wechat-sync 技能执行全流程导出与同步。'
                         ),
                         'file_count': len(decrypt_files),
                         'files': decrypt_files if include_files else {k: f'<{len(v)} chars>' for k, v in decrypt_files.items()},
+                        'crm_files': crm_files if include_files else {k: f'<{len(v)} chars>' for k, v in crm_files.items()},
                     }
                 elif tname == 'crm_push_daily_wechat_chats':
                     wname = str(targs.get('wechat_name') or '').strip()

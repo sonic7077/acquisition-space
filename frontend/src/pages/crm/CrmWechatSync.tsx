@@ -113,7 +113,10 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   return false;
 }
 
+const CRM_SKILL_VERSION = "2.0.0";
 const DECRYPT_SKILL_VERSION = "1.2.4";
+const SKILL_TRIGGER_PROMPT =
+  "请使用 crm-wechat-sync 技能执行今天的 CRM 客户微信导出任务（自动同步 CRM 最新保存的标签关键字、时间范围与导出目录，完整处理语音转写、图片解密与十类文件分类归档，按配置自动同步至 CRM）。";
 
 function parseSemver(version: string): number[] {
   const cleaned = String(version || "").trim().replace(/^v/i, "");
@@ -218,19 +221,41 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   const [sinceDate, setSinceDate] = useState<string>(() => daysAgoDate(7));
   const [selectedTags, setSelectedTags] = useState<string[]>(["抖音", "保险咨询"]);
   const [customTagInput, setCustomTagInput] = useState("");
+  const [autoPushAfterExport, setAutoPushAfterExport] = useState<boolean>(false);
+  const [savingExportRule, setSavingExportRule] = useState<boolean>(false);
+  const [exportRuleSavedAt, setExportRuleSavedAt] = useState<string>("");
+
+  async function persistExportRules(patch: Row, toastMsg?: string) {
+    setSavingExportRule(true);
+    try {
+      const next = await put("/crm/wechat-sync/config", patch);
+      if (next) setCfg(next);
+      setExportRuleSavedAt(
+        new Date().toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+      );
+      if (toastMsg) c.notify(toastMsg);
+    } catch (e) {
+      if (toastMsg) c.notify(getError(e));
+    } finally {
+      setSavingExportRule(false);
+    }
+  }
 
   function handleSinceDateChange(nextVal: string) {
     const clean = String(nextVal || "").trim();
     if (!clean) {
       setSinceDate(todayDate);
+      void persistExportRules({ export_time_mode: "since_date", export_since_date: todayDate });
       return;
     }
     if (clean > todayDate) {
       setSinceDate(todayDate);
       c.notify(`起始日期不能晚于当天 0 点（已自动调整为 ${todayDate}）`);
+      void persistExportRules({ export_time_mode: "since_date", export_since_date: todayDate });
       return;
     }
     setSinceDate(clean);
+    void persistExportRules({ export_time_mode: "since_date", export_since_date: clean });
   }
 
   // Step 3: Real-time folder sync & AI thought/intent + daily import results
@@ -346,6 +371,16 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         setCfg(configData);
         if (configData.auto_import_time) setAutoImportTime(String(configData.auto_import_time));
         if (configData.local_export_dir) setSaveDir((cur) => cur || configData.local_export_dir);
+        if (configData.export_time_mode === "recent_days" || configData.export_time_mode === "since_date") {
+          setTimeMode(configData.export_time_mode);
+        }
+        if (Number(configData.export_lookback_days || 0) >= 1) {
+          setLookbackDays(Number(configData.export_lookback_days));
+        }
+        if (configData.export_since_date) {
+          setSinceDate(String(configData.export_since_date));
+        }
+        setAutoPushAfterExport(Boolean(configData.auto_push_after_export));
         setFilterMode(configData.filter_mode || "ai_business");
         const savedTags: string[] = Array.isArray(configData.whitelist_tags)
           ? configData.whitelist_tags.map((x: any) => String(x || "").trim()).filter(Boolean)
@@ -372,7 +407,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
     void detectBridgeAndStatus();
   }, [c.version]);
 
-  const schedulePrompt = useMemo(
+  const legacyFallbackPrompt = useMemo(
     () =>
       buildWorkbuddyExportPrompt({
         saveDir: saveDir || wbStatus?.default_suggested_dir || (clientOs === "windows" ? "D:\\wx_archive" : "~/wx_archive"),
@@ -385,6 +420,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
       }),
     [saveDir, wbStatus?.default_suggested_dir, clientOs, timeMode, lookbackDays, sinceDate, selectedTags, bootstrapUrl],
   );
+  const schedulePrompt = SKILL_TRIGGER_PROMPT;
 
   const mcpInstallPrompt = useMemo(() => {
     const bUrl = bootstrapUrl.trim();
@@ -393,9 +429,9 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         ? `curl.exe -fsSL "${bUrl}" -o "%USERPROFILE%\\.workbuddy\\crm_bootstrap.py" && python "%USERPROFILE%\\.workbuddy\\crm_bootstrap.py"`
         : `curl -fsSL "${bUrl}" -o ~/.workbuddy/crm_bootstrap.py && python3 ~/.workbuddy/crm_bootstrap.py`;
     return (
-      `请帮我在本机安装 CRM 微信 4.x 导出技能（wechat-4x-decrypt）并接入 CRM 官方 MCP：\n` +
-      `1. 若你已连接 crm-wechat-sync / crm-wechat-remote MCP，请直接调用工具 crm_install_wechat_decrypt_skill 自动拉取并安装该技能；\n` +
-      `2. 若尚未接入该 MCP，请直接执行一次命令：\`${cmd}\`（会自动将 wechat-4x-decrypt 装入 ~/.workbuddy/skills/、补齐依赖并注册 ~/.workbuddy/mcp.json）；\n` +
+      `请帮我在本机安装/升级 CRM 微信同步编排技能（crm-wechat-sync v${CRM_SKILL_VERSION} + wechat-4x-decrypt v${DECRYPT_SKILL_VERSION}）并接入 CRM 官方 MCP：\n` +
+      `1. 若你已连接 crm-wechat-sync / crm-wechat-remote MCP，请直接调用工具 crm_install_wechat_decrypt_skill（force=true）自动拉取并安装两套技能；\n` +
+      `2. 若尚未接入该 MCP，请直接执行一次命令：\`${cmd}\`（会自动将 crm-wechat-sync v${CRM_SKILL_VERSION} 与 wechat-4x-decrypt v${DECRYPT_SKILL_VERSION} 装入 ~/.workbuddy/skills/、补齐依赖并注册 ~/.workbuddy/mcp.json）；\n` +
       `3. 完成后告诉我安装目录与就绪状态即可。`
     );
   }, [bootstrapUrl, clientOs]);
@@ -457,7 +493,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
           init_wx4_venv: false,
         });
         if (res?.status) setWbStatus(res.status);
-        c.notify("已将 wechat-4x-decrypt 微信导出技能自动安装到本机 WorkBuddy（~/.workbuddy/skills/wechat-4x-decrypt）！");
+        c.notify(`已将 crm-wechat-sync v${CRM_SKILL_VERSION} 编排技能与 wechat-4x-decrypt v${DECRYPT_SKILL_VERSION} 自动安装到本机 WorkBuddy！`);
         void detectBridgeAndStatus();
       } else if (bridgeSource === "local_host") {
         const res = await post("/crm/wechat-sync/local-host/install-skills", {
@@ -465,12 +501,12 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
           init_wx4_venv: false,
         });
         if (res?.status) setWbStatus(res.status);
-        c.notify("已将 wechat-4x-decrypt 微信导出技能自动安装到本机 WorkBuddy（~/.workbuddy/skills/wechat-4x-decrypt）！");
+        c.notify(`已将 crm-wechat-sync v${CRM_SKILL_VERSION} 编排技能与 wechat-4x-decrypt v${DECRYPT_SKILL_VERSION} 自动安装到本机 WorkBuddy！`);
         void detectBridgeAndStatus();
       } else {
         const url = `/api/crm/wechat-sync/oneclick-installer?os_type=${clientOs}&archive_dir=${encodeURIComponent(targetDir)}`;
         window.location.href = url;
-        c.notify("已开始下载免解压一键安装器，双击运行一次即可自动把 wechat-4x-decrypt 装进 WorkBuddy！");
+        c.notify(`已开始下载免解压一键安装器，双击运行一次即可自动装好 crm-wechat-sync v${CRM_SKILL_VERSION} 与 wechat-4x-decrypt！`);
       }
     } catch (e) {
       c.notify(getError(e));
@@ -553,10 +589,14 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
     const shortcut = clientOs === "windows" ? "Ctrl+V" : "Cmd+V";
 
     // 2. Save user preferences in background without blocking clipboard/launch
-    void put("/crm/wechat-sync/config", {
+    void persistExportRules({
       local_export_dir: saveDir.trim() || undefined,
       whitelist_tags: selectedTags,
-    }).catch(() => {});
+      export_time_mode: timeMode,
+      export_lookback_days: lookbackDays,
+      export_since_date: timeMode === "since_date" ? sinceDate : "",
+      auto_push_after_export: autoPushAfterExport,
+    });
 
     // 3. Bring WorkBuddy to foreground (only ask local bridge to write clipboard if browser copy failed!)
     try {
@@ -681,13 +721,19 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   }
 
   function toggleTag(tag: string) {
-    setSelectedTags((prev) => (prev.includes(tag) ? prev.filter((x) => x !== tag) : [...prev, tag]));
+    const next = selectedTags.includes(tag) ? selectedTags.filter((x) => x !== tag) : [...selectedTags, tag];
+    setSelectedTags(next);
+    void persistExportRules({ whitelist_tags: next });
   }
 
   function addCustomTag() {
     const t = customTagInput.trim();
     if (!t) return;
-    if (!selectedTags.includes(t)) setSelectedTags((prev) => [...prev, t]);
+    if (!selectedTags.includes(t)) {
+      const next = [...selectedTags, t];
+      setSelectedTags(next);
+      void persistExportRules({ whitelist_tags: next });
+    }
     setCustomTagInput("");
   }
 
@@ -771,14 +817,22 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         ? isSemverOlder(decryptVersion, decryptTargetVersion)
         : wbStatus?.wechat_4x_decrypt_needs_update),
   );
+  const crmSkillInstalled = Boolean(wbStatus?.crm_skill_installed);
+  const crmSkillVersion = String(wbStatus?.crm_skill_version || "");
+  const crmOrchestratorReady = Boolean(wbStatus?.crm_orchestrator_ready);
+  const crmNeedsUpdate = Boolean(
+    wbStatus && (!crmOrchestratorReady || (crmSkillVersion && isSemverOlder(crmSkillVersion, CRM_SKILL_VERSION))),
+  );
+  const anySkillNeedsUpdate = Boolean(decryptNeedsUpdate || crmNeedsUpdate);
+  const bothSkillsReady = Boolean(decryptInstalled && !decryptNeedsUpdate && crmOrchestratorReady);
   const oneclickInstallerUrl = `/api/crm/wechat-sync/oneclick-installer?os_type=${clientOs}&archive_dir=${encodeURIComponent(saveDir.trim())}`;
 
   return (
     <>
-      {/* STEP 1: One-Click Install wechat-4x-decrypt Skill into WorkBuddy */}
+      {/* STEP 1: One-Click Install crm-wechat-sync v2.0 + wechat-4x-decrypt Skill into WorkBuddy */}
       <Card
-        title={`第 1 步：一键安装 / 升级微信 4.x 导出技能到本机 WorkBuddy（v${DECRYPT_SKILL_VERSION}）`}
-        subtitle={`自动将跨平台 wechat-4x-decrypt v${DECRYPT_SKILL_VERSION} 技能（从微信标签 + 备注模糊匹配个人客户 + 重名检测 + 语音自动转文字 + 图片解密内嵌 + 往来文件十类智能归档）部署到 WorkBuddy`}
+        title={`第 1 步：一键安装 / 升级 WorkBuddy 同步技能（crm-wechat-sync v${CRM_SKILL_VERSION}）`}
+        subtitle={`将完整的 6 步微信导出与同步工作流封装为 WorkBuddy 技能（联动 wechat-4x-decrypt v${DECRYPT_SKILL_VERSION}），自动读取 CRM 最新标签/天数/目录，定时任务只需一句话即可触发`}
         action={
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button onClick={() => void detectBridgeAndStatus()}>
@@ -807,16 +861,18 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
           </div>
           <div className="wb-status-tile">
             <span className="wb-status-label">
-              <Sparkles size={14} /> 微信 4.x 导出技能
+              <Sparkles size={14} /> WorkBuddy 编排技能
             </span>
-            <strong style={{ color: decryptInstalled ? (decryptNeedsUpdate ? "#b45309" : "#0f766e") : undefined }}>
-              {decryptInstalled
-                ? decryptNeedsUpdate
-                  ? `已安装 v${decryptVersion}（可升级 v${decryptTargetVersion}）`
-                  : `wechat-4x-decrypt v${decryptVersion || decryptTargetVersion} 已就绪`
-                : "待一键安装到 WorkBuddy"}
+            <strong style={{ color: bothSkillsReady ? "#0f766e" : anySkillNeedsUpdate ? "#b45309" : undefined }}>
+              {bothSkillsReady
+                ? `crm-wechat-sync v${crmSkillVersion || CRM_SKILL_VERSION} 已就绪`
+                : crmSkillInstalled || decryptInstalled
+                  ? `当前 v${crmSkillVersion || "1.x"}（可升级 v${CRM_SKILL_VERSION} 编排版）`
+                  : "待一键安装到 WorkBuddy"}
             </strong>
-            <small>支持语音转写、图片解密与往来文件十类自动归类</small>
+            <small>
+              内置 wechat-4x-decrypt v{decryptVersion || decryptTargetVersion} · 语音转写 / 图片解密 / 十类文件归档
+            </small>
           </div>
           <div className="wb-status-tile">
             <span className="wb-status-label">
@@ -842,9 +898,9 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
 
         <div className="wb-installer-bar">
           <div className="wb-installer-copy">
-            <strong>极简协作原理（零密钥、零复杂通道）：</strong>
+            <strong>Skill v2.0 极简协作原理（一次配置，终身免改定时指令）：</strong>
             <p>
-              WorkBuddy 只需负责<strong>定时把微信聊天记录导出到本机固定文件夹</strong>；CRM 只需<strong>点一下按钮实时读取该文件夹</strong>，即可自动剖析客户想法与意图，并将每天的沟通按日期导入到「客户档案与跟进」。
+              全部解密、标签+备注筛选、语音/图片/十类文件归档与增量合并逻辑均已封装进 <code>crm-wechat-sync</code> 技能；你在页面修改标签、天数或目录后自动同步至 CRM，<strong>WorkBuddy 定时任务只需保存一句话</strong>，无需再粘贴长命令或暴露密钥。
             </p>
           </div>
           <div className="wb-installer-actions">
@@ -856,11 +912,11 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
               <Wand2 size={15} />{" "}
               {installingSkill
                 ? "正在安装技能到 WorkBuddy…"
-                : decryptNeedsUpdate
-                  ? `立即升级到 v${decryptTargetVersion}（标签 + 备注模糊匹配）`
-                  : decryptInstalled
-                    ? `重新安装 / 更新 wechat-4x-decrypt (v${decryptTargetVersion})`
-                    : "一键安装微信导出 Skill 到 WorkBuddy"}
+                : bothSkillsReady
+                  ? `重新安装 / 更新 Skill (v${CRM_SKILL_VERSION})`
+                  : anySkillNeedsUpdate
+                    ? `立即一键升级到 Skill v${CRM_SKILL_VERSION}（编排技能版）`
+                    : `一键安装同步 Skill 到 WorkBuddy (v${CRM_SKILL_VERSION})`}
             </button>
             <button
               type="button"
@@ -902,10 +958,10 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         )}
       </Card>
 
-      {/* STEP 2: Pick Folder + Time + WeChat Contact Tags -> Copy into WorkBuddy Scheduled Task */}
+      {/* STEP 2: Configure Live Sync Rules -> 1-Line WorkBuddy Skill Trigger */}
       <Card
-        title="第 2 步：设定导出目录与匹配关键字 → 复制添加到 WorkBuddy 定时任务"
-        subtitle="选好保存文件夹、时间范围以及关键字，系统自动从微信通讯录「标签 + 备注」中模糊匹配个人客户并生成定时指令（遇到完全重名自动区分提示）"
+        title="第 2 步：设定导出目录与匹配关键字 → 一句话保存到 WorkBuddy 定时任务"
+        subtitle="所有配置实时同步至 CRM，crm-wechat-sync 技能每次执行时自动读取最新配置；后续修改标签、天数或目录无需再改动 WorkBuddy 定时任务"
       >
         <div className="wb-commander-grid">
           <div className="wb-cmd-block">
@@ -916,6 +972,12 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
               <input
                 value={saveDir}
                 onChange={(e) => setSaveDir(e.target.value)}
+                onBlur={() => {
+                  const trimmed = saveDir.trim();
+                  if (trimmed && trimmed !== (cfg?.local_export_dir || "")) {
+                    void persistExportRules({ local_export_dir: trimmed }, "已同步最新导出目录至 CRM");
+                  }
+                }}
                 placeholder={clientOs === "windows" ? "例如 D:\\wx_archive" : "例如 /Users/你的用户名/wx_archive"}
               />
               <button
@@ -952,6 +1014,10 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                     onClick={() => {
                       setTimeMode("recent_days");
                       setLookbackDays(opt.days);
+                      void persistExportRules({
+                        export_time_mode: "recent_days",
+                        export_lookback_days: opt.days,
+                      });
                     }}
                   >
                     <Clock size={13} /> {opt.label}
@@ -961,10 +1027,13 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                   type="button"
                   className={timeMode === "since_date" ? "primary" : ""}
                   onClick={() => {
+                    const nextSince = !sinceDate || sinceDate > todayDate ? todayDate : sinceDate;
                     setTimeMode("since_date");
-                    if (!sinceDate || sinceDate > todayDate) {
-                      setSinceDate(todayDate);
-                    }
+                    setSinceDate(nextSince);
+                    void persistExportRules({
+                      export_time_mode: "since_date",
+                      export_since_date: nextSince,
+                    });
                   }}
                 >
                   <Calendar size={13} /> 指定起始日期
@@ -1018,14 +1087,52 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                   添加关键字
                 </button>
               </div>
+              <label className="crm-checkbox-label" style={{ marginTop: 10 }}>
+                <input
+                  type="checkbox"
+                  checked={autoPushAfterExport}
+                  onChange={(e) => {
+                    const nextVal = e.target.checked;
+                    setAutoPushAfterExport(nextVal);
+                    void persistExportRules(
+                      { auto_push_after_export: nextVal },
+                      nextVal
+                        ? "已开启：WorkBuddy 导出完成后自动推送至 CRM 客户档案"
+                        : "已关闭导出后自动推送（改为第 3 步手动或定时读取）",
+                    );
+                  }}
+                  data-testid="wb-auto-push-toggle"
+                />
+                <span>
+                  <strong>导出完成后自动增量推送至 CRM 客户档案</strong>（开启后 WorkBuddy 导完聊天、图片与文件即直接导入客户档案与知识库，无需再手动点第 3 步按钮）
+                </span>
+              </label>
             </div>
           </div>
 
           <div className="wb-cmd-block" style={{ background: "#f0fdfa", borderColor: "#99f6e4" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-              <strong style={{ fontSize: 13, color: "#0f766e" }}>
-                自动生成的 WorkBuddy 定时任务指令（复制到 WorkBuddy「定时任务」保存即可）：
-              </strong>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <strong style={{ fontSize: 13.5, color: "#0f766e" }}>
+                  WorkBuddy 定时任务极简指令（复制这一句话保存到 WorkBuddy「定时任务」即可，终身免改）：
+                </strong>
+                <span
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    padding: "2px 8px",
+                    borderRadius: 999,
+                    background: "#ccfbf1",
+                    color: "#0f766e",
+                  }}
+                >
+                  {savingExportRule
+                    ? "正在同步规则到 CRM…"
+                    : exportRuleSavedAt
+                      ? `已实时同步规则 (${exportRuleSavedAt})`
+                      : "Skill v2.0 自动读取最新规则"}
+                </span>
+              </div>
               <div style={{ display: "flex", gap: 8 }}>
                 <button
                   type="button"
@@ -1045,9 +1152,44 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                 </button>
               </div>
             </div>
-            <pre className="crm-code-pre" style={{ margin: 0, whiteSpace: "pre-wrap" }}>
+            <pre
+              className="crm-code-pre"
+              data-testid="wb-skill-trigger-prompt"
+              style={{ margin: 0, whiteSpace: "pre-wrap", fontSize: 13.5, lineHeight: 1.7, color: "#0f172a", background: "#ffffff" }}
+            >
               {schedulePrompt}
             </pre>
+            <div className="crm-row-sub" style={{ margin: 0, fontSize: 12, color: "#0f766e" }}>
+              当前生效配置（执行时自动从 CRM 拉取，不含明文密钥）：保存目录{" "}
+              <code>{saveDir || wbStatus?.default_suggested_dir || "~/wx_archive"}</code> · 时间范围{" "}
+              <strong>
+                {timeMode === "since_date" ? `从 ${sinceDate} 起` : `最近 ${lookbackDays} 天`}
+              </strong>{" "}
+              · 标签/备注关键字{" "}
+              <strong>{selectedTags.length > 0 ? selectedTags.join("、") : "全部已打标签/备注客户"}</strong> · 导出后自动推送 CRM{" "}
+              <strong>{autoPushAfterExport ? "已开启" : "未开启"}</strong>
+            </div>
+            <details style={{ marginTop: 4 }}>
+              <summary className="crm-details-summary" style={{ fontSize: 12 }}>
+                尚未安装 v{CRM_SKILL_VERSION} 编排 Skill？展开查看完整兼容指令（备用）
+              </summary>
+              <div style={{ marginTop: 8, display: "grid", gap: 6 }}>
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const ok = await copyTextToClipboard(legacyFallbackPrompt);
+                      c.notify(ok ? "已复制完整兼容指令" : "复制受限，请手动选中复制");
+                    }}
+                  >
+                    <Copy size={12} /> 复制兼容完整指令
+                  </button>
+                </div>
+                <pre className="crm-code-pre" style={{ margin: 0, whiteSpace: "pre-wrap", fontSize: 11.5 }}>
+                  {legacyFallbackPrompt}
+                </pre>
+              </div>
+            </details>
           </div>
         </div>
       </Card>
