@@ -2088,6 +2088,193 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         mark_deleted(row, user.id)
         return {'deleted': report_id}
 
+    @app.post('/api/crm/customers/{customer_id}/medical-attachments/delete')
+    def delete_customer_medical_attachments(
+        customer_id: str,
+        data: dict,
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        from sqlalchemy import select
+
+        cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
+        raw_ids = data.get('doc_ids') if isinstance(data, dict) else None
+        if not isinstance(raw_ids, list):
+            raise HTTPException(422, '请选择要删除的检查报告附件')
+        doc_ids = list(dict.fromkeys(str(x).strip() for x in raw_ids if str(x or '').strip()))
+        if not doc_ids:
+            raise HTTPException(422, '请选择要删除的检查报告附件')
+        if len(doc_ids) > 200:
+            raise HTTPException(422, '单次最多批量删除 200 份附件')
+
+        cp = cust.payload or {}
+        kb_cat_id = cp.get('kb_category_id')
+        wanted = set(doc_ids)
+
+        matched_rows: list[Record] = []
+        for drow in list(shared_documents(db, user)):
+            if drow.id not in wanted:
+                continue
+            dp = drow.payload or {}
+            belongs_customer = (kb_cat_id and dp.get('category_id') == kb_cat_id) or dp.get('crm_customer_id') == customer_id
+            if not belongs_customer:
+                continue
+            cat_info = enrich_kb_doc_category(dp)
+            if cat_info['file_category'] != 'medical' or dp.get('crm_doc_type') == 'medical_report':
+                continue
+            if not can_record(db, user, drow, write=True):
+                raise HTTPException(403, '无权删除该检查报告附件')
+            matched_rows.append(drow)
+
+        if not matched_rows:
+            raise HTTPException(404, '未找到可删除的检查报告附件')
+
+        deleted_doc_ids: list[str] = []
+        deleted_names: list[str] = []
+        candidate_file_ids: set[str] = set()
+        for drow in matched_rows:
+            dp = drow.payload or {}
+            deleted_doc_ids.append(drow.id)
+            fname = str(dp.get('file_name') or dp.get('title') or drow.id).strip()
+            deleted_names.append(fname)
+            fid = str(dp.get('crm_file_id') or '').strip()
+            if fid:
+                candidate_file_ids.add(fid)
+            mark_deleted(drow, user.id)
+        db.flush()
+
+        deleted_doc_id_set = set(deleted_doc_ids)
+        # Only remove `crm_file` records & binaries when no other live document/policy/proposal/followup references them.
+        still_referenced_fids: set[str] = set()
+        if candidate_file_ids:
+            for krow in db.scalars(select(Record).where(Record.kind == 'knowledge')):
+                if live_record(krow, 'knowledge'):
+                    rfid = str((krow.payload or {}).get('crm_file_id') or '').strip()
+                    if rfid in candidate_file_ids:
+                        still_referenced_fids.add(rfid)
+            for other_kind in ('crm_policy', 'crm_proposal', 'crm_followup'):
+                for orow in db.scalars(select(Record).where(Record.kind == other_kind)):
+                    if live_record(orow, other_kind):
+                        op = orow.payload or {}
+                        rfid = str(op.get('file_id') or '').strip()
+                        if rfid in candidate_file_ids:
+                            still_referenced_fids.add(rfid)
+                        for extra_fid in (op.get('file_ids') or []):
+                            ef = str(extra_fid or '').strip()
+                            if ef in candidate_file_ids:
+                                still_referenced_fids.add(ef)
+
+        removed_file_ids = candidate_file_ids - still_referenced_fids
+        deleted_disk_names: set[str] = set()
+        thumbs_dir = Path(app.state.data_dir) / 'crm-thumbs'
+        for fid in removed_file_ids:
+            frow = db.get(Record, fid)
+            if live_record(frow, 'crm_file'):
+                dname = str((frow.payload or {}).get('disk_name') or '').strip()
+                if dname:
+                    deleted_disk_names.add(dname)
+                mark_deleted(frow, user.id)
+                for thumb_suffix in ('_thumb_v1.jpg', '_prev_v1.jpg'):
+                    try:
+                        (thumbs_dir / f'{fid}{thumb_suffix}').unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        db.flush()
+
+        if deleted_disk_names:
+            still_used_disk = {
+                str((r.payload or {}).get('disk_name') or '')
+                for r in db.scalars(select(Record).where(Record.kind == 'crm_file'))
+                if live_record(r, 'crm_file')
+            }
+            files_dir = Path(app.state.data_dir) / 'crm-files'
+            storage = getattr(app.state, 'storage', None)
+            for dname in deleted_disk_names - still_used_disk:
+                if dname and '/' not in dname and '\\' not in dname:
+                    p_disk = files_dir / dname
+                    if p_disk.is_file():
+                        try:
+                            p_disk.unlink()
+                        except OSError:
+                            pass
+                    if storage is not None:
+                        client = storage.read_client(db)
+                        if client is not None:
+                            try:
+                                client.delete_object(client.build_key(f'crm-files/{dname}'))
+                            except Exception:
+                                pass
+
+        # Prune deleted attachment references from this customer's live medical timeline reports.
+        deleted_name_set = set(deleted_names)
+        for rep_row in visible_crm(db, user, 'crm_medical_report'):
+            rp = dict(rep_row.payload or {})
+            if rp.get('customer_id') != customer_id:
+                continue
+            changed = False
+            old_sfs = list(rp.get('source_files') or [])
+            new_sfs = [
+                sf for sf in old_sfs
+                if not (
+                    isinstance(sf, dict)
+                    and (
+                        str(sf.get('kb_doc_id') or '').strip() in deleted_doc_id_set
+                        or str(sf.get('file_id') or '').strip() in candidate_file_ids
+                    )
+                )
+            ]
+            if len(new_sfs) != len(old_sfs):
+                rp['source_files'] = new_sfs
+                changed = True
+
+            old_fids = [str(x or '').strip() for x in (rp.get('file_ids') or [])]
+            old_fnames = list(rp.get('file_names') or [])
+            if old_fids:
+                kept_fids: list[str] = []
+                kept_fnames: list[str] = []
+                aligned = len(old_fnames) == len(old_fids)
+                for idx, fid in enumerate(old_fids):
+                    if fid in candidate_file_ids:
+                        changed = True
+                        continue
+                    kept_fids.append(fid)
+                    if aligned:
+                        kept_fnames.append(old_fnames[idx])
+                if changed:
+                    rp['file_ids'] = kept_fids
+                    if aligned:
+                        rp['file_names'] = kept_fnames
+                    elif old_fnames:
+                        rp['file_names'] = [fn for fn in old_fnames if str(fn or '').strip() not in deleted_name_set]
+
+            cur_primary_fid = str(rp.get('file_id') or '').strip()
+            if cur_primary_fid and cur_primary_fid in candidate_file_ids:
+                rp['file_id'] = (rp.get('file_ids') or [''])[0]
+                changed = True
+
+            old_afids = [str(x or '').strip() for x in (rp.get('analyzed_file_ids') or [])]
+            new_afids = [fid for fid in old_afids if fid not in candidate_file_ids]
+            if len(new_afids) != len(old_afids):
+                rp['analyzed_file_ids'] = new_afids
+                rp['analyzed_files_count'] = len(new_afids)
+                changed = True
+
+            if changed:
+                remaining_sfs = _collect_member_medical_source_entries(db, user, cust, rp)
+                rp['total_source_files_count'] = len(remaining_sfs)
+                rep_row.payload = rp
+                rep_row.updated_at = now()
+
+        db.flush()
+        audit(db, user, f'删除客户检查报告附件（{len(deleted_doc_ids)} 份）', customer_id)
+        return {
+            'ok': True,
+            'deleted_count': len(deleted_doc_ids),
+            'deleted_doc_ids': deleted_doc_ids,
+            'deleted_file_ids': sorted(removed_file_ids),
+            'deleted_names': deleted_names,
+        }
+
     # --- Family Policies & Renewal Tracking ---
     @app.post('/api/crm/customers/{customer_id}/policies')
     async def create_policy(

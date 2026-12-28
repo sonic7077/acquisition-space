@@ -1144,3 +1144,192 @@ table.crm-med-doc-table td:first-child {
   overflow-y: auto;
 }
 
+/* Medical report attachment single & multi-select deletion controls */
+.crm-med-att-batch-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.crm-med-att-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #7f1d1d;
+  cursor: pointer;
+  user-select: none;
+}
+
+.crm-med-att-select-all input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: #dc2626;
+  cursor: pointer;
+}
+
+button.crm-med-att-batch-del-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  min-height: 26px;
+  border-radius: 6px;
+  border: 1px solid #f87171;
+  background: #dc2626;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button.crm-med-att-batch-del-btn:hover:not(:disabled) {
+  background: #b91c1c;
+  border-color: #b91c1c;
+}
+
+.crm-med-att-img-card {
+  position: relative;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.crm-med-att-img-card.is-selected {
+  border-color: #dc2626;
+  box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.16);
+}
+
+.crm-med-att-img-check {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid #cbd5e1;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+  cursor: pointer;
+}
+
+.crm-med-att-img-check input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: #dc2626;
+  cursor: pointer;
+}
+
+.crm-med-att-zip-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid #fecaca;
+  background: #ffffff;
+}
+
+.crm-med-att-zip-pill.is-selected {
+  border-color: #dc2626;
+  background: #fff1f2;
+}
+
+.crm-med-att-zip-pill input[type="checkbox"] {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: #dc2626;
+  cursor: pointer;
+}
+
+button.crm-med-att-del-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 4px;
+  min-height: 22px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #dc2626;
+  cursor: pointer;
+}
+
+button.crm-med-att-del-icon-btn:hover:not(:disabled) {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+button.crm-med-att-del-text-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  min-height: 24px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #dc2626;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+button.crm-med-att-del-text-btn:hover:not(:disabled) {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.crm-kb-col-check {
+  width: 34px;
+  text-align: center !important;
+  padding-left: 8px !important;
+  padding-right: 4px !important;
+}
+
+.crm-kb-col-check input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: #dc2626;
+  cursor: pointer;
+  vertical-align: middle;
+}
+
+tr.crm-med-att-row-selected td {
+  background: #fff1f2 !important;
+}
+
+.crm-med-att-confirm-list {
+  margin: 0;
+  padding: 8px 12px 8px 26px;
+  max-height: 180px;
+  overflow-y: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: 12.5px;
+  color: #334155;
+  line-height: 1.7;
+}
+
+.crm-med-att-confirm-list li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+

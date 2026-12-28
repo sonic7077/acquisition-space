@@ -1032,6 +1032,11 @@ export default function CrmCustomers(
     totalFiles?: number;
   } | null>(null);
   const [reanalyzingMedId, setReanalyzingMedId] = useState<string>("");
+  const [selectedMedDocIds, setSelectedMedDocIds] = useState<string[]>([]);
+  const [medAttachDeleteConfirm, setMedAttachDeleteConfirm] = useState<{
+    docs: { id: string; name: string }[];
+  } | null>(null);
+  const [medAttachDeleting, setMedAttachDeleting] = useState(false);
 
   // Policy modal (Batch upload supported)
   const [policyModal, setPolicyModal] = useState<Row | null>(null);
@@ -1177,7 +1182,45 @@ export default function CrmCustomers(
     setActiveMedMemberId(String(member.id || "__self__"));
     setMedFiles([]);
     setMedText("");
+    setSelectedMedDocIds([]);
     if (medFileInputRef.current) medFileInputRef.current.value = "";
+  }
+
+  function toggleMedDocSelect(docId: string) {
+    setSelectedMedDocIds((prev) =>
+      prev.includes(docId) ? prev.filter((id) => id !== docId) : [...prev, docId],
+    );
+  }
+
+  function requestDeleteMedAttachments(docs: { id: string; name: string }[]) {
+    if (!docs.length || customer?.read_only) return;
+    setMedAttachDeleteConfirm({ docs });
+  }
+
+  async function confirmDeleteMedAttachments() {
+    if (!medAttachDeleteConfirm?.docs.length || !customer || medAttachDeleting) return;
+    const ids = medAttachDeleteConfirm.docs.map((d) => d.id);
+    setMedAttachDeleting(true);
+    try {
+      const res: any = await c.run(
+        () =>
+          post(`/crm/customers/${encodeURIComponent(customer.id)}/medical-attachments/delete`, {
+            doc_ids: ids,
+          }),
+        `已删除 ${ids.length} 份检查报告附件`,
+      );
+      if (res) {
+        setSelectedMedDocIds((prev) => prev.filter((id) => !ids.includes(id)));
+        if (kbPreview && ids.includes(String(kbPreview.id))) {
+          setKbPreview(null);
+        }
+        setMedAttachDeleteConfirm(null);
+        loadList();
+        loadDetail(customer.id, { silent: true });
+      }
+    } finally {
+      setMedAttachDeleting(false);
+    }
   }
 
   async function quickPatchCustomerField(patchPayload: Row, toastMsg: string) {
@@ -2859,11 +2902,19 @@ export default function CrmCustomers(
           .filter((d) => doesMedicalDocBelongToMember(d, activeMedMember, displayMembers, modalRepFids));
         const memberImgDocs = memberItemDocs.filter((d) => d.media_kind === "image");
         const memberFileDocs = memberItemDocs.filter((d) => d.media_kind !== "image");
+        const allMemberAttachDocs = [...memberImgDocs, ...memberFileDocs, ...memberZipDocs];
+        const allMemberAttachIds = allMemberAttachDocs.map((d) => String(d.id));
+        const selectedMemberAttachDocs = allMemberAttachDocs.filter((d) => selectedMedDocIds.includes(String(d.id)));
+        const allAttachSelected =
+          allMemberAttachIds.length > 0 && selectedMemberAttachDocs.length === allMemberAttachIds.length;
 
         return (
           <Modal
             title={`体检异常时间线与体检原件 — ${activeMedMember.name}（${activeMedMember.relation || "家人"}）`}
-            onClose={() => setActiveMedMemberId("")}
+            onClose={() => {
+              setActiveMedMemberId("");
+              setSelectedMedDocIds([]);
+            }}
             closeOnBackdrop={true}
             className="crm-customer-detail-modal crm-med-member-modal"
           >
@@ -3181,27 +3232,99 @@ export default function CrmCustomers(
                       borderBottom: "1px solid #fecaca",
                     }}
                   >
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <HeartPulse size={15} style={{ color: "#b91c1c" }} />
-                      <strong style={{ fontSize: 13.5, color: "#b91c1c" }}>
-                        已归类体检与病历原件（共 {memberItemDocs.length} 份
-                        {memberZipDocs.length > 0 ? ` · 含 ${memberZipDocs.length} 个原始压缩包` : ""}）
-                      </strong>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <HeartPulse size={15} style={{ color: "#b91c1c" }} />
+                        <strong style={{ fontSize: 13.5, color: "#b91c1c" }}>
+                          已归类体检与病历原件（共 {memberItemDocs.length} 份
+                          {memberZipDocs.length > 0 ? ` · 含 ${memberZipDocs.length} 个原始压缩包` : ""}）
+                        </strong>
+                      </div>
+                      {!customer.read_only && allMemberAttachDocs.length > 0 && (
+                        <div className="crm-med-att-batch-bar">
+                          <label className="crm-med-att-select-all">
+                            <input
+                              type="checkbox"
+                              checked={allAttachSelected}
+                              data-testid="crm-med-att-select-all"
+                              onChange={() => {
+                                if (allAttachSelected) {
+                                  setSelectedMedDocIds((prev) => prev.filter((id) => !allMemberAttachIds.includes(id)));
+                                } else {
+                                  setSelectedMedDocIds((prev) => Array.from(new Set([...prev, ...allMemberAttachIds])));
+                                }
+                              }}
+                            />
+                            <span>全选 ({allMemberAttachDocs.length})</span>
+                          </label>
+                          {selectedMemberAttachDocs.length > 0 && (
+                            <button
+                              type="button"
+                              className="crm-med-att-batch-del-btn"
+                              data-testid="crm-med-att-batch-delete-btn"
+                              onClick={() =>
+                                requestDeleteMedAttachments(
+                                  selectedMemberAttachDocs.map((d) => ({
+                                    id: String(d.id),
+                                    name: String(d.file_name || d.title || d.id),
+                                  })),
+                                )
+                              }
+                            >
+                              <Trash2 size={12} /> 删除所选 ({selectedMemberAttachDocs.length})
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                     {memberZipDocs.length > 0 && (
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        {memberZipDocs.map((z) =>
-                          z.crm_file_id ? (
-                            <a
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                        {memberZipDocs.map((z) => {
+                          const zId = String(z.id);
+                          const zSelected = selectedMedDocIds.includes(zId);
+                          return (
+                            <div
                               key={z.id}
-                              className="crm-btn-link small"
-                              href={`/api/crm/files/${encodeURIComponent(z.crm_file_id)}`}
-                              download
+                              className={`crm-med-att-zip-pill ${zSelected ? "is-selected" : ""}`}
                             >
-                              <Download size={12} /> 打包下载 {z.file_name}
-                            </a>
-                          ) : null,
-                        )}
+                              {!customer.read_only && (
+                                <input
+                                  type="checkbox"
+                                  checked={zSelected}
+                                  data-testid={`crm-med-att-check-${zId}`}
+                                  aria-label={`选择 ${z.file_name || z.title}`}
+                                  onChange={() => toggleMedDocSelect(zId)}
+                                />
+                              )}
+                              {z.crm_file_id ? (
+                                <a
+                                  className="crm-btn-link small"
+                                  href={`/api/crm/files/${encodeURIComponent(z.crm_file_id)}`}
+                                  download
+                                >
+                                  <Download size={12} /> 打包下载 {z.file_name}
+                                </a>
+                              ) : (
+                                <span style={{ fontSize: 12 }}>{z.file_name || z.title}</span>
+                              )}
+                              {!customer.read_only && (
+                                <button
+                                  type="button"
+                                  className="crm-med-att-del-icon-btn"
+                                  data-testid={`crm-med-att-del-${zId}`}
+                                  title="删除该压缩包附件"
+                                  onClick={() =>
+                                    requestDeleteMedAttachments([
+                                      { id: zId, name: String(z.file_name || z.title || zId) },
+                                    ])
+                                  }
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -3215,82 +3338,110 @@ export default function CrmCustomers(
                           gap: 10,
                         }}
                       >
-                        {memberImgDocs.map((img) => (
-                          <div
-                            key={img.id}
-                            style={{
-                              border: "1px solid #e2e8f0",
-                              borderRadius: 8,
-                              overflow: "hidden",
-                              background: "#fff",
-                              display: "flex",
-                              flexDirection: "column",
-                            }}
-                          >
-                            {img.crm_file_id ? (
-                              <button
-                                type="button"
-                                onClick={() => void openKbDocPreview(img.id)}
-                                style={{
-                                  padding: 0,
-                                  border: 0,
-                                  borderRadius: 0,
-                                  background: "#f8fafc",
-                                  height: 118,
-                                  width: "100%",
-                                  overflow: "hidden",
-                                }}
-                                title="点击查看大图"
-                              >
-                                <img
-                                  src={`/api/crm/files/${encodeURIComponent(img.crm_file_id)}?inline=1&thumb=1`}
-                                  alt={img.file_name || img.title}
-                                  loading="lazy"
-                                  style={{
-                                    width: "100%",
-                                    height: "100%",
-                                    objectFit: "cover",
-                                    objectPosition: "top center",
-                                    display: "block",
-                                  }}
-                                />
-                              </button>
-                            ) : null}
-                            <div style={{ padding: "7px 8px", display: "grid", gap: 4, fontSize: 12 }}>
-                              <div
-                                style={{
-                                  fontWeight: 600,
-                                  color: "#1e293b",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                }}
-                                title={img.file_name || img.title}
-                              >
-                                {img.file_name || img.title}
-                              </div>
-                              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                        {memberImgDocs.map((img) => {
+                          const imgId = String(img.id);
+                          const isSelected = selectedMedDocIds.includes(imgId);
+                          return (
+                            <div
+                              key={img.id}
+                              className={`crm-med-att-img-card ${isSelected ? "is-selected" : ""}`}
+                            >
+                              {!customer.read_only && (
+                                <label
+                                  className="crm-med-att-img-check"
+                                  onClick={(e) => e.stopPropagation()}
+                                  title="选择此附件"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={isSelected}
+                                    data-testid={`crm-med-att-check-${imgId}`}
+                                    onChange={() => toggleMedDocSelect(imgId)}
+                                  />
+                                </label>
+                              )}
+                              {img.crm_file_id ? (
                                 <button
                                   type="button"
-                                  className="text-button"
-                                  style={{ padding: 0, fontSize: 11.5 }}
                                   onClick={() => void openKbDocPreview(img.id)}
+                                  style={{
+                                    padding: 0,
+                                    border: 0,
+                                    borderRadius: 0,
+                                    background: "#f8fafc",
+                                    height: 118,
+                                    width: "100%",
+                                    overflow: "hidden",
+                                  }}
+                                  title="点击查看大图"
                                 >
-                                  查看大图
+                                  <img
+                                    src={`/api/crm/files/${encodeURIComponent(img.crm_file_id)}?inline=1&thumb=1`}
+                                    alt={img.file_name || img.title}
+                                    loading="lazy"
+                                    style={{
+                                      width: "100%",
+                                      height: "100%",
+                                      objectFit: "cover",
+                                      objectPosition: "top center",
+                                      display: "block",
+                                    }}
+                                  />
                                 </button>
-                                {img.crm_file_id && (
-                                  <a
-                                    className="crm-btn-link small"
-                                    href={`/api/crm/files/${encodeURIComponent(img.crm_file_id)}`}
-                                    download
+                              ) : null}
+                              <div style={{ padding: "7px 8px", display: "grid", gap: 4, fontSize: 12 }}>
+                                <div
+                                  style={{
+                                    fontWeight: 600,
+                                    color: "#1e293b",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                  title={img.file_name || img.title}
+                                >
+                                  {img.file_name || img.title}
+                                </div>
+                                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                                  <button
+                                    type="button"
+                                    className="text-button"
+                                    style={{ padding: 0, fontSize: 11.5 }}
+                                    onClick={() => void openKbDocPreview(img.id)}
                                   >
-                                    <Download size={11} /> 下载
-                                  </a>
-                                )}
+                                    查看大图
+                                  </button>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                    {img.crm_file_id && (
+                                      <a
+                                        className="crm-btn-link small"
+                                        href={`/api/crm/files/${encodeURIComponent(img.crm_file_id)}`}
+                                        download
+                                      >
+                                        <Download size={11} /> 下载
+                                      </a>
+                                    )}
+                                    {!customer.read_only && (
+                                      <button
+                                        type="button"
+                                        className="crm-med-att-del-icon-btn"
+                                        data-testid={`crm-med-att-del-${imgId}`}
+                                        title="删除该检查报告图片"
+                                        onClick={() =>
+                                          requestDeleteMedAttachments([
+                                            { id: imgId, name: String(img.file_name || img.title || imgId) },
+                                          ])
+                                        }
+                                      >
+                                        <Trash2 size={12} />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
                               </div>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
 
@@ -3299,41 +3450,92 @@ export default function CrmCustomers(
                         <table className="crm-kb-file-table">
                           <thead>
                             <tr>
+                              {!customer.read_only && (
+                                <th className="crm-kb-col-check">
+                                  <input
+                                    type="checkbox"
+                                    aria-label="全选文件附件"
+                                    checked={
+                                      memberFileDocs.length > 0 &&
+                                      memberFileDocs.every((d) => selectedMedDocIds.includes(String(d.id)))
+                                    }
+                                    onChange={() => {
+                                      const fIds = memberFileDocs.map((d) => String(d.id));
+                                      const allFilesSel = fIds.every((id) => selectedMedDocIds.includes(id));
+                                      if (allFilesSel) {
+                                        setSelectedMedDocIds((prev) => prev.filter((id) => !fIds.includes(id)));
+                                      } else {
+                                        setSelectedMedDocIds((prev) => Array.from(new Set([...prev, ...fIds])));
+                                      }
+                                    }}
+                                  />
+                                </th>
+                              )}
                               <th className="crm-kb-col-name">体检 / 病历文件</th>
                               <th className="crm-kb-col-time">时间</th>
                               <th className="crm-kb-col-actions">操作</th>
                             </tr>
                           </thead>
                           <tbody>
-                            {memberFileDocs.map((d) => (
-                              <tr key={d.id}>
-                                <td className="crm-kb-col-name">
-                                  <strong>{d.file_name || d.title}</strong>
-                                  {d.context_note && <div className="crm-row-sub">{d.context_note}</div>}
-                                </td>
-                                <td className="crm-kb-col-time">{d.sent_at || fmt(d.updated_at)}</td>
-                                <td className="crm-kb-col-actions">
-                                  <div className="crm-kb-actions-row">
-                                    <button
-                                      type="button"
-                                      className="text-button"
-                                      onClick={() => void openKbDocPreview(d.id)}
-                                    >
-                                      查看详情
-                                    </button>
-                                    {d.crm_file_id && (
-                                      <a
-                                        className="crm-btn-link small"
-                                        href={`/api/crm/files/${encodeURIComponent(d.crm_file_id)}`}
-                                        download
+                            {memberFileDocs.map((d) => {
+                              const dId = String(d.id);
+                              const isSelected = selectedMedDocIds.includes(dId);
+                              return (
+                                <tr key={d.id} className={isSelected ? "crm-med-att-row-selected" : undefined}>
+                                  {!customer.read_only && (
+                                    <td className="crm-kb-col-check">
+                                      <input
+                                        type="checkbox"
+                                        checked={isSelected}
+                                        data-testid={`crm-med-att-check-${dId}`}
+                                        aria-label={`选择 ${d.file_name || d.title}`}
+                                        onChange={() => toggleMedDocSelect(dId)}
+                                      />
+                                    </td>
+                                  )}
+                                  <td className="crm-kb-col-name">
+                                    <strong>{d.file_name || d.title}</strong>
+                                    {d.context_note && <div className="crm-row-sub">{d.context_note}</div>}
+                                  </td>
+                                  <td className="crm-kb-col-time">{d.sent_at || fmt(d.updated_at)}</td>
+                                  <td className="crm-kb-col-actions">
+                                    <div className="crm-kb-actions-row">
+                                      <button
+                                        type="button"
+                                        className="text-button"
+                                        onClick={() => void openKbDocPreview(d.id)}
                                       >
-                                        <Download size={12} /> 下载原件
-                                      </a>
-                                    )}
-                                  </div>
-                                </td>
-                              </tr>
-                            ))}
+                                        查看详情
+                                      </button>
+                                      {d.crm_file_id && (
+                                        <a
+                                          className="crm-btn-link small"
+                                          href={`/api/crm/files/${encodeURIComponent(d.crm_file_id)}`}
+                                          download
+                                        >
+                                          <Download size={12} /> 下载原件
+                                        </a>
+                                      )}
+                                      {!customer.read_only && (
+                                        <button
+                                          type="button"
+                                          className="crm-med-att-del-text-btn"
+                                          data-testid={`crm-med-att-del-${dId}`}
+                                          title="删除该检查报告文件"
+                                          onClick={() =>
+                                            requestDeleteMedAttachments([
+                                              { id: dId, name: String(d.file_name || d.title || dId) },
+                                            ])
+                                          }
+                                        >
+                                          <Trash2 size={12} /> 删除
+                                        </button>
+                                      )}
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
@@ -3787,6 +3989,75 @@ export default function CrmCustomers(
               </button>
               <button type="button" className="primary" onClick={() => void saveFamilyMember()}>
                 保存成员
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+
+      {/* Modal: Confirm Delete Medical Report Attachments (二次删除确认) */}
+      {medAttachDeleteConfirm && (
+        <Modal
+          title="确认删除检查报告附件"
+          onClose={() => (medAttachDeleting ? undefined : setMedAttachDeleteConfirm(null))}
+          className="crm-topmost-modal"
+        >
+          <div style={{ display: "grid", gap: 12 }} data-testid="crm-med-att-delete-confirm">
+            <div style={{ fontSize: 14, lineHeight: 1.7 }}>
+              {medAttachDeleteConfirm.docs.length === 1 ? (
+                <>
+                  是否确定删除检查报告附件「<strong>{medAttachDeleteConfirm.docs[0].name}</strong>」？
+                </>
+              ) : (
+                <>
+                  是否确定批量删除已选中的 <strong>{medAttachDeleteConfirm.docs.length}</strong> 份检查报告附件？
+                </>
+              )}
+            </div>
+            {medAttachDeleteConfirm.docs.length > 1 && (
+              <ul className="crm-med-att-confirm-list">
+                {medAttachDeleteConfirm.docs.map((item) => (
+                  <li key={item.id} title={item.name}>
+                    {item.name}
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div
+              style={{
+                fontSize: 12.5,
+                lineHeight: 1.7,
+                color: "#b91c1c",
+                background: "#fef2f2",
+                border: "1px solid #fecaca",
+                borderRadius: 8,
+                padding: "8px 10px",
+              }}
+            >
+              删除后将同步移除该客户体检原件及知识库「7-客户档案」中的对应附件文件，且无法恢复。如需同步更新上方的体检异常时间线总结，删除后可点击「重读原件 / 追加复查」。
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                onClick={() => setMedAttachDeleteConfirm(null)}
+                disabled={medAttachDeleting}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary crm-solid-danger-btn"
+                onClick={() => void confirmDeleteMedAttachments()}
+                disabled={medAttachDeleting}
+                data-testid="crm-med-att-delete-confirm-btn"
+              >
+                <Trash2 size={14} />{" "}
+                {medAttachDeleting
+                  ? "正在删除…"
+                  : medAttachDeleteConfirm.docs.length > 1
+                    ? `确定删除 (${medAttachDeleteConfirm.docs.length}份)`
+                    : "确定删除"}
               </button>
             </div>
           </div>

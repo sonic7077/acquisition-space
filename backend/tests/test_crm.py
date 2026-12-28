@@ -2924,6 +2924,126 @@ def test_medical_report_replaces_mother_and_appellations_with_examinee_real_name
     assert '异常问题分项时间线' in pdf_html
 
 
+def test_delete_customer_medical_attachments_single_and_batch(tmp_path):
+    """Verify single and multi-select deletion of customer medical report attachments cleans KB docs, crm_file binaries, and report references."""
+    import io
+    from PIL import Image
+
+    def _png_bytes(color: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new('RGB', (40, 40), color=color).save(buf, format='PNG')
+        return buf.getvalue()
+
+    app = create_app(tmp_path / 'med_att_del')
+    with TestClient(app) as admin:
+        assert admin.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'}).is_success
+        team = admin.post('/api/teams', json={'name': '核保组'}).json()
+        assert admin.post(
+            '/api/users',
+            json={
+                'username': 'other_agent',
+                'name': '其他同事',
+                'role': 'member',
+                'team_id': team['id'],
+                'password': 'Other-123456!',
+            },
+        ).is_success
+
+        cust = admin.post(
+            '/api/crm/customers',
+            json={'name': '宁乐蓉', 'wechat_name': '宁乐蓉wx', 'source': '视频号'},
+        ).json()
+
+        # Upload 3 distinct medical attachments in one batch
+        files_payload = [
+            ('files', ('体检单_1.png', _png_bytes((220, 40, 40)), 'image/png')),
+            ('files', ('体检单_2.png', _png_bytes((40, 180, 40)), 'image/png')),
+            ('files', ('检验结论_3.txt', '甲状腺结节 TI-RADS 3级，甘油三酯偏高 2.40 mmol/L。'.encode('utf-8'), 'text/plain')),
+        ]
+        up = admin.post(
+            f"/api/crm/customers/{cust['id']}/medical-reports",
+            data={'member_name': '宁乐蓉', 'relation': '本人', 'raw_text': '2026-12 体检记录'},
+            files=files_payload,
+        )
+        assert up.status_code == 200, up.text
+
+        det0 = admin.get(f"/api/crm/customers/{cust['id']}").json()
+        med_docs0 = [
+            d for d in det0['kb_docs']
+            if d.get('file_category') == 'medical' and d.get('crm_doc_type') != 'medical_report'
+        ]
+        assert len(med_docs0) == 3
+        assert det0['medical_reports'][0]['total_source_files_count'] == 3
+
+        # Empty list rejected with 422
+        assert admin.post(
+            f"/api/crm/customers/{cust['id']}/medical-attachments/delete",
+            json={'doc_ids': []},
+        ).status_code == 422
+
+        # Another member without write permission gets 403
+        with TestClient(app) as other:
+            assert other.post('/api/auth/login', json={'username': 'other_agent', 'password': 'Other-123456!'}).is_success
+            r_forb = other.post(
+                f"/api/crm/customers/{cust['id']}/medical-attachments/delete",
+                json={'doc_ids': [med_docs0[0]['id']]},
+            )
+            assert r_forb.status_code == 403
+
+        # 1) Single delete first attachment
+        first_doc = med_docs0[0]
+        first_fid = first_doc['crm_file_id']
+        del1 = admin.post(
+            f"/api/crm/customers/{cust['id']}/medical-attachments/delete",
+            json={'doc_ids': [first_doc['id']]},
+        )
+        assert del1.status_code == 200, del1.text
+        d1_json = del1.json()
+        assert d1_json['ok'] is True
+        assert d1_json['deleted_count'] == 1
+        assert d1_json['deleted_doc_ids'] == [first_doc['id']]
+        assert first_fid in d1_json['deleted_file_ids']
+        assert admin.get(f'/api/crm/files/{first_fid}').status_code == 404
+
+        det1 = admin.get(f"/api/crm/customers/{cust['id']}").json()
+        med_docs1 = [
+            d for d in det1['kb_docs']
+            if d.get('file_category') == 'medical' and d.get('crm_doc_type') != 'medical_report'
+        ]
+        assert len(med_docs1) == 2
+        assert first_doc['id'] not in {d['id'] for d in med_docs1}
+        assert det1['medical_reports'][0]['total_source_files_count'] == 2
+        assert first_fid not in {sf.get('file_id') for sf in (det1['medical_reports'][0].get('source_files') or [])}
+
+        # 2) Multi-select batch delete remaining 2 attachments
+        rem_ids = [d['id'] for d in med_docs1]
+        rem_fids = [d['crm_file_id'] for d in med_docs1]
+        del2 = admin.post(
+            f"/api/crm/customers/{cust['id']}/medical-attachments/delete",
+            json={'doc_ids': rem_ids},
+        )
+        assert del2.status_code == 200, del2.text
+        assert del2.json()['deleted_count'] == 2
+        for fid in rem_fids:
+            assert admin.get(f'/api/crm/files/{fid}').status_code == 404
+
+        det2 = admin.get(f"/api/crm/customers/{cust['id']}").json()
+        med_docs2 = [
+            d for d in det2['kb_docs']
+            if d.get('file_category') == 'medical' and d.get('crm_doc_type') != 'medical_report'
+        ]
+        assert med_docs2 == []
+        assert det2['medical_reports'][0]['total_source_files_count'] == 0
+        assert det2['medical_reports'][0].get('source_files') == []
+
+        # Re-deleting already-deleted docs returns 404
+        assert admin.post(
+            f"/api/crm/customers/{cust['id']}/medical-attachments/delete",
+            json={'doc_ids': rem_ids},
+        ).status_code == 404
+
+
+
 
 
 
