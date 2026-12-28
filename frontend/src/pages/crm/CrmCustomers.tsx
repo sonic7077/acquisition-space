@@ -3127,7 +3127,9 @@ export default function CrmCustomers(
                                 {isThisReanalyzing
                                   ? `正在全量识别 ${totalSrcCount} 份原件…`
                                   : needsDeep
-                                    ? `已关联 ${totalSrcCount} 份原件（待全量深读）`
+                                    ? rep.deep_reanalysis_reason === "llm_fallback"
+                                      ? `已识别 ${totalSrcCount} 份原件（待 AI 深度归纳）`
+                                      : `已关联 ${totalSrcCount} 份原件（待全量深读）`
                                     : `已全量解读 ${analyzedSrcCount}/${totalSrcCount} 份原件`}
                               </span>
                             )}
@@ -3236,8 +3238,17 @@ export default function CrmCustomers(
                             <div style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 280px" }}>
                               <AlertTriangle size={15} style={{ flexShrink: 0 }} />
                               <span>
-                                检测到该成员共有 <strong>{totalSrcCount}</strong>{" "}
-                                份体检与病历原件，早期历史摘要尚未完成新版全分段视觉深度重读。
+                                {rep.deep_reanalysis_reason === "llm_fallback" ? (
+                                  <>
+                                    全部 <strong>{totalSrcCount}</strong>{" "}
+                                    份体检与病历原件均已完成识别，但上次 AI 深度归纳因模型繁忙或超时降级；点击右侧按钮即可直接基于已识别原件重新生成精准 AI 异常总结。
+                                  </>
+                                ) : (
+                                  <>
+                                    检测到该成员共有 <strong>{totalSrcCount}</strong>{" "}
+                                    份体检与病历原件，尚有原件未完成新版全量深读与跨年份整合。
+                                  </>
+                                )}
                               </span>
                             </div>
                             <button
@@ -3245,7 +3256,10 @@ export default function CrmCustomers(
                               className="primary"
                               onClick={() => void runFullDeepReanalysis(rep, totalSrcCount)}
                             >
-                              <Sparkles size={13} /> 立即全量解读全部 {totalSrcCount} 份原件
+                              <Sparkles size={13} />{" "}
+                              {rep.deep_reanalysis_reason === "llm_fallback"
+                                ? `重新生成 AI 精准异常总结（${totalSrcCount} 份）`
+                                : `立即全量解读全部 ${totalSrcCount} 份原件`}
                             </button>
                           </div>
                         )}

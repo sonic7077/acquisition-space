@@ -439,8 +439,10 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         *,
         has_llm: bool,
         has_vision: bool,
-    ) -> tuple[bool, int, int]:
-        """Return `(needs_deep_reanalysis, analyzed_count, total_source_count)`."""
+    ) -> tuple[bool, int, int, str]:
+        """Return `(needs_deep_reanalysis, analyzed_count, total_source_count, reason)`.
+        `reason` is one of: `''` (complete), `'files_incomplete'`, `'llm_fallback'`.
+        """
         total_cnt = len(member_sfs)
         analyzed_fids = {
             str(x).strip()
@@ -448,14 +450,12 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             if str(x).strip()
         }
         if total_cnt == 0:
-            return False, len(analyzed_fids), 0
+            return False, len(analyzed_fids), 0, ''
         covered_cnt = sum(1 for s in member_sfs if str(s.get('file_id') or '') in analyzed_fids)
         if rep_payload.get('analysis_version') != 'pdf_full_v3':
-            return True, covered_cnt, total_cnt
+            return True, covered_cnt, total_cnt, 'files_incomplete'
         if covered_cnt < total_cnt:
-            return True, covered_cnt, total_cnt
-        if has_llm and str(rep_payload.get('ai_mode') or '') != 'llm':
-            return True, covered_cnt, total_cnt
+            return True, covered_cnt, total_cnt, 'files_incomplete'
         if has_vision:
             for sfe in member_sfs:
                 frow = db.get(Record, str(sfe.get('file_id') or ''))
@@ -464,10 +464,12 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     ext_low = str(fp.get('ext') or PurePosixPath(str(fp.get('file_name') or '')).suffix).lower()
                     ex_meth = str(fp.get('extract_method') or '').strip()
                     if ext_low in MEDIA_IMAGE_EXTENSIONS and fp.get('ocr_engine_version') != 'vision_full_v2':
-                        return True, covered_cnt, total_cnt
+                        return True, covered_cnt, total_cnt, 'files_incomplete'
                     if ext_low == '.pdf' and ex_meth in ('pdf_vision', 'pdf_ocr', 'empty', '') and fp.get('ocr_engine_version') != 'pdf_full_v2':
-                        return True, covered_cnt, total_cnt
-        return False, covered_cnt, total_cnt
+                        return True, covered_cnt, total_cnt, 'files_incomplete'
+        if has_llm and str(rep_payload.get('ai_mode') or '') != 'llm':
+            return True, covered_cnt, total_cnt, 'llm_fallback'
+        return False, covered_cnt, total_cnt, ''
 
     def _execute_full_deep_medical_reanalysis(
         db,
@@ -566,12 +568,13 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                         gc.collect()
                     new_txt = str(ex_res.get('text') or '').strip()
                     ex_method = str(ex_res.get('method') or '').strip()
+                    # Stamp completion version even on blank/cover pages once deep Vision read ran so the report never loops forever
+                    if ext_low == '.pdf':
+                        ocr_ver = 'pdf_full_v2'
+                    else:
+                        ocr_ver = 'vision_full_v2'
                     if new_txt:
                         cur_txt = new_txt
-                        if ext_low == '.pdf':
-                            ocr_ver = 'pdf_full_v2' if ex_method in ('pdf_vision', 'pdf_ocr', 'pdf_text') else ''
-                        else:
-                            ocr_ver = 'vision_full_v2' if ('vision_llm' in ex_method or not is_img or not has_vision) else ''
                         cache_crm_file_extraction(
                             db,
                             fid,
@@ -602,6 +605,15 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                                 kp['extracted_excerpt'] = new_txt[:1500]
                                 kb_r.payload = kp
                                 kb_r.updated_at = now()
+                    else:
+                        cache_crm_file_extraction(
+                            db,
+                            fid,
+                            text=cur_txt,
+                            method=ex_method or ex_meth_cur or 'empty',
+                            inner_files=list(ex_res.get('inner_files') or []),
+                            ocr_engine_version=ocr_ver,
+                        )
             else:
                 _emit(pct_now, 'cache_hit', f'已核对第 {idx}/{len(target_sfs)} 份原件：{fname}（复用已验证高清识别文本）')
 
@@ -1468,7 +1480,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                                 rep_dict = {**rep_dict, **eff_payload}
                         break
 
-            needs_deep, cov_cnt, tot_cnt = _check_report_needs_deep_reanalysis(
+            needs_deep, cov_cnt, tot_cnt, deep_reason = _check_report_needs_deep_reanalysis(
                 db,
                 eff_payload,
                 member_sfs,
@@ -1488,6 +1500,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             rep_dict['total_source_files_count'] = tot_cnt
             rep_dict['analyzed_files_count'] = tot_cnt if not needs_deep else cov_cnt
             rep_dict['needs_deep_reanalysis'] = needs_deep
+            rep_dict['deep_reanalysis_reason'] = deep_reason
             rep_dict['deep_reanalyzing'] = is_running_deep
             if active_job_id:
                 rep_dict['active_refresh_job_id'] = active_job_id
@@ -2301,7 +2314,10 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                         audit(bg_db, bg_user, '全量重读原件并刷新体检异常时间线总结', report_id)
                         bg_db.commit()
                         rep_done = as_record(bg_row)
-                        rep_done['needs_deep_reanalysis'] = False
+                        has_llm_bg = bool(get_llm_config(app, bg_db))
+                        still_fallback = has_llm_bg and str(rep_done.get('ai_mode') or '') != 'llm'
+                        rep_done['needs_deep_reanalysis'] = still_fallback
+                        rep_done['deep_reanalysis_reason'] = 'llm_fallback' if still_fallback else ''
                         rep_done['deep_reanalyzing'] = False
                     with deep_med_lock:
                         st = med_refresh_jobs.get(job_id)
@@ -2309,7 +2325,11 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                             st['status'] = 'done'
                             st['percent'] = 100
                             st['stage'] = 'done'
-                            st['message'] = '已完成全部原件的深度解读与异常时间线总结更新'
+                            st['message'] = (
+                                '全部原件已核对，但 AI 模型本次超时降级为规则整理，建议稍后重试 AI 深度归纳'
+                                if still_fallback
+                                else '已完成全部原件的 AI 深度解读与异常时间线总结更新'
+                            )
                             st['result'] = rep_done
                             st['updated_ts'] = time.time()
                 except Exception as exc:

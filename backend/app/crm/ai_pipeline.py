@@ -452,20 +452,30 @@ def call_crm_vision_llm(
 def extract_json_object(raw: str | None) -> dict[str, Any] | None:
     if not raw:
         return None
-    cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip(), flags=re.I)
-    try:
-        parsed = json.loads(cleaned)
-        return parsed if isinstance(parsed, dict) else None
-    except Exception:
-        pass
-    match = re.search(r'\{[\s\S]*\}', cleaned)
-    if not match:
-        return None
-    try:
-        parsed = json.loads(match.group(0))
-        return parsed if isinstance(parsed, dict) else None
-    except Exception:
-        return None
+    text = str(raw).strip()
+    # Strip <think>...</think> reasoning blocks emitted by reasoning models before JSON output
+    text = re.sub(r'<think>[\s\S]*?</think>', '', text, flags=re.I).strip()
+    candidates: list[str] = []
+    # Prefer explicit fenced ```json ... ``` block when present
+    for fm in re.finditer(r'```(?:json)?\s*([\s\S]*?)```', text, flags=re.I):
+        block = fm.group(1).strip()
+        if block:
+            candidates.append(block)
+    cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', text, flags=re.I).strip()
+    candidates.append(cleaned)
+    m_brace = re.search(r'\{[\s\S]*\}', cleaned)
+    if m_brace:
+        candidates.append(m_brace.group(0))
+
+    for cand in candidates:
+        for attempt_txt in (cand, re.sub(r',\s*([}\]])', r'\1', cand)):
+            try:
+                parsed = json.loads(attempt_txt)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                continue
+    return None
 
 
 def _decode_text_bytes(raw: bytes) -> str:
@@ -1936,31 +1946,211 @@ def _parse_dated_medical_segments(
     return deduped, dup_count
 
 
-def _fit_multi_file_medical_text(clean_text: str, *, max_total_chars: int = 80000) -> str:
-    """Ensure every single file in a multi-file medical report batch gets guaranteed representation without tail truncation."""
+_OCR_META_NOISE_RE = re.compile(
+    r'本段未见|本页未见|本页可见范围|本段可见|以上仅限本(?:段|页)|仅限本(?:段|页)可见|仅限可见画面|'
+    r'未见带\s*[↑↓\+]|未见红色公章|未见独立诊断证明|'
+    r'并非另列的报告日期|不是表列参考范围|表头["“]姓名["”]是|未显示异常标记|'
+    r'这是一份.{0,24}(?:体检|检验|检查|心电图|化验|超声)报告|'
+    r'未识别到清晰文字|建议补充关键异常指标',
+    flags=re.I,
+)
+
+_OCR_META_CLAUSE_STRIP_RE = re.compile(
+    r'["“]?[—\-－]+["”]?\s*表示可见区域内无异常标记[。；;，,\s]*|'
+    r'本(?:段|页)唯一可见的异常标记为\s*|'
+    r'[；;，,\s]*未见其他\s*[↑↓\+、，,`' + "'" + r'“”"阳性弱颜色高亮非异常正常]{4,}[。；;\s]*|'
+    r'[；;，,\s]*以上仅限本(?:段|页)可见(?:画面|范围)?[。；;\s]*',
+    flags=re.I,
+)
+
+_MEDICAL_HEADER_KEEP_RE = re.compile(
+    r'^(?:---|###|【|姓名|患者姓名|受检人|性别|年龄|医院|科室|申请科室|体检日期|检查日期|报告日期|主检日期|入院日期|出院日期|采样日期|登记日期)',
+    flags=re.I,
+)
+
+_GENUINE_ABNORMAL_SIGNAL_RE = re.compile(
+    r'[↑↓]|(?<![（(])(?:\+|\+\+|\+\+\+|±|阳性|弱阳|弱阳性)(?![）)])|'
+    r'偏高|偏低|升高|降低|增高|减低|超出参考|异常心电图|ST-T|ST段|窦性心律不齐|早搏|传导阻滞|左房增大|右室肥大|'
+    r'结节|囊肿|息肉|肌瘤|肿瘤|恶性|癌|原位|占位|低回声|混合回声|高回声|强回声|钙化|斑块|积液|磨玻璃|'
+    r'高血压|血压升高|血压增高|糖尿病|糖耐量|高尿酸|痛风|脂肪肝|贫血|肝硬化|肾结石|胆结石|胆囊炎|牙周炎|根尖周炎|牙结石|龋齿|牙缺失|'
+    r'甲状腺[^，。；\n]{0,12}(?:结节|肿大|回声不均|回声欠均|弥漫|回声区)|TI-RADS|BI-RADS|PI-RADS|'
+    r'乳腺[^，。；\n]{0,12}(?:结节|增生|回声|占位|切除)|小叶增生|退行性改变|椎间盘(?:突出|膨出)|骨质增生|椎管[^，。；\n]{0,8}狭窄|硬脊膜囊受压|曲度变直|真空征|'
+    r'术后|全切|切除术|手术史|化疗|放疗|住院|出院诊断|入院诊断|临床诊断|初步诊断|疾病诊断|主检汇总|超重|肥胖|痔疮|外痔|内痔|草酸钙结晶|白细胞酯酶',
+    flags=re.I,
+)
+
+_PURE_NORMAL_OR_NEGATIVE_RE = re.compile(
+    r'正常心电图|心电图正常|未见异常|未见明显异常|未见明显病变|未见明显占位|未见明显肿块|未见肿块|未见占位|'
+    r'无异常|无明显异常|未发现异常|未见异常回声|未见确切异常|大小形态正常|形态大小正常|'
+    r'阴性\s*[\(（]\s*[-－]\s*[\)）]|\|\s*阴性\s*[\(（]?[-－]?[\)）]?\s*\||'
+    r'(?:结果|数值|指标)?(?:均)?在(?:该次|本次)?参考范围(?:内|之内)|参考范围内|检验结果正常|各项均正常',
+    flags=re.I,
+)
+
+
+def _strip_ocr_meta_clauses(line: str) -> str:
+    s = str(line or '').strip()
+    if not s:
+        return ''
+    s = _OCR_META_CLAUSE_STRIP_RE.sub('', s).strip(' ；;，,')
+    return s
+
+
+def _is_ocr_meta_noise_line(line: str) -> bool:
+    s = _strip_ocr_meta_clauses(line)
+    if not s:
+        return True
+    if _OCR_META_NOISE_RE.search(s):
+        return True
+    # Catch Vision LLM "表头/页脚/未见…" meta notes that summarize what is NOT on the page
+    if re.search(r'(?:本页|本段|画面|图中|该页|该段).{0,16}(?:未见|未显示|无|没有).{0,18}(?:异常|公章|诊断|病历|检验|明细|结论)', s):
+        return True
+    return False
+
+
+def _is_normal_only_medical_line(line: str) -> bool:
+    """Return True when a medical line ONLY states normal/negative findings with ZERO genuine abnormality."""
+    s = str(line or '').strip()
+    if not s:
+        return True
+    if _is_ocr_meta_noise_line(s):
+        return True
+    # Strip negative phrases like "未见异常/无异常/阴性(-)/未见肿块" before testing for genuine abnormality signals
+    scrubbed = re.sub(
+        r'(?:未见|无|未发现|不伴|排除)(?:明显|确切|明确|其他)?(?:异常|病变|占位|肿块|结节|积液|钙化|增厚|回声|阳性|出血|梗阻|狭窄|肿大)',
+        '',
+        s,
+    )
+    scrubbed = re.sub(r'阴性\s*[\(（]?\s*[-－]?\s*[\)）]?', '', scrubbed)
+    scrubbed = re.sub(r'参考范围[^\s，。；\|]*', '', scrubbed)
+    scrubbed = re.sub(r'参考\s*阴性\s*[\(（]?[-－]?[\)）]?', '', scrubbed)
+    has_ab = bool(_GENUINE_ABNORMAL_SIGNAL_RE.search(scrubbed))
+    if has_ab:
+        return False
+    if _PURE_NORMAL_OR_NEGATIVE_RE.search(s):
+        return True
+    # Markdown table row with explicit normal/negative value (`| 阴性 |`, `| 正常 |`, `| - |`, `| — |`, `| (-) |`)
+    if '|' in s and re.search(r'\|\s*(?:阴性|正常|未见|未检出|无|[-－—]{1,3}|[\(（][-－][\)）])\s*\|', s):
+        return True
+    return False
+
+
+def _filter_non_abnormal_timeline_items(
+    overall_judgments: list[str],
+    issue_sections: list[dict[str, Any]],
+    abnormal_items: list[dict[str, Any]],
+) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Ensure normal / negative / OCR-meta lines NEVER leak into medical abnormality summaries."""
+    clean_judgments: list[str] = []
+    for j in overall_judgments:
+        js = str(j or '').strip()
+        if not js or _is_ocr_meta_noise_line(js) or _is_normal_only_medical_line(js):
+            continue
+        clean_judgments.append(js)
+
+    clean_sections: list[dict[str, Any]] = []
+    for sec in issue_sections:
+        if not isinstance(sec, dict):
+            continue
+        iname = str(sec.get('issue_name') or '').strip()
+        concl = str(sec.get('conclusion') or '').strip()
+        snarr = str(sec.get('single_narrative') or '').strip()
+        recs = [r for r in (sec.get('records') or []) if isinstance(r, dict)]
+
+        # Drop OCR meta-noise records inside every section
+        kept_recs: list[dict[str, Any]] = []
+        has_any_real_ab = False
+        for r in recs:
+            f_txt = str(r.get('finding') or '').strip()
+            if not f_txt or _is_ocr_meta_noise_line(f_txt):
+                continue
+            if not _is_normal_only_medical_line(f_txt):
+                has_any_real_ab = True
+                kept_recs.append(r)
+            elif has_any_real_ab:
+                # Only keep a subsequent normal follow-up if an earlier genuine abnormal record exists
+                kept_recs.append(r)
+
+        if not has_any_real_ab:
+            probe_txt = f'{iname} {concl} {snarr}'.strip()
+            if not probe_txt or _is_ocr_meta_noise_line(probe_txt) or _is_normal_only_medical_line(probe_txt):
+                continue
+            if not kept_recs and recs:
+                # All records in this section were normal/meta-noise -> drop entire section
+                continue
+
+        sec_copy = {**sec, 'records': kept_recs}
+        if _is_ocr_meta_noise_line(concl) or (concl and _is_normal_only_medical_line(concl) and kept_recs):
+            sec_copy['conclusion'] = str(kept_recs[-1].get('finding') or iname).strip()
+        clean_sections.append(sec_copy)
+
+    clean_ab_items: list[dict[str, Any]] = []
+    for it in abnormal_items:
+        if not isinstance(it, dict):
+            continue
+        probe = f"{it.get('item') or ''} {it.get('value') or ''}".strip()
+        if not probe or _is_ocr_meta_noise_line(probe) or _is_normal_only_medical_line(probe):
+            continue
+        clean_ab_items.append(it)
+
+    return clean_judgments, clean_sections, clean_ab_items
+
+
+def _fit_multi_file_medical_text(clean_text: str, *, max_total_chars: int = 32000, abnormal_only: bool = False) -> str:
+    """Compact multi-file medical OCR text by removing Vision meta-noise, duplicate lines, and normal-only rows
+    while guaranteeing balanced per-file representation across all years & files.
+    """
     text = str(clean_text or '').strip()
-    if len(text) <= max_total_chars:
-        return text
+    if not text:
+        return ''
 
     # Split by file delimiters (`--- 检查记录（...）---`, `### filename`, or `【附件：filename】`) so later files are never chopped off
-    parts = re.split(r'(?=^(?:---\s*检查记录.+?---|###\s+.+|【附件[：:].+?】)\s*$)', text, flags=re.M)
+    parts = re.split(r'(?=^(?:---\s*检查记录.+?---|【附件[：:].+?】)\s*$)', text, flags=re.M)
     chunks = [p.strip() for p in parts if p and p.strip()]
-    if len(chunks) <= 1:
-        return text[:max_total_chars]
+    if not chunks:
+        chunks = [text]
 
-    per_file_budget = max(800, (max_total_chars - len(chunks) * 4) // len(chunks))
-    ab_re = re.compile(
-        r'↑|↓|\+|阳性|弱阳|偏高|偏低|升高|降低|异常|诊断|结论|提示|建议|结节|肿|癌|炎|病|住院|出院|手术|家庭病床|检查时间|报告时间|日期'
-    )
-    fitted: list[str] = []
+    cleaned_chunks: list[str] = []
     for chk in chunks:
+        seen_in_chunk: set[str] = set()
+        kept_lines: list[str] = []
+        for idx_l, raw_ln in enumerate(chk.splitlines()):
+            ln = _strip_ocr_meta_clauses(raw_ln)
+            if not ln:
+                continue
+            if idx_l > 0 and _is_ocr_meta_noise_line(ln):
+                continue
+            is_hdr = idx_l == 0 or bool(_MEDICAL_HEADER_KEEP_RE.match(ln))
+            # Always drop pure normal/negative table rows & normal-only lines so LLM context stays crisp & abnormality-focused
+            if not is_hdr and _is_normal_only_medical_line(ln):
+                continue
+            if abnormal_only and not is_hdr and not _GENUINE_ABNORMAL_SIGNAL_RE.search(ln) and not re.search(r'建议|复查|随访|结论|提示|主检|医嘱|用药', ln):
+                continue
+            sig = re.sub(r'\s+', '', ln).lower()
+            if sig in seen_in_chunk:
+                continue
+            seen_in_chunk.add(sig)
+            kept_lines.append(ln)
+        if kept_lines:
+            cleaned_chunks.append('\n'.join(kept_lines))
+
+    if not cleaned_chunks:
+        cleaned_chunks = chunks
+
+    joined_clean = '\n\n'.join(cleaned_chunks)
+    if len(joined_clean) <= max_total_chars:
+        return joined_clean
+
+    per_file_budget = max(900, (max_total_chars - len(cleaned_chunks) * 4) // len(cleaned_chunks))
+    fitted: list[str] = []
+    for chk in cleaned_chunks:
         if len(chk) <= per_file_budget:
             fitted.append(chk)
             continue
         lines = chk.splitlines()
-        head = lines[:8]
-        priority_body = [ln for ln in lines[8:] if ab_re.search(ln)]
-        other_body = [ln for ln in lines[8:] if not ab_re.search(ln)]
+        head = lines[:6]
+        priority_body = [ln for ln in lines[6:] if _GENUINE_ABNORMAL_SIGNAL_RE.search(ln) or re.search(r'建议|复查|结论|主检|诊断|住院|出院|手术|日期', ln)]
+        other_body = [ln for ln in lines[6:] if ln not in priority_body]
         acc: list[str] = list(head)
         used = sum(len(x) + 1 for x in acc)
         for ln in [*priority_body, *other_body]:
@@ -2038,10 +2228,11 @@ def summarize_medical_report(
             f'{numbered_files}\n'
             f'硬性要求：你必须从头到尾逐份审阅上述全部 {len(non_zip_files)} 份原件（包含每一份超长截图的所有分段、多页扫描 PDF 的所有页面、不同年份的全部体检报告与住院/门诊/家庭病床诊断证明及盖章结论、血常规、尿常规、生化/肝功/肾功/白蛋白/血糖/血脂/电解质/心肌酶/凝血/甲功、超声与心电图等）！\n'
             f'跨年份完整性硬约束：若原件跨越多个年份或包含多次住院/体检记录（例如同时包含 2022 年体检报告与 2025 年住院病历/检验报告），必须在 `date_range`、`scope_paragraph`、`overall_judgments`、`issue_sections` 与 `source_groups` 中完整呈现所有年份与每一次住院/检查记录，严禁只写其中某一年或最新上传的那 1 份而遗漏其他年份的住院/体检资料！\n'
+            f'严格仅列异常项硬约束（未有异常的情况一律无需列出）：`overall_judgments`、`issue_sections`、`abnormal_items` 中**只允许列出真实存在异常指标、阳性结果、影像病变、临床诊断或既往手术史的问题**；凡是检查正常、阴性、未见明显异常、在参考范围内（如正常心电图、尿葡萄糖阴性(-)、甲状腺大小形态正常且无结节、OCR 画面说明性文字等）一律**不要列出**（仅当某项历史上曾明确异常、后续复查好转/转阴时，才可在该异常项时间线表格内作为对比行体现）！\n'
             f'凡是原件中带有 ↑、↓、+、阳性、弱阳性、超出参考区间、疾病诊断或影像异常的项目，必须全部纳入 `overall_judgments` 与 `issue_sections`（同类系统指标可按医学问题合理归并分节，例如将多项贫血/血常规异常、低白蛋白/营养与肝功指标、肾功/电解质指标、血糖异常、尿检异常、临床诊断等分别清晰立节并列出具体数值与参考范围），绝不允许只挑前几份文件而漏掉后面的文件！\n'
         )
 
-    fitted_report_text = _fit_multi_file_medical_text(clean_report_text, max_total_chars=80000)
+    fitted_report_text = _fit_multi_file_medical_text(clean_report_text, max_total_chars=32000)
 
     name_instruction = (
         f'受检人真实姓名：{detected_examinee}（已在检查单中识别到受检人真实姓名「{detected_examinee}」，顶层标题与正文描述请统一直接使用「{detected_examinee}」，严禁使用“母亲/父亲/本人/受检人/患者”等代称！）'
@@ -2049,70 +2240,85 @@ def summarize_medical_report(
         else '受检人真实姓名：请从报告/病历表头提取“姓名/患者姓名/受检人”（注意切勿将“报告者/审核者/检验者/申请医生”误作患者姓名）；若原文载有患者真实姓名，标题与正文一律使用该真实姓名替换“母亲/父亲/本人/患者/受检人”等代称。'
     )
 
-    prompt = (
-        f"请严格遵循 `medical-checkup-timeline` 技能规范及标准医疗时间线报告版式，对受检成员的全部体检报告/检验单/病历诊断证明与影像报告进行完整无遗漏的结构化时间线总结。\n\n"
-        f"【技能规范】\n{skill_spec}\n\n"
-        f"【受检信息】\n"
-        f"{name_instruction}\n"
-        f"角色标题：{doc_title} ｜ 主标题：{headline} ｜ 本次报告日期：{report_date or '待从文本核对'} ｜ 归档源文件（共 {max(1, len(non_zip_files))} 份）：{', '.join(non_zip_files[:30]) or src_label}\n"
-        f"{file_checklist_block}{hist_block}{prev_block}\n"
-        f"【体检与医疗报告全量原文】\n{fitted_report_text}\n\n"
-        f"请只返回合法 JSON 对象（不要 Markdown 代码围栏），结构如下：\n"
-        f'{{\n'
-        f'  "examinee_name": "{detected_examinee or "从报告原件识别到的患者/受检人本人真实姓名（2-5个汉字，禁填报告者/医生；若无则填 空字符串）"}",\n'
-        f'  "doc_title": "{doc_title}",\n'
-        f'  "headline": "{headline}",\n'
-        f'  "date_range": "YYYY-MM-DD ~ YYYY-MM-DD 或单次 YYYY-MM-DD",\n'
-        f'  "scope_paragraph": "资料时间范围为YYYY年M月D日至YYYY年M月D日，均为历史医疗资料，不能代表当前状态。交代同次检查纸质报告/截图/病历合并处理情况；重复报告不重复计算。",\n'
-        f'  "dedup_note": "同次检查与重复页面合并去重说明",\n'
-        f'  "data_gaps": "缺失页/缺参考范围/模糊图片说明；末尾保留 历史材料仅反映各报告日期的情况",\n'
-        f'  "overall_judgments": [\n'
-        f'    "对应【总体判断】下的每一条核心问题要点（按重要性分条列出，不要重复写‘资料明确记载的主要问题包括：’前缀，仅陈述报告明确记载的事实，不越界推断病名）"\n'
-        f'  ],\n'
-        f'  "issue_sections": [\n'
-        f'    {{\n'
-        f'      "issue_name": "归并后的问题标题（不带序号，如 左乳癌术后及乳腺结节 / 甲状腺左叶多发结节 / 异常心电图；仅ALT升高则写ALT升高，不推断肝炎/脂肪肝）",\n'
-        f'      "severity": "高关注|中度观察|轻度常规",\n'
-        f'      "conclusion": "不带‘项目结论：’前缀的一句话项目结论",\n'
-        f'      "records": [\n'
-        f'        {{"date": "YYYY-MM-DD（按从早到晚排序）", "finding": "检查及发现（保留原始项目名、数值、单位、参考范围及疑似/考虑限定词）", "change_interpretation": "变化与解读（首次记载写首次资料明确记载/本次报告首次记载；跨次客观对比变化）", "source": "对应源文件名或检查日期"}}\n'
-        f'      ],\n'
-        f'      "single_narrative": "当该问题仅有1个时间点时，用自然中文短段落描述检查日期、检查描述与结论（不要用竖线拼接）",\n'
-        f'      "single_bullets": ["可选：若单次检查含多条并列记载（如心电图多项结论），可分条列出，否则空数组"],\n'
-        f'      "single_note": "可选：针对可疑性描述或未给参考范围数值的解读边界说明，否则空字符串",\n'
-        f'      "focus_points": ["【目前重点】要点列表：有原报告建议时写 **需复查：**按照报告原文建议...；无原报告建议时写 报告未提供进一步检查、复查周期或就诊建议，建议携原报告向医生确认。"],\n'
-        f'      "sources": ["该问题涉及的源文件名或日期检查名"]\n'
-        f'    }}\n'
-        f'  ],\n'
-        f'  "priority_order": [\n'
-        f'    "【建议优先顺序】每条严禁自带‘1.’‘2.’等数字序号（渲染时自动编号），优先列出原报告明确建议复查的事项，格式：**问题名｜报告依据：**...｜**原文建议：**...",\n'
-        f'    "末尾一条：其余报告未给出明确复查或就诊建议的问题，说明不依据现有材料排列优先级，建议分别携原报告向医生确认。"\n'
-        f'  ],\n'
-        f'  "urgent_notice": "【需要尽快就医的情况】：若无紧急提示固定填 现有报告未提供紧急就医提示",\n'
-        f'  "source_groups": [\n'
-        f'    {{"group_title": "资料分组名（如 手术病理及住院记录 / 乳腺复查 / 其他检查）", "items": [{{"label": "YYYY年M月D日检查名", "file_name": "对应源文件名（如有）"}}]}}\n'
-        f'  ],\n'
-        f'  "abnormal_items": [{{"item": "异常项目", "value": "检查值/描述", "severity": "高关注|中度观察|轻度常规", "underwriting_hint": "健康告知核对要点"}}],\n'
-        f'  "underwriting_notes": "健康告知与核保资料核对提示",\n'
-        f'  "follow_up_checks": ["待核实或补充的报告页/复查资料"]\n'
-        f'}}'
+    def _build_med_prompt(body_text: str) -> str:
+        return (
+            f"请严格遵循 `medical-checkup-timeline` 技能规范及标准医疗时间线报告版式，对受检成员的全部体检报告/检验单/病历诊断证明与影像报告进行完整无遗漏的结构化时间线总结（只列真实异常与疾病诊断，未见异常/正常的项目无需列出）。\n\n"
+            f"【技能规范】\n{skill_spec}\n\n"
+            f"【受检信息】\n"
+            f"{name_instruction}\n"
+            f"角色标题：{doc_title} ｜ 主标题：{headline} ｜ 本次报告日期：{report_date or '待从文本核对'} ｜ 归档源文件（共 {max(1, len(non_zip_files))} 份）：{', '.join(non_zip_files[:30]) or src_label}\n"
+            f"{file_checklist_block}{hist_block}{prev_block}\n"
+            f"【体检与医疗报告全量异常及关键原文】\n{body_text}\n\n"
+            f"请只返回合法 JSON 对象（不要 Markdown 代码围栏），结构如下：\n"
+            f'{{\n'
+            f'  "examinee_name": "{detected_examinee or "从报告原件识别到的患者/受检人本人真实姓名（2-5个汉字，禁填报告者/医生；若无则填 空字符串）"}",\n'
+            f'  "doc_title": "{doc_title}",\n'
+            f'  "headline": "{headline}",\n'
+            f'  "date_range": "YYYY-MM-DD ~ YYYY-MM-DD 或单次 YYYY-MM-DD",\n'
+            f'  "scope_paragraph": "资料时间范围为YYYY年M月D日至YYYY年M月D日，均为历史医疗资料，不能代表当前状态。交代同次检查纸质报告/截图/病历合并处理情况；重复报告不重复计算。",\n'
+            f'  "dedup_note": "同次检查与重复页面合并去重说明",\n'
+            f'  "data_gaps": "缺失页/缺参考范围/模糊图片说明；末尾保留 历史材料仅反映各报告日期的情况",\n'
+            f'  "overall_judgments": [\n'
+            f'    "对应【总体判断】下的每一条核心异常问题要点（只列存在明确异常/诊断/手术史的问题，未见异常或正常项无需列出；不要重复写‘资料明确记载的主要问题包括：’前缀，仅陈述报告明确记载的事实，不越界推断病名）"\n'
+            f'  ],\n'
+            f'  "issue_sections": [\n'
+            f'    {{\n'
+            f'      "issue_name": "归并后的异常问题标题（不带序号，如 双侧甲状腺结节 / 鼻前庭囊肿及术后 / 高尿酸血症 / 糖耐量受损；严禁为正常项建节）",\n'
+            f'      "severity": "高关注|中度观察|轻度常规",\n'
+            f'      "conclusion": "不带‘项目结论：’前缀的一句话项目结论",\n'
+            f'      "records": [\n'
+            f'        {{"date": "YYYY-MM-DD（按从早到晚排序）", "finding": "检查及发现（保留原始项目名、数值、单位、参考范围及疑似/考虑限定词）", "change_interpretation": "变化与解读（首次记载写首次资料明确记载/本次报告首次记载；跨次客观对比变化）", "source": "对应源文件名或检查日期"}}\n'
+            f'      ],\n'
+            f'      "single_narrative": "当该问题仅有1个时间点时，用自然中文短段落描述检查日期、检查描述与结论（不要用竖线拼接）",\n'
+            f'      "single_bullets": ["可选：若单次检查含多条并列异常记载，可分条列出，否则空数组"],\n'
+            f'      "single_note": "可选：针对可疑性描述或未给参考范围数值的解读边界说明，否则空字符串",\n'
+            f'      "focus_points": ["【目前重点】要点列表：有原报告建议时写 **需复查：**按照报告原文建议...；无原报告建议时写 报告未提供进一步检查、复查周期或就诊建议，建议携原报告向医生确认。"],\n'
+            f'      "sources": ["该问题涉及的源文件名或日期检查名"]\n'
+            f'    }}\n'
+            f'  ],\n'
+            f'  "priority_order": [\n'
+            f'    "【建议优先顺序】每条严禁自带‘1.’‘2.’等数字序号（渲染时自动编号），优先列出原报告明确建议复查的事项，格式：**问题名｜报告依据：**...｜**原文建议：**...",\n'
+            f'    "末尾一条：其余报告未给出明确复查或就诊建议的问题，说明不依据现有材料排列优先级，建议分别携原报告向医生确认。"\n'
+            f'  ],\n'
+            f'  "urgent_notice": "【需要尽快就医的情况】：若无紧急提示固定填 现有报告未提供紧急就医提示",\n'
+            f'  "source_groups": [\n'
+            f'    {{"group_title": "资料分组名（如 手术病理及住院记录 / 体检报告 / 检验与复查记录）", "items": [{{"label": "YYYY年M月D日检查名", "file_name": "对应源文件名（如有）"}}]}}\n'
+            f'  ],\n'
+            f'  "abnormal_items": [{{"item": "异常项目", "value": "检查值/描述", "severity": "高关注|中度观察|轻度常规", "underwriting_hint": "健康告知核对要点"}}],\n'
+            f'  "underwriting_notes": "健康告知与核保资料核对提示",\n'
+            f'  "follow_up_checks": ["待核实或补充的报告页/复查资料"]\n'
+            f'}}'
+        )
+
+    med_sys_prompt = (
+        '你是严谨的医学体检与临床病历异常时间线结构化整理专家（medical-checkup-timeline）。'
+        '你必须100%审阅提供的每一份文件与每一个年份，完整提取所有临床诊断证明、住院/手术史以及全部带 ↑/↓/+/阳性/超参考范围的检验与影像异常，'
+        '按问题归并并按时间从早到晚排列；检查结果正常、阴性或未见异常的项目无需列出；绝不遗漏后半部分原件，也不越界编造报告未载明的病名，只输出合法 JSON。'
     )
-    llm_raw = (
-        call_crm_llm(
+    parsed = None
+    if allow_llm:
+        llm_raw = call_crm_llm(
             app,
             db,
-            system_prompt=(
-                '你是严谨的医学体检与临床病历异常时间线结构化整理专家（medical-checkup-timeline）。'
-                '你必须100%审阅提供的每一份文件与每一个分段，完整提取所有临床诊断证明、既往史以及全部带 ↑/↓/+/阳性/超参考范围的检验与影像异常，按问题归并并按时间从早到晚排列，绝不遗漏后半部分原件，也不越界编造报告未载明的病名，只输出合法 JSON。'
-            ),
-            user_prompt=prompt,
-            max_tokens=6500,
+            system_prompt=med_sys_prompt,
+            user_prompt=_build_med_prompt(fitted_report_text),
+            max_tokens=5500,
             temperature=0.1,
         )
-        if allow_llm
-        else ''
-    )
-    parsed = extract_json_object(llm_raw) if llm_raw else None
+        parsed = extract_json_object(llm_raw) if llm_raw else None
+        # Progressive compact retry when the full 32K prompt overflows a smaller-context gateway or truncates JSON
+        if not parsed or not (isinstance(parsed.get('issue_sections'), list) or str(parsed.get('summary_markdown') or '').strip()):
+            compact_retry_text = _fit_multi_file_medical_text(clean_report_text, max_total_chars=16000, abnormal_only=True)
+            if compact_retry_text and compact_retry_text != fitted_report_text:
+                llm_raw_retry = call_crm_llm(
+                    app,
+                    db,
+                    system_prompt=med_sys_prompt,
+                    user_prompt=_build_med_prompt(compact_retry_text),
+                    max_tokens=4096,
+                    temperature=0.1,
+                )
+                parsed = extract_json_object(llm_raw_retry) if llm_raw_retry else parsed
     if parsed and (isinstance(parsed.get('issue_sections'), list) or str(parsed.get('summary_markdown') or '').strip()):
         raw_sections = parsed.get('issue_sections') if isinstance(parsed.get('issue_sections'), list) else []
         norm_sections = []
@@ -2146,6 +2352,13 @@ def summarize_medical_report(
                 'current_focus': cur_f or (fps[0] if fps else '建议携原报告向医生确认'),
                 'sources': [str(s).strip() for s in (sec.get('sources') or src_files_clean[:4] or [src_label]) if str(s).strip()],
             })
+        raw_judgments = [_redact_medical_pii(str(x).strip()) for x in (parsed.get('overall_judgments') or []) if str(x).strip()]
+        raw_ab_items = parsed.get('abnormal_items') if isinstance(parsed.get('abnormal_items'), list) else []
+        clean_judgments, norm_sections, ab_items = _filter_non_abnormal_timeline_items(
+            raw_judgments,
+            norm_sections,
+            raw_ab_items,
+        )
         raw_td = {
             'skill': 'medical-checkup-timeline',
             'format_version': 'pdf_v2',
@@ -2156,7 +2369,7 @@ def summarize_medical_report(
             'scope_paragraph': _redact_medical_pii(str(parsed.get('scope_paragraph') or '').strip()),
             'dedup_note': str(parsed.get('dedup_note') or f'已核对 {max(1, len(src_files_clean))} 份资料，同次检查重复报告已合并处理').strip(),
             'data_gaps': str(parsed.get('data_gaps') or '基于当前已提供页面整理；历史材料仅反映各报告日期的情况。').strip(),
-            'overall_judgments': [_redact_medical_pii(str(x).strip()) for x in (parsed.get('overall_judgments') or []) if str(x).strip()],
+            'overall_judgments': clean_judgments,
             'urgent_notice': str(parsed.get('urgent_notice') or '现有报告未提供紧急就医提示').strip(),
             'overview': _redact_medical_pii(str(parsed.get('overview') or '').strip()),
             'priority_followups': parsed.get('priority_followups') if isinstance(parsed.get('priority_followups'), list) else [],
@@ -2181,7 +2394,6 @@ def summarize_medical_report(
             extra_source_files=source_file_entries,
             examinee_name=final_examinee,
         )
-        ab_items = parsed.get('abnormal_items') if isinstance(parsed.get('abnormal_items'), list) else []
         if not ab_items and norm_sections:
             ab_items = [
                 {
@@ -2205,13 +2417,20 @@ def summarize_medical_report(
 
     # Deterministic structured fallback strictly aligned with the 4-page PDF layout
     is_unreadable = '未识别到清晰文字' in clean_report_text
-    entries, dup_line_count = _parse_dated_medical_segments(
+    raw_entries, dup_line_count = _parse_dated_medical_segments(
         clean_report_text,
         report_date or business_today(),
         source_files=src_files_clean,
         history_entries=history_entries,
     )
-    all_dates = sorted({e['date'] for e in entries if e.get('date')}) or [report_date or business_today()]
+    # Strip Vision OCR meta-disclaimers (`本段未见...`, `本页可见范围说明...`, `可见区域内无异常标记`) before pattern matching
+    entries = []
+    for e in raw_entries:
+        cleaned_ln = _strip_ocr_meta_clauses(e['line'])
+        if not cleaned_ln or _is_ocr_meta_noise_line(cleaned_ln):
+            continue
+        entries.append({**e, 'line': cleaned_ln})
+    all_dates = sorted({e['date'] for e in raw_entries if e.get('date')}) or [report_date or business_today()]
     date_range = all_dates[0] if len(all_dates) == 1 else f'{all_dates[0]} ~ {all_dates[-1]}'
     file_cnt = len([f for f in src_files_clean if not f.lower().endswith('.zip')]) or max(1, len(src_files_clean))
     dedup_note = (
@@ -2223,7 +2442,7 @@ def summarize_medical_report(
     urgent_lines: list[str] = []
     for e in entries:
         ln = e['line']
-        if '未识别到清晰文字' in ln or '建议补充关键异常指标' in ln:
+        if _is_normal_only_medical_line(ln):
             continue
         if re.search(r'急诊|立即就医|尽快就诊|危急值|紧急就医', ln):
             urgent_lines.append(f"{ln}（{e['source']} · {e['date']}）")
@@ -2235,25 +2454,25 @@ def summarize_medical_report(
     abnormal_patterns = [
         ('临床诊断与住院/病历记载', r'(?:临床诊断|出院诊断|入院诊断|初步诊断|目前诊断|疾病诊断|家庭病床)[：:\s]*[^\n]{3,80}', '高关注', ('诊断', '入院', '出院', '病历', '家庭病床'), '核对诊断证明、入院/出院小结及病历记载的既往疾病与治疗经过'),
         ('左乳癌术后及乳腺结节', r'乳癌|乳腺原位|保乳|前哨淋巴结|乳腺[^，。；\n]{0,26}(?:结节|低回声|切除|占位)|BI-RADS', '高关注', ('乳腺', '乳癌', '前哨', '左乳', '双乳', 'BI-RADS'), '核对病理分期、保乳术后历次超声分级及最新 BI-RADS 复查结论'),
-        ('甲状腺结节 / 甲功指标异常', r'甲状腺[^，。；\n]{0,24}(?:结节|低回声|回声)|TI-RADS|(?:促甲状腺激素|TSH|FT3|FT4|游离甲状腺)[^，。；\n]{0,18}(?:↑|↓|偏高|偏低|升高|降低)', '高关注', ('甲状腺', 'TI-RADS', 'TSH', 'FT3', 'FT4'), '核对报告记载的结节大小、TI-RADS 分级、甲功数值及复查记录'),
+        ('甲状腺结节 / 甲功指标异常', r'甲状腺[^，。；\n]{0,24}(?:结节|低回声|混合回声|回声区)|TI-RADS|(?:促甲状腺激素|TSH|FT3|FT4|游离甲状腺)[^，。；\n]{0,18}(?:↑|↓|偏高|偏低|升高|降低)', '高关注', ('甲状腺', 'TI-RADS', 'TSH', 'FT3', 'FT4'), '核对报告记载的结节大小、TI-RADS 分级、甲功数值及复查记录'),
         ('肺结节 / 胸部影像异常', r'肺[^，。；\n]{0,24}(?:结节|磨玻璃|微小结节|斑片|渗出|纤维灶)|胸腔积液', '高关注', ('肺', '胸'), '核对胸部影像原文描述与复查结论'),
-        ('血压升高 / 高血压记载', r'高血压|血压偏高|收缩压[^，。；\n]{0,12}(?:偏高|升高|↑)|舒张压[^，。；\n]{0,12}(?:偏高|升高|↑)', '高关注', ('血压',), '核对报告直接记载的血压测量值与既往诊断描述'),
-        ('血糖 / 葡萄糖升高或糖尿病记载', r'妊娠期糖尿病|糖尿病|(?:葡萄糖|空腹血糖|餐后血糖|血糖|糖化血红蛋白)[^，。；\n]{0,22}(?:偏高|升高|↑|[6-9]\.\d|\d{2}\.\d)', '高关注', ('糖尿病', '血糖', '葡萄糖', '糖化'), '核对葡萄糖/血糖、糖化血红蛋白原始数值、单位及当次参考范围'),
+        ('血压升高 / 高血压记载', r'高血压|血压偏高|血压升高|血压增高|收缩压[^，。；\n]{0,12}(?:偏高|升高|↑)|舒张压[^，。；\n]{0,12}(?:偏高|升高|↑)', '高关注', ('血压',), '核对报告直接记载的血压测量值与既往诊断描述'),
+        ('血糖 / 葡萄糖升高或糖尿病记载', r'妊娠期糖尿病|糖尿病|糖耐量受损|(?:葡萄糖|空腹血糖|餐后血糖|血糖|糖化血红蛋白)[^，。；\n]{0,22}(?:偏高|升高|↑|[6-9]\.\d|\d{2}\.\d)', '高关注', ('糖尿病', '血糖', '葡萄糖', '糖化'), '核对葡萄糖/血糖、糖化血红蛋白原始数值、单位及当次参考范围'),
         ('白蛋白 / 血清蛋白指标异常', r'(?:白蛋白|总蛋白|球蛋白|白球比|前白蛋白)[^，。；\n]{0,22}(?:↓|↑|偏低|降低|偏高|升高)', '中度观察', ('白蛋白', '总蛋白', '球蛋白', '白球比'), '保留血清蛋白原始数值、单位与参考范围'),
         ('肾功能指标（肌酐/尿素/胱抑素C）异常', r'(?:肌酐|尿素|尿素氮|胱抑素|估算肾小球滤过率|eGFR)[^，。；\n]{0,22}(?:↑|↓|偏高|升高|偏低|降低)', '高关注', ('肌酐', '尿素', '胱抑素', '肾小球', 'eGFR'), '保留肾功能各项原始数值与参考区间'),
         ('电解质指标（钾/钠/氯/钙/磷/镁）异常', r'(?:血清钾|血钾|钾|钠|氯|钙|无机磷|镁|二氧化碳结合力)[^，。；\n]{0,18}(?:mmol/L)[^，。；\n]{0,10}(?:↑|↓)|(?:血钾|血钠|血氯|血钙)[^，。；\n]{0,14}(?:↑|↓|偏高|偏低)', '中度观察', ('钾', '钠', '氯', '钙', '电解质'), '保留电解质检测数值、单位与参考范围'),
-        ('血常规指标（血红蛋白/白细胞/血小板等）异常', r'贫血|(?:血红蛋白|红细胞|白细胞|中性粒细胞|淋巴细胞|单核细胞|血小板|红细胞压积)[^，。；\n]{0,24}(?:↑|↓|偏高|偏低|升高|降低)', '中度观察', ('血红蛋白', '红细胞', '白细胞', '中性粒细胞', '血小板', '贫血'), '保留血常规异常项数值、单位及参考范围'),
-        ('尿常规 / 尿检指标异常', r'(?:尿蛋白|尿潜血|尿隐血|尿糖|尿葡萄糖|尿酮体|尿白细胞|尿红细胞|尿胆原|尿胆红素|亚硝酸盐|管型)[^，。；\n]{0,20}(?:\+|阳性|弱阳|↑|偏高)', '中度观察', ('尿', '管型', '潜血', '隐血'), '保留尿常规阳性/异常项原始符号与数值'),
+        ('血常规指标（血红蛋白/白细胞/血小板等）异常', r'贫血|(?:血红蛋白|红细胞|白细胞|中性粒细胞|淋巴细胞|单核细胞|嗜碱性粒细胞|血小板|红细胞压积)[^，。；\n]{0,24}(?:↑|↓|偏高|偏低|升高|降低)', '中度观察', ('血红蛋白', '红细胞', '白细胞', '中性粒细胞', '嗜碱性', '血小板', '贫血'), '保留血常规异常项数值、单位及参考范围'),
+        ('尿常规 / 尿检指标异常', r'(?:尿蛋白|尿潜血|尿隐血|尿糖|尿葡萄糖|尿酮体|尿白细胞|尿红细胞|尿胆原|尿胆红素|亚硝酸盐|管型|草酸钙结晶)[^，。；\n]{0,20}(?:\+|阳性|弱阳|↑|偏高|酯酶\s*\d+)', '中度观察', ('尿', '管型', '潜血', '隐血', '结晶'), '保留尿常规阳性/异常项原始符号与数值'),
         ('凝血功能 / D-二聚体指标异常', r'(?:D-二聚体|纤维蛋白原|凝血酶原|活化部分凝血|INR)[^，。；\n]{0,22}(?:↑|↓|偏高|升高|偏低|延长)', '中度观察', ('二聚体', '纤维蛋白原', '凝血'), '保留凝血指标原始数值与参考范围'),
         ('心肌酶 / 心功能标志物异常', r'(?:肌钙蛋白|BNP|脑钠肽|肌酸激酶|乳酸脱氢酶|羟丁酸脱氢酶)[^，。；\n]{0,22}(?:↑|偏高|升高|阳性)', '高关注', ('肌钙蛋白', 'BNP', '脑钠肽', '肌酸激酶', '脱氢酶'), '保留心肌标志物原始数值与参考范围'),
         ('炎症指标（CRP/超敏C反应蛋白/血沉）升高', r'(?:C反应蛋白|CRP|降钙素原|PCT|血沉)[^，。；\n]{0,22}(?:↑|偏高|升高)', '中度观察', ('C反应蛋白', 'CRP', '降钙素原', '血沉'), '保留炎症指标原始数值与参考范围'),
         ('乙肝血清学 / 病毒指标异常', r'乙肝|乙型肝炎|HBsAg[^，。；\n]{0,10}(?:阳性|\+)', '高关注', ('乙肝', 'HBsAg', 'HBV'), '核对乙肝标志物原始阳性项、肝功能及参考范围'),
         ('息肉样病变', r'息肉', '中度观察', ('息肉', '胆囊', '胃', '肠', '宫颈'), '核对报告记载部位、测量大小及是否已有复查或病理记录'),
-        ('囊肿表现', r'囊肿', '轻度常规', ('囊肿', '肝', '肾', '卵巢'), '核对报告记载部位与测量大小'),
+        ('囊肿表现', r'囊肿', '轻度常规', ('囊肿', '鼻前庭', '肝', '肾', '卵巢'), '核对报告记载部位与测量大小'),
         ('脂肪肝影像提示', r'脂肪肝', '轻度常规', ('脂肪肝', '肝'), '保留超声/影像原文提示，核对同期肝功能检验单'),
         ('血脂指标异常', r'血脂[^，。；\n]{0,10}(?:异常|偏高|升高)|(?:甘油三酯|低密度脂蛋白|高密度脂蛋白|总胆固醇|载脂蛋白)[^，。；\n]{0,20}(?:偏高|偏低|升高|降低|增高|↑|↓)', '中度观察', ('血脂', '甘油三酯', '胆固醇', '脂蛋白'), '保留原始项目数值、单位及当次参考范围'),
         ('尿酸指标升高', r'尿酸[^，。；\n]{0,16}(?:偏高|升高|增高|↑)|高尿酸|痛风', '中度观察', ('尿酸', '痛风'), '保留报告尿酸原始数值、单位与参考范围'),
-        ('异常心电图 / 心电图提示', r'异常心电图|心电图[^，。；\n]{0,20}|窦性心律不齐|左房增大|ST[^，。；\n]{0,12}异常|ST-T[^，。；\n]{0,12}|早搏', '中度观察', ('心电', '窦性', '左房', 'ST', '早搏'), '区分心电图提示与临床诊断，保留心电图原文结论'),
+        ('异常心电图 / 心电图提示', r'异常心电图|心电图[^，。；\n]{0,18}(?:异常|改变|不齐|阻滞|肥大|增大|缺血|过速|过缓|早搏)|窦性心律不齐|左房增大|ST[^，。；\n]{0,12}异常|ST-T[^，。；\n]{0,12}(?:改变|异常|压低|抬高)|早搏', '中度观察', ('心电', '窦性', '左房', 'ST', '早搏'), '区分心电图提示与临床诊断，保留心电图原文结论'),
         ('肝酶（ALT/AST）或肝功胆红素指标异常', r'(?:转氨酶|丙氨酸氨基转移酶|天冬氨酸氨基转移酶|谷丙|谷草|碱性磷酸酶|谷氨酰转肽酶|总胆红素|直接胆红素|间接胆红素|\bALT\b|\bAST\b|\bGGT\b|\bALP\b)[^，。；\n]{0,22}(?:偏高|升高|增高|异常|↑)', '中度观察', ('转氨酶', 'ALT', 'AST', '胆红素', '转肽酶', '碱性磷酸酶'), '仅保留检验升高结果与参考范围，不据单项推断病因'),
     ]
 
@@ -2263,7 +2482,11 @@ def summarize_medical_report(
 
     if not is_unreadable:
         for label, pattern, sev, organ_keys, hint in abnormal_patterns:
-            matched_entries = [e for e in entries if re.search(pattern, e['line'], flags=re.I)]
+            matched_entries = [
+                e for e in entries
+                if not _is_normal_only_medical_line(e['line'])
+                and re.search(pattern, e['line'], flags=re.I)
+            ]
             if not matched_entries:
                 continue
             # If matched breast nodule WITHOUT breast cancer/surgery keywords, keep concise title `乳腺结节`
@@ -2284,11 +2507,12 @@ def summarize_medical_report(
             elif label == '异常心电图 / 心电图提示' and any('异常心电图' in e['line'] for e in matched_entries):
                 eff_label = '异常心电图'
 
+            # Only attach strictly-later genuine follow-up rows (NEVER normal/negative rows from the same exam or unrelated OCR noise!)
             earliest_hit_date = min(e['date'] for e in matched_entries)
             for e in entries:
-                if e not in matched_entries and e['date'] >= earliest_hit_date:
+                if e not in matched_entries and e['date'] > earliest_hit_date:
                     if any(k.lower() in e['line'].lower() for k in organ_keys) and any(
-                        w in e['line'] for w in ('未见明显异常', '未见明显占位', '无明显变化', '正常', '稳定', '较前', '复查', '阴性')
+                        w in e['line'] for w in ('无明显变化', '大小稳定', '较前', '复查', '未见明显占位')
                     ):
                         matched_entries.append(e)
 
@@ -2369,8 +2593,8 @@ def summarize_medical_report(
         if not issue_sections:
             generic_hits = [
                 e for e in entries
-                if any(k in e['line'] for k in ('异常', '偏高', '偏低', '阳性', '增高', '降低', '↑', '↓'))
-                and '未识别到清晰文字' not in e['line']
+                if not _is_normal_only_medical_line(e['line'])
+                and any(k in e['line'] for k in ('异常', '偏高', '偏低', '阳性', '增高', '降低', '↑', '↓'))
             ]
             for g_idx, e in enumerate(generic_hits[:6], start=1):
                 ln_txt = e['line'][:180]
@@ -2399,6 +2623,12 @@ def summarize_medical_report(
                     'severity': '中度观察',
                     'underwriting_hint': '建议结合原报告参考范围核对健康告知',
                 })
+
+    overall_judgments, issue_sections, found_items = _filter_non_abnormal_timeline_items(
+        overall_judgments,
+        issue_sections,
+        found_items,
+    )
 
     if is_unreadable:
         data_gaps = '上传图片/文档暂未识别到清晰文字，缺少可核验的数值、单位与参考范围；请补充清晰完整的报告页或结论页。历史材料仅反映各报告日期的情况。'

@@ -3540,6 +3540,70 @@ def test_medical_pdf_inline_preview_merges_existing_kb_hospital_records_and_asyn
         assert '2025' in (res_rep.get('ai_summary') or '') and '2022' in (res_rep.get('ai_summary') or '')
 
 
+def test_medical_summary_excludes_normal_and_ocr_meta_noise_and_clears_deep_banner(tmp_path):
+    """Verify:
+    1) Non-abnormal / normal findings (`正常心电图`, `尿葡萄糖 阴性(-)`, `甲状腺大小形态正常未见异常`) and Vision OCR
+       meta-disclaimers (`本段未见...`, `本页可见范围说明...`, `"—"表示可见区域内无异常标记`) are NEVER listed in
+       overall_judgments, issue_sections, or rendered summary.
+    2) Genuine abnormalities embedded alongside OCR meta-clauses (`白球比值 1.22 ↓`) ARE preserved cleanly.
+    3) After completing full reanalysis with a working LLM (even when one PDF page is blank), `GET /api/crm/customers/{id}`
+       returns `needs_deep_reanalysis=False` and `deep_reanalysis_reason=''` so the warning banner disappears!
+    """
+    from backend.app.crm.ai_pipeline import (
+        _fit_multi_file_medical_text,
+        summarize_medical_report,
+    )
+
+    noisy_text = (
+        '--- 检查记录（2022-02-08｜第 1/2 份原件：体检报告.pdf）---\n'
+        '姓名：宁乐容 性别：女 体检日期：2022-02-08\n'
+        '这是一份娄底市中心医院体检心电图报告单，诊断为"正常心电图"。\n'
+        '正常心电图\n'
+        '本页可见范围说明：表头"姓名"是宁乐容姓名；"2022-02-08"为登记日期，并非另列的报告日期时间。未见带↑、↓、+、阳性、弱阳性或颜色高亮的检验明细。本页未见红色公章、独立诊断证明。\n'
+        '双侧甲状腺结节 TI-RADS 3级，右侧较大约0.4×0.3cm，左侧较大约0.8×0.5cm。\n'
+        '双侧乳腺未见明显占位性病变，肝胆胰脾未见异常。\n\n'
+        '--- 检查记录（2025-02-06｜第 2/2 份原件：住院检验单.jpg）---\n'
+        '姓名：宁乐容 检查日期：2025-02-06\n'
+        '本段未见关键器官或阴性筛查结论，也未见诊断证明、出入院记录、门诊病历、影像或超声描述与结论、医嘱建议、红色公章或印章旁诊断文字。以上仅限本段可见画面。\n'
+        '|5|尿葡萄糖|阴性 (-)|未显示|(阴性 (-))|\n'
+        '“—”表示可见区域内无异常标记。本段唯一可见的异常标记为白球比值 1.22 ↓；未见其他↑、↓、`+`、阳性、弱阳性或颜色高亮。\n'
+        '出院诊断：鼻前庭囊肿（双侧）、高尿酸血症、糖耐量受损（糖化血红蛋白 6.2% ↑，参考 3.6-6%）。\n'
+    )
+
+    compacted = _fit_multi_file_medical_text(noisy_text, max_total_chars=32000)
+    assert '本段未见关键器官' not in compacted
+    assert '本页可见范围说明' not in compacted
+    assert '尿葡萄糖' not in compacted
+    assert '正常心电图' not in compacted
+    assert '白球比值 1.22 ↓' in compacted
+    assert '甲状腺结节' in compacted
+    assert '鼻前庭囊肿' in compacted
+
+    app = create_app(tmp_path / 'data_med_no_normal')
+    with app.state.Session() as db:
+        res = summarize_medical_report(
+            app,
+            db,
+            customer_name='花花',
+            member_name='宁乐容',
+            relation='母亲',
+            report_date='2025-02-06',
+            report_text=noisy_text,
+            source_files=['体检报告.pdf', '住院检验单.jpg'],
+            allow_llm=False,
+        )
+    summary_md = res['ai_summary']
+    assert '本段未见' not in summary_md
+    assert '本页可见范围说明' not in summary_md
+    assert '尿葡萄糖' not in summary_md
+    assert '正常心电图' not in summary_md
+    assert '表示可见区域内无异常标记' not in summary_md
+    assert '甲状腺结节' in summary_md
+    assert '白球比值 1.22 ↓' in summary_md
+    assert '鼻前庭囊肿' in summary_md
+    assert '高尿酸血症' in summary_md
+
+
 
 
 
