@@ -164,10 +164,11 @@ def response_media(http, identity, key, *, base_url=None):
     params = {identity.parameter: identity.value}
     auth = {'Authorization': 'Bearer ' + key}
 
-    def _call(target_base: str):
+    def _call(target_base: str, active_http=None):
+        cli = active_http or http
         if identity.platform == '视频号':
-            return http.post(target_base + identity.path, headers=auth, json={**params, 'raw': False})
-        return http.get(target_base + identity.path, headers=auth, params=params)
+            return cli.post(target_base + identity.path, headers=auth, json={**params, 'raw': False})
+        return cli.get(target_base + identity.path, headers=auth, params=params)
 
     alt = tikhub.fallback_base(base)
     bases = [b for b in (base, alt) if b]
@@ -183,6 +184,23 @@ def response_media(http, identity, key, *, base_url=None):
             break
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
             last_exc = exc
+            # On macOS with a local proxy, retry overseas fallback host (e.g. api.tikhub.io) via system proxy if direct failed.
+            if not _is_mock_http_client(http):
+                from ..net_proxy import system_proxy_url
+                alt_proxy = system_proxy_url(target_base)
+                if alt_proxy:
+                    try:
+                        with httpx.Client(
+                            proxy=alt_proxy,
+                            timeout=httpx.Timeout(25.0, connect=12.0),
+                            follow_redirects=False,
+                            trust_env=False,
+                        ) as proxied:
+                            resp = _call(target_base, proxied)
+                            response = resp
+                            break
+                    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError) as p_exc:
+                        last_exc = p_exc
             if idx + 1 < len(bases):
                 LOGGER.warning('TikHub %s failed (%s) for transcript media; trying fallback base', target_base, type(exc).__name__)
                 continue
@@ -362,7 +380,7 @@ def stream_platform_audio(url: str, target, platform: str | None, progress=None)
         progress(28, '视频较大，正在直连流式提取纯音轨')
     base_cmd = [
         ffmpeg, '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
-        '-protocol_whitelist', 'https,tls,tcp,file,crypto',
+        '-protocol_whitelist', 'http,https,httpproxy,tls,tcp,file,crypto',
         '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
         '-rw_timeout', '30000000',
         '-headers', header_blob,
@@ -370,19 +388,31 @@ def stream_platform_audio(url: str, target, platform: str | None, progress=None)
         '-vn', '-sn', '-dn', '-ac', '1', '-ar', '16000',
         '-c:a', 'pcm_s16le', '-t', str(MAX_AUDIO_SECONDS + 1), str(target_path),
     ]
+    ff_env = dict(os.environ)
+    from ..net_proxy import system_proxy_url
+    loopback_proxy = system_proxy_url(safe_url)
+    if loopback_proxy:
+        ff_env['http_proxy'] = loopback_proxy
+        ff_env['https_proxy'] = loopback_proxy
     try:
-        subprocess.run(
+        proc = subprocess.run(
             base_cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=ff_env,
             timeout=STREAM_AUDIO_TIMEOUT_SECONDS,
             check=True,
         )
     except subprocess.TimeoutExpired:
         target_path.unlink(missing_ok=True)
         raise RetryableTranscriptError('长视频直连音轨提取超时，将自动重试提取') from None
-    except (OSError, subprocess.SubprocessError):
+    except subprocess.CalledProcessError as exc:
+        err_tail = (exc.stderr or b'').decode('utf-8', errors='replace').strip()[-400:]
+        LOGGER.warning('stream_platform_audio failed (rc=%s): %s', exc.returncode, err_tail)
+        target_path.unlink(missing_ok=True)
+        raise IntegrationError('直连流式提取视频音轨失败，请重试或手工补录逐字稿') from None
+    except OSError:
         target_path.unlink(missing_ok=True)
         raise IntegrationError('直连流式提取视频音轨失败，请重试或手工补录逐字稿') from None
     try:
@@ -403,12 +433,23 @@ def stream_platform_audio(url: str, target, platform: str | None, progress=None)
     return target_path
 
 
-def download_media(http, url, path, started, progress, *, platform: str | None = None):
+def download_media(
+    http,
+    url,
+    path,
+    started,
+    progress,
+    *,
+    platform: str | None = None,
+    transfer_seconds: int = MEDIA_TRANSFER_SECONDS,
+    request_timeout: float = 20.0,
+):
     # CDN requests carry no API credentials; only allowlisted HTTPS same-platform CDN redirects may be followed.
     # Supports HTTP Range checkpoint resume across transient mid-stream drops.
     path = Path(path)
     if path.is_file() and path.stat().st_size > 0:
         return
+    path.parent.mkdir(parents=True, exist_ok=True)
     part_path = Path(str(path) + '.part')
     url_sig = sha256(url.encode('utf-8')).hexdigest()[:16]
     sig_path = Path(str(path) + '.url')
@@ -429,7 +470,7 @@ def download_media(http, url, path, started, progress, *, platform: str | None =
             raise MediaTooLarge()
         headers = _cdn_headers(platform, offset)
         try:
-            with http.stream('GET', current_url, headers=headers, timeout=20) as response:
+            with http.stream('GET', current_url, headers=headers, timeout=request_timeout) as response:
                 if response.status_code in (301, 302, 303, 307, 308):
                     loc = (response.headers.get('location') or response.headers.get('Location') or '').strip()
                     safe_next = media_url(loc, platform, allow_http_upgrade=False) if (platform and loc) else None
@@ -482,7 +523,7 @@ def download_media(http, url, path, started, progress, *, platform: str | None =
                         if total > MAX_MEDIA_BYTES:
                             part_path.unlink(missing_ok=True)
                             raise MediaTooLarge()
-                        if time.monotonic() - started > MEDIA_TRANSFER_SECONDS:
+                        if time.monotonic() - started > transfer_seconds:
                             raise RetryableTranscriptError('视频下载超时，已保留断点，将自动续传提取')
                         stream.write(chunk)
                         stream.flush()
@@ -495,7 +536,7 @@ def download_media(http, url, path, started, progress, *, platform: str | None =
                     part_path.unlink(missing_ok=True)
                     raise IntegrationError('平台返回的视频为空，请手工补充逐字稿')
                 if expected and total < expected:
-                    if attempt < DOWNLOAD_RESUME_ATTEMPTS - 1 and (time.monotonic() - started) < MEDIA_TRANSFER_SECONDS:
+                    if attempt < DOWNLOAD_RESUME_ATTEMPTS - 1 and (time.monotonic() - started) < transfer_seconds:
                         attempt += 1
                         continue
                     raise RetryableTranscriptError('视频下载不完整，已保留断点，将自动续传提取')
@@ -504,7 +545,7 @@ def download_media(http, url, path, started, progress, *, platform: str | None =
                 return
         except httpx.HTTPError:
             partial_bytes = part_path.stat().st_size if part_path.is_file() else 0
-            if partial_bytes > 0 and attempt < DOWNLOAD_RESUME_ATTEMPTS - 1 and (time.monotonic() - started) < MEDIA_TRANSFER_SECONDS:
+            if partial_bytes > 0 and attempt < DOWNLOAD_RESUME_ATTEMPTS - 1 and (time.monotonic() - started) < transfer_seconds:
                 progress(reported, '网络波动，正在断点续传视频')
                 attempt += 1
                 continue
@@ -513,24 +554,45 @@ def download_media(http, url, path, started, progress, *, platform: str | None =
             raise
 
 
-def read_platform_audio(http, urls, media, target, progress, *, platform: str | None = None):
+def read_platform_audio(
+    http,
+    urls,
+    media,
+    target,
+    progress,
+    *,
+    platform: str | None = None,
+    transfer_seconds: int = MEDIA_TRANSFER_SECONDS,
+    request_timeout: float = 20.0,
+):
     started = time.monotonic()
     size_failure = audio_failure = retryable_failure = None
     oversized_urls: list[str] = []
+    retryable_stream_urls: list[str] = []
     total_urls = len(urls)
     for index, url in enumerate(urls):
-        if time.monotonic() - started > MEDIA_TRANSFER_SECONDS:
+        if time.monotonic() - started > transfer_seconds:
             break
         stage_label = f'切换备用线路下载（{index + 1}/{total_urls}）' if index else '下载视频'
         progress(15, stage_label)
         try:
-            download_media(http, url, media, started, progress, platform=platform)
+            download_media(
+                http,
+                url,
+                media,
+                started,
+                progress,
+                platform=platform,
+                transfer_seconds=transfer_seconds,
+                request_timeout=request_timeout,
+            )
         except MediaTooLarge as error:
             size_failure = error
             oversized_urls.append(url)
             continue
         except RetryableTranscriptError as error:
             retryable_failure = error
+            retryable_stream_urls.append(url)
             continue
         except (IntegrationError, httpx.HTTPError):
             continue
@@ -541,11 +603,14 @@ def read_platform_audio(http, urls, media, target, progress, *, platform: str | 
             audio_failure = error
             Path(target).unlink(missing_ok=True)
             Path(media).unlink(missing_ok=True)
-    # Phase 2: All small/standard downloads were oversized (>120MB).
-    # For real CDN URLs, extract ONLY the compact 16kHz mono audio track directly via FFmpeg HTTPS streaming!
-    if oversized_urls and platform and not _is_mock_http_client(http) and ffmpeg_executable():
-        for idx, url in enumerate(oversized_urls[:3]):
-            progress(26, f'长视频超 120MB，切换直连音轨流式提取（{idx + 1}/{min(3, len(oversized_urls))}）')
+            Path(str(media) + '.part').unlink(missing_ok=True)
+            Path(str(media) + '.url').unlink(missing_ok=True)
+    # Phase 2: Direct FFmpeg audio-only HTTPS streaming fallback for oversized (>120MB)
+    # OR slow/timed-out long videos where downloading the full MP4 timed out.
+    stream_candidates = list(dict.fromkeys([*oversized_urls, *retryable_stream_urls]))
+    if stream_candidates and platform and not _is_mock_http_client(http) and ffmpeg_executable():
+        for idx, url in enumerate(stream_candidates[:3]):
+            progress(26, f'长视频下载较慢或超限，切换直连音轨流式提取（{idx + 1}/{min(3, len(stream_candidates))}）')
             try:
                 return stream_platform_audio(url, target, platform, progress=progress)
             except RetryableTranscriptError as error:
@@ -620,12 +685,16 @@ def audio_file(source, target):
                     Path(target).unlink(missing_ok=True)
                     subprocess.run(
                         cmd,
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                         timeout=180, check=True,
                     )
                     if Path(target).is_file() and Path(target).stat().st_size > 44:
                         extracted = True
                         break
+                except subprocess.CalledProcessError as exc:
+                    err_tail = (exc.stderr or b'').decode('utf-8', errors='replace').strip()[-400:]
+                    LOGGER.warning('audio_file ffmpeg failed (rc=%s): %s', exc.returncode, err_tail)
+                    last_err = exc
                 except (OSError, subprocess.SubprocessError) as exc:
                     last_err = exc
             if not extracted and pyav_available():
@@ -707,17 +776,23 @@ def ensure_faster_whisper_model(model_name: str, model_dir: Path | None = None, 
            for name, min_bytes in FASTER_WHISPER_FILES):
         return target_dir
     target_dir.mkdir(parents=True, exist_ok=True)
-    with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(300.0, connect=20.0)) as http:
-        for name, min_bytes in FASTER_WHISPER_FILES:
-            dest = target_dir / name
-            if dest.is_file() and dest.stat().st_size >= min_bytes:
-                continue
-            last_error = None
-            downloaded_ok = False
-            for template in FASTER_WHISPER_MIRRORS:
-                url = template.format(model=model_name, filename=name)
-                part = target_dir / f'{name}.{uuid4().hex}.part'
-                try:
+    from ..net_proxy import system_proxy_url
+    for name, min_bytes in FASTER_WHISPER_FILES:
+        dest = target_dir / name
+        if dest.is_file() and dest.stat().st_size >= min_bytes:
+            continue
+        last_error = None
+        downloaded_ok = False
+        for template in FASTER_WHISPER_MIRRORS:
+            url = template.format(model=model_name, filename=name)
+            part = target_dir / f'{name}.{uuid4().hex}.part'
+            try:
+                with httpx.Client(
+                    follow_redirects=True,
+                    proxy=system_proxy_url(url),
+                    timeout=httpx.Timeout(300.0, connect=20.0),
+                    trust_env=False,
+                ) as http:
                     with http.stream('GET', url) as resp:
                         if resp.status_code != 200:
                             last_error = f'HTTP {resp.status_code}'
@@ -738,22 +813,22 @@ def ensure_faster_whisper_model(model_name: str, model_dir: Path | None = None, 
                                     if pct - last_reported >= 5 or pct == 100:
                                         last_reported = pct
                                         stage_progress(60 + pct * 12 // 100, f'首次下载本机 Whisper 模型（{pct}%）')
-                    if part.stat().st_size < min_bytes:
-                        last_error = f'文件大小异常（{part.stat().st_size}B）'
-                        part.unlink(missing_ok=True)
-                        continue
-                    os.replace(part, dest)
-                    downloaded_ok = True
-                    break
-                except HTTPException:
+                if part.stat().st_size < min_bytes:
+                    last_error = f'文件大小异常（{part.stat().st_size}B）'
                     part.unlink(missing_ok=True)
-                    raise
-                except Exception as exc:
-                    part.unlink(missing_ok=True)
-                    last_error = f'{type(exc).__name__}: {exc}'
-                    LOGGER.warning('Failed downloading %s from %s: %s', name, url, last_error)
-            if not downloaded_ok:
-                raise RetryableTranscriptError(f'本机 Whisper 模型下载失败（{name}：{last_error or "网络异常"}），等待自动重试')
+                    continue
+                os.replace(part, dest)
+                downloaded_ok = True
+                break
+            except HTTPException:
+                part.unlink(missing_ok=True)
+                raise
+            except Exception as exc:
+                part.unlink(missing_ok=True)
+                last_error = f'{type(exc).__name__}: {exc}'
+                LOGGER.warning('Failed downloading %s from %s: %s', name, url, last_error)
+        if not downloaded_ok:
+            raise RetryableTranscriptError(f'本机 Whisper 模型下载失败（{name}：{last_error or "网络异常"}），等待自动重试')
     return target_dir
 
 
@@ -1600,7 +1675,7 @@ def polish_asr_transcript_with_meta(
     any_chunk_applied = False
     try:
         own_client = http_client is None
-        c = client(app, timeout=30) if own_client else http_client
+        c = client(app, timeout=30, target_url=model_cfg['base_url']) if own_client else http_client
         try:
             for chunk in chunks:
                 user_msg = f'{ref_header}待校验纠错的原始口播逐字稿：\n{chunk}'
@@ -1770,10 +1845,23 @@ def execute_transcript(app, key, prepared, audit):
                 audio = None
                 if saved_urls:
                     try:
-                        audio = read_platform_audio(http, saved_urls, media_path, audio_target, progress, platform=identity.platform)
+                        # Cached CDN links can expire; fail fast (<=25s, 10s/req) before refreshing fresh links from TikHub.
+                        audio = read_platform_audio(
+                            http,
+                            saved_urls,
+                            media_path,
+                            audio_target,
+                            progress,
+                            platform=identity.platform,
+                            transfer_seconds=25,
+                            request_timeout=10.0,
+                        )
                     except (IntegrationError, RetryableTranscriptError, MediaTooLarge, httpx.HTTPError):
-                        # Saved CDN link may have expired; fall back to refreshing fresh media URLs below.
+                        # Saved CDN link may have expired or pointed to a video-only stream; clear stale files and refresh.
                         audio = None
+                        media_path.unlink(missing_ok=True)
+                        Path(str(media_path) + '.part').unlink(missing_ok=True)
+                        Path(str(media_path) + '.url').unlink(missing_ok=True)
                         progress(15, '缓存直链已过期，正在刷新原视频下载线路')
                 if audio is None:
                     if not collection.get('enabled') or not collection.get('api_key_encrypted'):
@@ -1915,17 +2003,19 @@ def execute_transcript(app, key, prepared, audit):
             LOGGER.warning('Unexpected transcript failure for %s at %s (%s)', key, stage, type(exc).__name__)
             error = HTTPException(502, f'{stage}失败，请重试提取或手工补充逐字稿')
         has_partial_download = (cache_dir / 'original.media.part').is_file()
-        if not (keep_cache or (has_partial_download and error.status_code >= 500)):
-            cleanup_transcript_cache(app, key)
         final_failed = True
+        owned_run = False
         with app.state.Session() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             row = db.get(Record, key)
             if row and row.payload.get('token') == token:
+                owned_run = True
                 err_msg = str(error.detail.get('message') if isinstance(error.detail, dict) else error.detail or '')
                 record_failure(row, err_msg, retryable=error.status_code >= 500)
                 final_failed = row.payload.get('status') == 'failed'
                 db.commit()
+        if owned_run and not (keep_cache or (has_partial_download and error.status_code >= 500)):
+            cleanup_transcript_cache(app, key)
         if final_failed and credits_svc is not None and credits_op_id:
             err_msg = str(error.detail.get('message') if isinstance(error.detail, dict) else error.detail or '')
             credits_svc.settle_by_op_id(credits_op_id, success=False, error_message=err_msg)

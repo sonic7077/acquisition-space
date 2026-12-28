@@ -702,13 +702,16 @@ def enrich_writing_strategy_with_llm(
         return ctx
 
     from ..credits import post_chat_completions
+    from ..net_proxy import system_proxy_url
     transport = getattr(app.state, 'llm_routing_transport', None) or getattr(app.state, 'integration_transport', None)
+    proxy = None if (client is not None or transport is not None) else system_proxy_url(base_url)
     own_client = client is None
     http_client = client or httpx.Client(
         timeout=httpx.Timeout(25.0, connect=10.0),
         follow_redirects=False,
         trust_env=False,
         transport=transport,
+        proxy=proxy,
     )
 
     try:

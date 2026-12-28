@@ -58,7 +58,7 @@ def test_default_collection_options_match_new_saved_search_options(env):
         'platforms': ['douyin', 'xiaohongshu'],
         'keywords': '咨询服务',
         'pages': 1,
-        'max_videos': 20,
+        'max_videos': 5,
         'per_word_limit': 10,
         'comment_pages': 1,
         'comment_limit': None,
@@ -68,7 +68,7 @@ def test_default_collection_options_match_new_saved_search_options(env):
         'publish_time': 'platform_default',
         'douyin_search_mode': 'general',
         'douyin_label_type': '1',
-        'duration_filter': 'all',
+        'duration_filter': 'medium',
         'xhs_note_type': '不限',
         'filter_min_likes': 0,
         'filter_min_comments': 0,
@@ -79,8 +79,8 @@ def test_default_collection_options_match_new_saved_search_options(env):
         'persona_exclude_terms': [],
         'keywords_list': ['咨询服务'],
         'fixed_search_calls': 2,
-        'dynamic_max_calls': 20,
-        'estimated_calls': 22,
+        'dynamic_max_calls': 10,
+        'estimated_calls': 12,
     }
     run_opts = run.json()['options']
     for k, v in expected.items():
@@ -604,7 +604,7 @@ def test_douyin_v3_low_fan_viral_mode(env):
     assert res['options']['fixed_search_calls'] == 1
     assert res['estimated_calls'] == 1
     run_collection_job(app, res['id'])
-    assert seen_bodies == [{'query': '老人保险', 'date_type': 0, 'label_type': 1, 'duration_type': 0}]
+    assert seen_bodies == [{'query': '老人保险', 'date_type': 0, 'label_type': 1, 'duration_type': 7}]
     mats = client.get('/api/records/materials').json()
     assert len(mats) == 1
     assert mats[0]['platform_id'] == '7714950392198661369'

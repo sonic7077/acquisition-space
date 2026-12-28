@@ -112,6 +112,29 @@ def test_oversize_long_video_falls_back_to_ffmpeg_direct_audio_stream(tmp_path, 
     assert any('直连音轨流式提取' in s for _, s in stages)
 
 
+def test_stream_platform_audio_includes_httpproxy_protocol_whitelist(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured['cmd'] = cmd
+        captured['env'] = kwargs.get('env') or {}
+        Path(cmd[-1]).write_bytes(_make_wav_bytes(0.5))
+
+    from pathlib import Path
+    monkeypatch.setattr(transcript, 'ffmpeg_executable', lambda: '/usr/bin/ffmpeg')
+    monkeypatch.setattr(transcript.subprocess, 'run', fake_run)
+    wav_path = tmp_path / 'stream.wav'
+    out = transcript.stream_platform_audio(
+        'https://v5-dy-ov-experiment.zjcdn.com/long.mp4',
+        wav_path,
+        '抖音',
+    )
+    assert out == wav_path
+    wl_idx = captured['cmd'].index('-protocol_whitelist')
+    protocols = set(captured['cmd'][wl_idx + 1].split(','))
+    assert {'http', 'https', 'httpproxy', 'tls', 'tcp'}.issubset(protocols)
+
+
 def test_manual_transcript_paste_srt_and_upload_unlocks_material(tmp_path, monkeypatch):
     app, client, ip = _setup_client(tmp_path)
     monkeypatch.setattr(transcript, 'local_whisper', lambda: ('faster-whisper', 'base'))

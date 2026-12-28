@@ -95,6 +95,82 @@ def test_douyin_accepts_its_provider_returned_zjcdn_video_hosts():
     ]
 
 
+def test_douyin_prefers_pure_audio_track_and_skips_video_only_dash_variants():
+    urls = platform_detail('抖音', {'aweme_detail': {'video': {
+        'bit_rate_audio': [
+            {
+                'audio_meta': {
+                    'size': 12_671_148,
+                    'bitrate': 193_562,
+                    'format': 'dash',
+                    'media_type': 'audio',
+                    'url_list': {
+                        'main_url': 'https://v5-dy-ov-experiment.zjcdn.com/audio-192k.m4a',
+                        'backup_url': 'https://v3-dy-o.zjcdn.com/audio-192k.m4a',
+                        'fallback_url': 'https://www.douyin.com/aweme/v1/play/?video_id=abc',
+                    },
+                },
+            },
+            {
+                'audio_meta': {
+                    'size': 4_500_000,
+                    'bitrate': 64_000,
+                    'format': 'dash',
+                    'media_type': 'audio',
+                    'url_list': {
+                        'main_url': 'https://v5-dy-ov-experiment.zjcdn.com/audio-64k.m4a',
+                        'backup_url': 'https://v3-dy-o.zjcdn.com/audio-64k.m4a',
+                    },
+                },
+            },
+        ],
+        'play_addr_h264': {
+            'data_size': 138_788_768,
+            'url_list': ['https://v5-dy-ov-experiment.zjcdn.com/orig-138mb.mp4'],
+        },
+        'bit_rate': [
+            {
+                'bit_rate': 504_351,
+                'format': 'dash',
+                'video_extra': '{"format":"dash"}',
+                'play_addr': {'data_size': 33_018_156, 'url_list': ['https://v5-dy-ov-experiment.zjcdn.com/dash-video-only.mp4']},
+            },
+            {
+                'bit_rate': 555_092,
+                'format': 'mp4',
+                'play_addr': {'data_size': 36_340_070, 'url_list': ['https://v5-dy-ov-experiment.zjcdn.com/muxed-36mb.mp4']},
+            },
+        ],
+    }}})
+    assert urls[0] == 'https://v5-dy-ov-experiment.zjcdn.com/audio-64k.m4a'
+    assert urls[1] == 'https://v3-dy-o.zjcdn.com/audio-64k.m4a'
+    assert urls[2] == 'https://v5-dy-ov-experiment.zjcdn.com/muxed-36mb.mp4'
+    assert urls[3] == 'https://v5-dy-ov-experiment.zjcdn.com/orig-138mb.mp4'
+    assert 'https://v5-dy-ov-experiment.zjcdn.com/dash-video-only.mp4' not in urls
+
+
+def test_douyin_skips_dash_video_only_even_without_bit_rate_audio():
+    urls = platform_detail('抖音', {'aweme_detail': {'video': {
+        'play_addr': {'url_list': ['https://v3-dy-o.zjcdn.com/orig.mp4']},
+        'bit_rate': [
+            {
+                'bit_rate': 300_000,
+                'video_extra': '{"PktOffsetMap":"","format":"dash"}',
+                'play_addr': {'data_size': 10_000_000, 'url_list': ['https://v5-dy-ov-experiment.zjcdn.com/video-only-dash.mp4']},
+            },
+            {
+                'bit_rate': 500_000,
+                'format': 'mp4',
+                'play_addr': {'data_size': 15_000_000, 'url_list': ['https://v5-dy-ov-experiment.zjcdn.com/muxed-mp4.mp4']},
+            },
+        ],
+    }}})
+    assert urls == [
+        'https://v5-dy-ov-experiment.zjcdn.com/muxed-mp4.mp4',
+        'https://v3-dy-o.zjcdn.com/orig.mp4',
+    ]
+
+
 def test_local_whisper_reports_live_progress_before_process_exits(tmp_path):
     fake_whisper = tmp_path / 'fake_whisper.py'
     fake_whisper.write_text(dedent(r'''

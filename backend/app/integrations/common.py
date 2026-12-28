@@ -4,6 +4,7 @@ from threading import get_ident
 import httpx
 from sqlalchemy import select
 from ..db import Record, User, uid, now, as_record, business_today
+from ..net_proxy import system_proxy_url
 from ..security import can_record
 from ..permissions import has_feature
 
@@ -18,9 +19,14 @@ def config(app, section):
         return dict(row.payload.get(section, {})) if row else {}
 
 
-def client(app, *, timeout=50):
+def client(app, *, timeout=50, target_url: str = ''):
+    transport = getattr(app.state, 'integration_transport', None)
+    # Integration client primarily talks to CN-accelerated TikHub (api.tikhub.dev), domestic video CDNs,
+    # and Feishu; stay direct unless an explicit overseas target_url is supplied or ACQUISITION_HTTP_PROXY is set.
+    proxy = None if (transport is not None or not target_url) else system_proxy_url(target_url)
     return httpx.Client(
-        transport=getattr(app.state, 'integration_transport', None),
+        transport=transport,
+        proxy=proxy,
         timeout=httpx.Timeout(float(timeout), connect=15.0),
         follow_redirects=False,
         trust_env=False,

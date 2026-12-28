@@ -130,7 +130,7 @@ export default function Topics(
     [sortType, setSortType] = useState<'0' | '1' | '2' | 'comment' | 'collect'>('0'),
     [douyinSearchMode, setDouyinSearchMode] = useState<'video' | 'low_fan_v3' | 'general'>('general'),
     [douyinLabelType, setDouyinLabelType] = useState<'0' | '1' | '2' | '3' | '4'>('1'),
-    [durationFilter, setDurationFilter] = useState<'all' | 'short' | 'medium' | 'long'>('all'),
+    [durationFilter, setDurationFilter] = useState<'all' | 'short' | 'medium' | 'long'>('medium'),
     [lowFanOnly, setLowFanOnly] = useState(true),
     [publishMenuOpen, setPublishMenuOpen] = useState(false),
     [customDaysDraft, setCustomDaysDraft] = useState(''),

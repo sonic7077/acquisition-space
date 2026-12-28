@@ -386,8 +386,12 @@ def _post_writer_completion(
     for attempt in range(1, max_attempts + 1):
         try:
             # Fresh httpx.Client per attempt avoids reusing a half-closed keep-alive socket after disconnects.
+            from .net_proxy import system_proxy_url
+            transport = getattr(app.state, 'integration_transport', None)
+            proxy = None if transport is not None else system_proxy_url(base_url)
             with httpx.Client(
-                transport=getattr(app.state, 'integration_transport', None),
+                transport=transport,
+                proxy=proxy,
                 timeout=httpx.Timeout(180, connect=15),
                 follow_redirects=False,
                 trust_env=False,

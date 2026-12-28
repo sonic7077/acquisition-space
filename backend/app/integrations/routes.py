@@ -29,7 +29,7 @@ class SearchInput(BaseModel):
     publish_time: str = 'platform_default'
     douyin_search_mode: Literal['general', 'video', 'low_fan_v3'] = 'general'
     douyin_label_type: Literal['0', '1', '2', '3', '4'] = '1'
-    duration_filter: Literal['all', 'short', 'medium', 'long'] = 'all'
+    duration_filter: Literal['all', 'short', 'medium', 'long'] = 'medium'
     xhs_note_type: Literal['不限', '视频笔记', '普通笔记'] = '不限'
     filter_min_likes: int = Field(default=0, ge=0, le=10_000_000)
     filter_min_comments: int = Field(default=0, ge=0, le=1_000_000)

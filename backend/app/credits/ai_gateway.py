@@ -301,8 +301,10 @@ def post_chat_completions(
     headers = {'Authorization': f'Bearer {api_key}'}
     started = time.monotonic()
     transport = getattr(getattr(app, 'state', None), 'integration_transport', None) if app is not None else None
+    from ..net_proxy import system_proxy_url
+    proxy = None if (client is not None or transport is not None) else system_proxy_url(url)
     own_client = client is None
-    cli = client or httpx.Client(transport=transport, timeout=timeout, follow_redirects=False, trust_env=False)
+    cli = client or httpx.Client(transport=transport, proxy=proxy, timeout=timeout, follow_redirects=False, trust_env=False)
     status = 0
     body_json = None
     req_id = ''
