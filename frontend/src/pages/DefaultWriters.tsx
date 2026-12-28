@@ -20,6 +20,8 @@ function isCustomerArchiveDoc(doc: Row): boolean {
     cid === 'customers' ||
     cid.startsWith('customers-') ||
     cid.startsWith('customer-') ||
+    cpath === '客户档案' ||
+    cpath.startsWith('客户档案/') ||
     cpath === '7-客户档案' ||
     cpath.startsWith('7-客户档案/') ||
     Boolean(doc?.crm_customer_id)

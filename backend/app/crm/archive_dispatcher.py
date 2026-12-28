@@ -1284,7 +1284,7 @@ def unpack_and_dispatch_zip_archive(
         if inner_text and len('\n'.join(zip_excerpt_parts)) < 9000:
             zip_excerpt_parts.append(f'### [{cat_label}] {inner_path}\n{inner_text[:1200]}')
 
-        # Archive every unpacked file individually in Shared KB `7-客户档案/<客户名>` under its exact category
+        # Archive every unpacked file individually in Shared KB `客户档案/<客户名>` under its exact category
         safe_slug = re.sub(r'[\\/]+', '_', inner_path).strip('_')[:100]
         doc_path_override = f"files/{cat_label}/[{zip_stem}]_{safe_slug}.md" if cat_key != 'image' else f"images/[{zip_stem}]_{safe_slug}.md"
         inner_ctx = f'解压自压缩包「{zip_name}」（路径：{inner_path}）' + (f'；{context_note}' if context_note else '')

@@ -9640,11 +9640,56 @@ button.crm-customer-item,
 }
 .wb-status-tile {
   padding: 12px 14px;
-  border: 1px solid #e4ecf5;
+  border: 1.5px solid #e4ecf5;
   border-radius: 10px;
   background: #f8fafc;
   display: grid;
-  gap: 4px;
+  gap: 5px;
+  align-content: start;
+  transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
+}
+.wb-status-tile.is-passed {
+  background: linear-gradient(135deg, #ecfdf5 0%, #f0fdfa 100%);
+  border-color: #34d399;
+  box-shadow: 0 2px 10px rgba(16, 185, 129, 0.12);
+}
+.wb-status-tile.is-pending {
+  background: #fffbeb;
+  border: 1.5px dashed #f59e0b;
+  box-shadow: 0 2px 8px rgba(245, 158, 11, 0.08);
+}
+.wb-status-tile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.wb-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.wb-status-badge.is-passed {
+  background: #d1fae5;
+  color: #047857;
+  border: 1px solid #6ee7b7;
+}
+.wb-status-badge.is-pending {
+  background: #fef3c7;
+  color: #b45309;
+  border: 1px solid #fcd34d;
+}
+.wb-status-tile.is-passed strong {
+  color: #065f46;
+}
+.wb-status-tile.is-pending strong {
+  color: #92400e;
 }
 .wb-status-label {
   display: inline-flex;

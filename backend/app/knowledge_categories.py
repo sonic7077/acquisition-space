@@ -70,7 +70,7 @@ TREE = [
             node('production-images-video','短视频封面'),
         ]),
     ]),
-    node('customers', '7-客户档案', [
+    node('customers', '客户档案', [
         node('customers-unassigned', '未分类客户'),
     ]),
 ]
@@ -121,7 +121,18 @@ def _collect_tree_ids(nodes: list[dict]) -> set[str]:
 FRAMEWORK_IDS = frozenset(_collect_tree_ids(TREE))
 BUILTIN_RENAMES: dict[str, tuple[str, ...]] = {
     'product-annuity-fast': ('快返养老年金险',),
+    'customers': ('7-客户档案',),
 }
+
+
+def normalize_customer_kb_path(raw_path: str | None) -> str:
+    """Normalize legacy `7-客户档案` path prefix to `客户档案`."""
+    s = str(raw_path or '').strip()
+    if s == '7-客户档案':
+        return '客户档案'
+    if s.startswith('7-客户档案/'):
+        return '客户档案/' + s[len('7-客户档案/'):]
+    return s
 
 
 def flatten(nodes=TREE, parent='', parent_id=None, depth=1, in_images=False, in_customers=False):
@@ -161,13 +172,13 @@ def flatten(nodes=TREE, parent='', parent_id=None, depth=1, in_images=False, in_
 
 def is_customer_category(category_id: str | None, category_path: str | None = None) -> bool:
     cid = str(category_id or '').strip()
-    cpath = str(category_path or '').strip()
+    cpath = normalize_customer_kb_path(category_path)
     return (
         cid == CUSTOMER_ROOT_ID
         or cid.startswith('customers-')
         or cid.startswith('customer-')
-        or cpath == '7-客户档案'
-        or cpath.startswith('7-客户档案/')
+        or cpath == '客户档案'
+        or cpath.startswith('客户档案/')
     )
 
 
@@ -182,7 +193,7 @@ def sanitize_customer_dir_name(raw_name: str) -> str:
 
 
 def ensure_customer_category(db, user, wechat_name: str) -> dict:
-    """Create or reuse a per-customer leaf directory directly under 「7-客户档案」."""
+    """Create or reuse a per-customer leaf directory directly under 「客户档案」."""
     clean_name = sanitize_customer_dir_name(wechat_name)
     tree = get_user_tree(db, user)
     found = _find_node_with_ancestors(tree, CUSTOMER_ROOT_ID)
@@ -349,13 +360,31 @@ def ensure_framework_nodes(tree: list[dict]) -> tuple[list[dict], bool]:
     return working, (pruned or merged)
 
 
+def _migrate_legacy_customer_kb_paths(db) -> None:
+    """Idempotently rewrite legacy `7-客户档案` prefixes on existing KB docs & CRM customers to `客户档案`."""
+    for kind, field in (('knowledge', 'category_path'), ('crm_customer', 'kb_category_path')):
+        for rec in db.scalars(select(Record).where(Record.kind == kind)):
+            p = rec.payload if isinstance(rec.payload, dict) else None
+            if not p:
+                continue
+            raw_val = str(p.get(field) or '').strip()
+            if raw_val == '7-客户档案' or raw_val.startswith('7-客户档案/'):
+                rec.payload = {**p, field: normalize_customer_kb_path(raw_val)}
+
+
 def get_user_tree(db, user) -> list[dict]:
     row = db.get(Record, tree_scope_key(user))
     if row and isinstance(row.payload, dict) and isinstance(row.payload.get('tree'), list) and row.payload['tree']:
+        had_legacy_cust = any(
+            isinstance(n, dict) and n.get('id') == CUSTOMER_ROOT_ID and n.get('name') == '7-客户档案'
+            for n in row.payload['tree']
+        )
         repaired, changed = ensure_framework_nodes(row.payload['tree'])
         if changed:
             row.payload = {**row.payload, 'tree': repaired}
             row.updated_at = now()
+            if had_legacy_cust:
+                _migrate_legacy_customer_kb_paths(db)
             db.flush()
         return repaired
     return copy.deepcopy(TREE)
@@ -720,6 +749,8 @@ def migrate(db, Record):
         if key and key in custom_ids and key not in LEGACY_PRODUCTS and previous:
             if key in BUILTIN_RENAMES and any(old in previous for old in BUILTIN_RENAMES[key]):
                 row.payload = {**payload, 'category_path': CATEGORIES[key]['path']}
+            elif isinstance(previous, str) and (previous == '7-客户档案' or previous.startswith('7-客户档案/')):
+                row.payload = {**payload, 'category_path': normalize_customer_kb_path(previous)}
             continue
         # The product-only release unfiled general documents and moved five known
         # reference files to standard medical insurance. Restore only those moves.
@@ -742,3 +773,4 @@ def migrate(db, Record):
             row.payload = {**payload, **destination}
             if not original and previous:
                 row.payload = {**row.payload, 'previous_product_category': previous}
+    _migrate_legacy_customer_kb_paths(db)

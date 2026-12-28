@@ -1,4 +1,4 @@
-"""Comprehensive tests for parallel CRM system, shared KB `7-客户档案`, and WorkBuddy/WeChat sync."""
+"""Comprehensive tests for parallel CRM system, shared KB `客户档案`, and WorkBuddy/WeChat sync."""
 import os
 import pytest
 from datetime import date, timedelta
@@ -22,10 +22,10 @@ def test_crm_workbuddy_push_local_scan_kb_filing_and_privacy(tmp_path):
     with TestClient(app) as admin:
         _login(admin)
 
-        # 1. Knowledge Base has `7-客户档案` at the very end
+        # 1. Knowledge Base has `客户档案` at the very end
         cats = admin.get('/api/knowledge/categories').json()
         assert cats['tree'][-1]['id'] == 'customers'
-        assert cats['tree'][-1]['name'] == '7-客户档案'
+        assert cats['tree'][-1]['name'] == '客户档案'
 
         # 2. Generate personal WorkBuddy sync token & download Skill ZIP
         tok_res = admin.post('/api/crm/wechat-sync/token')
@@ -103,7 +103,7 @@ def test_crm_workbuddy_push_local_scan_kb_filing_and_privacy(tmp_path):
             assert push_dup.status_code == 200
             assert push_dup.json()['skipped_duplicate'] == 1
 
-        # 4. Shared KB now has `7-客户档案/张敏-抖音` containing her docs
+        # 4. Shared KB now has `客户档案/张敏-抖音` containing her docs
         cats_after = admin.get('/api/knowledge/categories').json()
         cust_root = next(n for n in cats_after['tree'] if n['id'] == 'customers')
         assert any(child['name'] == '张敏-抖音' for child in cust_root['children'])
@@ -121,15 +121,15 @@ def test_crm_workbuddy_push_local_scan_kb_filing_and_privacy(tmp_path):
         cust = approved.json()['customer']
         assert cust['wechat_name'] == '张敏-抖音'
         assert cust['source'] == '抖音'
-        assert cust['kb_category_path'] == '7-客户档案/张敏-抖音'
+        assert cust['kb_category_path'] == '客户档案/张敏-抖音'
 
-        # 6. Verify privacy guard: public writer search_documents() excludes `7-客户档案` by default
+        # 6. Verify privacy guard: public writer search_documents() excludes `客户档案` by default
         with app.state.Session() as db:
             docs = shared_documents(db)
             pub_hits = search_documents(docs, '张敏 甲状腺结节 百万医疗', include_customer_archives=False)
-            assert all('7-客户档案' not in (h.get('category_path') or '') for h in pub_hits)
+            assert all('客户档案' not in (h.get('category_path') or '') for h in pub_hits)
             crm_hits = search_documents(docs, '张敏 甲状腺结节 百万医疗', include_customer_archives=True)
-            assert any('7-客户档案/张敏-抖音' == h.get('category_path') for h in crm_hits)
+            assert any('客户档案/张敏-抖音' == h.get('category_path') for h in crm_hits)
 
         # 7. Test local directory scan on wx4-chat-reader layout
         wx_dir = tmp_path / 'wx_archive'
@@ -146,7 +146,7 @@ def test_crm_workbuddy_push_local_scan_kb_filing_and_privacy(tmp_path):
         sdata = scan.json()
         assert sdata['scanned'] == 1
         assert sdata['business_matched'] == 1
-        assert sdata['details'][0]['kb_category_path'] == '7-客户档案/林老板_小红书'
+        assert sdata['details'][0]['kb_category_path'] == '客户档案/林老板_小红书'
         assert sdata['details'][0]['source_guess'] == '小红书'
 
 
@@ -177,7 +177,7 @@ def test_crm_customer_360_medical_policy_product_recommend_and_dashboard(tmp_pat
         })
         assert c_res.status_code == 200, c_res.text
         cust_id = c_res.json()['id']
-        assert c_res.json()['kb_category_path'] == '7-客户档案/尹大玲'
+        assert c_res.json()['kb_category_path'] == '客户档案/尹大玲'
 
         # Add family member
         fm = admin.post(f'/api/crm/customers/{cust_id}/family-members', json={
@@ -991,7 +991,7 @@ def test_strict_wechat_contact_tag_recognition_and_direct_paste_overview(tmp_pat
 
 
 def test_kb_excludes_duplicate_chat_logs_and_archives_exchanged_files_and_images(tmp_path):
-    """Verify `7-客户档案/<客户名>` has ZERO duplicate daily chat text docs, purges legacy duplicate chat docs,
+    """Verify `客户档案/<客户名>` has ZERO duplicate daily chat text docs, purges legacy duplicate chat docs,
     and automatically archives exchanged images (`images/`) & files (`files/` + direct `/kb-files` upload).
     """
     import base64
@@ -1317,7 +1317,7 @@ def test_wechat_decrypt_skill_v12_categorized_file_archiving_and_crm_classificat
 
         # Verify `/api/knowledge` also exposes `file_category` & `file_category_label`
         all_kb = admin.get('/api/knowledge').json()
-        cust_kb = [r for r in all_kb if r.get('category_path') == '7-客户档案/赵总_分类测试']
+        cust_kb = [r for r in all_kb if r.get('category_path') == '客户档案/赵总_分类测试']
         assert len(cust_kb) == 5
         assert {r['file_category_label'] for r in cust_kb} == {
             '体检与医疗',
@@ -2160,7 +2160,7 @@ def test_crm_revamped_customer_schema_template_import_duplicate_alerts_and_smart
     1) Revamped Screenshot-4 customer fields (`customer_type`, `follow_level` A/B/C/D, `proposal_need`, `deal_status`, `communication_notes`);
     2) Exact duplicate customer name `409` prompt on manual creation & `allow_duplicate=True` override;
     3) `.xlsx` customer import template generation + filled `.xlsx` import with duplicate detection & `update_existing`;
-    4) Smart local folder sync matching local files into `7-客户档案/<客户名>` + full KB folder `.zip` export;
+    4) Smart local folder sync matching local files into `客户档案/<客户名>` + full KB folder `.zip` export;
     5) Batch medical report upload without `report_date` (auto date inference + long-screenshot tiling + Vision 502 failover);
     6) `wechat-4x-decrypt` v1.2.4 `标签 + 备注` fuzzy matching & duplicate display name detection.
     """
@@ -3066,7 +3066,14 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
     with TestClient(app) as admin:
         _login(admin)
 
-        # 1) Save live export rules via config PUT
+        # 1) Verify auto_push_after_export defaults to True before explicit config PUT
+        init_bundle = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
+        init_tok = init_bundle['sync_token']
+        with TestClient(app) as bot_init:
+            init_cfg = bot_init.get('/api/crm/bot/export-config', headers={'X-CRM-Sync-Token': init_tok}).json()
+            assert init_cfg['auto_push_after_export'] is True
+
+        # Save live export rules via config PUT
         out_dir = tmp_path / 'wx_out'
         put_r = admin.put(
             '/api/crm/wechat-sync/config',
@@ -3087,6 +3094,9 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
         assert 'scripts/run_crm_export.py' in bundle['files']
         assert 'crm-wechat-sync' in bundle['skill_trigger_prompt']
         assert token not in bundle['skill_trigger_prompt']
+        assert '7-客户档案' not in bundle['skill_trigger_prompt']
+        assert '7-客户档案' not in bundle['files']['SKILL.md']
+        assert '7-客户档案' not in bundle['files']['scripts/run_crm_export.py']
 
         # Verify `scripts/run_crm_export.py` & `scripts/crm_mcp_server.py` compile cleanly
         compile(bundle['files']['scripts/run_crm_export.py'], 'run_crm_export.py', 'exec')
@@ -3126,6 +3136,17 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
             assert mcp_cfg['tags'] == ['抖音', '保险顾问']
             assert mcp_cfg['auto_push_after_export'] is True
 
+            # 2b) Token-authenticated `/api/crm/bot/export-status` reports auto-sync failure to CRM UI
+            fail_r = bot.post(
+                '/api/crm/bot/export-status',
+                headers={'X-CRM-Sync-Token': token},
+                json={'status': 'failed', 'error': '模拟自动同步超时', 'phase': 'export'},
+            )
+            assert fail_r.status_code == 200, fail_r.text
+            cfg_after_fail = admin.get('/api/crm/wechat-sync/config').json()
+            assert cfg_after_fail['last_auto_sync_status'] == 'failed'
+            assert cfg_after_fail['last_auto_sync_error'] == '模拟自动同步超时'
+
             # 3) Token-authenticated `/api/crm/wechat-sync/sync-daily` with virtual `files`
             sync_r = bot.post(
                 '/api/crm/wechat-sync/sync-daily',
@@ -3151,6 +3172,9 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
             )
             assert sync_r.status_code == 200, sync_r.text
             assert sync_r.json()['customers_synced'] == 1
+            cfg_after_ok = admin.get('/api/crm/wechat-sync/config').json()
+            assert cfg_after_ok['last_auto_sync_status'] == 'succeeded'
+            assert cfg_after_ok['last_auto_sync_error'] == ''
 
     # 4) Install v2.0 Skill into isolated fake HOME and execute `run_crm_export.py` end-to-end against mocked decrypt scripts
     inst = workbuddy_bridge.install_workbuddy_crm_skill(

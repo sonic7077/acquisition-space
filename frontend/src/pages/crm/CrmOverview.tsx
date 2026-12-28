@@ -76,7 +76,7 @@ export default function CrmOverview(c: Ctx) {
           </h2>
           <p>
             与「获客空间」共用同一套知识库：自动读取 <code>1-老板说明书</code> 与 <code>2-产品库</code>，
-            微信聊天记录按微信通讯录标签精准识别、AI 剖析想法与意图，并按天自动导入客户跟进与 <code>7-客户档案</code>。
+            微信聊天记录按微信通讯录标签精准识别、AI 剖析想法与意图，并按天自动导入客户跟进与 <code>客户档案</code>。
           </p>
           <div className="crm-hero-actions">
             {c.can("crm-customers") && (
@@ -91,7 +91,7 @@ export default function CrmOverview(c: Ctx) {
             )}
             {c.can("knowledge") && (
               <button onClick={() => c.go("knowledge", "customers")}>
-                <BookOpen size={15} /> 打开 7-客户档案目录
+                <BookOpen size={15} /> 打开客户档案目录
               </button>
             )}
             <button onClick={() => void triggerWecomReminder()} disabled={sendingReminder}>
@@ -284,7 +284,7 @@ export default function CrmOverview(c: Ctx) {
 
       <Card
         title="最近 WorkBuddy / 微信聊天同步记录"
-        subtitle="每次同步自动按微信标签识别客户、分析想法与意图，并按天导入「客户档案与跟进」及共享知识库「7-客户档案」"
+        subtitle="每次同步自动按微信标签识别客户、分析想法与意图，并按天导入「客户档案与跟进」及共享知识库「客户档案」"
         action={
           c.can("crm-wechat-sync") ? (
             <button onClick={() => c.go("crm-wechat-sync")}>

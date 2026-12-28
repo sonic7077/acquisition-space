@@ -625,7 +625,7 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
     else:
         since_date = (date.today() - timedelta(days=lookback_days)).isoformat()
 
-    auto_push = bool(src.get("auto_push_after_export", False))
+    auto_push = bool(src.get("auto_push_after_export", True))
     if getattr(args, "push", False):
         auto_push = True
     elif getattr(args, "no_push", False):
@@ -1200,14 +1200,23 @@ def phase_export(args: argparse.Namespace) -> dict:
     state_file.write_text(json.dumps(state_obj, ensure_ascii=False, indent=2), encoding="utf-8")
 
     crm_push_result = None
+    auto_sync_error = ""
     if plan["auto_push_after_export"] and not pending_voice_contacts and not args.offline:
         try:
             crm_push_result = _push_folder_to_crm(plan, force=False)
+            if isinstance(crm_push_result, dict) and crm_push_result.get("ok") is False:
+                auto_sync_error = str(crm_push_result.get("error") or "自动同步导入 CRM 返回失败状态")
         except Exception as exc:
-            crm_push_result = {"ok": False, "error": str(exc)}
+            auto_sync_error = str(exc)
+            crm_push_result = {"ok": False, "error": auto_sync_error}
+        if auto_sync_error:
+            try:
+                _api_json("POST", "/api/crm/bot/export-status", {"status": "failed", "error": auto_sync_error}, timeout=15)
+            except Exception:
+                pass
 
     return {
-        "ok": True,
+        "ok": not bool(auto_sync_error),
         "phase": "export",
         "plan": plan,
         "decrypted_snapshot": fresh,
@@ -1217,10 +1226,16 @@ def phase_export(args: argparse.Namespace) -> dict:
         "pending_voice_contacts": pending_voice_contacts,
         "needs_voice_transcribe": len(pending_voice_contacts) > 0,
         "crm_push_result": crm_push_result,
+        "auto_sync_failed": bool(auto_sync_error),
+        "error": f"微信聊天已导出到本地，但自动同步导入 CRM 失败：{auto_sync_error}" if auto_sync_error else "",
         "next_step": (
-            "检测到待转写语音，请对 pending_voice_contacts 中每个 wav_path 调用 AudioTranscribe 并写入对应的 trans_path，完成后运行 `python scripts/run_crm_export.py --phase finalize --json` 回填语音并收尾。"
-            if pending_voice_contacts
-            else "导出已完成，无需语音补录。"
+            f"自动同步导入 CRM 失败：{auto_sync_error}，请向用户明确报错并提示检查 CRM 服务连通性或同步密钥。"
+            if auto_sync_error
+            else (
+                "检测到待转写语音，请对 pending_voice_contacts 中每个 wav_path 调用 AudioTranscribe 并写入对应的 trans_path，完成后运行 `python scripts/run_crm_export.py --phase finalize --json` 回填语音并自动导入 CRM。"
+                if pending_voice_contacts
+                else "导出与自动同步导入 CRM 已全部完成。"
+            )
         ),
     }
 
@@ -1253,26 +1268,37 @@ def phase_finalize(args: argparse.Namespace) -> dict:
         )
         reexported.append(r)
 
-    should_push = plan["auto_push_after_export"] or bool(saved_plan.get("auto_push_after_export"))
+    should_push = bool(saved_plan.get("auto_push_after_export", True)) or plan["auto_push_after_export"]
     if args.push:
         should_push = True
     elif args.no_push:
         should_push = False
 
     crm_push_result = None
+    auto_sync_error = ""
     if should_push and not args.offline:
         merged_plan = {**saved_plan, "out_dir": str(out_root), "since_date": since_date}
         try:
             crm_push_result = _push_folder_to_crm(merged_plan, force=False)
+            if isinstance(crm_push_result, dict) and crm_push_result.get("ok") is False:
+                auto_sync_error = str(crm_push_result.get("error") or "自动同步导入 CRM 返回失败状态")
         except Exception as exc:
-            crm_push_result = {"ok": False, "error": str(exc)}
+            auto_sync_error = str(exc)
+            crm_push_result = {"ok": False, "error": auto_sync_error}
+        if auto_sync_error:
+            try:
+                _api_json("POST", "/api/crm/bot/export-status", {"status": "failed", "error": auto_sync_error}, timeout=15)
+            except Exception:
+                pass
 
     return {
-        "ok": True,
+        "ok": not bool(auto_sync_error),
         "phase": "finalize",
         "reexported_count": len(reexported),
         "reexported": reexported,
         "crm_push_result": crm_push_result,
+        "auto_sync_failed": bool(auto_sync_error),
+        "error": f"语音回填已完成，但自动同步导入 CRM 失败：{auto_sync_error}" if auto_sync_error else "",
     }
 
 
@@ -1447,14 +1473,14 @@ TOOLS_SPEC = [
                 "result_summary": {"type": "string", "description": "向用户展示的执行结果摘要"},
                 "error_message": {"type": "string", "description": "失败时的错误详情（可选）"},
                 "synced_contacts": {"type": "integer", "description": "本次命中的客户数（可选）"},
-                "kb_docs_written": {"type": "integer", "description": "本次写入共享知识库 7-客户档案 的文档数（可选）"},
+                "kb_docs_written": {"type": "integer", "description": "本次写入共享知识库「客户档案」的文档数（可选）"},
             },
             "required": ["command_id", "status", "result_summary"],
         },
     },
     {
         "name": "crm_push_wechat_chats",
-        "description": "将微信聊天记录推送至 CRM 共享知识库「7-客户档案/<微信名称>」并生成 AI 检阅摘要。支持三种输入：1) 直接传 wechat_name + raw_text 文本；2) 传单个 file_path 文件；3) 传本地导出目录 archive_dir 并按 tags/contact/since_date 筛选。",
+        "description": "将微信聊天记录推送至 CRM 共享知识库「客户档案/<微信名称>」并生成 AI 检阅摘要。支持三种输入：1) 直接传 wechat_name + raw_text 文本；2) 传单个 file_path 文件；3) 传本地导出目录 archive_dir 并按 tags/contact/since_date 筛选。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1806,7 +1832,7 @@ def build_workbuddy_recurring_mcp_prompt() -> str:
         "请调用 crm-wechat-sync MCP 的 crm_pull_pending_commands 工具检查 CRM 网页端是否有待执行的微信导出或同步指令。"
         "如果没有待执行指令，直接回复「暂无新指令」即可结束；"
         "如果有待执行指令，请严格按照指令中的 prompt、保存目录(save_dir)、标签(tags)、客户/群名(contact_name)与起始日期(since_date)执行导出和整理，"
-        "完成后调用 crm_push_wechat_chats 将聊天记录写入 CRM 共享知识库「7-客户档案」，"
+        "完成后调用 crm_push_wechat_chats 将聊天记录写入 CRM 共享知识库「客户档案」，"
         "最后务必调用 crm_report_command_result 把 command_id、status 和执行摘要回报给 CRM 网页端。"
     )
 
@@ -1815,7 +1841,7 @@ def build_skill_trigger_prompt() -> str:
     """Return the clean 1-sentence WorkBuddy scheduled task / chat trigger for `crm-wechat-sync` v2.0."""
     return (
         "请使用 crm-wechat-sync 技能执行今天的 CRM 客户微信导出任务"
-        "（自动同步 CRM 最新保存的标签关键字、时间范围与导出目录，完整处理语音转写、图片解密与十类文件分类归档，按配置自动同步至 CRM）。"
+        "（自动同步 CRM 最新保存的标签关键字、时间范围与导出目录，完整处理语音转写、图片解密与十类文件分类归档，并自动同步导入 CRM 客户档案；若自动同步失败请明确报错提示）。"
     )
 
 
@@ -1826,14 +1852,14 @@ def build_skill_markdown(server_url: str, default_archive_dir: str = "") -> str:
 name: crm-wechat-sync
 display_name: CRM 微信客户聊天定时导出与同步
 display_name_en: CRM WeChat Client Daily Export & Sync
-description: 一键编排执行 CRM 客户微信 4.x 聊天记录导出、语音转文字、图片解密与十类往来文件分类归档，并支持导出后自动增量推送至 CRM「客户档案与跟进」与共享知识库「7-客户档案」。当用户或定时任务说"执行今天的 CRM 客户微信导出任务"、"同步微信客户聊天到 CRM"、"按标签导出微信客户记录"时使用。
+description: 一键编排执行 CRM 客户微信 4.x 聊天记录导出、语音转文字、图片解密与十类往来文件分类归档，并默认在导出后自动增量推送至 CRM「客户档案与跟进」与共享知识库「客户档案」。当用户或定时任务说"执行今天的 CRM 客户微信导出任务"、"同步微信客户聊天到 CRM"、"按标签导出微信客户记录"时使用。
 version: {WORKBUDDY_SKILL_VERSION}
 ---
 
 # CRM 微信客户聊天定时导出与同步（v{WORKBUDDY_SKILL_VERSION} 编排技能）
 
-本技能已封装完整的 6 步微信导出与 CRM 同步工作流，无需在定时任务里粘贴长指令。
-定时任务或对话中只需一句触发语即可自动读取 CRM 网页端最新保存的**标签关键字、时间范围、保存目录与自动推送开关**（也支持口头临时覆盖，如“导出最近 7 天带抖音标签的客户”）。
+本技能已封装完整的微信导出与 CRM 自动导入工作流，无需在定时任务里粘贴长指令。
+定时任务或对话中只需一句触发语即可自动读取 CRM 网页端最新保存的**标签关键字、时间范围与保存目录**，并在导出完成后**默认自动增量导入 CRM 客户档案**（也支持口头临时覆盖，如“导出最近 7 天带抖音标签的客户”）。
 
 ---
 
@@ -1841,16 +1867,16 @@ version: {WORKBUDDY_SKILL_VERSION}
 
 > 本技能脚本位于同目录 `scripts/run_crm_export.py`（零第三方依赖），会自动联动本机 `~/.workbuddy/skills/wechat-4x-decrypt`（v{WECHAT_DECRYPT_SKILL_VERSION}）。
 
-### 第 1 步：拉取 CRM 最新配置 & 环境预检（自动补装/升级依赖）
+### 1. 拉取 CRM 最新配置 & 环境预检（自动补装/升级依赖）
 
 ```bash
 python3 scripts/run_crm_export.py --phase check --json
 ```
 
 - 脚本会自动从 CRM（`{clean_url}`）读取最新配置（若离线则回退本机 `config.json`），自动检查并升级 `wechat-4x-decrypt` 至 `v{WECHAT_DECRYPT_SKILL_VERSION}`，补齐 Python 依赖，并探测微信 4.x `db_storage` 路径。
-- 若用户本次口头指定了临时条件，可在命令中透传覆盖参数：`--tags "抖音,视频号"`、`--days 3`、`--since 2026-12-20`、`--out-dir "{sample_dir}"`、`--push` 或 `--no-push`。
+- 若用户本次口头指定了临时条件，可在命令中透传覆盖参数：`--tags "抖音,视频号"`、`--days 3`、`--since 2026-12-20`、`--out-dir "{sample_dir}"`。
 
-### 第 2 步：每次强制重新解密最新微信数据库快照
+### 2. 每次强制重新解密最新微信数据库快照
 
 > **硬性规则**：每次执行都必须重新「提取密钥 + 解密」生成最新 `decrypted/` 快照，**严禁复用旧快照**（旧快照不包含当日最新消息）。
 
@@ -1859,9 +1885,9 @@ python3 scripts/run_crm_export.py --phase decrypt --json
 ```
 
 - **Windows**：自动完成密钥提取与全库解密。
-- **macOS**：若提示 `needs_sudo: true`，按返回的 `needs_sudo_command` 执行 `sudo` 解密（或参照 `wechat-4x-decrypt/SKILL.md` 第 3–4 节完成最新解密到 `plan.decrypted_dir`）。
+- **macOS**：若提示 `needs_sudo: true`，按返回的 `needs_sudo_command` 执行 `sudo` 解密（或参照 `wechat-4x-decrypt/SKILL.md` 完成最新解密到 `plan.decrypted_dir`）。
 
-### 第 3 步：一键编排导出（标签+备注筛选 + 图片解密 + 十类文件归档 + 语音准备 + 增量合并）
+### 3. 一键编排导出与默认自动导入 CRM
 
 ```bash
 python3 scripts/run_crm_export.py --phase export --json
@@ -1870,13 +1896,13 @@ python3 scripts/run_crm_export.py --phase export --json
 单条命令自动完成全部确定性操作：
 1. 严格调用 `query_contacts_by_tag.py` 从 `contact.db` 的「标签 + 备注」模糊匹配**个人联系人**（严禁搜聊天正文、严禁导出任何群聊 `*@chatroom`），自动检测完全重名联系人并分配 `export_folder_name`；
 2. 对每位命中联系人依次执行 `prepare_images.py`（解密 `.dat` 图片）、`prepare_files.py`（十类智能分类归档，严禁 `--flat`）、`prepare_voices.py`（准备语音）、`export_chat.py`（增量合并去重，严禁 `--overwrite` 或 `--no-files`）；
-3. 若 CRM 配置开启了 `auto_push_after_export`（或传入 `--push`）且无待转写语音，将自动增量推送至 CRM 客户档案与知识库。
+3. 若无待转写语音，默认自动将导出的客户聊天记录、图片与分类文件增量推送导入 CRM「客户档案与跟进」与知识库「客户档案」。若自动同步失败，脚本将返回 `ok: false` 与 `auto_sync_failed: true`，此时必须向用户**明确抛出失败提示与原因**，严禁报喜不报忧。
 
-### 第 4 步：语音转写回填（仅当有待转写语音时执行）& 汇报
+### 4. 语音转写回填（仅当有待转写语音时执行）& 自动导入汇报
 
-- 检查第 3 步 JSON 返回的 `pending_voice_contacts`：
-  - **若为空数组 `[]`**：直接跳过本步，向用户汇报结果即可。
-  - **若非空**：对每个待转写项中的 `wav_path` 调用 `AudioTranscribe` 工具转写，并将转写结果（保留 `[起,止,speaker]` 行首）写入对应的 `trans_path`（`trans_YYYY-MM-DD.txt`），全部写完后运行一次收尾命令回填语音并按配置自动推送 CRM：
+- 检查上一步 JSON 返回的 `pending_voice_contacts`：
+  - **若为空数组 `[]`**：直接向用户汇报结果（若 `auto_sync_failed: true` 必须明确突出失败提示）。
+  - **若非空**：对每个待转写项中的 `wav_path` 调用 `AudioTranscribe` 工具转写，并将转写结果（保留 `[起,止,speaker]` 行首）写入对应的 `trans_path`（`trans_YYYY-MM-DD.txt`），全部写完后运行收尾命令回填语音并自动推送导入 CRM：
     ```bash
     python3 scripts/run_crm_export.py --phase finalize --json
     ```
@@ -1889,7 +1915,7 @@ python3 scripts/run_crm_export.py --phase export --json
 1. 本次生效的配置来源（CRM 实时配置 / 本地缓存）、匹配关键字、时间范围与导出目录；
 2. 命中的个人客户名称、微信标签/备注及重名提醒（如有）；
 3. 导出消息、图片解密、十类文件归档与语音转写概况；
-4. 若开启自动推送 CRM，汇报本次同步的客户数、新增/更新跟进天数及知识库归档数。
+4. 自动同步导入 CRM 结果（同步客户数、新增/更新跟进天数及知识库归档数）；**若自动同步失败，必须在首行醒目抛出失败原因与排查建议**。
 
 ## 硬性安全边界
 
@@ -1924,7 +1950,7 @@ def build_skill_files_dict(
             "time_mode": str(defaults.get("time_mode") or "recent_days"),
             "lookback_days": int(defaults.get("lookback_days") or 1),
             "export_since_date": str(defaults.get("export_since_date") or ""),
-            "auto_push_after_export": bool(defaults.get("auto_push_after_export", False)),
+            "auto_push_after_export": bool(defaults.get("auto_push_after_export", True)),
             "notes": "本文件为模板；通过页面一键安装或一次性安装包安装后会自动生成 config.json。",
         },
         ensure_ascii=False,
@@ -2790,7 +2816,7 @@ def build_workbuddy_command_prompt(
         export_hint = f'使用 wx4-chat-reader 技能导出 {target_desc} {since_desc}聊天记录到 "{out_dir}"（wx_by_person.py {wx_flags}）'
     return (
         f"请{export_hint}，然后运行 crm-wechat-sync 技能中的 scripts/sync_to_crm.py {' '.join(script_flags)} "
-        "将聊天记录自动归纳并归档到 CRM 共享知识库「7-客户档案」，完成后向我汇报本次同步的客户列表和知识库目录。"
+        "将聊天记录自动归纳并归档到 CRM 共享知识库「客户档案」，完成后向我汇报本次同步的客户列表和知识库目录。"
     )
 
 
@@ -2925,7 +2951,7 @@ def run_workbuddy_export_command(
                 "error": f"保存目录 {target_dir} 内暂无聊天记录文件，请先放入导出文件或在 Windows 微信端触发导出。",
             }
 
-    # Step 3: Push filtered records to CRM shared Knowledge Base `7-客户档案/<微信名称>`
+    # Step 3: Push filtered records to CRM shared Knowledge Base `客户档案/<微信名称>`
     sync_script = Path.home() / ".workbuddy" / "skills" / "crm-wechat-sync" / "scripts" / "sync_to_crm.py"
     sync_cmd = [
         _find_python_for_script(),

@@ -189,7 +189,7 @@ export default function Dashboard(c: Ctx) {
                 <BookOpen size={14} /> 共享知识库（{stats.knowledge || 0} 份）
               </button>
               <button onClick={() => c.go("knowledge", "customers")}>
-                <Users size={14} /> 7-客户档案（{crm.customer_kb_docs_count || 0} 份）
+                <Users size={14} /> 客户档案（{crm.customer_kb_docs_count || 0} 份）
               </button>
             </div>
           )}
@@ -298,7 +298,7 @@ export default function Dashboard(c: Ctx) {
             <br />
             持续创造有价值的内容与客户信任。
           </h2>
-          <p>获客系统与客户关系管理系统共享同一套知识库：公域获客读「1~6」目录，私域客户按微信名称自动归档到末尾「7-客户档案」。</p>
+          <p>获客系统与客户关系管理系统共享同一套知识库：公域获客读「1~6」目录，私域客户按微信名称自动归档到末尾「客户档案」。</p>
           {c.can("knowledge") && (
             <button className="primary" onClick={() => c.go("knowledge")}>
               建立共享知识资产 <ArrowRight size={16} />
@@ -311,7 +311,7 @@ export default function Dashboard(c: Ctx) {
           <div className="graphic-card">
             <BookOpen size={25} />
             <span>共享知识底座</span>
-            <small>产品库 · 案例 · 7-客户档案</small>
+            <small>产品库 · 案例 · 客户档案</small>
           </div>
           <div className="graphic-card second">
             <BrainCircuit size={25} />

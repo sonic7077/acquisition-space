@@ -164,7 +164,7 @@ def upsert_customer_kb_doc(
     crm_doc_type: str = 'wechat_summary',
     extra_meta: dict[str, Any] | None = None,
 ) -> tuple[Record, dict[str, Any]]:
-    """Ensure `7-客户档案/<wechat_name>` exists in shared KB and create/update a document inside it."""
+    """Ensure `客户档案/<wechat_name>` exists in shared KB and create/update a document inside it."""
     dest = ensure_customer_category(db, user, wechat_name)
     clean_text = (text or '').strip()
     if not clean_text:
@@ -244,10 +244,10 @@ def purge_duplicate_chat_kb_docs(
     customer_id: str | None = None,
     category_id: str | None = None,
 ) -> int:
-    """Remove legacy duplicate pure-chat text docs (`wechat_daily` / `customer_intent_insight`) from `7-客户档案`.
+    """Remove legacy duplicate pure-chat text docs (`wechat_daily` / `customer_intent_insight`) from `客户档案`.
 
     Daily chat logs & AI mindset/intent summaries live exclusively in `跟进与沟通纪要` (`crm_followup`),
-    while `7-客户档案/<客户名>` focuses on files & images exchanged between the user and the customer.
+    while `客户档案/<客户名>` focuses on files & images exchanged between the user and the customer.
     """
     removed_ids: set[str] = set()
     for d in shared_documents(db, user):
@@ -300,7 +300,7 @@ def _remove_customer_kb_tree_nodes(
     remove_ids: set[str],
     remove_names_low: set[str],
 ) -> list[str]:
-    """Remove specified child folder nodes under `7-客户档案` in `knowledge_tree` (keeping `customers-unassigned`)."""
+    """Remove specified child folder nodes under `客户档案` in `knowledge_tree` (keeping `customers-unassigned`)."""
     if not remove_ids and not remove_names_low:
         return []
     tree = get_user_tree(db, user)
@@ -405,7 +405,7 @@ def delete_customer_cascade(
     remove_local_export_dir: bool = True,
 ) -> dict[str, Any]:
     """Delete a customer AND cascade-delete all associated follow-up texts, medical/policy/proposal records,
-    KB documents, `7-客户档案/<客户名>` KB folder, `crm_file` binaries on disk, and local export folder/files.
+    KB documents, `客户档案/<客户名>` KB folder, `crm_file` binaries on disk, and local export folder/files.
     """
     cp = dict(cust.payload or {})
     cust_id = cust.id
@@ -413,7 +413,7 @@ def delete_customer_cascade(
     cname = str(cp.get('name') or wname).strip()
     clean_wname = sanitize_customer_dir_name(wname) if wname else ''
     kb_cat_id = str(cp.get('kb_category_id') or '').strip()
-    kb_cat_path = str(cp.get('kb_category_path') or (f'7-客户档案/{clean_wname}' if clean_wname else '')).strip()
+    kb_cat_path = str(cp.get('kb_category_path') or (f'客户档案/{clean_wname}' if clean_wname else '')).strip()
 
     counts = {
         'followups_deleted': 0,
@@ -500,7 +500,7 @@ def delete_customer_cascade(
                     if client is not None:
                         client.delete_object(client.build_key(f'crm-files/{dname}'))
 
-    # Remove `7-客户档案/<客户名>` directory node from `knowledge_tree`
+    # Remove `客户档案/<客户名>` directory node from `knowledge_tree`
     rem_ids = {kb_cat_id} if kb_cat_id else set()
     rem_names = {clean_wname.lower()} if clean_wname else set()
     removed_tree_ids = _remove_customer_kb_tree_nodes(db, user, remove_ids=rem_ids, remove_names_low=rem_names)
@@ -541,7 +541,7 @@ def purge_untagged_customers(
     audit_fn=None,
 ) -> dict[str, Any]:
     """Purge ALL customers that were not recognized via WeChat Contact Labels (group chats or untagged contacts),
-    along with all their follow-up texts, KB docs, `7-客户档案/<名称>` folders, binary attachments, and local export folders.
+    along with all their follow-up texts, KB docs, `客户档案/<名称>` folders, binary attachments, and local export folders.
     """
     all_writable = [r for r in visible_crm(db, user, 'crm_customer') if can_record(db, user, r, write=True)]
     untagged_rows = [r for r in all_writable if not is_tag_sourced_customer(r.payload)]
@@ -566,7 +566,7 @@ def purge_untagged_customers(
         totals['files_deleted'] += res['files_deleted']
         totals['local_paths_deleted'].extend(res['local_paths_deleted'])
 
-    # Also prune any orphan `7-客户档案/<目录>` nodes & orphan KB docs that don't belong to any remaining tagged customer
+    # Also prune any orphan `客户档案/<目录>` nodes & orphan KB docs that don't belong to any remaining tagged customer
     kept_cat_ids = {str((r.payload or {}).get('kb_category_id') or '').strip() for r in kept_rows} - {''}
     kept_names_low = {
         sanitize_customer_dir_name(str((r.payload or {}).get('wechat_name') or (r.payload or {}).get('name') or '')).lower()
@@ -1050,7 +1050,7 @@ def archive_customer_exchange_media(
     category_hint: str = '',
     rel_path_hint: str = '',
 ) -> tuple[Record, dict[str, Any]]:
-    """Archive an exchanged file or image between user and customer into Shared KB `7-客户档案/<客户名>` with automatic categorization."""
+    """Archive an exchanged file or image between user and customer into Shared KB `客户档案/<客户名>` with automatic categorization."""
     cp = cust.payload or {}
     wname = str(cp.get('wechat_name') or cp.get('name') or '微信客户')
     safe_fname = PurePosixPath(file_name.replace('\\', '/')).name or '往来附件'
@@ -1366,7 +1366,7 @@ def collect_customer_kb_media_excerpts(
     category_id: str | None = None,
     limit: int = 12,
 ) -> list[dict[str, str]]:
-    """Gather extracted file & OCR'd image texts from a customer's `7-客户档案/<客户名>` KB folder for intent analysis."""
+    """Gather extracted file & OCR'd image texts from a customer's `客户档案/<客户名>` KB folder for intent analysis."""
     priority_cats = {'medical': 0, 'policy': 1, 'proposal': 2, 'identity_cert': 3, 'contract_finance': 4, 'spreadsheet': 5, 'image': 6}
     candidates: list[tuple[int, str, dict[str, str]]] = []
     for d in shared_documents(db, user):
@@ -1759,7 +1759,7 @@ def ingest_wechat_conversations(
     skip_filter: bool = False,
     audit_fn=None,
 ) -> dict[str, Any]:
-    """Run the 3-step WeChat/WorkBuddy ingestion pipeline -> Shared KB `7-客户档案/<微信名称>` + CRM review queue."""
+    """Run the 3-step WeChat/WorkBuddy ingestion pipeline -> Shared KB `客户档案/<微信名称>` + CRM review queue."""
     cfg_row = get_sync_config_row(db, user)
     cfg = dict(cfg_row.payload or {})
     effective_cfg = {**cfg, 'filter_mode': 'all'} if skip_filter else cfg
@@ -1824,7 +1824,7 @@ def ingest_wechat_conversations(
             continue
 
         stats['business_matched'] += 1
-        # Step 2: File into Shared Knowledge Base `7-客户档案 / <微信名称>`
+        # Step 2: File into Shared Knowledge Base `客户档案 / <微信名称>`
         summary_doc, dest = upsert_customer_kb_doc(
             db,
             user,
@@ -1974,7 +1974,7 @@ def ingest_wechat_daily_to_followups(
     audit_fn=None,
     progress_cb=None,
 ) -> dict[str, Any]:
-    """Split exported customer chats by calendar day (`YYYY-MM-DD`), analyze mindset/intent, and import directly into Customer Follow-ups + Shared KB `7-客户档案`."""
+    """Split exported customer chats by calendar day (`YYYY-MM-DD`), analyze mindset/intent, and import directly into Customer Follow-ups + Shared KB `客户档案`."""
     cfg_row = get_sync_config_row(db, user)
     cfg = dict(cfg_row.payload or {})
     owner_manual = get_owner_manual_context(db, user)
@@ -2214,7 +2214,7 @@ def ingest_wechat_daily_to_followups(
         latest_day = analysis_buckets[-1]['date']
         total_msgs = sum(int(b.get('message_count') or 0) for b in analysis_buckets)
 
-        # Ensure customer directory exists under `7-客户档案/<微信名称>` and purge any legacy duplicate pure-chat text docs
+        # Ensure customer directory exists under `客户档案/<微信名称>` and purge any legacy duplicate pure-chat text docs
         dest = ensure_customer_category(db, user, wname)
         if dest.get('created'):
             stats['kb_dirs_created'] += 1
@@ -2895,7 +2895,7 @@ def _build_default_wb_prompt(
         )
     except Exception:
         out_dir = save_dir or '~/wx_archive'
-        base = f'请导出微信聊天记录到 "{out_dir}" 并通过 crm-wechat-sync 同步到 CRM 共享知识库「7-客户档案」。'
+        base = f'请导出微信聊天记录到 "{out_dir}" 并通过 crm-wechat-sync 同步到 CRM 共享知识库「客户档案」。'
     if command_id:
         base += f'（完成后请通过 crm-wechat-sync MCP 的 crm_report_command_result 回报任务 {command_id} 的结果）'
     return base
@@ -3409,7 +3409,7 @@ def smart_sync_local_files_to_customer_kb(
     audit_fn=None,
 ) -> dict[str, Any]:
     """Scan a user-selected local folder (or browser-selected directory files) and smart-match files into
-    each matched customer's `7-客户档案/<客户名>` Shared Knowledge Base folder (unpacking ZIPs & classifying attachments).
+    each matched customer's `客户档案/<客户名>` Shared Knowledge Base folder (unpacking ZIPs & classifying attachments).
     """
     import base64
 
@@ -3770,7 +3770,7 @@ def build_customer_import_template_xlsx() -> bytes:
         ('成交状态', '选填（默认 未成交）。可选：未成交 / 跟进中 / 已出方案 / 核保中 / 已成交 / 已流失'),
         ('客户情况描述', '选填。记录家庭成员、健康情况、已有保障、预算与重点需求。'),
         ('沟通备注', '选填。填写后会自动同步生成该客户的首条跟进沟通记录。'),
-        ('共享知识库联动', '每位导入成功的客户将自动在「7-客户档案/<客户名>」下创建独立知识库目录。'),
+        ('共享知识库联动', '每位导入成功的客户将自动在「客户档案/<客户名>」下创建独立知识库目录。'),
     ]
     for r_idx, (k_txt, v_txt) in enumerate(guide_rows, start=1):
         ca = guide.cell(row=r_idx, column=1, value=k_txt)

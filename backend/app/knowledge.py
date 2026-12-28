@@ -279,7 +279,7 @@ def expand_uploads(files, ignored=None, *, file_store_dir: Path | None = None):
 
 
 def is_customer_archive_document(row) -> bool:
-    """Return True when a knowledge record belongs to CRM `7-客户档案` (unrelated to public content writers)."""
+    """Return True when a knowledge record belongs to CRM `客户档案` (unrelated to public content writers)."""
     if row is None:
         return False
     p = getattr(row, 'payload', None) or {}
@@ -299,7 +299,7 @@ def shared_documents(db, user=None):
 
 
 def writer_knowledge_documents(db, user=None):
-    """Shared knowledge pool for writers/content generation, strictly excluding private CRM `7-客户档案` records."""
+    """Shared knowledge pool for writers/content generation, strictly excluding private CRM `客户档案` records."""
     return [row for row in shared_documents(db, user) if not is_customer_archive_document(row)]
 
 
@@ -442,8 +442,11 @@ def build_knowledge_export_zip(
         zip_label = '全部知识库'
         scoped_cats = cats
 
-    # When exporting a single customer folder (`7-客户档案/<客户名>`), root the zip directly at `<客户名>/`
-    is_single_customer_export = bool(root_prefix.startswith('7-客户档案/') and '/' in root_prefix)
+    # When exporting a single customer folder (`客户档案/<客户名>` or legacy `7-客户档案/<客户名>`), root the zip directly at `<客户名>/`
+    from .knowledge_categories import normalize_customer_kb_path as _norm_cust_path
+
+    norm_root_prefix = _norm_cust_path(root_prefix)
+    is_single_customer_export = bool(norm_root_prefix.startswith('客户档案/') and '/' in norm_root_prefix)
 
     storage = getattr(app.state, 'storage', None)
     kb_files_dir = Path(app.state.data_dir) / 'knowledge-files'
@@ -453,9 +456,9 @@ def build_knowledge_export_zip(
     used_arcnames: set[str] = set()
 
     def _safe_rel_dir(cat_path: str) -> str:
-        raw_p = str(cat_path or '').strip().strip('/')
-        if is_single_customer_export and raw_p.startswith('7-客户档案/'):
-            raw_p = raw_p[len('7-客户档案/'):]
+        raw_p = _norm_cust_path(str(cat_path or '').strip().strip('/'))
+        if is_single_customer_export and raw_p.startswith('客户档案/'):
+            raw_p = raw_p[len('客户档案/'):]
         segs = [_sanitize_zip_seg(s) for s in raw_p.split('/') if s.strip()]
         return '/'.join(segs) if segs else (zip_label if is_single_customer_export else '未归类')
 
@@ -470,12 +473,12 @@ def build_knowledge_export_zip(
         # 2. Materialize all visible knowledge documents & original binaries strictly inside the target scope
         for doc in shared_documents(db, user):
             p = doc.payload or {}
-            cpath = str(p.get('category_path') or '').strip().strip('/')
-            matches_path = bool(root_prefix and (cpath == root_prefix or cpath.startswith(root_prefix + '/')))
+            cpath = _norm_cust_path(str(p.get('category_path') or '').strip().strip('/'))
+            matches_path = bool(norm_root_prefix and (cpath == norm_root_prefix or cpath.startswith(norm_root_prefix + '/')))
             matches_cust = bool(crm_customer_id and str(p.get('crm_customer_id') or '').strip() == crm_customer_id)
-            if root_prefix and not (matches_path or matches_cust):
+            if norm_root_prefix and not (matches_path or matches_cust):
                 continue
-            dir_arc = _safe_rel_dir(cpath if matches_path else root_prefix)
+            dir_arc = _safe_rel_dir(cpath if matches_path else norm_root_prefix)
             raw_bytes: bytes | None = None
             out_name = ''
 

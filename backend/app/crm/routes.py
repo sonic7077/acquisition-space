@@ -1498,7 +1498,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         c_name = str(cp.get('name') or cp.get('wechat_name') or '客户').strip()
         w_name = str(cp.get('wechat_name') or c_name).strip()
         cat_id = str(cp.get('kb_category_id') or '').strip()
-        cat_path = str(cp.get('kb_category_path') or f'7-客户档案/{sanitize_customer_dir_name(w_name)}').strip()
+        cat_path = str(cp.get('kb_category_path') or f'客户档案/{sanitize_customer_dir_name(w_name)}').strip()
         fname, zip_bytes = build_knowledge_export_zip(
             app,
             db,
@@ -1754,7 +1754,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     f_meta['extracted_text'] = f_txt
                     f_meta['extract_method'] = ex_method
             if ext_low != '.zip':
-                # Archive each uploaded photo/PDF/document individually in `7-客户档案/<客户名>` so batch uploads never overwrite each other
+                # Archive each uploaded photo/PDF/document individually in `客户档案/<客户名>` so batch uploads never overwrite each other
                 arch_doc, _ = archive_customer_exchange_media(
                     app,
                     db,
@@ -2896,7 +2896,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         user=Depends(current),
         db=Depends(get_db),
     ):
-        """Directly upload files or images exchanged between user and customer into `7-客户档案/<客户名>` with auto/explicit classification."""
+        """Directly upload files or images exchanged between user and customer into `客户档案/<客户名>` with auto/explicit classification."""
         cust = require_crm_row(db, user, customer_id, 'crm_customer', write=True)
         if not files:
             raise HTTPException(422, '请选择要归档的往来文件或图片')
@@ -3130,7 +3130,8 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             'since_date': computed_since,
             'export_since_date': export_since_date,
             'include_groups': False,
-            'auto_push_after_export': bool(p.get('auto_push_after_export', False)),
+            # Manual Step-3 import was removed: Step-2 automatic CRM push is now always enabled by default.
+            'auto_push_after_export': True,
             'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.0.0'),
             'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.4'),
             'skill_trigger_prompt': workbuddy_bridge.build_skill_trigger_prompt(),
@@ -3146,6 +3147,27 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         user, _ = _auth_cookie_or_sync_token(request, db)
         row = get_sync_config_row(db, user)
         return {**_build_export_config_payload(row.payload or {}), 'updated_at': row.updated_at}
+
+    @app.post('/api/crm/bot/export-status')
+    def post_bot_export_status(request: Request, data: dict, db=Depends(get_db)):
+        """Report automatic WorkBuddy export/sync status (succeeded/failed) so the CRM page surfaces errors immediately."""
+        user, _ = _auth_cookie_or_sync_token(request, db)
+        row = get_sync_config_row(db, user)
+        status_val = str((data or {}).get('status') or 'failed').strip().lower()
+        if status_val not in ('succeeded', 'failed', 'running'):
+            status_val = 'failed'
+        err_msg = str((data or {}).get('error') or '').strip()[:500]
+        summary_msg = str((data or {}).get('summary') or '').strip()[:500]
+        row.payload = {
+            **(row.payload or {}),
+            'last_auto_sync_status': status_val,
+            'last_auto_sync_error': err_msg if status_val == 'failed' else '',
+            'last_auto_sync_summary': summary_msg,
+            'last_auto_sync_at': now(),
+        }
+        row.updated_at = now()
+        db.flush()
+        return {'ok': True, 'status': status_val, 'last_auto_sync_at': row.payload['last_auto_sync_at']}
 
     @app.put('/api/crm/wechat-sync/config')
     def put_wechat_sync_config(data: dict, user=Depends(current), db=Depends(get_db)):
@@ -3222,7 +3244,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         cfg = dict(get_sync_config_row(db, user).payload or {})
         dir_path = str(cfg.get('local_export_dir') or '').strip()
         if not dir_path:
-            raise HTTPException(422, '请先在第 2 步设置微信聊天记录保存目录')
+            raise HTTPException(422, '请先设置微信聊天记录保存目录')
         if not server_can_read_dir(dir_path):
             return {
                 'ok': True,
@@ -3643,19 +3665,41 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 force=force,
             )
 
-        res = ingest_wechat_daily_to_followups(
-            app,
-            db,
-            user,
-            convs,
-            channel='folder_daily_sync',
-            since_date=since_date,
-            contact_filter=contact_filter,
-            required_tags=required_tags,
-            strict_tag_only=strict_tag_only,
-            force=force,
-            audit_fn=audit,
-        )
+        try:
+            res = ingest_wechat_daily_to_followups(
+                app,
+                db,
+                user,
+                convs,
+                channel='folder_daily_sync',
+                since_date=since_date,
+                contact_filter=contact_filter,
+                required_tags=required_tags,
+                strict_tag_only=strict_tag_only,
+                force=force,
+                audit_fn=audit,
+            )
+        except Exception as exc:
+            cfg_row.payload = {
+                **(cfg_row.payload or {}),
+                'last_auto_sync_status': 'failed',
+                'last_auto_sync_error': str(exc)[:500],
+                'last_auto_sync_at': now(),
+            }
+            cfg_row.updated_at = now()
+            db.commit()
+            raise
+        cfg_row.payload = {
+            **(cfg_row.payload or {}),
+            'last_auto_sync_status': 'succeeded',
+            'last_auto_sync_error': '',
+            'last_auto_sync_summary': (
+                f"同步客户 {res.get('customers_synced', 0)} 位 · 新增跟进 {res.get('days_created', 0)} 天 / 更新 {res.get('days_updated', 0)} 天 · 归档 {res.get('kb_docs_written', 0)} 份资料"
+            ),
+            'last_auto_sync_at': now(),
+        }
+        cfg_row.updated_at = now()
+        db.flush()
         res['ignored'] = ignored[:30]
         return res
 
@@ -3978,7 +4022,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         },
         {
             'name': 'crm_push_daily_wechat_chats',
-            'description': '将导出的客户微信聊天记录直接通过 MCP 传输给 CRM：系统自动按天（YYYY-MM-DD）导入「客户档案与跟进」，并深度分析客户的想法思路与真实沟通意图，同时归档至共享知识库 7-客户档案。',
+            'description': '将导出的客户微信聊天记录直接通过 MCP 传输给 CRM：系统自动按天（YYYY-MM-DD）导入「客户档案与跟进」，并深度分析客户的想法思路与真实沟通意图，同时归档至共享知识库「客户档案」。',
             'inputSchema': {
                 'type': 'object',
                 'properties': {

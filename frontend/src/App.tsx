@@ -1174,20 +1174,19 @@ export default function App() {
           <div className="page-title">
             <div>
               <h1>{pageHeading}</h1>
-              {page !== "crm-customers" && (
+              {page !== "crm-customers" && page !== "crm-wechat-sync" && (
                 <p>
                   {(
                     {
                       dashboard: "双平行系统总工作台：公域内容获客与私域客户经营共用一套知识库。",
                       leads: "按来源查看评论和咨询，从有效需求直接创建选题。",
-                      knowledge: "双系统共享知识库：获客内容与 CRM 客户档案（7-客户档案）统一沉淀、按权限协同。",
+                      knowledge: "双系统共享知识库：获客内容与 CRM 客户档案统一沉淀、按权限协同。",
                       settings: "统一管理模型、密钥与外部服务。",
                       "my-settings": "仅对当前账号有效的个人配置、专属声音克隆、禅境数字人、登录密码修改与微信公众号接入，数据独立隔离。",
                       "my-credits": "查看当前可用积分、进行中冻结、消费与充值流水，以及个人凭证操作明细。",
                       credits: "全平台成员与操作项积分消耗统计、外部供应商只读余额对账与规则配置。",
                       writers: "完善老板档案并生成老板说明书存入知识库，统一管理默认写手表达规则。",
                       "crm-overview": "掌控私域客户来源分布、S/A级高意向客户、今日待跟进清单与30天续保预警。",
-                      "crm-wechat-sync": "按微信通讯录标签精准导出客户聊天记录，AI 分析客户想法与意图并按天导入客户档案与知识库「7-客户档案」。",
                       "crm-resources": "从共享知识库收藏高频发客资料，一键复制发送给客户。",
                       "ops-corrections": "追踪客户对默认文案、短视频、排版及封面 Skill 生成结果的手动修改与参数改造，助力默认 Skill 持续优化。",
                     } as Row

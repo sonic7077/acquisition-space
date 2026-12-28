@@ -30,7 +30,7 @@ def test_leaf_required_and_preview_confirm_destination(env):
     roots=tree.json()['tree']
     assert [root['name'] for root in roots] == [
         '0-录音处理', '1-老板说明书', '2-产品库', '3-客户需求库',
-        '4-素材案例库', '5-方法论库', '6-内容生产', '7-客户档案',
+        '4-素材案例库', '5-方法论库', '6-内容生产', '客户档案',
     ]
     r=upload(c);assert r.status_code==200,r.text
     batch=r.json();assert batch['category_path']=='2-产品库/重疾险/长期/终身重疾险'
@@ -279,4 +279,50 @@ def test_export_zip_deduplicates_redundant_leading_category_segments(env):
         names = set(zf.namelist())
     assert '1-老板说明书/老板说明书/张总·老板说明书.md' in names
     assert '1-老板说明书/老板说明书/1-老板说明书/张总·老板说明书.md' not in names
-    assert '7-客户档案/未分类客户/files/体检与医疗/体检报告摘要.md' in names
+    assert '客户档案/未分类客户/files/体检与医疗/体检报告摘要.md' in names
+
+
+def test_legacy_7_customer_archive_auto_migrates_to_customer_archive(env):
+    """Legacy `7-客户档案` trees, KB docs, and CRM customer paths migrate seamlessly to `客户档案`."""
+    from backend.app.knowledge_categories import migrate as migrate_knowledge
+    app, client, _, _, _ = env
+    # Create a custom customer folder first so a team knowledge_tree row is persisted, then inject legacy `7-客户档案`
+    assert client.post('/api/knowledge/categories', json={'parent_id': 'customers', 'name': '王女士'}).status_code == 200
+    with app.state.Session.begin() as db:
+        owner = db.scalar(select(User)).id
+        tree_row = db.scalar(select(Record).where(Record.kind == 'knowledge_tree'))
+        assert tree_row is not None
+        legacy_tree = list(tree_row.payload['tree'])
+        wang_id = 'customers-wang'
+        for node in legacy_tree:
+            if node['id'] == 'customers':
+                node['name'] = '7-客户档案'
+                if node.get('children'):
+                    wang_id = node['children'][0]['id']
+        tree_row.payload = {**tree_row.payload, 'tree': legacy_tree}
+        db.add(Record(id='legacy-cust-doc', kind='knowledge', owner_id=owner, payload={
+            'title': '王女士体检原件',
+            'path': 'files/体检与医疗/王女士体检.md',
+            'text': '甲状腺结节记录',
+            'hash': 'legacy-cust-doc-hash',
+            'status': 'verified',
+            'category_id': wang_id,
+            'category_path': '7-客户档案/王女士',
+        }))
+        db.add(Record(id='legacy-crm-cust', kind='crm_customer', owner_id=owner, payload={
+            'name': '王女士',
+            'wechat_name': '王女士',
+            'kb_category_id': wang_id,
+            'kb_category_path': '7-客户档案/王女士',
+        }))
+        # Test startup migration path (`migrate(db, Record)`) directly
+        migrate_knowledge(db, Record)
+
+    cats = client.get('/api/knowledge/categories').json()
+    cust_root = next(n for n in cats['tree'] if n['id'] == 'customers')
+    assert cust_root['name'] == '客户档案'
+    doc = client.get('/api/knowledge/legacy-cust-doc').json()
+    assert doc['category_path'] == '客户档案/王女士'
+    with app.state.Session() as db:
+        crm_row = db.get(Record, 'legacy-crm-cust')
+        assert crm_row.payload['kb_category_path'] == '客户档案/王女士'

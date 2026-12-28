@@ -202,7 +202,13 @@ export default function Knowledge(
   const selectedPath = selectedInfo?.path;
   const isImageDirectorySelected = Boolean(selectedInfo?.is_image_dir || selected === 'production-images');
   const isCustomerDirectorySelected = Boolean(selectedInfo?.is_customer_dir || selected === 'customers');
-  const customerDocsCount = rows.filter((r) => r.category_path === '7-客户档案' || r.category_path?.startsWith('7-客户档案/')).length;
+  const customerDocsCount = rows.filter(
+    (r) =>
+      r.category_path === '客户档案' ||
+      r.category_path?.startsWith('客户档案/') ||
+      r.category_path === '7-客户档案' ||
+      r.category_path?.startsWith('7-客户档案/'),
+  ).length;
   const docCategories = categories.filter((item) => !item.is_image_dir);
   const treeCountRows = [...rows, ...kbImages];
   async function preview(files: FileList | null) {
@@ -293,7 +299,7 @@ export default function Knowledge(
           role="button"
           tabIndex={0}
           style={{ cursor: "pointer" }}
-          title="点击进入「7-客户档案」查看微信客户与 CRM 共享知识档案"
+          title="点击进入「客户档案」查看微信客户与 CRM 共享知识档案"
           onClick={() => selectDirectory("customers")}
           onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") selectDirectory("customers"); }}
         >

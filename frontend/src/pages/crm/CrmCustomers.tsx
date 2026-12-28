@@ -1288,7 +1288,7 @@ export default function CrmCustomers(
       if (custModal.mode === "create") {
         const created = await post("/crm/customers", payload);
         if (created?.id) {
-          c.notify("已保存客户并在共享知识库「7-客户档案」建立专属目录");
+          c.notify("已保存客户并在共享知识库「客户档案」建立专属目录");
           setCustModal(null);
           setCustDupConflict(null);
           loadList();
@@ -1862,7 +1862,7 @@ export default function CrmCustomers(
                 className="crm-btn-link"
                 href="/api/knowledge/export-zip?category_id=customers"
                 download
-                title="打包下载 7-客户档案 全部客户文件夹与原文件"
+                title="打包下载客户档案全部客户文件夹与原文件"
               >
                 <Download size={13} /> 打包下载客户知识库 (.zip)
               </a>
@@ -2308,7 +2308,7 @@ export default function CrmCustomers(
                     </p>
                     <p className="crm-row-sub">
                       共享知识库专属目录：
-                      <span className="crm-ui-path-text">{customer.kb_category_path || "7-客户档案"}</span>
+                      <span className="crm-ui-path-text">{String(customer.kb_category_path || "客户档案").replace(/^7-客户档案(?=\/|$)/, "客户档案")}</span>
                       {customer.last_chat_sync_at && <> · 上次同步：{customer.last_chat_sync_at}</>}
                     </p>
                     {customer.communication_notes && (
@@ -2833,7 +2833,7 @@ export default function CrmCustomers(
                     <span className="crm-row-sub">
                       自动检索共享知识库 <span className="crm-ui-path-text">2-产品库</span> 与{" "}
                       <span className="crm-ui-path-text">1-老板说明书</span>，方案同步归档至{" "}
-                      <span className="crm-ui-path-text">{customer.kb_category_path || "7-客户档案"}</span>
+                      <span className="crm-ui-path-text">{String(customer.kb_category_path || "客户档案").replace(/^7-客户档案(?=\/|$)/, "客户档案")}</span>
                     </span>
                     <button
                       type="button"
@@ -3952,7 +3952,7 @@ export default function CrmCustomers(
                 padding: "8px 10px",
               }}
             >
-              删除后将同步清除该客户的跟进与沟通纪要、家庭成员与体检报告、家庭保单、方案、知识库「7-客户档案」专属文件夹中的往来文件/图片，以及本地导出目录，且无法恢复。
+              删除后将同步清除该客户的跟进与沟通纪要、家庭成员与体检报告、家庭保单、方案、知识库「客户档案」专属文件夹中的往来文件/图片，以及本地导出目录，且无法恢复。
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button type="button" onClick={() => setDeleteTarget(null)} disabled={deleting}>
@@ -4104,7 +4104,7 @@ export default function CrmCustomers(
                 padding: "8px 10px",
               }}
             >
-              删除后将同步移除该客户体检原件及知识库「7-客户档案」中的对应附件文件，且无法恢复。如需同步更新上方的体检异常时间线总结，删除后可点击「重读原件 / 追加复查」。
+              删除后将同步移除该客户体检原件及知识库「客户档案」中的对应附件文件，且无法恢复。如需同步更新上方的体检异常时间线总结，删除后可点击「重读原件 / 追加复查」。
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button

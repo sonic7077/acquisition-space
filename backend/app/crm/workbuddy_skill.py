@@ -54,7 +54,7 @@ def build_workbuddy_skill_zip(
                     'time_mode': str(defaults.get('time_mode') or 'recent_days'),
                     'lookback_days': int(defaults.get('lookback_days') or 1),
                     'export_since_date': str(defaults.get('export_since_date') or ''),
-                    'auto_push_after_export': bool(defaults.get('auto_push_after_export', False)),
+                    'auto_push_after_export': bool(defaults.get('auto_push_after_export', True)),
                 },
                 ensure_ascii=False,
                 indent=2,

@@ -2,12 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import {
   AlertTriangle,
-  Download,
-  FolderSearch,
   FolderOpen,
   FolderPlus,
   KeyRound,
-  Upload,
   Copy,
   CheckCircle2,
   Sparkles,
@@ -22,7 +19,6 @@ import {
   ExternalLink,
   Rocket,
   Brain,
-  ArrowRight,
   Clock,
   X,
 } from "lucide-react";
@@ -32,16 +28,12 @@ import {
   post,
   probeLocalAgentHealth,
   put,
-  syncLocalWechatFolderDaily,
-  uploadWechatDailyFilesWithProgress,
   type LocalAgentHealthProbe,
   type Row,
-  type WechatDailySyncProgress,
 } from "../../api";
-import { Badge, Card, Empty, Field, Modal, fmt, getError } from "../../components/ui";
+import { Badge, Card, Field, Modal, fmt, getError } from "../../components/ui";
 import CartoonLoading from "../../components/CartoonLoading";
 import ExecutorNodesPanel from "../../components/ExecutorNodesPanel";
-import WechatSyncProgressBar from "../../components/WechatSyncProgressBar";
 import type { Ctx } from "../../context";
 
 const CHANNEL_LABEL: Record<string, string> = {
@@ -56,14 +48,6 @@ const CHANNEL_LABEL: Record<string, string> = {
 };
 
 const QUICK_TAGS = ["抖音", "小红书", "视频号", "保险咨询", "保险顾问", "高意向", "老客", "VIP"];
-
-const AUTO_IMPORT_STATUS_LABEL: Record<string, string> = {
-  succeeded: "导入成功",
-  no_changes: "无新增，已跳过",
-  running: "执行中",
-  failed: "执行失败",
-  dir_missing: "目录不可读/无文件",
-};
 
 function detectClientOs(): "windows" | "macos" {
   if (typeof navigator === "undefined") return "macos";
@@ -120,7 +104,7 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 const CRM_SKILL_VERSION = "2.0.0";
 const DECRYPT_SKILL_VERSION = "1.2.4";
 const SKILL_TRIGGER_PROMPT =
-  "请使用 crm-wechat-sync 技能执行今天的 CRM 客户微信导出任务（自动同步 CRM 最新保存的标签关键字、时间范围与导出目录，完整处理语音转写、图片解密与十类文件分类归档，按配置自动同步至 CRM）。";
+  "请使用 crm-wechat-sync 技能执行今天的 CRM 客户微信导出任务（自动同步 CRM 最新保存的标签关键字、时间范围与导出目录，完整处理语音转写、图片解密与十类文件分类归档，并自动同步导入 CRM 客户档案；若自动同步失败请明确报错提示）。";
 
 function splitFileMapByJsonBytes(filesMap: Record<string, string>, maxJsonBytes = 140_000): Record<string, string>[] {
   const entries = Object.entries(filesMap || {});
@@ -251,7 +235,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   const [runs, setRuns] = useState<Row[]>([]);
   const [newToken, setNewToken] = useState<string>("");
   const [busy, setBusy] = useState(false);
-  const [syncingDaily, setSyncingDaily] = useState(false);
   const [installingSkill, setInstallingSkill] = useState(false);
   const [pickingDir, setPickingDir] = useState(false);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
@@ -263,9 +246,8 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   const [bridgeSource, setBridgeSource] = useState<"agent" | "local_host" | "none">("none");
   const [installedCrmVerOverride, setInstalledCrmVerOverride] = useState<string>("");
   const [bootstrapUrl, setBootstrapUrl] = useState<string>("");
-  const [remoteMcpUrl, setRemoteMcpUrl] = useState<string>("");
 
-  // Step 2: Simple export condition builder for WorkBuddy scheduled task (strictly WeChat Contact Tag based)
+  // Export condition builder for WorkBuddy scheduled task (auto-imports to CRM by default)
   const todayDate = daysAgoDate(0);
   const [saveDir, setSaveDir] = useState("");
   const [timeMode, setTimeMode] = useState<"recent_days" | "since_date">("recent_days");
@@ -276,22 +258,25 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   const [customTagInput, setCustomTagInput] = useState("");
   const [deleteCustomTagTarget, setDeleteCustomTagTarget] = useState<string | null>(null);
   const [deletingCustomTag, setDeletingCustomTag] = useState<boolean>(false);
-  const [autoPushAfterExport, setAutoPushAfterExport] = useState<boolean>(false);
   const [savingExportRule, setSavingExportRule] = useState<boolean>(false);
   const [exportRuleSavedAt, setExportRuleSavedAt] = useState<string>("");
+  const [exportRuleError, setExportRuleError] = useState<string>("");
   const sinceDateInputRef = useRef<HTMLInputElement>(null);
 
   async function persistExportRules(patch: Row, toastMsg?: string) {
     setSavingExportRule(true);
+    setExportRuleError("");
     try {
-      const next = await put("/crm/wechat-sync/config", patch);
+      const next = await put("/crm/wechat-sync/config", { auto_push_after_export: true, ...patch });
       if (next) setCfg(next);
       setExportRuleSavedAt(
         new Date().toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }),
       );
       if (toastMsg) c.notify(toastMsg);
     } catch (e) {
-      if (toastMsg) c.notify(getError(e));
+      const errMsg = getError(e);
+      setExportRuleError(`自动同步规则保存失败：${errMsg}`);
+      c.notify(`自动同步规则失败：${errMsg}`);
     } finally {
       setSavingExportRule(false);
     }
@@ -314,58 +299,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
     void persistExportRules({ export_time_mode: "since_date", export_since_date: clean });
   }
 
-  // Step 3: Real-time folder sync & AI thought/intent + daily import results
-  const [dailySyncResult, setDailySyncResult] = useState<Row | null>(null);
-  const [syncProgress, setSyncProgress] = useState<WechatDailySyncProgress | null>(null);
-  const [forceResync, setForceResync] = useState(false);
-  const [autoImportTime, setAutoImportTime] = useState("09:30");
-  const [savingAutoImport, setSavingAutoImport] = useState(false);
-
-  async function saveAutoImport(patch: Row) {
-    setSavingAutoImport(true);
-    try {
-      const body: Row = { ...patch };
-      if (saveDir.trim()) body.local_export_dir = saveDir.trim();
-      if (patch.auto_import_enabled && !cfg?.auto_import_time) body.auto_import_time = autoImportTime || "09:30";
-      const next = await put("/crm/wechat-sync/config", body);
-      setCfg(next);
-      if (next?.auto_import_time) setAutoImportTime(String(next.auto_import_time));
-      c.notify(
-        next?.auto_import_enabled
-          ? `已开启每日 ${next.auto_import_time || autoImportTime} 自动导入（仅打标签客户）`
-          : "已关闭每日自动导入",
-      );
-    } catch (e) {
-      c.notify(getError(e));
-    } finally {
-      setSavingAutoImport(false);
-    }
-  }
-
-  async function handleAutoImportRunNow() {
-    setSavingAutoImport(true);
-    try {
-      if (saveDir.trim() && saveDir.trim() !== cfg?.local_export_dir) {
-        await put("/crm/wechat-sync/config", { local_export_dir: saveDir.trim() }).catch(() => {});
-      }
-      const res = await post("/crm/wechat-sync/auto-import/run-now", {});
-      c.notify(res?.message || (res?.started ? "已开始执行自动导入" : "未能启动自动导入"));
-      if (res?.started) {
-        window.setTimeout(() => {
-          api<Row>("/crm/wechat-sync/config").then(setCfg).catch(() => {});
-        }, 4000);
-        window.setTimeout(() => {
-          api<Row>("/crm/wechat-sync/config").then(setCfg).catch(() => {});
-        }, 20000);
-      }
-    } catch (e) {
-      c.notify(getError(e));
-    } finally {
-      setSavingAutoImport(false);
-    }
-  }
-
-  // Advanced / fallback tools
+  // Advanced / admin-only tools
   const [filterMode, setFilterMode] = useState("ai_business");
   const [whitelistText, setWhitelistText] = useState("");
   const [autoApprove, setAutoApprove] = useState(true);
@@ -376,9 +310,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   const [pasteRemark, setPasteRemark] = useState("");
   const [pasteTags, setPasteTags] = useState("");
   const [pasteText, setPasteText] = useState("");
-
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const dirInputRef = useRef<HTMLInputElement>(null);
 
   async function detectBridgeAndStatus() {
     const probe = await probeLocalAgentHealth(true).catch(() => null);
@@ -430,7 +361,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
     ])
       .then(([configData, runList, bundleData]) => {
         setCfg(configData);
-        if (configData.auto_import_time) setAutoImportTime(String(configData.auto_import_time));
         if (configData.local_export_dir) setSaveDir((cur) => cur || configData.local_export_dir);
         if (configData.export_time_mode === "recent_days" || configData.export_time_mode === "since_date") {
           setTimeMode(configData.export_time_mode);
@@ -441,7 +371,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         if (configData.export_since_date) {
           setSinceDate(String(configData.export_since_date));
         }
-        setAutoPushAfterExport(Boolean(configData.auto_push_after_export));
         setFilterMode(configData.filter_mode || "ai_business");
         const savedTags: string[] = Array.isArray(configData.whitelist_tags)
           ? configData.whitelist_tags.map((x: any) => String(x || "").trim()).filter(Boolean)
@@ -465,7 +394,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         setSkillPrompt(configData.summary_skill_prompt || "");
         setRuns(Array.isArray(runList) ? runList : []);
         if (bundleData?.bootstrap_url) setBootstrapUrl(String(bundleData.bootstrap_url));
-        if (bundleData?.remote_mcp_url) setRemoteMcpUrl(String(bundleData.remote_mcp_url));
       })
       .catch((e) => {
         setCfg((cur) => cur ?? {});
@@ -571,7 +499,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
           time_mode: timeMode,
           lookback_days: lookbackDays,
           export_since_date: timeMode === "since_date" ? sinceDate : "",
-          auto_push_after_export: autoPushAfterExport,
+          auto_push_after_export: true,
         };
         // Chunk requests strictly < 150 KB each so even older v3.4~v3.7.1 desktop Agents
         // (with a 256 KB HTTP body cap) install all files cleanly without JSON truncation!
@@ -698,7 +626,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
       export_time_mode: timeMode,
       export_lookback_days: lookbackDays,
       export_since_date: timeMode === "since_date" ? sinceDate : "",
-      auto_push_after_export: autoPushAfterExport,
+      auto_push_after_export: true,
     });
 
     // 3. Bring WorkBuddy to foreground (only ask local bridge to write clipboard if browser copy failed!)
@@ -740,86 +668,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
           ? `已复制定时导出指令到剪贴板，请手动打开本机 WorkBuddy 按 ${shortcut} 粘贴到「定时任务」中`
           : "未能自动复制并打开 WorkBuddy，请直接全选下方指令框复制",
       );
-    }
-  }
-
-  async function handleRealtimeFolderSync() {
-    const targetDir = saveDir.trim() || wbStatus?.default_suggested_dir || "";
-    if (!targetDir) {
-      c.notify("请先在第 2 步指定微信记录保存目录");
-      return;
-    }
-    setSyncingDaily(true);
-    setSyncProgress({
-      percent: 4,
-      stage: "reading_folder",
-      message: "正在扫描本地导出文件夹并读取客户聊天文件…",
-    });
-    try {
-      const res = await syncLocalWechatFolderDaily(
-        {
-          dir_path: targetDir,
-          since_date: timeMode === "since_date" ? sinceDate : daysAgoDate(Math.max(1, lookbackDays)),
-          required_tags: selectedTags,
-          include_groups: false,
-          force: forceResync,
-        },
-        (p) => setSyncProgress(p),
-      );
-      setDailySyncResult(res);
-      if (res?.sync_started_at) {
-        setCfg((cur) => ({ ...(cur || {}), last_sync_local_at: res.sync_started_at }));
-      }
-      if ((res?.customers_synced || 0) > 0) {
-        const dupWarns = Array.isArray(res?.duplicate_name_warnings) ? res.duplicate_name_warnings : [];
-        const dupHint = dupWarns.length > 0 ? ` ⚠️ 重名提示：${dupWarns[0]}` : "";
-        c.notify(
-          `同步完成（${res.sync_started_at || ""}）：已增量分析 ${res.customers_synced} 位有新聊天的客户，并按天导入客户跟进（新增 ${res.days_created || 0} 天 / 追加更新 ${res.days_updated || 0} 天${Number(res.customers_unchanged || 0) > 0 ? ` / ${res.customers_unchanged} 位无新内容已跳过` : ""}）！${dupHint}`,
-        );
-        loadAll();
-      } else {
-        c.notify(res?.message || "该目录下暂未发现新的客户聊天记录，请先让 WorkBuddy 执行一次导出");
-      }
-    } catch (e) {
-      setSyncProgress(null);
-      c.notify(getError(e));
-    } finally {
-      setSyncingDaily(false);
-    }
-  }
-
-  async function handleDailyFolderUpload(fileList: FileList | null) {
-    if (!fileList || !fileList.length) return;
-    setSyncingDaily(true);
-    setSyncProgress({
-      percent: 5,
-      stage: "uploading",
-      message: "正在上传所选聊天文件并解析日期分段…",
-    });
-    try {
-      const fd = new FormData();
-      for (const file of Array.from(fileList)) {
-        const rel = (file as any).webkitRelativePath || file.name;
-        fd.append("files", file, rel);
-      }
-      fd.append("include_groups", "false");
-      fd.append("since_date", timeMode === "since_date" ? sinceDate : "");
-      fd.append("force", String(forceResync));
-      const res = await uploadWechatDailyFilesWithProgress(fd, (p) => setSyncProgress(p));
-      setDailySyncResult(res);
-      if ((res?.customers_synced || 0) > 0) {
-        c.notify(
-          `导入完成：已分析 ${res.customers_synced} 位客户的想法与意图，并按天导入客户跟进（新增 ${res.days_created || 0} 天 / 更新 ${res.days_updated || 0} 天）！`,
-        );
-        loadAll();
-      }
-    } catch (e) {
-      setSyncProgress(null);
-      c.notify(getError(e));
-    } finally {
-      setSyncingDaily(false);
-      if (fileInputRef.current) fileInputRef.current.value = "";
-      if (dirInputRef.current) dirInputRef.current.value = "";
     }
   }
 
@@ -955,7 +803,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
       );
       if (res) {
         setLastResult(res);
-        setDailySyncResult(res);
         setPasteName("");
         setPasteRemark("");
         setPasteTags("");
@@ -1000,14 +847,27 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   );
   const anySkillNeedsUpdate = Boolean(decryptNeedsUpdate || crmNeedsUpdate);
   const bothSkillsReady = Boolean(decryptInstalled && !decryptNeedsUpdate && crmOrchestratorReady);
-  const oneclickInstallerUrl = `/api/crm/wechat-sync/oneclick-installer?os_type=${clientOs}&archive_dir=${encodeURIComponent(saveDir.trim())}`;
+
+  // 4 readiness tile pass/pending states (highlighted when passed, amber hint when pending)
+  const tileOsPassed = Boolean(wbStatus?.workbuddy_installed);
+  const tileSkillPassed = bothSkillsReady;
+  const tileDirPassed = Boolean(saveDir.trim());
+  const tileBridgePassed = bridgeSource === "local_host" || bridgeSource === "agent";
+
+  const autoSyncErrorMsg =
+    exportRuleError ||
+    (cfg?.last_auto_sync_status === "failed"
+      ? String(cfg.last_auto_sync_error || "自动同步导入 CRM 失败，请检查 WorkBuddy 与 CRM 连接状态")
+      : cfg?.last_auto_import_status === "failed"
+        ? String(cfg.last_auto_import_summary || "自动导入执行失败，请检查导出目录与同步配置")
+        : "");
+  const isAdmin = c.me.role === "admin";
 
   return (
     <>
-      {/* STEP 1: One-Click Install crm-wechat-sync v2.0 + wechat-4x-decrypt Skill into WorkBuddy */}
+      {/* One-Click Install crm-wechat-sync v2.0 + wechat-4x-decrypt Skill into WorkBuddy */}
       <Card
-        title={`第 1 步：一键安装 / 升级 WorkBuddy 同步技能（crm-wechat-sync v${CRM_SKILL_VERSION}）`}
-        subtitle={`将完整的 6 步微信导出与同步工作流封装为 WorkBuddy 技能（联动 wechat-4x-decrypt v${DECRYPT_SKILL_VERSION}），自动读取 CRM 最新标签/天数/目录，定时任务只需一句话即可触发`}
+        title={`一键安装 / 升级 WorkBuddy 同步技能（crm-wechat-sync v${CRM_SKILL_VERSION}）`}
         action={
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button onClick={() => void detectBridgeAndStatus()}>
@@ -1020,26 +880,36 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             )}
             {c.can("knowledge") && (
               <button onClick={() => c.go("knowledge", "customers")}>
-                <BookOpen size={14} /> 7-客户档案知识库
+                <BookOpen size={14} /> 客户档案知识库
               </button>
             )}
           </div>
         }
       >
         <div className="wb-readiness-grid">
-          <div className="wb-status-tile">
-            <span className="wb-status-label">
-              <Monitor size={14} /> 当前本机系统
-            </span>
+          <div className={`wb-status-tile ${tileOsPassed ? "is-passed" : "is-pending"}`} data-testid="wb-tile-os">
+            <div className="wb-status-tile-head">
+              <span className="wb-status-label">
+                <Monitor size={14} /> 当前本机系统
+              </span>
+              <span className={`wb-status-badge ${tileOsPassed ? "is-passed" : "is-pending"}`}>
+                {tileOsPassed ? "✓ 已通过" : "待安装"}
+              </span>
+            </div>
             <strong>{wbStatus?.os_label || osDisplay}</strong>
-            <small>{wbStatus?.workbuddy_installed ? "已检测到本地 WorkBuddy 客户端" : "支持 Windows / macOS 微信 4.x"}</small>
+            <small>{tileOsPassed ? "已检测到本地 WorkBuddy 客户端" : "未检测到本机 WorkBuddy 客户端，请先安装并启动 WorkBuddy"}</small>
           </div>
-          <div className="wb-status-tile">
-            <span className="wb-status-label">
-              <Sparkles size={14} /> WorkBuddy 编排技能
-            </span>
-            <strong style={{ color: bothSkillsReady ? "#0f766e" : anySkillNeedsUpdate ? "#b45309" : undefined }}>
-              {bothSkillsReady
+          <div className={`wb-status-tile ${tileSkillPassed ? "is-passed" : "is-pending"}`} data-testid="wb-tile-skill">
+            <div className="wb-status-tile-head">
+              <span className="wb-status-label">
+                <Sparkles size={14} /> WorkBuddy 编排技能
+              </span>
+              <span className={`wb-status-badge ${tileSkillPassed ? "is-passed" : "is-pending"}`}>
+                {tileSkillPassed ? "✓ 已通过" : anySkillNeedsUpdate ? "待升级" : "待安装"}
+              </span>
+            </div>
+            <strong>
+              {tileSkillPassed
                 ? `crm-wechat-sync v${crmSkillVersion || CRM_SKILL_VERSION} 已就绪`
                 : crmSkillInstalled || decryptInstalled
                   ? `当前 v${crmSkillVersion || "1.x"}（可升级 v${CRM_SKILL_VERSION} 编排版）`
@@ -1049,25 +919,35 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
               内置 wechat-4x-decrypt v{decryptVersion || decryptTargetVersion} · 语音转写 / 图片解密 / 十类文件归档
             </small>
           </div>
-          <div className="wb-status-tile">
-            <span className="wb-status-label">
-              <FolderOpen size={14} /> 约定共享文件夹
-            </span>
-            <strong>{saveDir ? "已指定导出目录" : "待选择目录"}</strong>
-            <small style={{ wordBreak: "break-all" }}>{saveDir || wbStatus?.default_suggested_dir || "~/wx_archive"}</small>
+          <div className={`wb-status-tile ${tileDirPassed ? "is-passed" : "is-pending"}`} data-testid="wb-tile-dir">
+            <div className="wb-status-tile-head">
+              <span className="wb-status-label">
+                <FolderOpen size={14} /> 约定共享文件夹
+              </span>
+              <span className={`wb-status-badge ${tileDirPassed ? "is-passed" : "is-pending"}`}>
+                {tileDirPassed ? "✓ 已通过" : "待选择"}
+              </span>
+            </div>
+            <strong>{tileDirPassed ? "已指定导出目录" : "待选择目录"}</strong>
+            <small style={{ wordBreak: "break-all" }}>{saveDir || wbStatus?.default_suggested_dir || "请在下方选择或填写目录"}</small>
           </div>
-          <div className="wb-status-tile">
-            <span className="wb-status-label">
-              <Rocket size={14} /> 本机执行端助手
-            </span>
+          <div className={`wb-status-tile ${tileBridgePassed ? "is-passed" : "is-pending"}`} data-testid="wb-tile-bridge">
+            <div className="wb-status-tile-head">
+              <span className="wb-status-label">
+                <Rocket size={14} /> 本机执行端助手
+              </span>
+              <span className={`wb-status-badge ${tileBridgePassed ? "is-passed" : "is-pending"}`}>
+                {tileBridgePassed ? "✓ 已通过" : "待连接"}
+              </span>
+            </div>
             <strong>
               {bridgeSource === "agent"
-                ? `在线 v${agentProbe?.agent_version || "3.6.1"}`
+                ? `在线 v${agentProbe?.agent_version || "3.7.1"}`
                 : bridgeSource === "local_host"
                   ? "本机直连已就绪"
-                  : "可选（支持直接选文件夹）"}
+                  : "未连接本机执行端"}
             </strong>
-            <small>用于弹窗选目录与一键实时读取本地文件夹</small>
+            <small>{tileBridgePassed ? "已支持一键装技能与原生弹窗选目录" : "建议安装并启动本机执行端以启用弹窗选目录与一键装技能"}</small>
           </div>
         </div>
 
@@ -1075,7 +955,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
           <div className="wb-installer-copy">
             <strong>Skill v2.0 极简协作原理（一次配置，终身免改定时指令）：</strong>
             <p>
-              全部解密、标签+备注筛选、语音/图片/十类文件归档与增量合并逻辑均已封装进 <code>crm-wechat-sync</code> 技能；你在页面修改标签、天数或目录后自动同步至 CRM，<strong>WorkBuddy 定时任务只需保存一句话</strong>，无需再粘贴长命令或暴露密钥。
+              全部解密、标签+备注筛选、语音/图片/十类文件归档、增量合并与自动导入 CRM 逻辑均已封装进 <code>crm-wechat-sync</code> 技能；你在页面修改标签、天数或目录后自动同步至 CRM，<strong>WorkBuddy 定时任务只需保存一句话</strong>，无需再粘贴长命令或暴露密钥。
             </p>
           </div>
           <div className="wb-installer-actions">
@@ -1101,47 +981,16 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             >
               <Copy size={14} /> 复制一句话让 WorkBuddy 通过 MCP 自动安装
             </button>
-            <a className="crm-btn-link" href="/api/crm/wechat-sync/skill-package" download>
-              <Download size={14} /> 下载 Skill 压缩包 (.zip)
-            </a>
-            <a className="crm-btn-link" href={oneclickInstallerUrl} download>
-              <Download size={14} /> 免解压一键安装脚本（{clientOs === "windows" ? ".bat" : ".command"}）
-            </a>
           </div>
         </div>
-
-        {remoteMcpUrl && (
-          <details style={{ marginTop: 10 }}>
-            <summary className="crm-details-summary">
-              客户未装任何本地组件？展开查看远程 Streamable HTTP MCP 接入地址（让 WorkBuddy 通过纯 MCP 协议拉取并安装技能）
-            </summary>
-            <div style={{ marginTop: 8, display: "grid", gap: 6 }}>
-              <div className="crm-row-sub">
-                在客户 WorkBuddy 的 <code>~/.workbuddy/mcp.json</code> 中添加以下远程 HTTP MCP 后，WorkBuddy 即可在无任何本地前置脚本的情况下直接调用{" "}
-                <code>crm_install_wechat_decrypt_skill</code> 通过 MCP 协议传输并落盘安装 <code>wechat-4x-decrypt</code> 技能（第 2 步定时指令也已内置缺失技能首跑自动安装，跳过第 1 步也能自动补装）：
-              </div>
-              <pre className="crm-code-pre" style={{ margin: 0 }}>{`{
-  "mcpServers": {
-    "crm-wechat-remote": {
-      "type": "streamableHttp",
-      "url": "${remoteMcpUrl}"
-    }
-  }
-}`}</pre>
-            </div>
-          </details>
-        )}
       </Card>
 
-      {/* STEP 2: Configure Live Sync Rules -> 1-Line WorkBuddy Skill Trigger */}
-      <Card
-        title="第 2 步：设定导出目录与匹配关键字 → 一句话保存到 WorkBuddy 定时任务"
-        subtitle="所有配置实时同步至 CRM，crm-wechat-sync 技能每次执行时自动读取最新配置；后续修改标签、天数或目录无需再改动 WorkBuddy 定时任务"
-      >
+      {/* Configure Live Sync Rules -> 1-Line WorkBuddy Skill Trigger (Auto-Imports to CRM by Default) */}
+      <Card title="设定导出目录与匹配关键字 → 一句话保存到 WorkBuddy 定时任务">
         <div className="wb-commander-grid">
           <div className="wb-cmd-block">
             <div className="wb-cmd-step-title">
-              <span className="wb-step-num">1</span> 指定微信记录保存文件夹（WorkBuddy 导出到这里，CRM 从这里实时读取）
+              <span className="wb-step-num">1</span> 指定微信记录保存文件夹（WorkBuddy 导出到这里，并自动增量导入 CRM）
             </div>
             <div className="wb-dir-picker-row">
               <input
@@ -1248,9 +1097,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             </div>
 
             <div className="wb-tag-selector">
-              <div className="crm-row-sub">
-                点选或输入<strong>标签 / 备注关键字</strong>（可多选；只要客户的<strong>微信通讯录标签或通讯录备注中模糊包含所选关键字</strong>即命中，如选「抖音」自动命中标签「抖音客户」或备注「张女士-抖音重疾」；严禁搜聊天正文或导出群聊；留空则匹配所有打有微信标签或填写了备注的个人客户）：
-              </div>
               <div className="wb-tag-pills">
                 {Array.from(new Set([...QUICK_TAGS, ...customTags])).map((tag) => {
                   const active = selectedTags.includes(tag);
@@ -1325,26 +1171,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                   <Save size={13} /> {savingExportRule ? "保存中…" : "保存分组"}
                 </button>
               </div>
-              <label className="crm-checkbox-label" style={{ marginTop: 10 }}>
-                <input
-                  type="checkbox"
-                  checked={autoPushAfterExport}
-                  onChange={(e) => {
-                    const nextVal = e.target.checked;
-                    setAutoPushAfterExport(nextVal);
-                    void persistExportRules(
-                      { auto_push_after_export: nextVal },
-                      nextVal
-                        ? "已开启：WorkBuddy 导出完成后自动推送至 CRM 客户档案"
-                        : "已关闭导出后自动推送（改为第 3 步手动或定时读取）",
-                    );
-                  }}
-                  data-testid="wb-auto-push-toggle"
-                />
-                <span>
-                  <strong>导出完成后自动增量推送至 CRM 客户档案</strong>（开启后 WorkBuddy 导完聊天、图片与文件即直接导入客户档案与知识库，无需再手动点第 3 步按钮）
-                </span>
-              </label>
             </div>
           </div>
 
@@ -1352,7 +1178,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <strong style={{ fontSize: 13.5, color: "#0f766e" }}>
-                  WorkBuddy 定时任务极简指令（复制这一句话保存到 WorkBuddy「定时任务」即可，终身免改）：
+                  WorkBuddy 定时任务极简指令（复制这一句话保存到 WorkBuddy「定时任务」即可，导出后默认自动导入 CRM）：
                 </strong>
                 <span
                   style={{
@@ -1398,15 +1224,62 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
               {schedulePrompt}
             </pre>
             <div className="crm-row-sub" style={{ margin: 0, fontSize: 12, color: "#0f766e" }}>
-              当前生效配置（执行时自动从 CRM 拉取，不含明文密钥）：保存目录{" "}
+              当前生效配置：保存目录{" "}
               <code>{saveDir || wbStatus?.default_suggested_dir || "~/wx_archive"}</code> · 时间范围{" "}
               <strong>
                 {timeMode === "since_date" ? `从 ${sinceDate} 起` : `最近 ${lookbackDays} 天`}
               </strong>{" "}
               · 标签/备注关键字{" "}
-              <strong>{selectedTags.length > 0 ? selectedTags.join("、") : "全部已打标签/备注客户"}</strong> · 导出后自动推送 CRM{" "}
-              <strong>{autoPushAfterExport ? "已开启" : "未开启"}</strong>
+              <strong>{selectedTags.length > 0 ? selectedTags.join("、") : "全部已打标签/备注客户"}</strong> · 导出后默认自动同步导入 CRM
             </div>
+
+            {autoSyncErrorMsg && (
+              <div
+                role="alert"
+                data-testid="wb-auto-sync-error-banner"
+                style={{
+                  marginTop: 6,
+                  padding: "10px 12px",
+                  borderRadius: 8,
+                  background: "#fef2f2",
+                  border: "1px solid #fca5a5",
+                  color: "#b91c1c",
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: 8,
+                  fontSize: 12.5,
+                  lineHeight: 1.6,
+                }}
+              >
+                <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+                <div>
+                  <strong>自动同步失败提示：</strong>
+                  {autoSyncErrorMsg}
+                  {cfg?.last_auto_sync_at && (
+                    <span style={{ marginLeft: 8, color: "#991b1b" }}>（时间：{fmt(cfg.last_auto_sync_at)}）</span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {!autoSyncErrorMsg && cfg?.last_auto_sync_status === "succeeded" && cfg?.last_auto_sync_at && (
+              <div
+                style={{
+                  marginTop: 4,
+                  fontSize: 12,
+                  color: "#047857",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  flexWrap: "wrap",
+                }}
+              >
+                <CheckCircle2 size={13} />
+                <span>最近一次自动同步成功（{fmt(cfg.last_auto_sync_at)}）</span>
+                {cfg.last_auto_sync_summary && <span>· {cfg.last_auto_sync_summary}</span>}
+              </div>
+            )}
+
             <details style={{ marginTop: 4 }}>
               <summary className="crm-details-summary" style={{ fontSize: 12 }}>
                 尚未安装 v{CRM_SKILL_VERSION} 编排 Skill？展开查看完整兼容指令（备用）
@@ -1432,353 +1305,116 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         </div>
       </Card>
 
-      {/* STEP 3: One-Click Real-time Read Folder -> Mindset & Intent Analysis -> Per-Day Followup Import */}
-      <Card
-        title="第 3 步：一键实时读取文件夹 → AI 分析客户想法与意图 → 按天导入客户跟进"
-        subtitle="随时点击按钮读取上方文件夹中的客户聊天目录，自动剖析客户想法思路与真实意图，并将聊天记录按天（YYYY-MM-DD）导入「客户档案与跟进」"
-      >
-        <input
-          ref={dirInputRef}
-          type="file"
-          multiple
-          {...({ webkitdirectory: "", directory: "" } as any)}
-          style={{ display: "none" }}
-          onChange={(e) => void handleDailyFolderUpload(e.target.files)}
-        />
-        <input
-          ref={fileInputRef}
-          type="file"
-          multiple
-          accept=".zip,.md,.txt,.csv,.json"
-          style={{ display: "none" }}
-          onChange={(e) => void handleDailyFolderUpload(e.target.files)}
-        />
-
-        <div className="wb-cmd-footer" style={{ marginTop: 0 }}>
-          <div style={{ display: "grid", gap: 4 }}>
-            <div className="wb-cmd-summary">
-              读取目录：<code>{saveDir || wbStatus?.default_suggested_dir || "请先在上方选择目录"}</code>
-            </div>
-            <div className="crm-row-sub" style={{ margin: 0, fontSize: 12 }} data-testid="wb-last-sync-at">
-              读取范围：
-              {timeMode === "since_date"
-                ? `从 ${sinceDate} 起`
-                : `最近 ${lookbackDays} 天（从 ${daysAgoDate(Math.max(1, lookbackDays))} 起）`}
-              ；增量导入：每位客户只导入上次同步之后的新聊天，无新内容自动跳过
-              {cfg?.last_sync_local_at ? `；上次同步：${cfg.last_sync_local_at}` : ""}
-            </div>
-            <label className="crm-checkbox-label">
-              <input type="checkbox" checked={forceResync} onChange={(e) => setForceResync(e.target.checked)} />
-              <span>强制重新分析并合并刷新所选范围内的跟进记录（默认只增量导入上次同步之后的新聊天，以前的记录不会被覆盖）</span>
-            </label>
-          </div>
-
-          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="primary crm-primary-btn wb-run-btn"
-              onClick={() => void handleRealtimeFolderSync()}
-              disabled={syncingDaily}
-              data-testid="wb-run-command-btn"
-            >
-              <Brain size={16} />{" "}
-              {syncingDaily
-                ? `正在读取聊天记录并分析客户想法与意图… ${Math.round(syncProgress?.percent ?? 4)}%`
-                : "实时获取聊天记录 · 分析客户想法意图并按天导入跟进"}
-            </button>
-            <button type="button" onClick={() => dirInputRef.current?.click()} disabled={syncingDaily}>
-              <FolderSearch size={14} /> 手动选择客户文件夹导入
-            </button>
-            <button type="button" onClick={() => fileInputRef.current?.click()} disabled={syncingDaily}>
-              <Upload size={14} /> 上传导出文件 / ZIP
-            </button>
-          </div>
-        </div>
-
-        <WechatSyncProgressBar progress={syncProgress} />
-
-        {/* Scheduled daily auto-import */}
-        <div
-          data-testid="crm-auto-import-panel"
-          style={{
-            marginTop: 14,
-            padding: "12px 14px",
-            borderRadius: 10,
-            border: "1px solid #bae6fd",
-            background: "#f0f9ff",
-            display: "grid",
-            gap: 8,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-              <Clock size={15} style={{ color: "#0369a1" }} />
-              <strong style={{ fontSize: 13.5, color: "#0c4a6e" }}>每日定时自动导入</strong>
-              <label className="crm-checkbox-label" style={{ margin: 0 }}>
-                <input
-                  type="checkbox"
-                  checked={Boolean(cfg?.auto_import_enabled)}
-                  disabled={savingAutoImport}
-                  onChange={(e) => void saveAutoImport({ auto_import_enabled: e.target.checked })}
-                  data-testid="crm-auto-import-toggle"
-                />
-                <span>{cfg?.auto_import_enabled ? "已开启" : "未开启"}</span>
-              </label>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#334155" }}>
-                每天
-                <input
-                  type="time"
-                  value={autoImportTime}
-                  disabled={savingAutoImport}
-                  onChange={(e) => setAutoImportTime(e.target.value)}
-                  onBlur={() => {
-                    if (autoImportTime && autoImportTime !== (cfg?.auto_import_time || "09:30")) {
-                      void saveAutoImport({ auto_import_time: autoImportTime });
-                    }
-                  }}
-                  style={{ width: 110 }}
-                />
-                执行
-              </label>
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleAutoImportRunNow()}
-              disabled={savingAutoImport || !saveDir.trim()}
-              title="按自动导入规则立即执行一次（仅打标签客户、增量）"
-            >
-              <RefreshCw size={13} /> 立即执行一次
-            </button>
-          </div>
-          <div className="crm-row-sub" style={{ margin: 0, lineHeight: 1.6 }}>
-            到点自动读取上方保存目录，<strong>只导入打了微信标签的个人客户</strong>（自动忽略群聊），且只处理有新增聊天或文件的客户。建议设在 WorkBuddy
-            导出任务之后约 30 分钟（如导出 09:00 → 导入 09:30）。本地部署由服务端直接执行；线上版由本机执行端（Agent v3.6.3+）读取目录后推送。
-          </div>
-          {cfg?.last_auto_import_at && (
-            <div style={{ fontSize: 12.5, color: "#0f172a", display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-              <span className="crm-row-sub" style={{ margin: 0 }}>上次自动导入：{fmt(cfg.last_auto_import_at)}</span>
-              <span
-                className={
-                  "crm-chip " +
-                  (cfg.last_auto_import_status === "succeeded" || cfg.last_auto_import_status === "no_changes"
-                    ? "good"
-                    : cfg.last_auto_import_status === "running"
-                      ? "teal"
-                      : "warn")
-                }
-              >
-                {AUTO_IMPORT_STATUS_LABEL[String(cfg.last_auto_import_status || "")] || cfg.last_auto_import_status || "—"}
-              </span>
-              {cfg.last_auto_import_summary && <span>{cfg.last_auto_import_summary}</span>}
-            </div>
-          )}
-        </div>
-
-        {dailySyncResult && (
-          <div style={{ marginTop: 16, display: "grid", gap: 12 }}>
-            <div className="crm-sync-result-banner" style={{ margin: 0 }}>
-              <div>
-                <strong>
-                  <CheckCircle2 size={15} style={{ verticalAlign: "-2px", marginRight: 6, color: "#0f766e" }} />
-                  本次实时同步与意图分析结果：
-                </strong>
-                同步客户 <strong>{dailySyncResult.customers_synced ?? 0}</strong> 位（新建档案{" "}
-                <strong>{dailySyncResult.customers_created ?? 0}</strong> 位） · 按天新增跟进{" "}
-                <strong>{dailySyncResult.days_created ?? 0}</strong> 天 · 当日增量更新{" "}
-                <strong>{dailySyncResult.days_updated ?? 0}</strong> 天 · 未变化跳过{" "}
-                <strong>{dailySyncResult.days_unchanged ?? 0}</strong> 天 · 分类归档往来文件/图片至知识库{" "}
-                <strong>{dailySyncResult.kb_docs_written ?? 0}</strong> 份
-                {dailySyncResult.file_categories && Object.keys(dailySyncResult.file_categories).length > 0 && (
-                  <div className="crm-sync-detail-chips" style={{ marginTop: 6 }}>
-                    {Object.entries(dailySyncResult.file_categories as Record<string, number>).map(([catLbl, cnt]) => (
-                      <span key={catLbl} className="crm-chip teal">
-                        {catLbl} {cnt}
-                      </span>
-                    ))}
-                  </div>
-                )}
-                {dailySyncResult.message && <div className="crm-row-sub" style={{ marginTop: 4 }}>{dailySyncResult.message}</div>}
-              </div>
-            </div>
-
-            {Array.isArray(dailySyncResult.customers) && dailySyncResult.customers.length > 0 && (
-              <div style={{ display: "grid", gap: 12 }}>
-                {dailySyncResult.customers.map((item: Row) => {
-                  const ins = item.ai_insight || {};
-                  return (
-                    <div
-                      key={item.customer_id}
-                      style={{
-                        border: "1px solid #cbd5e1",
-                        borderRadius: 12,
-                        padding: "14px 16px",
-                        background: "#ffffff",
-                        display: "grid",
-                        gap: 8,
-                      }}
-                    >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                          <strong style={{ fontSize: 16 }}>{item.wechat_name}</strong>
-                          {item.is_new && <span className="crm-chip good">新建客户档案</span>}
-                          <span className="crm-chip teal">{ins.intent_level || "意图已识别"}</span>
-                          <span className="crm-row-sub">
-                            共 {item.message_count || 0} 条消息 · 按天导入 {(item.days || []).length} 天（
-                            {(item.days || []).slice(-5).join("、")}）
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          className="primary"
-                          onClick={() => c.go("crm-customers", item.customer_id)}
-                        >
-                          查看按天跟进档案 <ArrowRight size={13} />
-                        </button>
-                      </div>
-
-                      <div style={{ fontSize: 13, lineHeight: 1.65 }}>
-                        <div>
-                          <strong>客户想法与思路：</strong>
-                          {ins.thought_process || "已按天归档沟通内容"}
-                        </div>
-                        <div>
-                          <strong>真实沟通意图：</strong>
-                          {ins.intent_signals || "持续跟进沟通中"}
-                        </div>
-                        {Array.isArray(ins.key_concerns) && ins.key_concerns.length > 0 && (
-                          <div style={{ marginTop: 4 }}>
-                            <strong>核心顾虑 / 卡点：</strong>
-                            {ins.key_concerns.map((kc: string, idx: number) => (
-                              <span key={idx} className="crm-chip neutral" style={{ marginRight: 6 }}>
-                                {kc}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                        {ins.recommended_strategy && (
-                          <div style={{ color: "#0f766e", marginTop: 4 }}>
-                            <strong>下一步跟进策略：</strong>
-                            {ins.recommended_strategy}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-      </Card>
-
       {!cfg && <CartoonLoading compact text="正在加载配置…" />}
 
-      {/* Collapsible Advanced / Manual Paste Tools */}
-      <Card title="辅助工具与高级设置" subtitle="支持快速粘贴单段聊天归档、自定义 AI 总结提示词、同步密钥及查看同步历史">
-        <details>
-          <summary className="crm-details-summary" style={{ fontSize: 14, fontWeight: 600 }}>
-            展开快速粘贴单段聊天记录 / 高级 AI 规则与同步历史（最近 {runs.length} 条）
-          </summary>
+      {/* Admin-Only Collapsible Advanced / Manual Paste Tools */}
+      {isAdmin && (
+        <Card title="辅助工具与高级设置" subtitle="支持快速粘贴单段聊天归档、自定义 AI 总结提示词、同步密钥及查看同步历史">
+          <details>
+            <summary className="crm-details-summary" style={{ fontSize: 14, fontWeight: 600 }}>
+              展开快速粘贴单段聊天记录 / 高级 AI 规则与同步历史（最近 {runs.length} 条）
+            </summary>
 
-          <div style={{ display: "grid", gap: 18, marginTop: 14 }}>
-            {lastResult && (
-              <div className="crm-sync-result-banner" style={{ margin: 0 }}>
-                <div>
-                  <strong>粘贴导入完成：</strong>
-                  已分析客户 <strong>{lastResult.customers_synced ?? 1}</strong> 位 · 按天新增跟进{" "}
-                  <strong>{lastResult.days_created ?? 0}</strong> 天（更新 <strong>{lastResult.days_updated ?? 0}</strong> 天） · 写入知识库{" "}
-                  <strong>{lastResult.kb_docs_written ?? 0}</strong> 份文档
-                </div>
-              </div>
-            )}
-
-            <div className="two-columns">
-              <div style={{ display: "grid", gap: 10 }}>
-                <strong style={{ fontSize: 13 }}>
-                  <MessageSquarePlus size={14} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-                  快速粘贴单段微信聊天记录
-                </strong>
-                <div className="crm-form-row-3">
-                  <input
-                    placeholder="客户微信名称（必填，如：张敏）"
-                    value={pasteName}
-                    onChange={(e) => setPasteName(e.target.value)}
-                  />
-                  <input
-                    placeholder="微信备注（可选）"
-                    value={pasteRemark}
-                    onChange={(e) => setPasteRemark(e.target.value)}
-                  />
-                  <input
-                    placeholder="微信标签（如：抖音,重疾）"
-                    value={pasteTags}
-                    onChange={(e) => setPasteTags(e.target.value)}
-                  />
-                </div>
-                <textarea
-                  rows={3}
-                  placeholder="粘贴微信聊天记录正文（系统将自动分析客户想法与意图、按天导入「客户档案与跟进」，并归档到知识库 7-客户档案/<微信名称>）…"
-                  value={pasteText}
-                  onChange={(e) => setPasteText(e.target.value)}
-                />
-                <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-                  <button type="button" onClick={() => void generateToken()} disabled={busy}>
-                    <KeyRound size={14} /> {cfg?.has_sync_token ? "重置同步密钥" : "生成个人同步密钥"}
-                  </button>
-                  <button className="primary" onClick={() => void handlePasteImport()} disabled={busy}>
-                    <Sparkles size={14} /> 立即分析想法意图并按天入库
-                  </button>
-                </div>
-                {newToken && (
-                  <div className="crm-token-box">
-                    <code>{newToken}</code>
+            <div style={{ display: "grid", gap: 18, marginTop: 14 }}>
+              {lastResult && (
+                <div className="crm-sync-result-banner" style={{ margin: 0 }}>
+                  <div>
+                    <strong>粘贴导入完成：</strong>
+                    已分析客户 <strong>{lastResult.customers_synced ?? 1}</strong> 位 · 按天新增跟进{" "}
+                    <strong>{lastResult.days_created ?? 0}</strong> 天（更新 <strong>{lastResult.days_updated ?? 0}</strong> 天） · 写入知识库{" "}
+                    <strong>{lastResult.kb_docs_written ?? 0}</strong> 份文档
                   </div>
-                )}
-              </div>
+                </div>
+              )}
 
-              <div style={{ display: "grid", gap: 10, alignContent: "start" }}>
-                <Field label="自定义 AI 客户沟通总结与意图分析提示词">
-                  <textarea rows={3} value={skillPrompt} onChange={(e) => setSkillPrompt(e.target.value)} />
-                </Field>
-                <div>
-                  <button onClick={() => void saveConfig()} disabled={busy}>
-                    保存高级配置
-                  </button>
+              <div className="two-columns">
+                <div style={{ display: "grid", gap: 10 }}>
+                  <strong style={{ fontSize: 13 }}>
+                    <MessageSquarePlus size={14} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                    快速粘贴单段微信聊天记录
+                  </strong>
+                  <div className="crm-form-row-3">
+                    <input
+                      placeholder="客户微信名称（必填，如：张敏）"
+                      value={pasteName}
+                      onChange={(e) => setPasteName(e.target.value)}
+                    />
+                    <input
+                      placeholder="微信备注（可选）"
+                      value={pasteRemark}
+                      onChange={(e) => setPasteRemark(e.target.value)}
+                    />
+                    <input
+                      placeholder="微信标签（如：抖音,重疾）"
+                      value={pasteTags}
+                      onChange={(e) => setPasteTags(e.target.value)}
+                    />
+                  </div>
+                  <textarea
+                    rows={3}
+                    placeholder="粘贴微信聊天记录正文（系统将自动分析客户想法与意图、按天导入「客户档案与跟进」，并归档到知识库 客户档案/<微信名称>）…"
+                    value={pasteText}
+                    onChange={(e) => setPasteText(e.target.value)}
+                  />
+                  <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                    <button type="button" onClick={() => void generateToken()} disabled={busy}>
+                      <KeyRound size={14} /> {cfg?.has_sync_token ? "重置同步密钥" : "生成个人同步密钥"}
+                    </button>
+                    <button className="primary" onClick={() => void handlePasteImport()} disabled={busy}>
+                      <Sparkles size={14} /> 立即分析想法意图并按天入库
+                    </button>
+                  </div>
+                  {newToken && (
+                    <div className="crm-token-box">
+                      <code>{newToken}</code>
+                    </div>
+                  )}
+                </div>
+
+                <div style={{ display: "grid", gap: 10, alignContent: "start" }}>
+                  <Field label="自定义 AI 客户沟通总结与意图分析提示词">
+                    <textarea rows={3} value={skillPrompt} onChange={(e) => setSkillPrompt(e.target.value)} />
+                  </Field>
+                  <div>
+                    <button onClick={() => void saveConfig()} disabled={busy}>
+                      保存高级配置
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
 
-            {runs.length > 0 && (
-              <table>
-                <thead>
-                  <tr>
-                    <th>时间</th>
-                    <th>方式</th>
-                    <th>扫描会话</th>
-                    <th>同步客户</th>
-                    <th>写入知识库</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {runs.slice(0, 10).map((r) => (
-                    <tr key={r.id}>
-                      <td>{fmt(r.synced_at || r.created_at)}</td>
-                      <td>
-                        <Badge value={CHANNEL_LABEL[r.channel] || r.channel} />
-                      </td>
-                      <td>{r.scanned ?? 0}</td>
-                      <td>
-                        <strong>{r.customers_synced ?? r.business_matched ?? 0}</strong>
-                      </td>
-                      <td>{r.kb_docs_written ?? 0} 篇</td>
+              {runs.length > 0 && (
+                <table>
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>方式</th>
+                      <th>扫描会话</th>
+                      <th>同步客户</th>
+                      <th>写入知识库</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        </details>
-      </Card>
+                  </thead>
+                  <tbody>
+                    {runs.slice(0, 10).map((r) => (
+                      <tr key={r.id}>
+                        <td>{fmt(r.synced_at || r.created_at)}</td>
+                        <td>
+                          <Badge value={CHANNEL_LABEL[r.channel] || r.channel} />
+                        </td>
+                        <td>{r.scanned ?? 0}</td>
+                        <td>
+                          <strong>{r.customers_synced ?? r.business_matched ?? 0}</strong>
+                        </td>
+                        <td>{r.kb_docs_written ?? 0} 篇</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </details>
+        </Card>
+      )}
 
       {/* Same Local Agent Upgrade / Probe / Deploy / Repair Panel as OpsAccounts (#ops-accounts) */}
       <ExecutorNodesPanel

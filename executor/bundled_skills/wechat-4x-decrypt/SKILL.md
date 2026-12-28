@@ -409,7 +409,7 @@ python scripts/export_chat.py --decrypted-dir decrypted \
 **产出结构（幂等更新，重复运行自动清理旧副本并迁移到对应分类子目录）**
 - `<out>/files/<分类目录>/<YYYYMMDD_HHMMSS>_<我|对方>_<原文件名>`
 - `<out>/files/文件分类归档清单.md`（按十类分组汇总发送时间、发送方向、原件相对链接、文件大小、未缓存标记及聊天上下文，末尾附分享链接与合并转发清单）
-- `<out>/files/manifest.json`（供 `export_chat.py` 内嵌分类链接及 CRM 知识库 `7-客户档案` 自动按类归档）
+- `<out>/files/manifest.json`（供 `export_chat.py` 内嵌分类链接及 CRM 知识库 `客户档案` 自动按类归档）
 
 ---
 
