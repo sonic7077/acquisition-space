@@ -378,7 +378,7 @@ def test_generic_and_short_video_derivative_preserve_length_without_600_cap(env,
     gen_job = client.get('/api/jobs/' + gen_resp.json()['id']).json()
     assert gen_job['status'] == 'completed' and gen_job.get('draft_id')
 
-    generic_req = next(r for r in seen_requests if r.get('max_tokens', 0) > 1000)
+    generic_req = next(r for r in seen_requests if r.get('max_tokens', 0) >= 4000)
     generic_prompt = generic_req['messages'][1]['content']
     assert generic_req['max_tokens'] >= 6400
     assert '篇幅与信息密度硬要求' in generic_prompt

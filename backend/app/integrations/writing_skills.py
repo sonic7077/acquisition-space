@@ -245,7 +245,8 @@ def build_koubo_prompt_block(
         '\n【科普口播交付硬规则（gameworld-science-koubo 实战规范）】\n'
         '1. 全程第二人称大白话，先给故事/场景再给专业术语，术语首次出现须紧跟大白话解释。\n'
         '2. 标点与读音硬禁令：正文分号（；）必须为 0（改用句号或逗号）；正文禁用「核」字（如「核保」统一改为「看身体状况 / 能不能过」，「核心」改为「关键」，「核对」改为「对一下」）；不加小标题、不加内联注音。\n'
-        '3. 价格与合规红线：决策类费用只给量级（一年几百/几千）+ 合计上限 + 摊到每月换算，不虚构精确到十位的保费；严禁「一定赔/保证收益/绝对不会倒/肯定过」等绝对化承诺，不混用拒保/拒赔、中止/终止、保费/保额、报销/给付、等待期/犹豫期/宽限期。\n'
+        '3. 价格与合规红线：不虚构精确到十位的保费，严禁「一定赔/保证收益/绝对不会倒/肯定过」等绝对化承诺，不混用拒保/拒赔、中止/终止、保费/保额、报销/给付、等待期/犹豫期/宽限期；'
+        '不要在每段中间机械堆砌免责补丁（如「仅作演示」「不代表可以按月交」「问参保地经办人员」），只在结尾自然补一句提醒核对合同条款即可。\n'
         '4. 去 AI 指纹密度约束：全篇「不是 X，是 Y」翻转句式最多 1–2 次，「很多人/有人/大家」当台阶最多 1–2 次，「本质上/归根结底/说到底」最多 1 次，禁用「你值得」式收尾与「看到这里会愣一下」式假反应描写。\n'
         '5. 严禁出现他人品牌词（如「地球Online」「地球OL」「生产力Online」），拿不准的数字不编造，改用保守范围或标注〔核〕待人工核实。\n'
         '6. 篇幅比例与实操干货保留：上方骨架中各段标注的参考字数（如 200–300 字等）仅代表段落间的「相对占比」，绝不是正文总字数上限！'
@@ -804,7 +805,11 @@ def enrich_writing_strategy_with_llm(
                             + (f'本文核心切入重点：{focus}\n' if focus else '')
                             + block
                         )
-                        ctx['prompt'] += override_note
+                        prev_style_block = ctx.pop('_initial_style_block', '')
+                        if prev_style_block and prev_style_block in ctx['prompt']:
+                            ctx['prompt'] = ctx['prompt'].replace(prev_style_block, override_note, 1)
+                        else:
+                            ctx['prompt'] += override_note
                         strat = dict(ctx.get('writing_strategy') or {})
                         strat['style_pack'] = meta
                         ctx['writing_strategy'] = strat
@@ -884,7 +889,11 @@ def enrich_writing_strategy_with_llm(
                             + (f'本条口播钩子与切入角度：{angle}\n' if angle else '')
                             + block
                         )
-                        ctx['prompt'] += override_note
+                        prev_koubo_block = ctx.pop('_initial_koubo_block', '')
+                        if prev_koubo_block and prev_koubo_block in ctx['prompt']:
+                            ctx['prompt'] = ctx['prompt'].replace(prev_koubo_block, override_note, 1)
+                        else:
+                            ctx['prompt'] += override_note
                         strat = dict(ctx.get('writing_strategy') or {})
                         strat['koubo'] = meta
                         ctx['writing_strategy'] = strat
@@ -949,6 +958,7 @@ def apply_writing_skill_strategy(
         )
         if block:
             ctx['prompt'] += block
+            ctx['_initial_koubo_block'] = block
             strategy['koubo'] = meta
         if req_route == 'auto':
             ctx['strategy_routing_pending'] = {
@@ -1013,6 +1023,7 @@ def apply_writing_skill_strategy(
                 raise
         if block:
             ctx['prompt'] += block
+            ctx['_initial_style_block'] = block
             if bound_default_pack:
                 meta['from_writer_default'] = True
             if auto_matched_pack:
