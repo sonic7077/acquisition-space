@@ -191,7 +191,8 @@ export default function CrmOverview(c: Ctx) {
                       <span className="crm-chip neutral">{item.follow_level}</span>
                     </div>
                     <p className="crm-row-sub">
-                      来源：{item.source} · {item.summary || "点击查看历史跟进记录"}
+                      {item.source && item.source !== "微信私域" ? `来源：${item.source} · ` : ""}
+                      {item.summary || "点击查看历史跟进记录"}
                     </p>
                   </div>
                   <ArrowRight size={16} />

@@ -495,7 +495,7 @@ def infer_source_from_tags(
     clean_tags = [str(t).strip() for t in (wechat_tags or []) if str(t).strip()]
     remark_clean = str(wechat_remark or '').strip()
     if not clean_tags and not remark_clean:
-        return '微信私域'
+        return ''
     effective_rules = rules if rules else DEFAULT_SOURCE_TAG_RULES
     tag_haystack = ' '.join(clean_tags).lower()
     for rule in effective_rules:
@@ -510,7 +510,7 @@ def infer_source_from_tags(
             src = str(rule.get('source') or '').strip()
             if kw and src and kw in rem_low:
                 return src
-    return '微信私域'
+    return ''
 
 
 def infer_source_from_text(
@@ -541,7 +541,7 @@ def infer_source_from_text(
         src = str(rule.get('source') or '').strip()
         if kw and src and kw in sample:
             return src
-    return '微信私域'
+    return ''
 
 
 def _extract_decrypt_header_tags(text: str) -> list[str]:
@@ -1662,7 +1662,7 @@ def process_wechat_conversation(
         f'"suggested_follow_level": "A-高意向|B-持续跟进|C-潜在培育|D-已成交老客|E-暂缓", '
         f'"suggested_next_follow_up": "YYYY-MM-DD（基于今日 {business_today()} 建议的下次跟进日期）", '
         f'"next_action": "下一步建议动作", '
-        f'"source_guess": "抖音|小红书|视频号|公众号|转介绍|缘故|老客复购|微信私域", '
+        f'"source_guess": "抖音|小红书|视频号|公众号|转介绍|缘故|老客复购|（未知则空字符串）", '
         f'"key_quotes": ["最多4条关键客户原话"]}}'
     )
 

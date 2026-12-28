@@ -2368,7 +2368,8 @@ def test_crm_s_grade_sources_remark_and_latest_only_followup_edit(tmp_path):
         _login(admin)
 
         meta = admin.get('/api/crm/meta').json()
-        assert meta['follow_grades'] == ['S', 'A', 'B', 'C', 'D']
+        assert meta['follow_grades'] == ['S', 'A', 'B', 'C']
+        assert meta['customer_types'] == ['新客户', '老客户']
         assert '微信私域' not in meta['sources']
         assert '其他' not in meta['sources']
         assert '抖音' in meta['sources'] and '转介绍' in meta['sources']

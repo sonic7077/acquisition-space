@@ -1234,6 +1234,46 @@ fieldset.field > legend {
   background: #fff;
   border-bottom: 1px solid #eef2f7;
 }
+.modal > .modal-header .icon-button,
+.modal-header > .icon-button[aria-label="关闭"],
+.global-image-lightbox-head .icon-button,
+.social-lightbox-head .icon-button,
+button.modal-close-btn {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: #fee2e2;
+  color: #dc2626;
+  border: 1.5px solid #fca5a5;
+  box-shadow: 0 2px 6px rgba(220, 38, 38, 0.16);
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.14s ease, box-shadow 0.16s ease;
+}
+.modal > .modal-header .icon-button:hover:not(:disabled),
+.modal-header > .icon-button[aria-label="关闭"]:hover:not(:disabled),
+.global-image-lightbox-head .icon-button:hover:not(:disabled),
+.social-lightbox-head .icon-button:hover:not(:disabled),
+button.modal-close-btn:hover:not(:disabled) {
+  background: #ef4444;
+  color: #ffffff;
+  border-color: #dc2626;
+  box-shadow: 0 4px 12px rgba(220, 38, 38, 0.3);
+  transform: scale(1.06);
+}
+.modal > .modal-header .icon-button:active:not(:disabled),
+.modal-header > .icon-button[aria-label="关闭"]:active:not(:disabled),
+.global-image-lightbox-head .icon-button:active:not(:disabled),
+.social-lightbox-head .icon-button:active:not(:disabled),
+button.modal-close-btn:active:not(:disabled) {
+  background: #b91c1c;
+  color: #ffffff;
+  border-color: #991b1b;
+  transform: scale(0.96);
+}
 .modal-body {
   min-height: 0;
   min-width: 0;

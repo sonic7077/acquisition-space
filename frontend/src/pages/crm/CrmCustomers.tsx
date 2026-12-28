@@ -5,7 +5,6 @@ import {
   UserPlus,
   HeartPulse,
   Sparkles,
-  BookOpen,
   FileText,
   Upload,
   Trash2,
@@ -39,19 +38,27 @@ import type { Ctx } from "../../context";
 import "./crm-customers.css";
 
 const SOURCES = ["抖音", "小红书", "视频号", "公众号", "转介绍", "缘故", "老客复购"];
-const CUSTOMER_TYPES = ["新客户", "老客户", "转介绍客户", "潜在客户", "同行/合作"];
-const FOLLOW_GRADES = ["S", "A", "B", "C", "D"];
+const CUSTOMER_TYPES = ["新客户", "老客户"];
+const FOLLOW_GRADES = ["S", "A", "B", "C"];
 const PROPOSAL_NEEDS = ["没聊到方案", "需要做方案", "方案制作中", "已出方案", "暂不需要"];
-const DEAL_STATUSES = ["未成交", "跟进中", "已出方案", "核保中", "已成交", "已流失"];
 const POLICY_CATS = ["医疗险", "重疾险", "意外险", "定期寿险", "终身寿险", "年金险", "护理险", "财产险", "其他"];
+
+function normalizeSourceDisplay(raw?: string | null): string {
+  const s = String(raw || "").trim();
+  if (!s || s === "微信私域") return "";
+  return s;
+}
+
+function normalizeCustomerTypeValue(raw?: string | null): string {
+  const t = String(raw || "").trim();
+  return t === "老客户" ? "老客户" : "新客户";
+}
 
 function normalizeFollowGradeValue(raw?: string | null): string {
   const s = String(raw || "").trim().toUpperCase();
   if (s.startsWith("S")) return "S";
   if (s.startsWith("A")) return "A";
   if (s.startsWith("B")) return "B";
-  if (s.startsWith("C")) return "C";
-  if (s.startsWith("D")) return "D";
   return "C";
 }
 
@@ -81,18 +88,7 @@ function followGradeHighlightClass(raw?: string | null): string {
   if (g === "S") return "crm-grade-s";
   if (g === "A") return "crm-grade-a";
   if (g === "B") return "crm-grade-b";
-  if (g === "D") return "crm-grade-d";
   return "crm-grade-c";
-}
-
-function dealStatusHighlightClass(raw?: string | null): string {
-  const d = String(raw || "未成交").trim();
-  if (d === "已成交") return "crm-deal-won";
-  if (d === "核保中") return "crm-deal-underwriting";
-  if (d === "已出方案") return "crm-deal-proposed";
-  if (d === "跟进中" || d === "潜在沟通" || d === "需求调研") return "crm-deal-following";
-  if (d === "已流失") return "crm-deal-lost";
-  return "crm-deal-open";
 }
 
 function proposalNeedHighlightClass(raw?: string | null): string {
@@ -979,7 +975,7 @@ export default function CrmCustomers(
   const [levelFilter, setLevelFilter] = useState(
     c.initialLevelFilter ? normalizeFollowGradeValue(c.initialLevelFilter) : "",
   );
-  const [dealFilter, setDealFilter] = useState("");
+  const [proposalFilter, setProposalFilter] = useState("");
 
   // Popup 360 Detail Modal target ID (empty = list view only)
   const [selectedId, setSelectedId] = useState<string>(c.initialCustomerId || "");
@@ -1035,7 +1031,6 @@ export default function CrmCustomers(
     reextractVision?: boolean;
     totalFiles?: number;
   } | null>(null);
-  const [medWritingModeIds, setMedWritingModeIds] = useState<Record<string, boolean>>({});
   const [reanalyzingMedId, setReanalyzingMedId] = useState<string>("");
 
   // Policy modal (Batch upload supported)
@@ -1067,7 +1062,7 @@ export default function CrmCustomers(
     if (sourceFilter) params.set("source", sourceFilter);
     if (typeFilter) params.set("customer_type", typeFilter);
     if (levelFilter) params.set("follow_level", levelFilter);
-    if (dealFilter) params.set("deal_status", dealFilter);
+    if (proposalFilter) params.set("proposal_need", proposalFilter);
     const qs = params.toString() ? `?${params.toString()}` : "";
     api<Row[]>(`/crm/customers${qs}`)
       .then((list) => {
@@ -1116,7 +1111,7 @@ export default function CrmCustomers(
 
   useEffect(() => {
     loadList();
-  }, [q, sourceFilter, typeFilter, levelFilter, dealFilter, c.version]);
+  }, [q, sourceFilter, typeFilter, levelFilter, proposalFilter, c.version]);
 
   useEffect(() => {
     api<Row>("/crm/wechat-sync/config")
@@ -1839,7 +1834,7 @@ export default function CrmCustomers(
           <div className="crm-search-box">
             <Search size={14} />
             <input
-              placeholder="搜客户名 / 微信名 / 备注 / 标签 / 情况描述…"
+              placeholder="搜客户名 / 备注 / 情况描述…"
               value={q}
               onChange={(e) => setQ(e.target.value)}
             />
@@ -1868,11 +1863,11 @@ export default function CrmCustomers(
               </option>
             ))}
           </select>
-          <select value={dealFilter} onChange={(e) => setDealFilter(e.target.value)} aria-label="按成交状态筛选">
-            <option value="">全部成交状态</option>
-            {DEAL_STATUSES.map((ds) => (
-              <option key={ds} value={ds}>
-                {ds}
+          <select value={proposalFilter} onChange={(e) => setProposalFilter(e.target.value)} aria-label="按方案状态筛选">
+            <option value="">全部方案状态</option>
+            {PROPOSAL_NEEDS.map((pn) => (
+              <option key={pn} value={pn}>
+                {pn}
               </option>
             ))}
           </select>
@@ -1895,7 +1890,7 @@ export default function CrmCustomers(
                   <th>客户名（点击弹出明细）</th>
                   <th>来源 / 属性</th>
                   <th>跟进等级</th>
-                  <th>方案与成交状态</th>
+                  <th>方案状态</th>
                   <th>最近沟通 / 下次跟进</th>
                   <th>客户情况描述与沉淀</th>
                   <th>操作</th>
@@ -1905,9 +1900,9 @@ export default function CrmCustomers(
                 {customers.map((row) => {
                   const pNeed = String(row.proposal_need || (row.has_proposal ? "已出方案" : "没聊到方案"));
                   const dStatus = String(row.deal_status || "未成交");
-                  const srcLabel = String(row.source || "").trim() || "未标注";
-                  const cType = String(row.customer_type || "新客户");
-                  const fLevel = String(row.follow_level || "C");
+                  const srcLabel = normalizeSourceDisplay(row.source) || "未标注";
+                  const cType = normalizeCustomerTypeValue(row.customer_type);
+                  const fLevel = normalizeFollowGradeValue(row.follow_level);
                   const countdown = computeFollowupCountdown(row.last_contact_at, row.next_follow_up_at, dStatus);
                   const fuCount = Number(row.followup_count || 0);
                   const famCount = Number(row.family_count || 0);
@@ -1916,7 +1911,7 @@ export default function CrmCustomers(
                   const propCount = Number(row.proposal_count || 0);
                   return (
                     <tr key={row.id}>
-                      <td style={{ minWidth: 190 }}>
+                      <td style={{ minWidth: 160 }}>
                         <div className="crm-customer-name-cell">
                           <button
                             type="button"
@@ -1926,18 +1921,8 @@ export default function CrmCustomers(
                           >
                             {row.name || row.wechat_name}
                           </button>
-                          <div className="crm-row-sub">
-                            微信：{row.wechat_name || row.name}
-                            {row.wechat_remark ? `（备注：${row.wechat_remark}）` : ""}
-                          </div>
-                          {Array.isArray(row.wechat_tags) && row.wechat_tags.length > 0 && (
-                            <div className="crm-customer-tags-row">
-                              {row.wechat_tags.slice(0, 4).map((t: string) => (
-                                <span key={t} className="crm-tag-pill">
-                                  {t}
-                                </span>
-                              ))}
-                            </div>
+                          {row.wechat_remark && (
+                            <div className="crm-row-sub">备注：{row.wechat_remark}</div>
                           )}
                         </div>
                       </td>
@@ -1951,12 +1936,7 @@ export default function CrmCustomers(
                         <span className={`crm-hl-pill ${followGradeHighlightClass(fLevel)}`}>{fLevel}</span>
                       </td>
                       <td style={{ whiteSpace: "nowrap" }}>
-                        <div style={{ display: "inline-flex", flexDirection: "column", alignItems: "center", gap: 5 }}>
-                          <span className={`crm-hl-pill ${dealStatusHighlightClass(dStatus)}`}>{dStatus}</span>
-                          {pNeed && pNeed !== dStatus && (
-                            <span className={`crm-hl-pill ${proposalNeedHighlightClass(pNeed)}`}>{pNeed}</span>
-                          )}
-                        </div>
+                        <span className={`crm-hl-pill ${proposalNeedHighlightClass(pNeed)}`}>{pNeed}</span>
                       </td>
                       <td style={{ whiteSpace: "nowrap", fontSize: 12.5 }}>
                         <div className="crm-comm-dates-cell">
@@ -2071,10 +2051,9 @@ export default function CrmCustomers(
                     <div className="crm-row-title">
                       <h2 style={{ margin: 0, fontSize: 20 }}>{customer.name}</h2>
                       {(() => {
-                        const curSource = String(customer.source || "").trim();
-                        const curType = String(customer.customer_type || "新客户").trim();
+                        const curSource = normalizeSourceDisplay(customer.source);
+                        const curType = normalizeCustomerTypeValue(customer.customer_type);
                         const curGrade = normalizeFollowGradeValue(customer.follow_level);
-                        const curDeal = String(customer.deal_status || "未成交").trim();
                         const curPropNeed = String(
                           customer.proposal_need || (customer.has_proposal ? "已出方案" : "没聊到方案"),
                         ).trim();
@@ -2083,18 +2062,15 @@ export default function CrmCustomers(
                           return (
                             <>
                               <span className={`crm-hl-pill ${sourceHighlightClass(curSource)}`}>
-                                {curSource || "未标注"}
+                                {curSource || "未标注来源"}
                               </span>
                               <span className={`crm-hl-pill ${customerTypeHighlightClass(curType)}`}>{curType}</span>
                               <span className={`crm-hl-pill ${followGradeHighlightClass(curGrade)}`}>
                                 等级：{curGrade}
                               </span>
-                              <span className={`crm-hl-pill ${dealStatusHighlightClass(curDeal)}`}>{curDeal}</span>
-                              {curPropNeed && curPropNeed !== curDeal && (
-                                <span className={`crm-hl-pill ${proposalNeedHighlightClass(curPropNeed)}`}>
-                                  {curPropNeed}
-                                </span>
-                              )}
+                              <span className={`crm-hl-pill ${proposalNeedHighlightClass(curPropNeed)}`}>
+                                {curPropNeed}
+                              </span>
                             </>
                           );
                         }
@@ -2115,7 +2091,7 @@ export default function CrmCustomers(
                                   void quickPatchCustomerField({ source: e.target.value }, "已更新客户来源")
                                 }
                               >
-                                {!curSource && <option value="">未标注来源</option>}
+                                <option value="">未标注来源</option>
                                 {curSource && !SOURCES.includes(curSource) && (
                                   <option value={curSource}>{curSource}</option>
                                 )}
@@ -2142,9 +2118,6 @@ export default function CrmCustomers(
                                   void quickPatchCustomerField({ customer_type: e.target.value }, "已更新客户属性")
                                 }
                               >
-                                {curType && !CUSTOMER_TYPES.includes(curType) && (
-                                  <option value={curType}>{curType}</option>
-                                )}
                                 {CUSTOMER_TYPES.map((t) => (
                                   <option key={t} value={t}>
                                     {t}
@@ -2181,38 +2154,6 @@ export default function CrmCustomers(
                             </label>
 
                             <label
-                              className={`crm-hl-pill crm-hl-select-wrap ${dealStatusHighlightClass(curDeal)}`}
-                              title="点击直接修改成交状态"
-                            >
-                              <select
-                                className="crm-hl-native-select"
-                                aria-label="修改成交状态"
-                                data-testid="crm-inline-deal-select"
-                                value={curDeal}
-                                disabled={updatingInlineField}
-                                onChange={(e) => {
-                                  const nextDeal = e.target.value;
-                                  const payload: Row = { deal_status: nextDeal };
-                                  if (nextDeal === "已出方案") {
-                                    payload.has_proposal = true;
-                                    payload.proposal_need = "已出方案";
-                                  }
-                                  void quickPatchCustomerField(payload, "已更新成交状态");
-                                }}
-                              >
-                                {curDeal && !DEAL_STATUSES.includes(curDeal) && (
-                                  <option value={curDeal}>{curDeal}</option>
-                                )}
-                                {DEAL_STATUSES.map((ds) => (
-                                  <option key={ds} value={ds}>
-                                    {ds}
-                                  </option>
-                                ))}
-                              </select>
-                              <ChevronDown size={11} className="crm-hl-select-caret" />
-                            </label>
-
-                            <label
                               className={`crm-hl-pill crm-hl-select-wrap ${proposalNeedHighlightClass(curPropNeed)}`}
                               title="点击直接修改方案状态"
                             >
@@ -2227,7 +2168,7 @@ export default function CrmCustomers(
                                   void quickPatchCustomerField(
                                     {
                                       proposal_need: nextProp,
-                                      has_proposal: nextProp === "已出方案" || curDeal === "已出方案",
+                                      has_proposal: nextProp === "已出方案",
                                     },
                                     "已更新方案状态",
                                   );
@@ -2252,9 +2193,12 @@ export default function CrmCustomers(
                       )}
                     </div>
                     <p className="crm-row-sub" style={{ marginTop: 8 }}>
-                      微信名称：<strong>{customer.wechat_name}</strong>
-                      {customer.wechat_remark ? `（备注：${customer.wechat_remark}）` : ""} · 最近沟通：
-                      <strong>{customer.last_contact_at || "未记录"}</strong> · 下次跟进：
+                      {customer.wechat_remark ? (
+                        <>
+                          备注：<strong>{customer.wechat_remark}</strong> ·{" "}
+                        </>
+                      ) : null}
+                      最近沟通：<strong>{customer.last_contact_at || "未记录"}</strong> · 下次跟进：
                       <strong>{customer.next_follow_up_at || "未设置"}</strong>
                       {(() => {
                         const cd = computeFollowupCountdown(
@@ -2276,17 +2220,6 @@ export default function CrmCustomers(
                       共享知识库专属目录：
                       <span className="crm-ui-path-text">{customer.kb_category_path || "7-客户档案"}</span>
                       {customer.last_chat_sync_at && <> · 上次同步：{customer.last_chat_sync_at}</>}
-                      {Array.isArray(customer.wechat_tags) && customer.wechat_tags.length > 0 && (
-                        <>
-                          {" "}
-                          · 标签：
-                          {customer.wechat_tags.map((t: string) => (
-                            <span key={t} className="crm-tag-pill" style={{ marginLeft: 4 }}>
-                              {t}
-                            </span>
-                          ))}
-                        </>
-                      )}
                     </p>
                     {customer.communication_notes && (
                       <p className="crm-row-sub" style={{ marginTop: 4, color: "#0f766e" }}>
@@ -2301,15 +2234,10 @@ export default function CrmCustomers(
                       href={`/api/crm/customers/${encodeURIComponent(customer.id)}/export-kb-zip`}
                       download
                       data-testid="crm-export-single-customer-kb-zip"
-                      title={`仅打包下载「${customer.name || customer.wechat_name}」专属知识库文件夹（不包含其他客户及系统知识库）`}
+                      title={`打包下载「${customer.name || customer.wechat_name}」全部客户档案与资料文件 (.zip)`}
                     >
-                      <Download size={14} /> 打包下载知识库 (.zip)
+                      <Download size={14} /> 打包下载客户信息
                     </a>
-                    {customer.kb_category_id && c.can("knowledge") && (
-                      <button type="button" onClick={() => c.go("knowledge", customer.kb_category_id)}>
-                        <BookOpen size={14} /> 知识库档案
-                      </button>
-                    )}
                   </div>
                 </div>
               </Card>
@@ -2968,7 +2896,6 @@ export default function CrmCustomers(
                 <div className="crm-med-timeline-stack" style={{ marginBottom: 0 }}>
                   {memberReports.map((rep) => {
                     const view = buildMedicalTimelineView(rep, custDisplayName, memberItemDocs);
-                    const isRawMdMode = Boolean(medWritingModeIds[rep.id]);
                     const dateRangeDisp = view.dateRange.replace(/\s*~\s*/g, " 至 ");
                     const totalSrcCount = Math.max(
                       Number(rep.total_source_files_count || 0),
@@ -3012,23 +2939,6 @@ export default function CrmCustomers(
                           </div>
 
                           <div className="crm-med-doc-actions">
-                            <div className="crm-med-view-switch" role="group" aria-label="写作块显示模式">
-                              <button
-                                type="button"
-                                className={!isRawMdMode ? "is-active" : ""}
-                                onClick={() => setMedWritingModeIds((prev) => ({ ...prev, [rep.id]: false }))}
-                              >
-                                排版阅读
-                              </button>
-                              <button
-                                type="button"
-                                className={isRawMdMode ? "is-active" : ""}
-                                onClick={() => setMedWritingModeIds((prev) => ({ ...prev, [rep.id]: true }))}
-                              >
-                                Markdown 原文
-                              </button>
-                            </div>
-
                             <a
                               className="crm-btn-link crm-med-export-pdf-btn"
                               href={`/api/crm/medical-reports/${encodeURIComponent(rep.id)}/export-pdf`}
@@ -3043,51 +2953,30 @@ export default function CrmCustomers(
                               type="button"
                               onClick={() => {
                                 void navigator.clipboard?.writeText(view.copyMarkdown);
-                                c.notify(`已复制「${view.headline}」完整 Markdown 总结`);
+                                c.notify(`已复制「${view.headline}」完整总结`);
                               }}
-                              title="一键复制整份完整 Markdown 总结"
+                              title="一键复制整份完整总结"
                             >
                               <Copy size={12} /> 复制全文
                             </button>
 
                             {!customer.read_only && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setRefreshMedModal({
-                                      id: rep.id,
-                                      appendText: "",
-                                      reextractVision: totalSrcCount > 0,
-                                      totalFiles: totalSrcCount,
-                                    })
-                                  }
-                                  disabled={isThisReanalyzing}
-                                  data-testid={`crm-med-full-reanalyze-${rep.id}`}
-                                  title="重读全部已归档原件或追加最新复查记录，并刷新体检异常时间线总结"
-                                >
-                                  <RefreshCw size={12} className={isThisReanalyzing ? "crm-spin-icon" : undefined} />{" "}
-                                  {isThisReanalyzing
-                                    ? "分析更新中…"
-                                    : totalSrcCount > 0
-                                      ? `重读原件 / 追加复查 (${totalSrcCount}份)`
-                                      : "重读 / 追加复查"}
-                                </button>
-                                <button
-                                  type="button"
-                                  title="删除该人员的体检时间线总结"
-                                  onClick={async () => {
-                                    await c.run(
-                                      () => del(`/crm/medical-reports/${encodeURIComponent(rep.id)}`),
-                                      "已删除体检时间线总结",
-                                    );
-                                    loadList();
-                                    loadDetail(customer.id);
-                                  }}
-                                >
-                                  <Trash2 size={12} />
-                                </button>
-                              </>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setRefreshMedModal({
+                                    id: rep.id,
+                                    appendText: "",
+                                    reextractVision: totalSrcCount > 0,
+                                    totalFiles: totalSrcCount,
+                                  })
+                                }
+                                disabled={isThisReanalyzing}
+                                title="追加最新复查记录并刷新体检异常时间线总结"
+                              >
+                                <RefreshCw size={12} className={isThisReanalyzing ? "crm-spin-icon" : undefined} />{" "}
+                                {isThisReanalyzing ? "分析更新中…" : "追加复查"}
+                              </button>
                             )}
                           </div>
                         </div>
@@ -3121,10 +3010,7 @@ export default function CrmCustomers(
                           </div>
                         )}
 
-                        {isRawMdMode ? (
-                          <pre className="crm-med-raw-pre">{view.copyMarkdown}</pre>
-                        ) : (
-                          <div className="crm-med-doc-paper">
+                        <div className="crm-med-doc-paper">
                             <div className="crm-med-pdf-doctitle">{view.docTitle}</div>
                             <h3 className="crm-med-doc-h1">{view.headline}</h3>
                             <p className="crm-med-doc-intro">{renderInlineMdNodes(view.scopeParagraph)}</p>
@@ -3262,8 +3148,7 @@ export default function CrmCustomers(
                                 ))}
                               </section>
                             )}
-                          </div>
-                        )}
+                        </div>
                       </article>
                     );
                   })}
@@ -3355,7 +3240,7 @@ export default function CrmCustomers(
                                   width: "100%",
                                   overflow: "hidden",
                                 }}
-                                title="点击查看大图与 OCR 识别文字"
+                                title="点击查看大图"
                               >
                                 <img
                                   src={`/api/crm/files/${encodeURIComponent(img.crm_file_id)}?inline=1&thumb=1`}
@@ -3391,7 +3276,7 @@ export default function CrmCustomers(
                                   style={{ padding: 0, fontSize: 11.5 }}
                                   onClick={() => void openKbDocPreview(img.id)}
                                 >
-                                  {img.has_extracted_text ? "看图/OCR" : "查看大图"}
+                                  查看大图
                                 </button>
                                 {img.crm_file_id && (
                                   <a
@@ -3523,7 +3408,7 @@ export default function CrmCustomers(
               </Field>
               <Field label="客户来源">
                 <select
-                  value={custModal.data.source || ""}
+                  value={normalizeSourceDisplay(custModal.data.source)}
                   onChange={(e) => setCustModal({ ...custModal, data: { ...custModal.data, source: e.target.value } })}
                 >
                   <option value="">请选择客户来源</option>
@@ -3585,7 +3470,7 @@ export default function CrmCustomers(
             <div className="crm-entry-grid-2">
               <Field label="客户属性">
                 <select
-                  value={custModal.data.customer_type || "新客户"}
+                  value={normalizeCustomerTypeValue(custModal.data.customer_type)}
                   onChange={(e) =>
                     setCustModal({ ...custModal, data: { ...custModal.data, customer_type: e.target.value } })
                   }
@@ -3634,36 +3519,20 @@ export default function CrmCustomers(
               </Field>
             </div>
 
-            <div className="crm-entry-grid-2">
-              <Field label="是否需要做方案">
-                <select
-                  value={custModal.data.proposal_need || "没聊到方案"}
-                  onChange={(e) =>
-                    setCustModal({ ...custModal, data: { ...custModal.data, proposal_need: e.target.value } })
-                  }
-                >
-                  {PROPOSAL_NEEDS.map((p) => (
-                    <option key={p} value={p}>
-                      {p}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-              <Field label="成交状态">
-                <select
-                  value={custModal.data.deal_status || "未成交"}
-                  onChange={(e) =>
-                    setCustModal({ ...custModal, data: { ...custModal.data, deal_status: e.target.value } })
-                  }
-                >
-                  {DEAL_STATUSES.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-            </div>
+            <Field label="是否需要做方案">
+              <select
+                value={custModal.data.proposal_need || "没聊到方案"}
+                onChange={(e) =>
+                  setCustModal({ ...custModal, data: { ...custModal.data, proposal_need: e.target.value } })
+                }
+              >
+                {PROPOSAL_NEEDS.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+            </Field>
 
             <Field label="客户情况描述">
               <textarea
@@ -3714,7 +3583,7 @@ export default function CrmCustomers(
         <Modal title="批量导入客户资料（Excel / CSV 模板）" onClose={() => setImportModalOpen(false)}>
           <div style={{ display: "grid", gap: 12 }}>
             <Notice>
-              请先下载系统生成的最新 <strong>CRM客户资料导入模板 (.xlsx)</strong>（与「录入新客户」字段结构完全一致，含客户备注、S~D 等级及渠道下拉选项），填写后上传即可批量建立客户档案及知识库专属目录。
+              请先下载系统生成的最新 <strong>CRM客户资料导入模板 (.xlsx)</strong>（与「录入新客户」字段结构完全一致，含客户备注、S~C 等级及渠道下拉选项），填写后上传即可批量建立客户档案及知识库专属目录。
             </Notice>
             <div style={{ display: "flex", gap: 8 }}>
               <a className="crm-btn-link" href="/api/crm/customers/import-template" download>
@@ -4222,7 +4091,7 @@ export default function CrmCustomers(
                                       type="button"
                                       onClick={() => void openKbDocPreview(matchedImgDoc.id)}
                                       style={{ padding: 0, border: 0, background: "transparent", boxShadow: "none" }}
-                                      title="点击查看大图与 OCR 识别文字"
+                                      title="点击查看大图"
                                     >
                                       <img
                                         src={`/api/crm/files/${encodeURIComponent(matchedImgDoc.crm_file_id)}?inline=1&thumb=1`}
@@ -4236,7 +4105,7 @@ export default function CrmCustomers(
                                       style={{ padding: 0, fontSize: 11.5, alignSelf: "flex-start" }}
                                       onClick={() => void openKbDocPreview(matchedImgDoc.id)}
                                     >
-                                      查看原图 / OCR 识别
+                                      查看大图
                                     </button>
                                   </div>
                                 ) : (
@@ -4300,7 +4169,15 @@ export default function CrmCustomers(
 
       {/* Modal: Preview KB Doc / Medical Original Image or File */}
       {kbPreview && (
-        <Modal title={kbPreview.title} onClose={() => setKbPreview(null)} className="crm-topmost-modal">
+        <Modal
+          title={kbPreview.title}
+          onClose={() => setKbPreview(null)}
+          className={
+            kbPreview.crm_file_id && kbPreview.media_kind === "image"
+              ? "crm-topmost-modal crm-img-preview-modal"
+              : "crm-topmost-modal"
+          }
+        >
           <div style={{ display: "grid", gap: 12 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
               <div className="crm-row-sub">
@@ -4330,42 +4207,54 @@ export default function CrmCustomers(
                 </a>
               )}
             </div>
-            {kbPreview.crm_file_id && kbPreview.media_kind === "image" && (
+            {kbPreview.crm_file_id && kbPreview.media_kind === "image" ? (
               <div
+                className="crm-img-preview-scroll"
+                data-testid="crm-kb-image-only-preview"
                 style={{
                   background: "#f8fafc",
                   border: "1px solid #e2e8f0",
                   borderRadius: 10,
                   padding: 10,
                   textAlign: "center",
-                  maxHeight: "66vh",
+                  maxHeight: "76vh",
                   overflowY: "auto",
                 }}
               >
                 <img
                   src={`/api/crm/files/${encodeURIComponent(kbPreview.crm_file_id)}?inline=1&preview=1`}
                   alt={kbPreview.file_name || kbPreview.title}
-                  style={{ maxWidth: "100%", height: "auto", borderRadius: 6 }}
+                  style={{
+                    width: "100%",
+                    maxWidth: "100%",
+                    height: "auto",
+                    borderRadius: 6,
+                    display: "block",
+                    margin: "0 auto",
+                  }}
                 />
               </div>
+            ) : (
+              <>
+                {kbPreview.crm_file_id && (kbPreview.file_ext === ".mp4" || kbPreview.file_ext === ".mov") && (
+                  <div
+                    style={{
+                      background: "#0f172a",
+                      borderRadius: 10,
+                      padding: 8,
+                      textAlign: "center",
+                    }}
+                  >
+                    <video
+                      src={`/api/crm/files/${encodeURIComponent(kbPreview.crm_file_id)}?inline=1`}
+                      controls
+                      style={{ maxWidth: "100%", maxHeight: "55vh", borderRadius: 6 }}
+                    />
+                  </div>
+                )}
+                <pre className="crm-code-pre">{kbPreview.text}</pre>
+              </>
             )}
-            {kbPreview.crm_file_id && (kbPreview.file_ext === ".mp4" || kbPreview.file_ext === ".mov") && (
-              <div
-                style={{
-                  background: "#0f172a",
-                  borderRadius: 10,
-                  padding: 8,
-                  textAlign: "center",
-                }}
-              >
-                <video
-                  src={`/api/crm/files/${encodeURIComponent(kbPreview.crm_file_id)}?inline=1`}
-                  controls
-                  style={{ maxWidth: "100%", maxHeight: "55vh", borderRadius: 6 }}
-                />
-              </div>
-            )}
-            <pre className="crm-code-pre">{kbPreview.text}</pre>
           </div>
         </Modal>
       )}

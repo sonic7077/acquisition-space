@@ -55,8 +55,8 @@ from .archive_dispatcher import (
 )
 
 FOLLOW_LEVELS = ('S', 'A', 'B', 'C', 'D', 'S-超高意向', 'A-高意向', 'B-持续跟进', 'C-潜在培育', 'D-已成交老客', 'E-暂缓')
-FOLLOW_GRADE_OPTIONS = ('S', 'A', 'B', 'C', 'D')
-CUSTOMER_TYPES = ('新客户', '老客户', '转介绍客户', '潜在客户', '同行/合作')
+FOLLOW_GRADE_OPTIONS = ('S', 'A', 'B', 'C')
+CUSTOMER_TYPES = ('新客户', '老客户')
 PROPOSAL_NEEDS = ('没聊到方案', '需要做方案', '方案制作中', '已出方案', '暂不需要')
 CUSTOMER_SOURCES = ('抖音', '小红书', '视频号', '公众号', '转介绍', '缘故', '老客复购')
 DEAL_STATUSES = ('未成交', '跟进中', '已出方案', '核保中', '已成交', '已流失', '潜在沟通', '需求调研')
@@ -1597,7 +1597,9 @@ def approve_review_item(db, user, review_row: Record, overrides: dict[str, Any] 
 
     wechat_name = str(overrides.get('wechat_name') or p.get('wechat_name') or '微信客户').strip()
     summary = str(overrides.get('ai_summary') or overrides.get('summary') or p.get('ai_summary') or '').strip()
-    source = str(overrides.get('source') or p.get('source_guess') or '微信私域').strip()
+    source = str(overrides.get('source') or p.get('source_guess') or '').strip()
+    if source == '微信私域':
+        source = ''
     follow_level = str(overrides.get('follow_level') or p.get('suggested_follow_level') or 'B-持续跟进').strip()
     next_follow_up = str(overrides.get('next_follow_up_at') or p.get('suggested_next_follow_up') or '').strip() or None
     customer_needs = str(overrides.get('customer_needs') or p.get('customer_needs') or '').strip()
@@ -1830,7 +1832,7 @@ def ingest_wechat_conversations(
                 'wechat_id': conv.get('wechat_id') or '',
                 'wechat_tags': conv.get('wechat_tags') or [],
                 'matched_customer_id': existing_cust.id if existing_cust else None,
-                'source_guess': result.get('source_guess') or '微信私域',
+                'source_guess': '' if result.get('source_guess') == '微信私域' else (result.get('source_guess') or ''),
                 'chat_date_range': conv['chat_date_range'],
                 'message_count': conv['message_count'],
                 'relevance_reason': result.get('relevance_reason') or '',
@@ -2397,7 +2399,7 @@ def ingest_wechat_daily_to_followups(
         tag_derived_source = (
             infer_source_from_tags(conv_tag_list, cfg.get('source_tag_rules'), conv_remark_val)
             if (conv_tag_list or conv_remark_val)
-            else (analysis.get('source_guess') or '微信私域')
+            else ('' if analysis.get('source_guess') == '微信私域' else (analysis.get('source_guess') or ''))
         )
 
         cp = dict(cust.payload or {})
@@ -2684,7 +2686,8 @@ def get_crm_dashboard_summary(db, user) -> dict[str, Any]:
 
     for c in customers:
         p = c.payload or {}
-        src = str(p.get('source') or '未标注来源')
+        raw_src = str(p.get('source') or '').strip()
+        src = '未标注来源' if (not raw_src or raw_src == '微信私域') else raw_src
         source_counts[src] = source_counts.get(src, 0) + 1
         lvl = str(p.get('follow_level') or 'B-持续跟进')
         level_counts[lvl] = level_counts.get(lvl, 0) + 1
@@ -3719,7 +3722,7 @@ def build_customer_import_template_xlsx() -> bytes:
         ('客户名*', '必填。如：张女士、李先生。系统导入时会自动检测完全重名客户并给予明确提示。'),
         ('客户来源', f'选填。可选：{" / ".join(CUSTOMER_SOURCES)}'),
         ('客户属性', f'选填（默认 新客户）。可选：{" / ".join(CUSTOMER_TYPES)}'),
-        ('跟进等级', '选填（默认 C）。可选：S / A / B / C / D'),
+        ('跟进等级', '选填（默认 C）。可选：S / A / B / C'),
         ('最近沟通 / 下次跟进', '选填，日期格式推荐 YYYY-MM-DD（如 2026-12-26），也兼容 Excel 日期单元格或 2026/12/26。'),
         ('是否需要做方案', f'选填（默认 没聊到方案）。可选：{" / ".join(PROPOSAL_NEEDS)}'),
         ('成交状态', '选填（默认 未成交）。可选：未成交 / 跟进中 / 已出方案 / 核保中 / 已成交 / 已流失'),

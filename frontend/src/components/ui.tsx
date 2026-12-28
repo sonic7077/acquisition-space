@@ -224,8 +224,14 @@ export function Modal({
       >
         <div className="card-head modal-header">
           <h2>{title}</h2>
-          <button className="icon-button" onClick={onClose} aria-label="关闭">
-            <X size={20} />
+          <button
+            type="button"
+            className="icon-button modal-close-btn"
+            onClick={onClose}
+            aria-label="关闭"
+            title="关闭"
+          >
+            <X size={20} strokeWidth={2.4} />
           </button>
         </div>
         <div className="modal-body">{children}</div>

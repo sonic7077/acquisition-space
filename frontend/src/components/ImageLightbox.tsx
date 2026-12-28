@@ -52,11 +52,12 @@ export default function ImageLightbox({
           </div>
           <button
             type="button"
-            className="icon-button"
+            className="icon-button modal-close-btn"
             aria-label="关闭大图预览"
+            title="关闭"
             onClick={onClose}
           >
-            <X size={18} />
+            <X size={18} strokeWidth={2.4} />
           </button>
         </div>
         <div className="global-image-lightbox-stage">
