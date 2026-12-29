@@ -3498,7 +3498,8 @@ footer {
   display: inline-flex;
   flex-direction: column;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
+  max-width: 196px;
 }
 .pending-media-action-btns {
   display: inline-flex;
@@ -3507,46 +3508,64 @@ footer {
   gap: 10px;
   white-space: nowrap;
 }
-.pending-media-progress {
-  width: 156px;
-  padding: 5px 8px;
+button.pending-media-progress {
+  display: block;
+  width: 184px;
+  max-width: 184px;
+  box-sizing: border-box;
+  padding: 6px 9px;
   border-radius: 8px;
   border: 1px solid #bfdbfe;
   background: #f0f7ff;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+  color: #1e3a8a;
   cursor: pointer;
   text-align: left;
   min-height: 0;
+  overflow: hidden;
   box-shadow: none;
+  transform: none;
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
-.pending-media-progress:hover {
+button.pending-media-progress:hover:not(:disabled) {
   border-color: #60a5fa;
   background: #e0f2fe;
+  color: #1e3a8a;
+  box-shadow: none;
+  transform: none;
 }
-.pending-media-progress.is-ready {
+button.pending-media-progress.is-ready {
   border-color: #bbf7d0;
   background: #f0fdf4;
+  color: #166534;
 }
-.pending-media-progress.is-ready:hover {
+button.pending-media-progress.is-ready:hover:not(:disabled) {
   border-color: #4ade80;
   background: #dcfce7;
+  color: #166534;
+  box-shadow: none;
+  transform: none;
 }
 .pending-media-progress-head {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin-bottom: 5px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
   font-size: 11px;
-  line-height: 1.25;
-  color: #1e3a8a;
+  line-height: 1.3;
+  color: inherit;
+  overflow: hidden;
 }
-.pending-media-progress.is-ready .pending-media-progress-head {
-  color: #166534;
+.pending-media-progress-head strong {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .pending-media-progress-stage {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3554,7 +3573,9 @@ footer {
   min-width: 0;
 }
 .pending-media-progress progress {
+  display: block;
   width: 100%;
+  min-width: 0;
   height: 6px;
   border-radius: 999px;
   overflow: hidden;

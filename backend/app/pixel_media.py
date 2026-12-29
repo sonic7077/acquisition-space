@@ -64,6 +64,7 @@ from scripts.video_schemes import (
 
 ROOT = Path(__file__).resolve().parents[2]
 KIND = 'pixel_media_jobs'
+MAX_SHORT_VIDEO_BODY_CHARS = 3000
 SHORT_SKILLS = {'original-video-writer', 'viral-rewrite-writer'}
 RUNNING = {'narrating', 'presenting', 'rendering', 'covering'}
 VOICE_DIR = Path.home() / '.local/share/acquisition-space/pixel-tts'
@@ -982,8 +983,8 @@ def register(app, get_db, current, audit):
         if scheme == 'pixel' and (not saved.get('enabled') or not render_ready()):
             raise HTTPException(409, '请管理员启用视频生成并检查运行环境')
         body = (draft.payload.get('body') or '').strip()
-        if not body or len(body) > 1500:
-            raise HTTPException(422, '请输入 1 至 1500 字的短视频正文')
+        if not body or len(body) > MAX_SHORT_VIDEO_BODY_CHARS:
+            raise HTTPException(422, f'请输入 1 至 {MAX_SHORT_VIDEO_BODY_CHARS} 字的短视频正文')
         prompt = prompt.strip()
         options = render_options(prompt)
         effective_aspect = normalize_aspect_ratio(scheme, aspect_ratio or options.get('aspect_ratio'))

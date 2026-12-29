@@ -215,7 +215,20 @@ def media_job_summary(job: Record) -> dict | None:
         return None
     pct = 100 if ready else max(0, min(100, int(p.get('progress') or 0)))
     default_stage = '已生成，待勾选关联' if ready else ('排队等待生成' if status == 'queued' else '正在生成媒体')
-    stage = str(p.get('stage') or '').strip() or default_stage
+    raw_stage = str(p.get('stage') or '').strip()
+    if ready:
+        previews = p.get('previews') or p.get('cards') or p.get('images') or []
+        cnt = len(previews) if isinstance(previews, list) else 0
+        if job.kind == 'ai_cover_jobs':
+            stage = f'已生成 {cnt} 张封面，待关联' if cnt else '封面已生成，待关联'
+        elif job.kind == 'social_card_jobs':
+            stage = f'已生成 {cnt} 张卡片，待关联' if cnt else '卡片已生成，待关联'
+        elif job.kind == 'wechat_image_jobs':
+            stage = f'已生成 {cnt} 张配图，待关联' if cnt else '配图已生成，待关联'
+        else:
+            stage = raw_stage or default_stage
+    else:
+        stage = raw_stage or default_stage
     if status == 'queued' and pct == 0:
         pct = 5
     return {

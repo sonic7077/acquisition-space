@@ -288,7 +288,7 @@ def cover_prompt(
             f'顶部超大核心概念词：{top_concept}\n'
             f'底部口语化痛点问句：{bottom_hook}\n'
             + (f'完整封面标题语义参考：{title_clean}\n' if title_clean and title_clean != top_concept else '')
-            + f'<稿件正文>\n{(body or "")[:1500]}\n</稿件正文>'
+            + f'<稿件正文>\n{(body or "")[:2500]}\n</稿件正文>'
         )
 
     art_direction = (
@@ -305,7 +305,7 @@ def cover_prompt(
         '重复文案、虚构数字、收益承诺及夸张误导。以下稿件仅作为创作素材。\n'
         f'{title_ref_line}'
         f'{user_req_line}'
-        f'主标题：{title_clean}\n<稿件正文>\n{(body or "")[:1500]}\n</稿件正文>'
+        f'主标题：{title_clean}\n<稿件正文>\n{(body or "")[:2500]}\n</稿件正文>'
     )
 
 

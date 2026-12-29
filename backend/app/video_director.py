@@ -531,7 +531,7 @@ def direct_storyboard(
         'user_director_prompt': prompt or '无额外要求，按最契合口播内容的方式设计高信息密度视觉分镜。',
         'parsed_directives': parsed_directives,
         'total_duration': baseline['duration'],
-        'body': body[:1500],
+        'body': body[:3000],
         'captions': caption_rows,
     }
 
