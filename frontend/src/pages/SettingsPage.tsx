@@ -141,6 +141,15 @@ const CONFIG: Record<
       ["api_key", "API Key", "password"],
     ],
   },
+  vision: {
+    name: "视觉识别 OCR",
+    desc: "专用于 CRM 体检报告、扫描 PDF 与保单图片文字识别；留空或未启用时自动复用「AI模型」（推荐 deepseek-flash 或 gpt-6.1-terra），与语音转写完全解耦。",
+    fields: [
+      ["base_url", "服务地址（包含 /v1）"],
+      ["model", "视觉模型名称"],
+      ["api_key", "API Key", "password"],
+    ],
+  },
   feishu: {
     name: "飞书",
     desc: "使用你指定的现有多维表格，不复制课程模板。",
@@ -169,7 +178,7 @@ const CONFIG: Record<
   },
   transcription: {
     name: "语音转写",
-    desc: "选题库优先使用本机 Whisper 转写视频语音。也可配置兼容 /audio/transcriptions 的备用服务。",
+    desc: "选题库优先使用本机 Whisper 转写视频语音；仅在未安装本机 Whisper 时才降级调用兼容 /audio/transcriptions 的云端 Whisper 服务（如 whisper-1），请勿填入对话/视觉模型，无需云端兜底可留空。",
     fields: [
       ["base_url", "服务地址"],
       ["model", "转写模型名称"],
@@ -527,7 +536,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
         } else data[key] = key === "overlap_max" ? Number(v) / 100 : type === "number" ? Number(v) : v;
       });
     }
-    if (isChanjing || ["model","collection","feishu","image_generation","minimax_tts","wechat","oss"].includes(tab)) data.enabled = f.get("enabled") === "on";
+    if (isChanjing || ["model","vision","collection","feishu","image_generation","minimax_tts","wechat","oss"].includes(tab)) data.enabled = f.get("enabled") === "on";
     if (tab === "collection") {
       data.backup_enabled = f.get("backup_enabled") === "on";
       const lowFanRules: Row = {};
@@ -786,7 +795,11 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                                 ? "同云同地域可填内网域名如 oss-cn-beijing-internal.aliyuncs.com，跨云请留空"
                                 : tab === "oss" && key === "public_domain"
                                   ? "已绑定 CNAME/CDN 时填写（如 https://cdn.example.com），未绑定请留空"
-                                  : undefined
+                                  : tab === "vision" && key === "model"
+                                    ? "例如 deepseek-flash、gpt-6.1-terra 或 gpt-6.3-astra（留空复用主 AI 模型）"
+                                    : tab === "transcription" && key === "model"
+                                      ? "仅填兼容 /audio/transcriptions 的模型如 whisper-1（无需云端兜底请留空）"
+                                      : undefined
                     }
                   />;
                 if (wechatTip) {
@@ -824,6 +837,16 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                     defaultChecked={settings.model?.enabled}
                   />
                   启用模型写作（提交任务后将调用此服务）
+                </label>
+              )}
+              {tab === "vision" && (
+                <label className="check-row">
+                  <input
+                    name="enabled"
+                    type="checkbox"
+                    defaultChecked={Boolean(settings.vision?.enabled)}
+                  />
+                  启用独立视觉识别模型（取消勾选或未配置时自动复用「AI模型」）
                 </label>
               )}
               {['collection','feishu'].includes(tab) && <label className="check-row"><input name="enabled" type="checkbox" defaultChecked={settings[tab]?.enabled}/>{tab==='collection'?'启用采集服务（主源 TikHub）':'启用飞书同步（采集完成后自动同步三表）'}</label>}

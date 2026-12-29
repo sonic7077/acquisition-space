@@ -318,13 +318,18 @@ def get_llm_config(app, db) -> dict[str, str] | None:
 
 
 def get_vision_llm_configs(app, db) -> list[dict[str, str]]:
-    """Return ordered multimodal LLM candidates (`vision` -> `model` -> `transcription` fallback)."""
+    """Return ordered multimodal LLM candidates (`vision` -> `model` fallback; decoupled from `transcription`)."""
     row = db.get(Record, 'system-settings')
     payload = row.payload if (row and isinstance(row.payload, dict)) else {}
     candidates: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    for sec_name in ('vision', 'model', 'transcription'):
-        cfg = _decrypt_section_llm_config(app, payload.get(sec_name) or {})
+    for sec_name in ('vision', 'model'):
+        raw_sec = payload.get(sec_name)
+        if not isinstance(raw_sec, dict):
+            continue
+        if sec_name == 'vision' and raw_sec.get('enabled') is False:
+            continue
+        cfg = _decrypt_section_llm_config(app, raw_sec)
         if not cfg:
             continue
         sig = (cfg['base_url'].rstrip('/'), cfg['model'])
@@ -450,14 +455,17 @@ def call_crm_vision_llm(
     max_tokens: int = 2500,
     action_key: str = 'non_billable_crm_vision',
 ) -> str | None:
-    """Invoke configured multimodal LLM(s) with transient retry + secondary model failover to transcribe & understand an image."""
+    """Invoke configured multimodal LLM(s) with proxy routing, HTTP/1.1 stability, thinking control, and failover."""
     import os
     import time as _time
+    from urllib.parse import urlsplit
 
     candidates = get_vision_llm_configs(app, db)
     if not candidates or not image_bytes:
         return None
     from ..credits import post_chat_completions
+    from ..deai_pipeline import is_reasoning_model_name
+    from ..net_proxy import system_proxy_url
 
     b64 = base64.b64encode(image_bytes).decode('ascii')
     user_prompt = prompt.strip() or (
@@ -471,49 +479,69 @@ def call_crm_vision_llm(
     )
     transport = getattr(app.state, 'integration_transport', None)
     in_pytest = bool(os.environ.get('PYTEST_CURRENT_TEST'))
-    max_attempts = 1 if in_pytest else 2
+    max_attempts = 1 if in_pytest else 3
 
     for cfg in candidates:
+        base_proxy = None if transport is not None else system_proxy_url(cfg['base_url'])
+        model_name = cfg['model']
+        model_low = model_name.lower()
+        is_reasoning = is_reasoning_model_name(model_name)
+        is_deepseek = model_low.startswith('deepseek')
+        is_apikey_fan = urlsplit(cfg['base_url'] or '').hostname == 'api.apikey.fan'
+        disable_thinking = is_deepseek or (is_reasoning and is_apikey_fan)
+        eff_max_tokens = max_tokens if (disable_thinking or not is_reasoning) else max(max_tokens, 6000)
+
+        req_payload: dict[str, Any] = {
+            'model': model_name,
+            'messages': [
+                {
+                    'role': 'system',
+                    'content': '你是严谨的中文医学体检报告、保单合同与商业资料图片文字识别（OCR）专家。忠实完整地提取图片中的每一项可见文字与数值，绝不编造。',
+                },
+                {
+                    'role': 'user',
+                    'content': [
+                        {'type': 'text', 'text': user_prompt},
+                        {'type': 'image_url', 'image_url': {'url': f'data:{mime_type};base64,{b64}'}},
+                    ],
+                },
+            ],
+            'max_tokens': eff_max_tokens,
+            'temperature': 0.1,
+        }
+        if disable_thinking:
+            req_payload['thinking'] = {'type': 'disabled'}
+
         for attempt in range(max_attempts):
+            # When a local proxy is configured (e.g. macOS Clash), alternate direct/proxy on network retry
+            cur_proxy = (None if (base_proxy and attempt % 2 == 1) else base_proxy) if transport is None else None
+            client_kwargs: dict[str, Any] = {
+                'timeout': httpx.Timeout(90.0, connect=20.0),
+                'follow_redirects': False,
+                'trust_env': False,
+                'http2': False,
+            }
+            if transport is not None:
+                client_kwargs['transport'] = transport
+            elif cur_proxy:
+                client_kwargs['proxy'] = cur_proxy
             try:
-                with httpx.Client(
-                    transport=transport,
-                    timeout=httpx.Timeout(80.0, connect=12.0),
-                    follow_redirects=False,
-                    trust_env=False,
-                ) as client:
+                with httpx.Client(**client_kwargs) as client:
                     resp = post_chat_completions(
                         app,
                         base_url=cfg['base_url'],
                         api_key=cfg['api_key'],
-                        model=cfg['model'],
-                        payload={
-                            'model': cfg['model'],
-                            'messages': [
-                                {
-                                    'role': 'system',
-                                    'content': '你是严谨的中文医学体检报告、保单合同与商业资料图片文字识别（OCR）专家。忠实完整地提取图片中的每一项可见文字与数值，绝不编造。',
-                                },
-                                {
-                                    'role': 'user',
-                                    'content': [
-                                        {'type': 'text', 'text': user_prompt},
-                                        {'type': 'image_url', 'image_url': {'url': f'data:{mime_type};base64,{b64}'}},
-                                    ],
-                                },
-                            ],
-                            'max_tokens': max_tokens,
-                            'temperature': 0.1,
-                        },
+                        model=model_name,
+                        payload=req_payload,
                         client=client,
                         action_key=action_key,
                     )
                     if resp.status_code in _CRM_RETRYABLE_STATUSES and attempt + 1 < max_attempts:
                         if not in_pytest:
-                            _time.sleep(0.9 * (attempt + 1))
+                            _time.sleep(1.0 * (attempt + 1))
                         continue
                     if not resp.is_success:
-                        break  # Try next multimodal model candidate (e.g. qwen3.8-flash fallback)
+                        break  # Try next multimodal model candidate (`vision` -> `model` fallback)
                     data = resp.json()
                     msg_obj = ((data.get('choices') or [{}])[0].get('message') or {})
                     content = msg_obj.get('content')
@@ -526,7 +554,7 @@ def call_crm_vision_llm(
                         return text_out
             except Exception:
                 if attempt + 1 < max_attempts and not in_pytest:
-                    _time.sleep(0.9 * (attempt + 1))
+                    _time.sleep(1.0 * (attempt + 1))
                     continue
                 break
     return None

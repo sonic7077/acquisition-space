@@ -2254,15 +2254,16 @@ def test_crm_revamped_customer_schema_template_import_duplicate_alerts_and_smart
         with zipfile.ZipFile(io.BytesIO(kb_zip.content)) as zf:
             assert any('好医保电子保单.txt' in n for n in zf.namelist())
 
-        # 5) Batch upload 2 tall medical long-screenshot images WITHOUT `report_date`, with primary Vision model returning 502
-        #    and backup Vision model (`transcription`) succeeding via automatic failover!
+        # 5) Batch upload 2 tall medical long-screenshot images WITHOUT `report_date`, with dedicated `vision` model
+        #    returning 502 and primary `model` succeeding via automatic failover (and `transcription` NEVER called!).
         from backend.app.db import Record
 
         with app.state.Session() as db:
             settings_row = db.get(Record, 'system-settings')
             sp = dict(settings_row.payload if settings_row and isinstance(settings_row.payload, dict) else {})
-            sp['model'] = {'base_url': 'https://mock-llm.local/v1', 'api_key': 'sk-primary', 'model': 'gpt-primary-502'}
-            sp['transcription'] = {'base_url': 'https://mock-llm.local/v1', 'api_key': 'sk-backup', 'model': 'qwen-vision-backup'}
+            sp['vision'] = {'base_url': 'https://mock-llm.local/v1', 'api_key': 'sk-vision', 'model': 'gpt-primary-502', 'enabled': True}
+            sp['model'] = {'base_url': 'https://mock-llm.local/v1', 'api_key': 'sk-backup', 'model': 'deepseek-flash'}
+            sp['transcription'] = {'base_url': 'https://mock-llm.local/v1', 'api_key': 'sk-asr', 'model': 'whisper-1'}
             if settings_row:
                 settings_row.payload = sp
             else:
@@ -2270,11 +2271,13 @@ def test_crm_revamped_customer_schema_template_import_duplicate_alerts_and_smart
             db.commit()
 
         vision_calls: list[str] = []
+        vision_payloads: list[dict] = []
 
         def _mock_handler(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content.decode('utf-8'))
             mdl = body.get('model', '')
             vision_calls.append(mdl)
+            vision_payloads.append(body)
             if mdl == 'gpt-primary-502':
                 return httpx.Response(502, text='Bad Gateway')
             return httpx.Response(200, json={
@@ -2308,7 +2311,10 @@ def test_crm_revamped_customer_schema_template_import_duplicate_alerts_and_smart
         assert mb['report_date'] == '2026-09-01'
         assert '未识别到清晰文字' not in mb['ai_summary']
         assert any('甲状腺' in it['item'] for it in mb['abnormal_items'])
-        assert 'gpt-primary-502' in vision_calls and 'qwen-vision-backup' in vision_calls
+        assert 'gpt-primary-502' in vision_calls and 'deepseek-flash' in vision_calls
+        assert 'whisper-1' not in vision_calls
+        ds_vision_payload = next(p for p in vision_payloads if p.get('model') == 'deepseek-flash')
+        assert ds_vision_payload.get('thinking') == {'type': 'disabled'}
 
         # Both uploaded photos are archived individually in `kb_docs` without overwriting `体检报告总结_母亲.md`
         liu_det_after = admin.get(f'/api/crm/customers/{liu_id}').json()
@@ -4484,6 +4490,101 @@ def test_insurance_crm_followup_skill_filtering_pii_and_existing_upgrade(tmp_pat
         assert up2['upgraded_customers'] == 0
         assert up2['skipped_already_upgraded'] == 2
         assert len(llm_calls) == calls_after_up1
+
+
+def test_dedicated_vision_setting_decoupled_from_transcription_and_cleans_non_asr(tmp_path):
+    """Verify:
+    1) Legacy misconfigured `transcription.model = 'qwen3.8-flash'` is auto-cleaned on app startup;
+    2) `PUT /api/settings` rejects non-ASR chat/vision models in `transcription` (422) while accepting `whisper-1`;
+    3) Dedicated `vision` section saves/masks cleanly, respects `enabled` toggle, and `get_vision_llm_configs` NEVER reads `transcription`;
+    4) `call_crm_vision_llm` passes `thinking: {'type': 'disabled'}` for `deepseek-flash`.
+    """
+    import json
+    import httpx
+    from backend.app.crm.ai_pipeline import call_crm_vision_llm, get_vision_llm_configs
+    from backend.app.db import Record
+
+    data_dir = tmp_path / 'vision_decouple_data'
+    app1 = create_app(data_dir)
+    # Seed legacy misconfigured qwen3.8-flash inside transcription directly in DB
+    with app1.state.Session.begin() as db:
+        row = db.get(Record, 'system-settings')
+        legacy_payload = {
+            **(row.payload if row else {}),
+            'transcription': {
+                'base_url': 'https://api.apikey.fan/v1',
+                'model': 'qwen3.8-flash',
+                'api_key_encrypted': app1.state.secrets.encrypt('sk-legacy-qwen'),
+            },
+        }
+        if row:
+            row.payload = legacy_payload
+        else:
+            db.add(Record(id='system-settings', kind='settings', payload=legacy_payload))
+
+    # Re-create app -> startup migration must automatically clean non-ASR qwen3.8-flash out of transcription!
+    app2 = create_app(data_dir)
+    with TestClient(app2) as admin:
+        _login(admin)
+        s0 = admin.get('/api/settings').json()
+        assert not (s0.get('transcription') or {}).get('model')
+        assert not (s0.get('transcription') or {}).get('api_key_configured')
+
+        # Reject saving non-ASR chat/vision model into transcription
+        bad_tr = admin.put(
+            '/api/settings',
+            json={'transcription': {'base_url': 'https://api.apikey.fan/v1', 'model': 'qwen3.8-flash', 'api_key': 'sk-bad'}},
+        )
+        assert bad_tr.status_code == 422
+        assert '视觉识别 OCR' in bad_tr.text
+
+        # Accept valid ASR model in transcription
+        ok_tr = admin.put(
+            '/api/settings',
+            json={'transcription': {'base_url': 'https://asr.example/v1', 'model': 'whisper-1', 'api_key': 'sk-whisper'}},
+        )
+        assert ok_tr.status_code == 200, ok_tr.text
+
+        # Configure both primary `model` and dedicated `vision`
+        ok_both = admin.put(
+            '/api/settings',
+            json={
+                'model': {'base_url': 'https://api.apikey.fan/v1', 'model': 'deepseek-flash', 'api_key': 'sk-ds', 'enabled': True},
+                'vision': {'base_url': 'https://api.apikey.fan/v1', 'model': 'gpt-6.1-terra', 'api_key': 'sk-gpt', 'enabled': True},
+            },
+        )
+        assert ok_both.status_code == 200, ok_both.text
+        s1 = ok_both.json()
+        assert s1['vision']['model'] == 'gpt-6.1-terra'
+        assert s1['vision']['api_key_configured'] is True
+        assert s1['vision']['enabled'] is True
+
+        with app2.state.Session() as db:
+            cands = get_vision_llm_configs(app2, db)
+            assert [c['model'] for c in cands] == ['gpt-6.1-terra', 'deepseek-flash']
+            assert all(c['model'] != 'whisper-1' for c in cands)
+
+        # Disabling dedicated `vision` cleanly falls back to primary `model` (`deepseek-flash`)
+        dis_res = admin.put('/api/settings', json={'vision': {'enabled': False}})
+        assert dis_res.status_code == 200
+        with app2.state.Session() as db:
+            cands_after = get_vision_llm_configs(app2, db)
+            assert [c['model'] for c in cands_after] == ['deepseek-flash']
+
+        seen_reqs: list[dict] = []
+
+        def _mock_ds_vision(request: httpx.Request) -> httpx.Response:
+            seen_reqs.append(json.loads(request.content.decode('utf-8')))
+            return httpx.Response(200, json={'choices': [{'message': {'content': '体检报告：王秀兰，血压 148/92 mmHg'}}]})
+
+        app2.state.integration_transport = httpx.MockTransport(_mock_ds_vision)
+        with app2.state.Session() as db:
+            out = call_crm_vision_llm(app2, db, image_bytes=b'\xff\xd8\xff\xd9', filename='med.jpg')
+        assert out and '王秀兰' in out
+        assert len(seen_reqs) == 1
+        assert seen_reqs[0]['model'] == 'deepseek-flash'
+        assert seen_reqs[0].get('thinking') == {'type': 'disabled'}
+
 
 
 

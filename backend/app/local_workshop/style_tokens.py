@@ -317,8 +317,9 @@ def _try_vlm_enhance(app, model_cfg: dict[str, Any] | None, image_bytes: bytes, 
             "prompt_rules（2到3条中文排版与文案风格指导规则数组）、"
             "style_summary（一句话中文总结）。"
         )
-        body = {
-            "model": str(model_cfg["model"]),
+        model_name = str(model_cfg["model"])
+        body: dict[str, Any] = {
+            "model": model_name,
             "messages": [
                 {
                     "role": "user",
@@ -331,11 +332,18 @@ def _try_vlm_enhance(app, model_cfg: dict[str, Any] | None, image_bytes: bytes, 
             "temperature": 0.2,
             "max_tokens": 500,
         }
+        if model_name.lower().startswith("deepseek"):
+            body["thinking"] = {"type": "disabled"}
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         transport = getattr(app.state, "workshop_llm_transport", None)
-        kwargs: dict[str, Any] = {"timeout": httpx.Timeout(20.0, connect=6.0), "trust_env": False}
+        from ..net_proxy import system_proxy_url
+        kwargs: dict[str, Any] = {"timeout": httpx.Timeout(25.0, connect=10.0), "trust_env": False, "http2": False}
         if transport is not None:
             kwargs["transport"] = transport
+        else:
+            proxy_url = system_proxy_url(endpoint)
+            if proxy_url:
+                kwargs["proxy"] = proxy_url
         with httpx.Client(**kwargs) as client:
             resp = client.post(endpoint, headers=headers, json=body)
             resp.raise_for_status()
