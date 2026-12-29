@@ -120,7 +120,7 @@ export default function AgentUpgradeModal({
   );
   const [serverNode, setServerNode] = useState<Row | null>(null);
   const [protocolPairedNode, setProtocolPairedNode] = useState<Row | null>(null);
-  const [checking, setChecking] = useState<boolean>(false);
+  const [manualChecking, setManualChecking] = useState<boolean>(false);
   const [checkedAt, setCheckedAt] = useState<string>("");
 
   const [pairingBusy, setPairingBusy] = useState<boolean>(false);
@@ -156,10 +156,10 @@ export default function AgentUpgradeModal({
   }, []);
 
   const checkStatus = useCallback(
-    async (includeServer: boolean) => {
+    async (includeServer: boolean, isManual = false) => {
       if (inflightRef.current) return inflightRef.current;
       const run = (async () => {
-        if (mountedRef.current) setChecking(true);
+        if (mountedRef.current && isManual) setManualChecking(true);
         const curOrigin =
           typeof window !== "undefined" ? normalizeServerOrigin(window.location.origin) : "";
         const preferredPort = Number(activePortRef.current || node.local_port || 18899);
@@ -170,7 +170,7 @@ export default function AgentUpgradeModal({
 
         for (const p of candidates) {
           const ctrl = new AbortController();
-          const timer = window.setTimeout(() => ctrl.abort(), 2200);
+          const timer = window.setTimeout(() => ctrl.abort(), 1600);
           try {
             const resp = await fetch(`http://127.0.0.1:${p}/health`, { signal: ctrl.signal });
             if (!resp.ok) continue;
@@ -213,20 +213,52 @@ export default function AgentUpgradeModal({
             isVersionAtLeast(matchedData?.agent_version, targetVersion),
         );
 
+        // Immediately flush local loopback probe result to UI (~2ms) before any remote server call.
+        if (mountedRef.current) {
+          setActiveLocalPort(effectivePort);
+          setLocalHealth(effectiveLocal);
+          setLocalOnline(Boolean(effectiveLocal));
+          setCheckedAt(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+        }
+
+        // Notify parent immediately when local probe already confirms target version reached.
+        if (localReached && !notifiedUpgradeRef.current) {
+          notifiedUpgradeRef.current = true;
+          void probeLocalAgentHealth(true, effectivePort);
+          const finalVer = String(matchedData?.agent_version || targetVersion);
+          onNotifyRef.current?.(`已检测到本机执行端升级至 v${finalVer}`);
+          const bgCtrl = new AbortController();
+          const bgTimer = window.setTimeout(() => bgCtrl.abort(), 4500);
+          api<Row>("/ops/nodes", { signal: bgCtrl.signal, retries: 0 })
+            .then((fresh) => {
+              notifyExecutorNodesUpdated(fresh);
+              onUpgradedRef.current?.(fresh);
+            })
+            .catch(() => {
+              onUpgradedRef.current?.();
+            })
+            .finally(() => window.clearTimeout(bgTimer));
+        }
+
         let latestServerNode: Row | null = null;
         let latestProtocolNode: Row | null = null;
         let latestNodesPayload: Row | null = null;
 
-        // Always poll server in non-HTTPS fallback mode or after protocol trigger so detection is immediate.
+        // Only poll remote /ops/nodes synchronously when local probe did not already confirm target version.
         const needServerPoll =
-          includeServer ||
-          (!effectiveLocal && insecureHttp) ||
-          protocolTriggeredAtRef.current > 0 ||
-          (localReached && !notifiedUpgradeRef.current);
+          !localReached &&
+          (includeServer ||
+            (!effectiveLocal && insecureHttp) ||
+            protocolTriggeredAtRef.current > 0);
 
         if (needServerPoll) {
+          const srvCtrl = new AbortController();
+          const srvTimer = window.setTimeout(() => srvCtrl.abort(), 4500);
           try {
-            const nodesRes = await api<Row>("/ops/nodes");
+            const nodesRes = await api<Row>("/ops/nodes", {
+              signal: srvCtrl.signal,
+              retries: 0,
+            });
             latestNodesPayload = nodesRes;
             const list: Row[] = Array.isArray(nodesRes?.nodes) ? nodesRes.nodes : [];
             latestNodesListRef.current = list;
@@ -257,14 +289,13 @@ export default function AgentUpgradeModal({
               }
             }
           } catch {
-            // ignore transient server error
+            // ignore transient timeout or server error so polling never hangs
+          } finally {
+            window.clearTimeout(srvTimer);
           }
         }
 
         if (!mountedRef.current) return;
-        setActiveLocalPort(effectivePort);
-        setLocalHealth(effectiveLocal);
-        setLocalOnline(Boolean(effectiveLocal));
         if (latestServerNode) setServerNode(latestServerNode);
         if (latestProtocolNode) setProtocolPairedNode(latestProtocolNode);
         setCheckedAt(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
@@ -282,25 +313,17 @@ export default function AgentUpgradeModal({
             isVersionAtLeast(latestProtocolNode.agent_version, targetVersion),
         );
 
-        if ((localReached || targetServerReached || protocolServerReached) && !notifiedUpgradeRef.current) {
+        if ((targetServerReached || protocolServerReached) && !notifiedUpgradeRef.current) {
           notifiedUpgradeRef.current = true;
           void probeLocalAgentHealth(true, effectivePort);
           if (latestNodesPayload) {
             notifyExecutorNodesUpdated(latestNodesPayload);
             onUpgradedRef.current?.(latestNodesPayload);
           } else {
-            api<Row>("/ops/nodes")
-              .then((fresh) => {
-                notifyExecutorNodesUpdated(fresh);
-                onUpgradedRef.current?.(fresh);
-              })
-              .catch(() => {
-                onUpgradedRef.current?.();
-              });
+            onUpgradedRef.current?.();
           }
           const finalVer = String(
-            matchedData?.agent_version ||
-              latestServerNode?.agent_version ||
+            latestServerNode?.agent_version ||
               latestProtocolNode?.agent_version ||
               targetVersion,
           );
@@ -308,7 +331,7 @@ export default function AgentUpgradeModal({
         }
       })().finally(() => {
         inflightRef.current = null;
-        if (mountedRef.current) setChecking(false);
+        if (mountedRef.current && isManual) setManualChecking(false);
       });
       inflightRef.current = run;
       return run;
@@ -710,11 +733,11 @@ export default function AgentUpgradeModal({
               <button
                 type="button"
                 className="text-button"
-                disabled={checking}
-                onClick={() => void checkStatus(true)}
+                disabled={manualChecking}
+                onClick={() => void checkStatus(true, true)}
                 style={{ fontSize: 12, padding: "2px 6px" }}
               >
-                <RefreshCw size={12} /> {checking ? "检测中…" : "立即检测"}
+                <RefreshCw size={12} /> {manualChecking ? "检测中…" : "立即检测"}
               </button>
             </div>
           </div>

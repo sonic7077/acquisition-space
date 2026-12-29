@@ -469,7 +469,7 @@ class RelayEventBus:
         with self._lock:
             return self._active_pollers.get(node_id, 0) > 0
 
-    def notify_result(self, action_id: str) -> None:
+    def notify_result(self, action_id: str) -> bool:
         now_mono = time.monotonic()
         with self._lock:
             self._prune_ready_results_locked(now_mono)
@@ -477,6 +477,8 @@ class RelayEventBus:
             cond = self._res_conds.get(action_id)
             if cond is not None:
                 cond.notify_all()
+                return True
+            return False
 
     def wait_for_result(self, action_id: str, timeout_sec: float) -> bool:
         now_mono = time.monotonic()

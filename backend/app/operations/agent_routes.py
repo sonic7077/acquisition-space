@@ -760,7 +760,7 @@ def register_agent_routes(app):
                 node_row.last_heartbeat_at = ts_done
                 node_row.updated_at = ts_done
             db.commit()
-        relay_bus.notify_result(action_id)
+        had_sync_waiter = relay_bus.notify_result(action_id)
 
         # If the synchronous HTTP caller already returned IN_PROGRESS (e.g. >45s large video download),
         # finalize the corresponding SUBMITTING PublishAttempt asynchronously in background.
@@ -769,7 +769,7 @@ def register_agent_routes(app):
             def _bg_finalize():
                 try:
                     # Brief yield so an active synchronous waiter gets first shot at finalizing
-                    time.sleep(0.25)
+                    time.sleep(1.5 if had_sync_waiter else 0.25)
                     ops_service.handle_async_command_result(action_id)
                 except Exception:
                     logger.exception("Async command result finalization failed for action %s", action_id)
