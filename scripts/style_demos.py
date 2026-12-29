@@ -25,14 +25,16 @@ if __package__:
     from .lanshu_builtin import render_builtin_lanshu
     from .lanshu_runtime import render_lanshu, runtime_ready as lanshu_hf_ready
     from .lanshu_video import mix_narration
+    from .markmap_runtime import render_markmap, runtime_ready as markmap_rt_ready
     from .pixel_video import render as render_pixel
-    from .video_schemes import LANSHU_STYLES, PIXEL_STYLES
+    from .video_schemes import LANSHU_STYLES, MARKMAP_STYLES, PIXEL_STYLES
 else:
     from lanshu_builtin import render_builtin_lanshu
     from lanshu_runtime import render_lanshu, runtime_ready as lanshu_hf_ready
     from lanshu_video import mix_narration
+    from markmap_runtime import render_markmap, runtime_ready as markmap_rt_ready
     from pixel_video import render as render_pixel
-    from video_schemes import LANSHU_STYLES, PIXEL_STYLES
+    from video_schemes import LANSHU_STYLES, MARKMAP_STYLES, PIXEL_STYLES
 
 LOG = logging.getLogger(__name__)
 
@@ -442,6 +444,36 @@ def _cleanup_stale_demo_temps(demo_dir: Path, max_age_seconds: float = 1800.0) -
                     pass
 
 
+def _make_markmap_demo() -> tuple[str, str, list, str]:
+    title = '家庭保障三层配置思维导图'
+    body = '第一层先配百万医疗险兜底大额住院，第二层配重疾险补偿收入损失，第三层按家庭支出补齐意外与寿险。'
+    d = DEMO_DURATION
+    b1, b2 = round(d / 3.0, 2), round(2.0 * d / 3.0, 2)
+    captions = [
+        [0.0, b1, '第一层：百万医疗险，解决大额住院医药费。'],
+        [b1, b2, '第二层：重疾险给付，补偿术后 3 年收入断档。'],
+        [b2, d, '第三层：意外与定寿，守住全家现金流底线。'],
+    ]
+    outline = """# 家庭保障三层配置
+
+## 一、百万医疗险
+- 报销大额住院费
+- 覆盖院外靶向药
+- 每年几百元杠杆高
+
+## 二、重疾险给付
+- 确诊达标直接赔钱
+- 补偿 3 年收入损失
+- 保额建议 30–50 万
+
+## 三、意外与定寿
+- 覆盖日常摔伤烫伤
+- 兜底房贷与教育金
+- 先保大人再保小孩
+"""
+    return title, body, captions, outline
+
+
 def ensure_style_demo(
     data_dir: Path,
     scheme: str,
@@ -454,7 +486,9 @@ def ensure_style_demo(
         return None
     if scheme == 'lanshu' and variant not in LANSHU_STYLES:
         return None
-    if scheme not in ('pixel', 'lanshu'):
+    if scheme == 'markmap' and variant not in MARKMAP_STYLES:
+        return None
+    if scheme not in ('pixel', 'lanshu', 'markmap'):
         return None
 
     target, meta_path = _demo_paths(data_dir, scheme, variant)
@@ -491,6 +525,26 @@ def ensure_style_demo(
                 render_pixel(manifest, skill_dir)
                 rendered = work / 'video.mp4'
                 engine_used = 'pixkit'
+            elif scheme == 'markmap':
+                if not markmap_rt_ready():
+                    return None
+                title, body, captions, outline_md = _make_markmap_demo()
+                _write_demo_audio(work / 'narration.wav', seconds=DEMO_DURATION, style='lanshu')
+                (work / 'captions.json').write_text(json.dumps(captions, ensure_ascii=False), encoding='utf-8')
+                (work / 'markmap_outline.md').write_text(outline_md, encoding='utf-8')
+                manifest = work / 'job.json'
+                manifest.write_text(json.dumps({
+                    'title': title,
+                    'body': body,
+                    'scheme': 'markmap',
+                    'variant': variant,
+                    'aspect_ratio': '16:9',
+                    'external_covers': True,
+                    'prompt': '',
+                }, ensure_ascii=False), encoding='utf-8')
+                render_markmap(manifest)
+                rendered = work / 'video.mp4'
+                engine_used = 'markmap'
             else:
                 title, body, captions, sb = _make_lanshu_demo(variant)
                 _write_demo_audio(work / 'narration.wav', seconds=DEMO_DURATION, style='lanshu')
@@ -548,11 +602,13 @@ def ensure_style_demo(
 
 
 def demos_status(data_dir: Path) -> dict:
-    """Summarize freshness and engine coverage for all 15 Pixel + Lanshu style demos."""
+    """Summarize freshness and engine coverage for all Pixel + Lanshu + Markmap style demos."""
     data_dir = Path(data_dir).resolve()
     hf_ready = lanshu_hf_ready()
+    mm_ready = markmap_rt_ready()
     fresh_pixel = 0
     fresh_hyperframes = 0
+    fresh_markmap = 0
     builtin_fallback = 0
     pending: list[str] = []
     errors: dict[str, str] = {}
@@ -575,8 +631,16 @@ def demos_status(data_dir: Path) -> dict:
         if meta and meta.get('version') == DEMO_VERSION and meta.get('hf_error'):
             errors[f'lanshu/{variant}'] = str(meta['hf_error'])
 
-    total = len(PIXEL_STYLES) + len(LANSHU_STYLES)
-    ready = fresh_pixel + fresh_hyperframes + builtin_fallback
+    for variant in MARKMAP_STYLES:
+        if is_demo_fresh(data_dir, 'markmap', variant):
+            fresh_markmap += 1
+        elif mm_ready:
+            pending.append(f'markmap/{variant}')
+        else:
+            pending.append(f'markmap/{variant}')
+
+    total = len(PIXEL_STYLES) + len(LANSHU_STYLES) + len(MARKMAP_STYLES)
+    ready = fresh_pixel + fresh_hyperframes + fresh_markmap + builtin_fallback
     key = str(data_dir)
     with _WARM_LOCK:
         th = _WARM_THREADS.get(key)
@@ -598,6 +662,7 @@ def demos_status(data_dir: Path) -> dict:
         'ready': ready,
         'fresh_pixel': fresh_pixel,
         'fresh_hyperframes': fresh_hyperframes,
+        'fresh_markmap': fresh_markmap,
         'builtin_fallback': builtin_fallback,
         'pending': pending,
         'errors': errors,
@@ -629,9 +694,13 @@ def ensure_all_style_demos_async(
             return False
 
         def _runner() -> None:
-            for sub in ('pixel', 'lanshu'):
+            for sub in ('pixel', 'lanshu', 'markmap'):
                 _cleanup_stale_demo_temps(data_path / 'video-style-demos' / sub)
-            targets = [('pixel', v) for v in PIXEL_STYLES] + [('lanshu', v) for v in LANSHU_STYLES]
+            targets = (
+                [('pixel', v) for v in PIXEL_STYLES]
+                + [('lanshu', v) for v in LANSHU_STYLES]
+                + [('markmap', v) for v in MARKMAP_STYLES]
+            )
             for scheme, variant in targets:
                 if not force and is_demo_fresh(data_path, scheme, variant):
                     continue

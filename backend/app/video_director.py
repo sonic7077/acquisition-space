@@ -647,3 +647,56 @@ def author_lanshu_beats_js(
         LOG.warning('Refined custom beats.js rejected (%s); will use upgraded rich performed_beats.js', reason)
         return None
     return code
+
+
+def direct_markmap_outline(
+    app: Any,
+    *,
+    title: str,
+    body: str,
+    captions: list[list],
+    prompt: str = '',
+    owner_persona: dict[str, str] | None = None,
+) -> str | None:
+    """Use the system LLM director to distill an article/script into a clean 4-level Markmap outline.md."""
+    if not llm_director_ready(app):
+        return None
+    from scripts.markmap_runtime import sanitize_outline_md
+
+    sys_prompt = (
+        '你是专业的「思维导图讲解视频」内容架构师。请把给定的口播成稿提炼成一份结构清晰、适合 markmap cards 主题展示的 Markdown 大纲。\n'
+        '硬性规范（必须严格遵守）：\n'
+        '1. 仅输出纯 Markdown 标题与列表（不要 YAML frontmatter、不要代码块围栏、不要任何多余说明）。\n'
+        '2. 只能有 1 个一级标题 `# 中心主题`（8–18字，高度概括核心结论）。\n'
+        '3. 下面拆成 3–7 个二级章节 `## 一、...` / `## 二、...`（与口播讲解顺序严格一致）。\n'
+        '4. 每个章节下合理使用 `### 小节`、`#### 分组` 与 `- 要点` 构建 3–4 层树状结构，切忌把所有要点平铺在一层导致树太长。\n'
+        '5. 每个节点文案必须简短精炼：中间层 4–10 字，叶子节点 6–16 字；保留原文中的关键数字、专有名词、金额、公式与对照短语，便于后续手绘红圈/高亮标注。\n'
+        '6. 严禁使用加粗 `**`、斜体 `*`、反引号 `` ` ``、HTML 标签或 Markdown 链接，全部使用干净纯文本。\n'
+        '7. 小标题里的数字必须与下挂子节点数量完全一致；同一结论不要在多个章节重复出现；收尾行动建议或金句单独作为最后一个 `##` 章节。\n'
+    )
+    user_payload = json.dumps(
+        {
+            'title': title,
+            'body': body[:3200],
+            'director_prompt': prompt or '结构清晰、层次均衡、保留核心数字和对比结论。',
+            'owner_persona': owner_persona,
+            'caption_segments': len(captions or []),
+        },
+        ensure_ascii=False,
+    )
+    raw = _call_director_llm(
+        app,
+        system_prompt=sys_prompt,
+        user_payload=user_payload,
+        max_tokens=2200,
+        temperature=0.3,
+        timeout=60,
+    )
+    if not raw:
+        return None
+    cleaned = sanitize_outline_md(raw, fallback_title=title or '核心知识拆解')
+    # Sanity check: require at least 5 content lines after frontmatter
+    content_lines = [ln for ln in cleaned.splitlines() if ln.startswith(('#', '-', '  -'))]
+    if len(content_lines) < 5:
+        return None
+    return cleaned

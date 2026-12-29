@@ -179,10 +179,12 @@ def test_versioned_style_demos_invalidation_and_refresh_endpoint(env, monkeypatc
     demo_meta.write_text(json.dumps({"version": style_demos.DEMO_VERSION, "engine": "hyperframes"}), encoding="utf-8")
     assert style_demos.is_demo_fresh(data_dir, "lanshu", "editorial", require_hyperframes=True) is True
 
-    # Health & runtime-status expose video_demos summary
+    # Health & runtime-status expose video_demos summary (3 pixel + 10 lanshu + 1 markmap = 14)
     health = client.get("/api/health").json()
     assert health["video_demos"]["version"] == style_demos.DEMO_VERSION
-    assert health["video_demos"]["total"] == 13
+    assert health["video_demos"]["total"] == 14
+    assert "markmap_ready" in health["video_runtime"]
+    assert "fresh_markmap" in health["video_demos"]
 
     # Refresh endpoint is admin-only
     refreshed = []

@@ -47,6 +47,7 @@ from .video_director import (
     append_owner_outro,
     author_lanshu_beats_js,
     build_owner_outro_line,
+    direct_markmap_outline,
     direct_storyboard,
     extract_owner_persona,
     llm_director_ready,
@@ -79,10 +80,12 @@ FRAMEVIDEO_SOURCES = ('narration.wav', 'presenter-source.mp4')
 TRANSITION_SOURCES = ('explainer-source.mp4', 'narration.wav', 'captions.json')
 FRAMEVIDEO_RENDER_TIMEOUT = 4650
 LANSHU_RENDER_TIMEOUT = 2400
+MARKMAP_RENDER_TIMEOUT = 2400
 DEFAULT_CLOUD_VIDEO_CONCURRENCY = 5
 MAX_CLOUD_VIDEO_CONCURRENCY = 8
 MAX_RESTART_RETRIES = 2
 LANSHU_UNAVAILABLE = '请管理员启用视频生成，并检查蓝书 HyperFrames 运行环境和中文字体'
+MARKMAP_UNAVAILABLE = '请管理员启用视频生成，并等待 Markmap 思维导图运行环境补齐完成'
 LOG = logging.getLogger(__name__)
 _COMPOSE_THREAD_LOCK = __import__('threading').Lock()
 _ACTIVE_STATE_LOCK = __import__('threading').Lock()
@@ -256,6 +259,14 @@ def lanshu_engine_mode():
 
 def lanshu_runtime_ready():
     return lanshu_engine_mode() != 'none'
+
+
+def markmap_runtime_ready():
+    try:
+        from scripts.markmap_runtime import runtime_ready as mm_ready
+        return bool(audio_ready() and mm_ready())
+    except Exception:
+        return False
 
 
 def pixel_word_align_ready():
@@ -595,9 +606,11 @@ def register(app, get_db, current, audit):
         any_audio_enabled = minimax_enabled or chanjing_audio_enabled
         pixel_env_ok = render_ready()
         lanshu_env_ok = lanshu_runtime_ready()
+        markmap_env_ok = markmap_runtime_ready()
         pixel = bool(saved.get('enabled') and pixel_env_ok and any_audio_enabled)
         lanshu = bool(saved.get('enabled') and lanshu_env_ok and any_audio_enabled)
-        local = pixel or lanshu
+        markmap = bool(saved.get('enabled') and markmap_env_ok and any_audio_enabled)
+        local = pixel or lanshu or markmap
         frame_config, frame_credentials, chanjing_cred_source = effective_chanjing_settings(db, user, app.state.secrets)
         _, agent_credentials, _ = effective_chanjing_settings(db, user, app.state.secrets, agent=True)
         sys_frame_on = bool(framevideo_settings(db).get('enabled') or framevideo_settings(db, agent=True).get('enabled'))
@@ -626,9 +639,17 @@ def register(app, get_db, current, audit):
                             if saved.get('enabled') and lanshu_env_ok and not any_audio_enabled
                             else LANSHU_UNAVAILABLE
                         )
+                elif scheme['id'] == 'markmap':
+                    variant['available'] = markmap
+                    if not markmap:
+                        variant['description'] = (
+                            '请管理员先在「系统设置 → 音频配置」启用音频，或在「数字人」测试连接并开通禅境音频'
+                            if saved.get('enabled') and markmap_env_ok and not any_audio_enabled
+                            else MARKMAP_UNAVAILABLE
+                        )
                 if style_demo_file(scheme['id'], variant['id']) or (
                     auto_demo_enabled()
-                    and scheme['id'] in ('pixel', 'lanshu')
+                    and scheme['id'] in ('pixel', 'lanshu', 'markmap')
                     and variant.get('available') is not False
                 ):
                     url = str(app.url_path_for('style_demo', scheme=scheme['id'], variant=variant['id']))
@@ -650,7 +671,7 @@ def register(app, get_db, current, audit):
         if not saved.get('enabled') and not frame_on:
             unavailable_reasons.append('系统视频生成未启用且数字人开关未开启')
         elif not enabled:
-            if saved.get('enabled') and not pixel_env_ok and not lanshu_env_ok:
+            if saved.get('enabled') and not pixel_env_ok and not lanshu_env_ok and not markmap_env_ok:
                 if not audio_ok:
                     unavailable_reasons.append('运行主机缺少音视频编解码组件（FFmpeg / PyAV）')
                 if not pixkit_ok:
@@ -676,6 +697,7 @@ def register(app, get_db, current, audit):
             'unavailable_reasons': unavailable_reasons,
             'using_system_media': user.role != 'admin',
             'lanshu_engine': lanshu_mode,
+            'markmap_ready': markmap_env_ok,
             'llm_director_ready': director_ok,
             'pixel_word_align_ready': word_align_ok,
             'runtime_setup': rt_setup,
@@ -688,8 +710,10 @@ def register(app, get_db, current, audit):
                 'python_ready': py_ok,
                 'pixel_ready': pixel,
                 'lanshu_ready': lanshu,
+                'markmap_ready': markmap,
                 'lanshu_engine': lanshu_mode,
                 'lanshu_hyperframes_ready': lanshu_mode == 'hyperframes',
+                'markmap_engine_ready': markmap_env_ok,
                 'pixel_word_align_ready': word_align_ok,
                 'llm_director_ready': director_ok,
                 'frame_enabled': frame_on,
@@ -845,7 +869,7 @@ def register(app, get_db, current, audit):
     @app.get('/api/assets/pixel/demos/{scheme}/{variant}')
     def style_demo(scheme: str, variant: str, user=Depends(current), db=Depends(get_db)):
         path = style_demo_file(scheme, variant)
-        if path is None and auto_demo_enabled() and scheme in ('pixel', 'lanshu') and variant in STYLES.get(scheme, {}):
+        if path is None and auto_demo_enabled() and scheme in ('pixel', 'lanshu', 'markmap') and variant in STYLES.get(scheme, {}):
             db.commit()
             try:
                 from scripts.style_demos import ensure_style_demo
@@ -890,7 +914,7 @@ def register(app, get_db, current, audit):
                 reference_audio: UploadFile | None = File(None), reference_text: str = Form(''),
                 authorized: bool = Form(False), use_saved_reference: bool = Form(False),
                 voice_record_id: str = Form('', max_length=120),
-                scheme: Literal['pixel', 'lanshu', 'framevideo'] = Form('pixel'), variant: str = Form('', max_length=50),
+                scheme: Literal['pixel', 'lanshu', 'markmap', 'framevideo'] = Form('pixel'), variant: str = Form('', max_length=50),
                 aspect_ratio: str = Form('', max_length=16),
                 quality: Literal['ai', 'refined'] = Form('ai'),
                 prompt: str = Form('', max_length=600), replace_job_id: str = Form('', max_length=100),
@@ -950,7 +974,7 @@ def register(app, get_db, current, audit):
                 raise HTTPException(409, '请管理员检查 FFmpeg 运行环境后再将音频接入数字人')
         transition = transition_person != 'none'
         if transition and framevideo:
-            raise HTTPException(422, '数字人转场适用于像素风或蓝书图解，当前口播方案已使用数字人')
+            raise HTTPException(422, '数字人转场适用于动画方案，当前口播方案已使用数字人')
         if transition and not transition_runtime_ready():
             raise HTTPException(409, '请管理员检查 FFmpeg 运行环境后再使用数字人转场')
         if framevideo_self and (not framevideo or variant != 'presenter'):
@@ -980,6 +1004,8 @@ def register(app, get_db, current, audit):
         requested_covers = normalize_cover_ratios(cover_ratios)
         if scheme == 'lanshu' and (not saved.get('enabled') or not lanshu_runtime_ready()):
             raise HTTPException(409, LANSHU_UNAVAILABLE)
+        if scheme == 'markmap' and (not saved.get('enabled') or not markmap_runtime_ready()):
+            raise HTTPException(409, MARKMAP_UNAVAILABLE)
         if scheme == 'pixel' and (not saved.get('enabled') or not render_ready()):
             raise HTTPException(409, '请管理员启用视频生成并检查运行环境')
         body = (draft.payload.get('body') or '').strip()
@@ -1249,7 +1275,7 @@ def register(app, get_db, current, audit):
         if current_job(db, draft.id, p['version']).id != row.id:
             raise HTTPException(409, '已有更新的生成任务，请刷新后选择最新预览')
         source_dir = job_root(app, row.id)
-        label = {'framevideo': '数字人', 'lanshu': '蓝书'}.get(p.get('scheme'), '像素')
+        label = {'framevideo': '数字人', 'lanshu': '蓝书', 'markmap': '思维导图'}.get(p.get('scheme'), '像素')
         video_name = f'{label}口播.mp4' if p.get('scheme') == 'framevideo' else f'{label}短视频.mp4'
         media = [('video', 'video', video_name)]
         for index, cover_kind in enumerate(selected_covers):
@@ -1326,6 +1352,7 @@ def run_command(command, work, timeout, error, progress=None, *, exit_errors=Non
         'ACQUISITION_DATA_DIR', 'ACQUISITION_VIDEO_RUNTIME_DIR', 'ACQUISITION_WHISPER_LOCK',
         'HYPERFRAMES_FFMPEG_PATH', 'HYPERFRAMES_FFPROBE_PATH',
         'ACQUISITION_PRESENTER_FONT', 'ACQUISITION_LANSHU_RUNTIME', 'ACQUISITION_LANSHU_FONT',
+        'ACQUISITION_MARKMAP_RUNTIME',
         'ACQUISITION_PIXEL_TTS_DIR', 'ACQUISITION_PIXEL_SKILL',
         'FRAMEVIDEO_RUNTIME_DIR', 'FRAMEVIDEO_BROWSER_PATH', 'PYTHONPATH',
     ) if key in os.environ}
@@ -1661,7 +1688,7 @@ def recover_framevideo(work, payload, stage, *, credentials):
 def compose_framevideo(work, payload, stage):
     stage('rendering', 75)
     manifest = {key: payload[key] for key in ('title', 'cover', 'body', 'prompt', 'external_covers')}
-    (work / 'job.json').write_text(json.dumps({**manifest, 'aspect_ratio': '9:16'}, ensure_ascii=False), encoding='utf-8')
+    (work / 'job.json').write_text(json.dumps({**manifest, 'aspect_ratio': normalize_aspect_ratio('framevideo', payload.get('aspect_ratio'))}, ensure_ascii=False), encoding='utf-8')
     # Serialize only the brief local FFmpeg/PyAV mux step across concurrent cloud digital-human workers
     # so multiple cloud waits remain parallel without spiking local CPU/RAM.
     compose_lock_path = work.parent.parent / 'pixel-media-compose.lock' if work.parent.name == 'pixel-media' else None
@@ -1738,6 +1765,8 @@ def compose_transition(work, payload, stage):
     if payload.get('scheme') == 'lanshu':
         from scripts.lanshu_runtime import style_background
         background = style_background(payload['variant'])
+    elif payload.get('scheme') == 'markmap':
+        background = '#ffffff'
     run_command([sys.executable, str(ROOT / 'scripts/chanjing_transition.py'), str(work), str(hook_end), background],
                 work, 900, '数字人转场合成失败，请检查视频环境')
 
@@ -1994,47 +2023,61 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
         try:
             captions = json.loads(captions_path.read_text(encoding='utf-8'))
             stage('rendering', 40)
-            storyboard_path = work / 'storyboard.json'
-            directed = None
-            if resuming and storyboard_path.is_file():
-                try:
-                    cached_sb = json.loads(storyboard_path.read_text(encoding='utf-8'))
-                    if isinstance(cached_sb, dict) and isinstance(cached_sb.get('beats'), list) and cached_sb['beats']:
-                        directed = cached_sb
-                        LOG.info('Resuming pixel media job %s: reusing saved storyboard.json', Path(work).name)
-                except (OSError, ValueError):
-                    directed = None
-            if directed is None:
-                directed = direct_storyboard(
-                    app,
-                    title=payload.get('title') or '',
-                    body=payload.get('body') or '',
-                    captions=captions,
-                    scheme=payload.get('scheme', 'pixel'),
-                    variant=payload.get('variant', 'arcade'),
-                    aspect_ratio=payload.get('aspect_ratio') or ('16:9' if payload.get('scheme') == 'lanshu' else '9:16'),
-                    prompt=payload.get('prompt', ''),
-                    quality=payload.get('quality', 'ai'),
-                    owner_persona=payload.get('owner_persona'),
-                    generic_title=payload.get('generic_title') or '',
-                )
-                storyboard_path.write_text(json.dumps(directed, ensure_ascii=False), encoding='utf-8')
-            if (payload.get('scheme') == 'lanshu'
-                    and payload.get('quality') == 'refined'
-                    and lanshu_engine_mode() == 'hyperframes'
-                    and not (resuming and (work / 'custom_beats.js').is_file())):
-                stage('rendering', 43)
-                custom_js = author_lanshu_beats_js(
-                    app,
-                    title=payload.get('title') or '',
-                    variant=payload.get('variant', 'editorial'),
-                    storyboard=directed,
-                    captions=captions,
-                    prompt=payload.get('prompt', ''),
-                    owner_persona=payload.get('owner_persona'),
-                )
-                if custom_js:
-                    (work / 'custom_beats.js').write_text(custom_js, encoding='utf-8')
+            if payload.get('scheme') == 'markmap':
+                outline_path = work / 'markmap_outline.md'
+                if not (resuming and outline_path.is_file()):
+                    mm_outline = direct_markmap_outline(
+                        app,
+                        title=payload.get('title') or '',
+                        body=payload.get('body') or '',
+                        captions=captions,
+                        prompt=payload.get('prompt', ''),
+                        owner_persona=payload.get('owner_persona'),
+                    )
+                    if mm_outline:
+                        outline_path.write_text(mm_outline, encoding='utf-8')
+            else:
+                storyboard_path = work / 'storyboard.json'
+                directed = None
+                if resuming and storyboard_path.is_file():
+                    try:
+                        cached_sb = json.loads(storyboard_path.read_text(encoding='utf-8'))
+                        if isinstance(cached_sb, dict) and isinstance(cached_sb.get('beats'), list) and cached_sb['beats']:
+                            directed = cached_sb
+                            LOG.info('Resuming pixel media job %s: reusing saved storyboard.json', Path(work).name)
+                    except (OSError, ValueError):
+                        directed = None
+                if directed is None:
+                    directed = direct_storyboard(
+                        app,
+                        title=payload.get('title') or '',
+                        body=payload.get('body') or '',
+                        captions=captions,
+                        scheme=payload.get('scheme', 'pixel'),
+                        variant=payload.get('variant', 'arcade'),
+                        aspect_ratio=normalize_aspect_ratio(payload.get('scheme', 'pixel'), payload.get('aspect_ratio')),
+                        prompt=payload.get('prompt', ''),
+                        quality=payload.get('quality', 'ai'),
+                        owner_persona=payload.get('owner_persona'),
+                        generic_title=payload.get('generic_title') or '',
+                    )
+                    storyboard_path.write_text(json.dumps(directed, ensure_ascii=False), encoding='utf-8')
+                if (payload.get('scheme') == 'lanshu'
+                        and payload.get('quality') == 'refined'
+                        and lanshu_engine_mode() == 'hyperframes'
+                        and not (resuming and (work / 'custom_beats.js').is_file())):
+                    stage('rendering', 43)
+                    custom_js = author_lanshu_beats_js(
+                        app,
+                        title=payload.get('title') or '',
+                        variant=payload.get('variant', 'editorial'),
+                        storyboard=directed,
+                        captions=captions,
+                        prompt=payload.get('prompt', ''),
+                        owner_persona=payload.get('owner_persona'),
+                    )
+                    if custom_js:
+                        (work / 'custom_beats.js').write_text(custom_js, encoding='utf-8')
         except Exception as exc:
             LOG.warning('AI video director skipped for %s (%s): %s', work.name, type(exc).__name__, str(exc)[:180])
     manifest = work / 'job.json'
@@ -2043,6 +2086,11 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
         stage('rendering', 45)
         run_command([sys.executable, str(ROOT / 'scripts/lanshu_video.py'), '--manifest', str(manifest)],
                     work, LANSHU_RENDER_TIMEOUT, '蓝书完整渲染失败，请联系管理员检查 HyperFrames 运行环境',
+                    progress=lambda percent: stage('rendering', percent))
+    elif payload.get('scheme') == 'markmap':
+        stage('rendering', 45)
+        run_command([sys.executable, str(ROOT / 'scripts/markmap_video.py'), '--manifest', str(manifest)],
+                    work, MARKMAP_RENDER_TIMEOUT, '思维导图视频渲染失败，请联系管理员检查 Markmap 运行环境',
                     progress=lambda percent: stage('rendering', percent))
     else:
         stage('rendering', 45)
@@ -2605,7 +2653,7 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
             fail_job(row, work, error)
         else:
             render_meta = {}
-            for meta_name in ('lanshu-render.json', 'pixel-render.json'):
+            for meta_name in ('markmap-render.json', 'lanshu-render.json', 'pixel-render.json'):
                 meta_file = work / meta_name
                 if meta_file.is_file():
                     try:
@@ -2626,7 +2674,7 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                 if render_meta.get('lanshu_engine'):
                     extra_meta['render_engine'] = render_meta['lanshu_engine']
                 elif render_meta.get('resolution'):
-                    extra_meta['render_engine'] = f"pixkit_{render_meta.get('aspect_ratio', '9:16')}"
+                    extra_meta['render_engine'] = f"pixkit_{render_meta.get('aspect_ratio', '16:9')}"
                 if render_meta.get('beats_source'):
                     extra_meta['beats_source'] = render_meta['beats_source']
                 if render_meta.get('timing'):

@@ -21,27 +21,32 @@ LANSHU_STYLES = {
     'casefile': ('案卷', '软木板证据卡、图钉红线、打字机清单与红色结论印章'),
     'sitcom': ('小剧场', '双人角色舞台、对白气泡与现场黑板/小票证据道具'),
 }
-FRAMEVIDEO_STYLES = {
-    'presenter': ('数字人口播', '用数字人形象和统一音频生成 9:16 口播'),
-    'agent': ('数字人口播', '用数字人形象和统一音频生成 9:16 口播'),
+MARKMAP_STYLES = {
+    'mindmap': ('思维导图', '卡片式双向思维导图，随口播镜头推近聚焦重点分支，手绘红圈、荧光高亮、对勾叉号、大括号与便签圈注'),
 }
-STYLES = {'pixel': PIXEL_STYLES, 'lanshu': LANSHU_STYLES, 'framevideo': FRAMEVIDEO_STYLES}
+FRAMEVIDEO_STYLES = {
+    'presenter': ('数字人口播', '用数字人形象和统一音频生成 16:9 口播'),
+    'agent': ('数字人口播', '用数字人形象和统一音频生成 16:9 口播'),
+}
+STYLES = {'pixel': PIXEL_STYLES, 'lanshu': LANSHU_STYLES, 'markmap': MARKMAP_STYLES, 'framevideo': FRAMEVIDEO_STYLES}
 
 VALID_ASPECT_RATIOS = {
-    'pixel': ('9:16', '16:9'),
+    'pixel': ('16:9',),
     'lanshu': ('16:9',),
-    'framevideo': ('9:16',),
+    'markmap': ('16:9',),
+    'framevideo': ('16:9',),
 }
 DEFAULT_ASPECT_RATIO = {
-    'pixel': '9:16',
+    'pixel': '16:9',
     'lanshu': '16:9',
-    'framevideo': '9:16',
+    'markmap': '16:9',
+    'framevideo': '16:9',
 }
 VALID_QUALITIES = ('ai', 'refined')
 
 
 def normalize_aspect_ratio(scheme: str, aspect_ratio: str | None) -> str:
-    allowed = VALID_ASPECT_RATIOS.get(scheme, ('9:16',))
+    allowed = VALID_ASPECT_RATIOS.get(scheme, ('16:9',))
     cleaned = (aspect_ratio or '').strip()
     if cleaned in allowed:
         return cleaned
@@ -56,20 +61,26 @@ def normalize_quality(quality: str | None) -> str:
 def catalog(*, framevideo_available=False, framevideo_description='需管理员启用数字人并配置运行环境',
             agent_available=False, agent_description='需管理员启用数字人并配置凭证'):
     return [
-        {'id': 'pixel', 'name': '像素风讲解', 'aspect': '9:16 / 16:9',
-         'supported_aspects': ['9:16', '16:9'], 'default_aspect': '9:16',
+        {'id': 'pixel', 'name': '像素风', 'aspect': '16:9',
+         'supported_aspects': ['16:9'], 'default_aspect': '16:9',
          'variants': [
              {'id': key, 'name': name, 'description': description}
              for key, (name, description) in PIXEL_STYLES.items()
          ]},
-        {'id': 'lanshu', 'name': '蓝书讲解', 'aspect': '16:9',
+        {'id': 'lanshu', 'name': '信息图', 'aspect': '16:9',
          'supported_aspects': ['16:9'], 'default_aspect': '16:9',
          'variants': [
              {'id': key, 'name': name, 'description': description}
              for key, (name, description) in LANSHU_STYLES.items()
          ]},
-        {'id': 'framevideo', 'name': '数字人', 'aspect': '9:16',
-         'supported_aspects': ['9:16'], 'default_aspect': '9:16',
+        {'id': 'markmap', 'name': '思维导图', 'aspect': '16:9',
+         'supported_aspects': ['16:9'], 'default_aspect': '16:9',
+         'variants': [
+             {'id': key, 'name': name, 'description': description}
+             for key, (name, description) in MARKMAP_STYLES.items()
+         ]},
+        {'id': 'framevideo', 'name': '数字人', 'aspect': '16:9',
+         'supported_aspects': ['16:9'], 'default_aspect': '16:9',
          'variants': [
              {'id': 'presenter', 'name': FRAMEVIDEO_STYLES['presenter'][0],
               'description': framevideo_description, 'available': bool(framevideo_available or agent_available)},

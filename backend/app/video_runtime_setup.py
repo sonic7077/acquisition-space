@@ -354,18 +354,19 @@ def _read_raw_status(data_dir: Path) -> dict:
 
 def runtime_status(data_dir: Path, *, include_logs: bool = False) -> dict:
     """Return live video runtime status combining real probes with installer progress."""
-    from .pixel_media import lanshu_engine_mode, pixel_word_align_ready
+    from .pixel_media import lanshu_engine_mode, markmap_runtime_ready, pixel_word_align_ready
 
     configure_runtime_env(data_dir)
     lanshu_engine = lanshu_engine_mode()
+    markmap_ready = markmap_runtime_ready()
     word_align = pixel_word_align_ready()
-    full_ready = lanshu_engine == "hyperframes" and word_align
+    full_ready = lanshu_engine == "hyperframes" and markmap_ready and word_align
     raw = _read_raw_status(data_dir)
     locked = _is_install_locked(data_dir)
 
     if full_ready and not locked:
         state = "ready"
-        stage = "线上完全体已就绪（HyperFrames + Whisper 词级对齐）"
+        stage = "线上完全体已就绪（HyperFrames + Markmap 思维导图 + Whisper 词级对齐）"
         progress = 100
         error = None
     elif locked:
@@ -383,6 +384,8 @@ def runtime_status(data_dir: Path, *, include_logs: bool = False) -> dict:
         missing = []
         if lanshu_engine != "hyperframes":
             missing.append("HyperFrames")
+        if not markmap_ready:
+            missing.append("Markmap 思维导图")
         if not word_align:
             missing.append("Whisper 词级模型")
         stage = f"待补齐：{' + '.join(missing)}" if missing else "已就绪"
@@ -395,6 +398,7 @@ def runtime_status(data_dir: Path, *, include_logs: bool = False) -> dict:
         "progress": progress,
         "error": error,
         "lanshu_engine": lanshu_engine,
+        "markmap_ready": markmap_ready,
         "word_align": word_align,
         "full_ready": full_ready,
         "updated_at": raw.get("updated_at"),
@@ -715,6 +719,107 @@ def _ensure_hyperframes_packages(
     raise RuntimeError(f"安装 HyperFrames 依赖失败：{last_err}")
 
 
+def _ensure_markmap_packages(
+    base: Path,
+    node_cli: list[str],
+    npm_path: Path,
+    plat: str,
+    cpu: str,
+    env: dict[str, str],
+    log_fn,
+) -> Path:
+    from scripts.markmap_runtime import DEPENDENCY_PATHS, SOURCES, _find_markmap_bin
+
+    mm_dir = base / "markmap"
+    mm_dir.mkdir(parents=True, exist_ok=True)
+    canonical_lock = (SOURCES / "package-lock.json").read_bytes()
+
+    def _verify_markmap_ready() -> bool:
+        mm_bin = _find_markmap_bin(mm_dir)
+        if (
+            mm_bin is None
+            or not (mm_dir / "node_modules" / ".bin" / "markmap").exists()
+            or not all((mm_dir / "node_modules" / rel).is_file() for rel in DEPENDENCY_PATHS)
+        ):
+            return False
+        v1 = subprocess.run([*node_cli, str(mm_bin), "--version"], cwd=mm_dir, env=env, capture_output=True, text=True, timeout=30)
+        if v1.returncode != 0:
+            return False
+        v2 = subprocess.run(
+            [*node_cli, "-e", "import('playwright').then(() => console.log('pw-ok'))"],
+            cwd=mm_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return v2.returncode == 0 and "pw-ok" in (v2.stdout or "")
+
+    if (
+        (mm_dir / "package-lock.json").is_file()
+        and (mm_dir / "package-lock.json").read_bytes() == canonical_lock
+        and _verify_markmap_ready()
+    ):
+        log_fn("Markmap 思维导图依赖已就绪")
+        return mm_dir
+
+    shutil.copyfile(SOURCES / "package.json", mm_dir / "package.json")
+    (mm_dir / "runtime.json").unlink(missing_ok=True)
+    shutil.rmtree(mm_dir / "node_modules", ignore_errors=True)
+    canonical_lock_text = canonical_lock.decode("utf-8")
+
+    cache_dir = base / "downloads" / "npm-cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    last_err = None
+    for registry in NPM_REGISTRIES:
+        try:
+            log_fn(f"安装 Markmap + Playwright 依赖（源 {registry}）...")
+            rewritten = (
+                canonical_lock_text
+                .replace("https://registry.npmjs.org/", registry.rstrip("/") + "/")
+                .replace("https://registry.npmmirror.com/", registry.rstrip("/") + "/")
+            )
+            (mm_dir / "package-lock.json").write_text(rewritten, encoding="utf-8")
+            res = subprocess.run(
+                [
+                    *node_cli,
+                    str(npm_path),
+                    "ci",
+                    "--ignore-scripts",
+                    "--no-audit",
+                    "--no-fund",
+                    "--omit=dev",
+                    "--omit=optional",
+                    "--cache",
+                    str(cache_dir),
+                    "--maxsockets=6",
+                    "--fetch-timeout=45000",
+                    "--fetch-retries=3",
+                    "--fetch-retry-mintimeout=2000",
+                    "--fetch-retry-maxtimeout=8000",
+                    "--registry",
+                    registry,
+                ],
+                cwd=mm_dir,
+                env={**env, "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1"},
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if res.returncode != 0:
+                tail = (res.stderr or res.stdout or "").strip()[-400:]
+                raise RuntimeError(f"markmap npm ci 失败（code={res.returncode}）: {tail}")
+            (mm_dir / "package-lock.json").write_bytes(canonical_lock)
+            if not _verify_markmap_ready():
+                raise RuntimeError("Markmap CLI / Playwright 运行校验未通过")
+            log_fn("Markmap 思维导图依赖安装完成")
+            return mm_dir
+        except Exception as exc:
+            last_err = exc
+            log_fn(f"Markmap npm 源 {registry} 安装失败: {exc}")
+    raise RuntimeError(f"安装 Markmap 依赖失败：{last_err}")
+
+
 def _test_browser(browser_path: Path, env: dict[str, str]) -> tuple[bool, str, str]:
     if not browser_path.is_file() or not os.access(browser_path, os.X_OK):
         return False, "", "not executable"
@@ -766,6 +871,7 @@ def _find_existing_browser(base: Path, env: dict[str, str]) -> Path | None:
         if found:
             candidates.append(Path(found))
     for fixed in (
+        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
         Path("/usr/bin/chromium"),
         Path("/usr/bin/chromium-browser"),
         Path("/usr/bin/google-chrome"),
@@ -897,10 +1003,10 @@ def provision_full_runtime(data_dir: Path, *, force: bool = False) -> dict:
                     return _write_status(
                         data_dir,
                         state="ready",
-                        stage="线上完全体已就绪（HyperFrames + Whisper 词级对齐）",
+                        stage="线上完全体已就绪（HyperFrames + Markmap 思维导图 + Whisper 词级对齐）",
                         progress=100,
                         error=None,
-                        logs=["已检测到完整 HyperFrames + Whisper 运行环境"],
+                        logs=["已检测到完整 HyperFrames + Markmap + Whisper 运行环境"],
                     )
 
             logs: list[str] = []
@@ -967,7 +1073,8 @@ def provision_full_runtime(data_dir: Path, *, force: bool = False) -> dict:
                     errors.append(msg)
 
                 if lanshu_dir is not None:
-                    progress("正在准备 Chrome Headless Shell 无头渲染器...", 82)
+                    progress("正在准备 Chrome Headless Shell 无头渲染器...", 78)
+                    browser_path = None
                     try:
                         browser_path = _ensure_browser(base, lanshu_dir, node_cli, env, log_fn)
                         pending = lanshu_dir / ".runtime.json.tmp"
@@ -992,27 +1099,65 @@ def provision_full_runtime(data_dir: Path, *, force: bool = False) -> dict:
                         log_fn(msg)
                         errors.append(msg)
 
-            # Clear stale fallback lanshu demos once HyperFrames is ready and pre-warm v3 full demos.
+                    progress("正在安装 Markmap 思维导图渲染引擎...", 90)
+                    try:
+                        from scripts import markmap_runtime
+                        mm_dir = _ensure_markmap_packages(base, node_cli, npm_path, plat, cpu, env, log_fn)
+                        mm_browser = browser_path or _find_existing_browser(base, env)
+                        if mm_browser is None:
+                            raise RuntimeError("Markmap 缺少可用的无头渲染浏览器")
+                        mm_pending = mm_dir / ".runtime.json.tmp"
+                        mm_pending.write_text(
+                            json.dumps(
+                                {
+                                    "markmap_cli": markmap_runtime.MARKMAP_CLI_VERSION,
+                                    "playwright": markmap_runtime.PLAYWRIGHT_VERSION,
+                                    "node": str(node_path),
+                                    "browser": str(mm_browser),
+                                    "mac_arch": mac_arch,
+                                },
+                                ensure_ascii=False,
+                            ),
+                            encoding="utf-8",
+                        )
+                        mm_pending.replace(mm_dir / "runtime.json")
+                        if not markmap_runtime.runtime_ready():
+                            raise RuntimeError("markmap runtime.json 写入后自检未通过")
+                        log_fn("Markmap 思维导图官方完全体自检通过！")
+                    except Exception as exc:
+                        msg = f"Markmap 思维导图: {exc}"
+                        log_fn(msg)
+                        errors.append(msg)
+
+            # Clear only stale/fallback lanshu demos (never delete already-fresh HyperFrames demos) and pre-warm missing demos.
             if lanshu_runtime.runtime_ready():
                 stale_demos = data_dir / "video-style-demos" / "lanshu"
                 if stale_demos.is_dir():
-                    shutil.rmtree(stale_demos, ignore_errors=True)
-                    log_fn("已清理旧版蓝书兜底 Demo 缓存，开始预热 HyperFrames 官方完全体 Demo")
+                    try:
+                        from scripts.style_demos import is_demo_fresh
+                        from scripts.video_schemes import LANSHU_STYLES
+                        for var in LANSHU_STYLES:
+                            if not is_demo_fresh(data_dir, "lanshu", var, require_hyperframes=True):
+                                (stale_demos / f"{var}.mp4").unlink(missing_ok=True)
+                                (stale_demos / f"{var}.meta.json").unlink(missing_ok=True)
+                    except Exception:
+                        pass
                 try:
                     from scripts.style_demos import ensure_all_style_demos_async
                     ensure_all_style_demos_async(data_dir, skill_dir=Path(__file__).resolve().parents[2])
                 except Exception:
                     pass
 
-            from .pixel_media import lanshu_engine_mode, pixel_word_align_ready
+            from .pixel_media import lanshu_engine_mode, markmap_runtime_ready, pixel_word_align_ready
 
             final_hf = lanshu_engine_mode() == "hyperframes"
+            final_mm = markmap_runtime_ready()
             final_word = pixel_word_align_ready()
-            if final_hf and final_word:
+            if final_hf and final_mm and final_word:
                 return _write_status(
                     data_dir,
                     state="ready",
-                    stage="线上完全体已就绪（HyperFrames + Whisper 词级对齐）",
+                    stage="线上完全体已就绪（HyperFrames + Markmap 思维导图 + Whisper 词级对齐）",
                     progress=100,
                     error=None,
                     logs=logs,
@@ -1023,7 +1168,7 @@ def provision_full_runtime(data_dir: Path, *, force: bool = False) -> dict:
                 data_dir,
                 state="failed",
                 stage="完全体自动补齐存在失败项",
-                progress=90 if (final_hf or final_word) else 50,
+                progress=90 if (final_hf or final_mm or final_word) else 50,
                 error=err_text,
                 logs=logs,
             )

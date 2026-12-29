@@ -5,7 +5,7 @@ import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import type { Ctx } from "../context";
 
-const ANIMATION_SCHEME_IDS = new Set(["pixel", "lanshu"]);
+const ANIMATION_SCHEME_IDS = new Set(["pixel", "lanshu", "markmap"]);
 
 type Gender = "male" | "female";
 type AudioProvider = "" | "minimax" | "chanjing";
@@ -76,6 +76,7 @@ type RuntimeSetup = {
   progress: number;
   error?: string | null;
   lanshu_engine?: "hyperframes" | "builtin" | "none";
+  markmap_ready?: boolean;
   word_align?: boolean;
   full_ready?: boolean;
   log_tail?: string[];
@@ -93,6 +94,7 @@ type PixelConfig = {
   unavailable_reasons?: string[];
   using_system_media?: boolean;
   lanshu_engine?: "hyperframes" | "builtin" | "none";
+  markmap_ready?: boolean;
   llm_director_ready?: boolean;
   pixel_word_align_ready?: boolean;
   runtime_setup?: RuntimeSetup;
@@ -120,8 +122,8 @@ type PixelConfig = {
   clone_engine?: "spark" | "qwen";
   clone_unavailable_reason?: "spark_disabled" | "clone_runtime_missing" | null;
 };
-const fallbackSchemes: Scheme[] = [{ id: "pixel", name: "像素风讲解", aspect: "9:16 / 16:9",
-  supported_aspects: ["9:16", "16:9"], default_aspect: "9:16",
+const fallbackSchemes: Scheme[] = [{ id: "pixel", name: "像素风", aspect: "16:9",
+  supported_aspects: ["16:9"], default_aspect: "16:9",
   variants: [{ id: "arcade", name: "街机闯关", description: "角色、章节进度与道具卡" }] }];
 const stage = {
   queued: "已排队",
@@ -222,7 +224,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [editing, setEditing] = useState(false);
   const [schemeId, setSchemeId] = useState("pixel");
   const [variantId, setVariantId] = useState("arcade");
-  const [aspectRatio, setAspectRatio] = useState<"16:9" | "9:16">("9:16");
   const [quality, setQuality] = useState<"ai" | "refined">("ai");
   const [transition, setTransition] = useState(false);
   const [digitalPerson, setDigitalPerson] = useState<DigitalPerson>("public");
@@ -364,10 +365,8 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       const firstScheme = settings.schemes?.find(item => item.variants.some(style => style.available !== false));
       const firstVariant = firstScheme?.variants.find(item => item.available !== false);
       const nextSchemeId = result.job?.scheme ?? firstScheme?.id ?? "pixel";
-      const nextSchemeObj = settings.schemes?.find(item => item.id === nextSchemeId) ?? firstScheme;
       setSchemeId(nextSchemeId);
       setVariantId(result.job?.variant ?? firstVariant?.id ?? "arcade");
-      setAspectRatio(result.job?.aspect_ratio ?? nextSchemeObj?.default_aspect ?? (nextSchemeId === "lanshu" ? "16:9" : "9:16"));
       setQuality(result.job?.quality === "refined" ? "refined" : "ai");
       setTransition(Boolean(result.job?.transition_person));
       setDigitalPerson(result.job?.framevideo_self ? "self" : result.job?.transition_person ?? "public");
@@ -579,8 +578,8 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     payload.append("version", String(version));
     payload.append("scheme", scheme.id);
     payload.append("variant", variant.id);
+    payload.append("aspect_ratio", "16:9");
     if (!isFramevideo) {
-      payload.append("aspect_ratio", scheme.id === "pixel" ? aspectRatio : "16:9");
       payload.append("quality", quality);
     }
     if (supportsTransition && transition) payload.append("transition_person", digitalPerson);
@@ -792,7 +791,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
               const nextVariant = next.variants.find(item => item.available !== false) ?? next.variants[0];
               setSchemeId(next.id);
               setVariantId(nextVariant.id);
-              setAspectRatio(next.default_aspect ?? (next.id === "lanshu" ? "16:9" : "9:16"));
             }
             return;
           }
@@ -801,7 +799,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             const nextVariant = next.variants.find(item => item.available !== false) ?? next.variants[0];
             setSchemeId(next.id);
             setVariantId(nextVariant.id);
-            setAspectRatio(next.default_aspect ?? (next.id === "lanshu" ? "16:9" : "9:16"));
             if (next.id === "framevideo" && nextVariant.id === "agent") {
               setDigitalPerson("public");
             }
@@ -828,26 +825,18 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                 if (sep < 0) return;
                 const nextSchemeId = raw.slice(0, sep);
                 const nextVariantId = raw.slice(sep + 1);
-                const nextSchemeObj = animationSchemes.find(item => item.id === nextSchemeId);
                 if (nextSchemeId !== scheme.id) {
                   setSchemeId(nextSchemeId);
-                  setAspectRatio(nextSchemeObj?.default_aspect ?? (nextSchemeId === "lanshu" ? "16:9" : "9:16"));
                 }
                 setVariantId(nextVariantId);
               }}>
-                {animationSchemes.length > 1 ? animationSchemes.map(group => (
-                  <optgroup key={group.id} label={group.name}>
-                    {group.variants.map(item => (
-                      <option key={`${group.id}:${item.id}`} value={`${group.id}:${item.id}`} disabled={item.available === false}>
-                        {item.name}{item.available === false ? "（暂不可用）" : ""}
-                      </option>
-                    ))}
-                  </optgroup>
-                )) : animationSchemes[0].variants.map(item => (
-                  <option key={`${animationSchemes[0].id}:${item.id}`} value={`${animationSchemes[0].id}:${item.id}`} disabled={item.available === false}>
-                    {item.name}{item.available === false ? "（暂不可用）" : ""}
-                  </option>
-                ))}
+                {animationSchemes.flatMap(group =>
+                  group.variants.map(item => (
+                    <option key={`${group.id}:${item.id}`} value={`${group.id}:${item.id}`} disabled={item.available === false}>
+                      {item.name}{item.available === false ? "（暂不可用）" : ""}
+                    </option>
+                  )),
+                )}
               </select></Field>
               {demoUrl && <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
                 查看 Demo
@@ -883,29 +872,10 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           </div>
         ) : null}
       </div>
-      {(variant.description || scheme.id !== "pixel") && (
-        <p className="muted pixel-scheme-note">
-          {scheme.id !== "pixel" && <span className="badge" style={{ marginRight: 6 }}>画幅 {variant.aspect ?? scheme.aspect}</span>}
-          {variant.description}
-        </p>
-      )}
-      {scheme.id === "pixel" && (
-        <fieldset className="field" disabled={busy}>
-          <legend>成片画幅</legend>
-          <div className="media-mode-options">
-            <label>
-              <input type="radio" name="pixel-aspect" checked={aspectRatio === "9:16"}
-                onChange={() => setAspectRatio("9:16")} />
-              9∶16 竖屏（720×1280 · 推荐）
-            </label>
-            <label>
-              <input type="radio" name="pixel-aspect" checked={aspectRatio === "16:9"}
-                onChange={() => setAspectRatio("16:9")} />
-              16∶9 横屏（1920×1080）
-            </label>
-          </div>
-        </fieldset>
-      )}
+      <p className="muted pixel-scheme-note">
+        <span className="badge" style={{ marginRight: 6 }}>画幅 16:9</span>
+        {variant.description}
+      </p>
       {!isFramevideo && (
         <>
           <fieldset className="field" disabled={busy}>
@@ -919,7 +889,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
               <label>
                 <input type="radio" name="video-quality" checked={quality === "refined"}
                   onChange={() => setQuality("refined")} />
-                官方精制模式（深度编排{scheme.id === "lanshu" ? " + 逐集脚本" : ""}）
+                官方精制模式（深度编排{scheme.id === "lanshu" ? " + 逐集脚本" : scheme.id === "markmap" ? " + 导图架构" : ""}）
               </label>
             </div>
           </fieldset>
@@ -956,7 +926,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           )}
           {!config.using_system_media
             && runtimeSetup?.state !== "installing"
-            && (config.lanshu_engine !== "hyperframes" || !config.pixel_word_align_ready) && (
+            && (config.lanshu_engine !== "hyperframes" || config.markmap_ready === false || !config.pixel_word_align_ready) && (
             <div style={{ marginBottom: 8, padding: "8px 10px", borderRadius: 8, background: "rgba(217,119,6,0.08)", border: "1px solid rgba(217,119,6,0.22)", display: "flex", flexDirection: "column", gap: 6 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                 <span style={{ fontSize: 12, color: "#92400e" }}>

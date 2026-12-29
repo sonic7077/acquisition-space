@@ -543,6 +543,7 @@ def create_app(data_dir=None):
             'db_pool': type(engine.pool).__name__,
             'video_runtime': {
                 'lanshu_engine': vr['lanshu_engine'],
+                'markmap_ready': vr['markmap_ready'],
                 'word_align': vr['word_align'],
                 'full_ready': vr['full_ready'],
                 'setup_state': vr['state'],
@@ -557,6 +558,7 @@ def create_app(data_dir=None):
                 'total': ds['total'],
                 'fresh_pixel': ds['fresh_pixel'],
                 'fresh_hyperframes': ds['fresh_hyperframes'],
+                'fresh_markmap': ds['fresh_markmap'],
                 'builtin_fallback': ds['builtin_fallback'],
                 'current': ds['current'],
                 'errors': ds['errors'],

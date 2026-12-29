@@ -241,7 +241,7 @@ const CONFIG: Record<
   },
   minimax_tts: {
     name: "音频配置",
-    desc: "统一配置系统音频合成与声音克隆服务；启用后用于像素讲解、蓝书讲解和数字人视频的配音。",
+    desc: "统一配置系统音频合成与声音克隆服务；启用后用于动画视频与数字人视频的配音。",
     fields: [
       ["base_url", "音频服务地址"],
       ["api_key", "API Key", "password"],
