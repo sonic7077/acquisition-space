@@ -283,10 +283,11 @@ def test_pixel_media_pipeline_runs_script_orchestration_persona_and_matched_cove
     assert seen_generate['owner_persona']['name'] == '张总'
     assert seen_generate['owner_persona']['role'] == '9年家庭保障独立顾问'
 
-    # Verify Requirement 1 & 2 (cover prompt references parent generic title & matches lanshu:reasoning)
+    # Verify Requirement 1 & 2 (cover follows draft title strictly & matches lanshu:reasoning)
     assert len(seen_cover_prompts) == 1
     assert '通用母稿标题：55岁父母买医疗险先看这3步' in seen_cover_prompts[0]
-    assert '别再盲目买医疗险' in seen_cover_prompts[0]
+    assert '封面主标题（必须完整逐字原样排印，严禁改写或替换）：55岁父母配险短视频' in seen_cover_prompts[0]
+    assert '别再盲目买医疗险' not in seen_cover_prompts[0]
     assert '推演' in seen_cover_prompts[0]
 
 

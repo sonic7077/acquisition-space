@@ -153,7 +153,7 @@ def main():
     storyboard = prepare_storyboard(work, spec)
     expected_duration = _narration_duration(work, storyboard['duration']) + OUTRO_TAIL_SECONDS
     generic_title = str(spec.get('generic_title') or spec.get('title') or '').strip()
-    title = render_options(spec.get('prompt', '')).get('cover') or spec.get('cover') or generic_title or spec['title']
+    title = render_options(spec.get('prompt', '')).get('cover') or spec.get('title') or generic_title or spec.get('cover') or ''
     used_builtin = False
     if runtime_ready():
         try:

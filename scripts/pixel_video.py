@@ -325,10 +325,13 @@ def cover_image(px, path, size, title, sprites, character, colors, *, body='', r
         dot_c = (242, 204, 48, 220) if rng.random() < 0.25 else (44, 38, 34, 210)
         draw.ellipse((side_x - r, side_y - r, side_x + r, side_y + r), fill=dot_c)
 
-    # 1) Top thick white-sticker-outlined bold headline
+    # 1) Top thick white-sticker-outlined bold headline (strictly follows draft title verbatim)
     top_y = int(height * (0.145 if portrait else 0.165))
-    _sticker_text_block(px, canvas, display_text(title)[:14], width // 2, top_y,
-                        int(width * 0.84), 108 if portrait else 102, max_rows=2)
+    clean_title_txt = display_text(title)
+    manual_parts = [p.strip() for p in re.split(r'[｜|]', clean_title_txt) if p.strip()]
+    top_txt = manual_parts[0][:20] if len(manual_parts) >= 2 else clean_title_txt[:24]
+    _sticker_text_block(px, canvas, top_txt, width // 2, top_y,
+                        int(width * 0.86), 98 if portrait else 92, max_rows=2)
 
     # 2) Middle paired pixel props + bidirectional comparison arrow + cream bordered label plaques
     mid_y = int(height * (0.52 if portrait else 0.50))
@@ -364,11 +367,10 @@ def cover_image(px, path, size, title, sprites, character, colors, *, body='', r
         draw.rounded_rectangle(box, radius=14, fill=(254, 244, 214, 255), outline=(44, 38, 34, 255), width=4)
         draw.text((pcx, plaque_y), display_text(lbl)[:9], font=plaque_font, fill=(34, 30, 26, 255), anchor='mm')
 
-    # 3) Bottom punchy hook/question in matching white-sticker-outlined bold style
-    hook = _extract_cover_bottom_hook(title, reference_title, body)
-    if hook and hook != display_text(title):
+    # 3) Optional bottom subtitle ONLY when title explicitly uses a two-part `｜` split
+    if len(manual_parts) >= 2:
         bot_y = int(height * (0.87 if portrait else 0.875))
-        _sticker_text_block(px, canvas, hook, width // 2, bot_y,
+        _sticker_text_block(px, canvas, manual_parts[1][:20], width // 2, bot_y,
                             int(width * 0.78), 64 if portrait else 56, max_rows=2)
 
     canvas.convert('RGB').save(path, 'PNG')
@@ -1536,7 +1538,7 @@ def render(manifest_path: Path, skill_dir: Path):
     with wave.open(str(voice), 'rb') as audio:
         duration = audio.getnframes() / audio.getframerate()
     generic_title = display_text(spec.get('generic_title') or spec['title'])
-    title = display_text(options.get('cover') or spec.get('cover') or generic_title or spec['title'])
+    title = display_text(options.get('cover') or spec.get('title') or generic_title or spec.get('cover') or '')
     body = spec['body']
     variant = spec.get('variant', 'arcade')
     palette = {'warm': 2, 'cool': 1}.get(options.get('tone'), {'arcade': 0, 'console': 1, 'quest': 2}.get(variant, 0))

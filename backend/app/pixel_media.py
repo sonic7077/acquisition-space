@@ -2652,7 +2652,12 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
         if requested_covers and api_covers:
             stage('covering', 99)
             generic_title_ref = str(payload.get('generic_title') or payload.get('title') or '').strip()
-            title = render_options(payload['prompt']).get('cover') or payload['cover'] or generic_title_ref or payload['title']
+            title = (
+                render_options(payload['prompt']).get('cover')
+                or str(payload.get('title') or '').strip()
+                or generic_title_ref
+                or str(payload.get('cover') or '').strip()
+            )
             try:
                 _call_video_covers(
                     work,

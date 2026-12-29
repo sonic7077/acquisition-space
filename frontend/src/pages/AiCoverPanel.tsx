@@ -115,7 +115,7 @@ export default function AiCoverPanel({
   const [cfg, setCfg] = useState<Row | null>(null);
   const [job, setJob] = useState<Row | null>(null);
   const [ratios, setRatios] = useState<CoverRatio[]>(preset.defaults);
-  const [coverTitle, setCoverTitle] = useState(String(draft.cover || draft.title || ""));
+  const [coverTitle, setCoverTitle] = useState(String(draft.title || draft.cover || ""));
   const [selected, setSelected] = useState<CoverRatio[]>(preset.defaults);
   const [targetRole, setTargetRole] = useState<"auto" | "cover" | "cover2" | "image">("auto");
   const [busy, setBusy] = useState(false);
@@ -124,7 +124,7 @@ export default function AiCoverPanel({
   const [zoomCover, setZoomCover] = useState<LightboxImage | null>(null);
 
   useEffect(() => {
-    setCoverTitle(String(draft.cover || draft.title || ""));
+    setCoverTitle(String(draft.title || draft.cover || ""));
   }, [draft.id, draft.cover, draft.title]);
 
   useEffect(() => {

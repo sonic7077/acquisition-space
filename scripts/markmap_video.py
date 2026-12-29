@@ -72,7 +72,7 @@ def render(manifest_path: Path) -> dict:
     duration = float(meta["duration"])
     if not spec.get("external_covers"):
         options = render_options(spec.get("prompt", ""))
-        title = options.get("cover") or spec.get("cover") or spec.get("generic_title") or spec.get("title") or ""
+        title = options.get("cover") or spec.get("title") or spec.get("generic_title") or spec.get("cover") or ""
         render_covers(work, title, duration)
     print("PROGRESS 97", flush=True)
     verify_render(work, "markmap", duration, covers=not spec.get("external_covers"), aspect_ratio="16:9")

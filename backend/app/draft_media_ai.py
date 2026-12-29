@@ -944,9 +944,10 @@ def register(app, get_db, current, audit):
         generic_title = _resolve_generic_draft_title(db, draft)
         cover_title = (
             data.cover_title.strip()
-            or str(draft.payload.get('cover') or '').strip()
+            or str(draft.payload.get('title') or '').strip()
             or generic_title
-            or str(draft.payload.get('title') or '精彩内容')
+            or str(draft.payload.get('cover') or '').strip()
+            or '精彩内容'
         )
         video_scheme, video_variant = (
             _latest_video_scheme_for_draft(db, draft_id, data.version)
@@ -993,7 +994,7 @@ def register(app, get_db, current, audit):
             payload={**cov_payload, 'media_type': media_type},
         )
         db.add(job)
-        default_cov_title = str(draft.payload.get('cover') or '').strip() or generic_title or str(draft.payload.get('title') or '').strip()
+        default_cov_title = str(draft.payload.get('title') or '').strip() or generic_title or str(draft.payload.get('cover') or '').strip()
         if (data.cover_title.strip() and data.cover_title.strip() != default_cov_title) or existing is not None:
             from .customer_corrections import record_customer_correction
             cov_changes = []
@@ -1307,7 +1308,7 @@ def register(app, get_db, current, audit):
     def social_card_status(draft_id: str, version: int, user=Depends(current), db=Depends(get_db)):
         draft = _require_draft(db, user, draft_id, version=version)
         job = _latest_social_card_job(db, draft_id, version)
-        base_title = str(draft.payload.get('cover') or draft.payload.get('title') or '').strip()
+        base_title = str(draft.payload.get('title') or draft.payload.get('cover') or '').strip()
         return {
             'job': _social_card_job_view(job),
             'default_cover_title': base_title,
@@ -1329,7 +1330,7 @@ def register(app, get_db, current, audit):
 
         palette = data.palette if data.palette in social_cards.PALETTES else 'bone_vermilion'
         title = str(draft.payload.get('title') or '精选内容')
-        cover_title = data.cover_title.strip() or str(draft.payload.get('cover') or title)
+        cover_title = data.cover_title.strip() or str(title or draft.payload.get('cover') or '').strip()
         short_title = data.short_title.strip() or social_cards.shorten_title_for_square(cover_title)
 
         cover_photo: bytes | None = None
@@ -1373,7 +1374,7 @@ def register(app, get_db, current, audit):
             },
         )
         db.add(job)
-        default_card_cov = str(draft.payload.get('cover') or title).strip()
+        default_card_cov = str(title or draft.payload.get('cover') or '').strip()
         if (data.cover_title.strip() and data.cover_title.strip() != default_card_cov) or existing is not None:
             from .customer_corrections import record_customer_correction
             sc_changes = []
