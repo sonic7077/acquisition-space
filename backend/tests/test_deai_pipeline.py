@@ -134,3 +134,18 @@ def test_deai_stage1_helper_skips_short_snippets_and_derivatives():
     assert deai_pipeline.should_run_two_stage_deai({
         'structured_output': True, 'skill': 'viral-rewrite-writer', 'reference': '长文案' * 200,
     }) is True
+
+
+def test_deai_oral_prompt_avoids_conflicting_he_char_and_budgets_thinking_models():
+    sys_p, user_p = deai_pipeline.build_deai_writing_prompt(
+        {'skill': 'viral-rewrite-writer', 'topic': '父母医疗险怎么配'},
+        '一、开场反差\n二、预算拆分',
+    )
+    assert '正式审核' not in user_p and '实际审核' not in user_p
+    assert '最终承保结果为准' in user_p
+    assert deai_pipeline.is_reasoning_model_name('deepseek-flash') is True
+    assert deai_pipeline.needs_large_output_budget('deepseek-flash') is True
+    assert deai_pipeline.needs_large_output_budget('gemini-3.1-pro') is True
+    assert deai_pipeline.needs_large_output_budget('gemini-3.5-flash') is True
+    assert deai_pipeline.is_reasoning_model_name('gemini-3.1-pro') is False
+    assert deai_pipeline.needs_large_output_budget('claude-sonnet-5-6') is False

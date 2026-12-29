@@ -522,6 +522,7 @@ def _execute_writer_job(app, claimed):
             build_deai_writing_prompt,
             extract_deai_logic_outline,
             is_reasoning_model_name,
+            needs_large_output_budget,
             should_run_two_stage_deai,
         )
         writer_system_prompt = (
@@ -563,7 +564,7 @@ def _execute_writer_job(app, claimed):
         model_lower = model_name.lower()
         is_reasoning_model = is_reasoning_model_name(model_name)
         output_max_tokens = 8000 if source_chars >= 2600 else (6400 if source_chars >= 1200 else 4500)
-        if is_reasoning_model:
+        if needs_large_output_budget(model_name):
             output_max_tokens = max(output_max_tokens, 16000 if source_chars >= 2000 else 14000)
         request_body = {
             'model': model_name,
