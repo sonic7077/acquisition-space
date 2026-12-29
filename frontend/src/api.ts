@@ -636,6 +636,7 @@ export async function callLocalAgent<T = Row>(
     | "/local/open-dir"
     | "/local/workbuddy/status"
     | "/local/workbuddy/install-skills"
+    | "/local/workbuddy/reload-rules"
     | "/local/workbuddy/run-export"
     | "/local/workbuddy/register-mcp"
     | "/local/workbuddy/launch"

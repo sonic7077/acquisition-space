@@ -1675,9 +1675,22 @@ def phase_push(args: argparse.Namespace) -> dict:
     return {"ok": bool(res.get("ok", True)), "phase": "push", "plan": plan, **res}
 
 
+def phase_reload_config(args: argparse.Namespace) -> dict:
+    """Fast config-only reload: fetch latest live export rules from CRM and update local `config.json` cache."""
+    plan = _resolve_plan(args)
+    return {
+        "ok": True,
+        "phase": "reload-config",
+        "config_source": plan.get("config_source") or "local_cache",
+        "remote_error": plan.get("remote_error") or "",
+        "config_path": str(CONFIG_PATH),
+        "plan": plan,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="CRM WeChat Daily Export Orchestrator (v2.0)")
-    ap.add_argument("--phase", choices=("check", "decrypt", "export", "finalize", "push"), default="check")
+    ap.add_argument("--phase", choices=("check", "decrypt", "export", "finalize", "push", "reload-config"), default="check")
     ap.add_argument("--decrypted-dir", default="", help="解密目录路径（默认 ~/.workbuddy/crm_export_work/decrypted）")
     ap.add_argument("--work-dir", default="", help="临时工作目录（默认 ~/.workbuddy/crm_export_work）")
     ap.add_argument("--db-dir", default="", help="微信 4.x db_storage 路径（仅 --phase decrypt 可选覆盖）")
@@ -1699,6 +1712,7 @@ def main() -> int:
         "export": phase_export,
         "finalize": phase_finalize,
         "push": phase_push,
+        "reload-config": phase_reload_config,
     }
     try:
         result = dispatch[args.phase](args)
@@ -3061,9 +3075,10 @@ def install_workbuddy_crm_skill(
             pass
 
     if final_token and not final_token.startswith("<"):
+        sync_keys = ("tags", "time_mode", "lookback_days", "export_since_date", "auto_push_after_export", "local_kb_sync_dir")
         cfg_obj = {
-            **{k: v for k, v in existing_cfg.items() if k in ("tags", "time_mode", "lookback_days", "export_since_date", "auto_push_after_export")},
-            **{k: v for k, v in defaults.items() if k in ("tags", "time_mode", "lookback_days", "export_since_date", "auto_push_after_export") and v is not None},
+            **{k: v for k, v in existing_cfg.items() if k in sync_keys},
+            **{k: v for k, v in defaults.items() if k in sync_keys and v is not None},
             "server_url": final_server,
             "sync_token": final_token,
             "archive_dir": final_dir,
@@ -3109,6 +3124,118 @@ def install_workbuddy_crm_skill(
         "mcp_registered": bool(mcp_info.get("ok")) if register_mcp else False,
         "mcp_verified": bool(mcp_info.get("mcp_verified")) if register_mcp else False,
         "mcp_tool_names": mcp_info.get("tool_names") or [],
+        "status": get_workbuddy_local_status(),
+    }
+
+
+def reload_workbuddy_skill_rules(
+    *,
+    server_url: str = "",
+    sync_token: str = "",
+    archive_dir: str = "",
+    export_defaults: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Sync updated CRM export rules into `~/.workbuddy/skills/crm-wechat-sync/config.json` AND actively
+    invoke the installed `crm-wechat-sync` skill (`run_crm_export.py --phase reload-config --json`) so
+    the skill immediately re-reads the latest rules from CRM."""
+    skills_root = Path.home() / ".workbuddy" / "skills"
+    skill_dir = skills_root / "crm-wechat-sync"
+    cfg_path = skill_dir / "config.json"
+    orchestrator = skill_dir / "scripts" / "run_crm_export.py"
+
+    existing_cfg: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                existing_cfg = parsed
+        except Exception:
+            existing_cfg = {}
+
+    final_server = (server_url or str(existing_cfg.get("server_url") or "") or "http://127.0.0.1:8787").strip().rstrip("/")
+    final_token = (sync_token or str(existing_cfg.get("sync_token") or "")).strip()
+    final_dir = (archive_dir or str(existing_cfg.get("archive_dir") or "") or suggest_default_archive_dir()).strip()
+    defaults = export_defaults if isinstance(export_defaults, dict) else {}
+
+    cfg_written = False
+    if skill_dir.is_dir() or final_token:
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        sync_keys = ("tags", "time_mode", "lookback_days", "export_since_date", "auto_push_after_export", "local_kb_sync_dir")
+        cfg_obj: dict[str, Any] = {
+            **{k: v for k, v in existing_cfg.items() if k in sync_keys},
+            **{k: v for k, v in defaults.items() if k in sync_keys and v is not None},
+            "server_url": final_server,
+            "sync_token": final_token,
+            "archive_dir": final_dir,
+        }
+        cfg_path.write_text(json.dumps(cfg_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.chmod(cfg_path, 0o600)
+        except OSError:
+            pass
+        cfg_written = True
+
+    skill_reloaded = False
+    config_source = "local_config_synced" if cfg_written else "none"
+    effective_plan: dict[str, Any] = {
+        "out_dir": final_dir,
+        "tags": list(defaults.get("tags") or []) if isinstance(defaults.get("tags"), list) else [],
+        "time_mode": str(defaults.get("time_mode") or "recent_days"),
+        "lookback_days": int(defaults.get("lookback_days") or 1),
+        "since_date": str(defaults.get("since_date") or defaults.get("export_since_date") or ""),
+    }
+    reload_error = ""
+
+    if orchestrator.is_file():
+        py_bin = _find_python_for_mcp()
+        script_txt = ""
+        try:
+            script_txt = orchestrator.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            script_txt = ""
+        phase_arg = "reload-config" if "reload-config" in script_txt else "check"
+        try:
+            proc = subprocess.run(
+                [py_bin, str(orchestrator), "--phase", phase_arg, "--json"],
+                capture_output=True,
+                text=True,
+                timeout=18,
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            )
+            raw_out = (proc.stdout or "").strip()
+            if raw_out:
+                j_start = raw_out.find("{")
+                if j_start >= 0:
+                    parsed_out = json.loads(raw_out[j_start:])
+                    if isinstance(parsed_out, dict) and parsed_out.get("ok"):
+                        skill_reloaded = True
+                        pl = parsed_out.get("plan") if isinstance(parsed_out.get("plan"), dict) else {}
+                        if pl:
+                            effective_plan = {
+                                "out_dir": pl.get("out_dir") or effective_plan["out_dir"],
+                                "tags": pl.get("tags") if isinstance(pl.get("tags"), list) else effective_plan["tags"],
+                                "time_mode": pl.get("time_mode") or effective_plan["time_mode"],
+                                "lookback_days": int(pl.get("lookback_days") or effective_plan["lookback_days"]),
+                                "since_date": pl.get("since_date") or effective_plan["since_date"],
+                            }
+                            config_source = str(pl.get("config_source") or parsed_out.get("config_source") or "crm_live")
+                    elif isinstance(parsed_out, dict) and parsed_out.get("error"):
+                        reload_error = str(parsed_out["error"])[:240]
+            elif proc.returncode != 0:
+                reload_error = (proc.stderr or "")[:240]
+        except Exception as exc:
+            reload_error = str(exc)[:240]
+
+    return {
+        "ok": True,
+        "skill_installed": orchestrator.is_file(),
+        "skill_reloaded": bool(skill_reloaded or cfg_written),
+        "live_fetched": bool(skill_reloaded and config_source == "crm_live"),
+        "config_written": cfg_written,
+        "config_path": str(cfg_path),
+        "config_source": config_source,
+        "effective_plan": effective_plan,
+        "reload_error": reload_error,
         "status": get_workbuddy_local_status(),
     }
 

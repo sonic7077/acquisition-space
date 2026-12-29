@@ -4174,6 +4174,67 @@ def test_prepare_files_v126_unpacks_and_classifies_chat_zip_archives(tmp_path):
     assert any('信泰重疾保单.pdf' in p.name for p in (files_dir / '保单与核保理赔').glob('*'))
 
 
+def test_confirm_export_rules_reloads_workbuddy_skill_config(tmp_path, monkeypatch):
+    """Verify clicking 「确定变更」 persists updated range/keywords and triggers `crm-wechat-sync` skill `--phase reload-config` to re-read latest rules."""
+    import json
+    from pathlib import Path
+    from executor import workbuddy_bridge
+
+    fake_home = tmp_path / 'fake_home'
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, 'home', staticmethod(lambda: fake_home))
+
+    app = create_app(tmp_path)
+    with TestClient(app) as admin:
+        _login(admin)
+        tok = admin.post('/api/crm/wechat-sync/token').json()['sync_token']
+        # Install crm-wechat-sync skill into fake_home
+        workbuddy_bridge.install_workbuddy_crm_skill(
+            server_url='http://127.0.0.1:8787',
+            sync_token=tok,
+            archive_dir=str(tmp_path / 'wx_out'),
+            export_defaults={'tags': ['旧标签'], 'time_mode': 'recent_days', 'lookback_days': 1},
+            register_mcp=False,
+        )
+
+        # User modifies time range + keywords and clicks 「确定变更」
+        put_res = admin.put(
+            '/api/crm/wechat-sync/config',
+            json={
+                'local_export_dir': str(tmp_path / 'wx_out_new'),
+                'export_time_mode': 'recent_days',
+                'export_lookback_days': 7,
+                'export_since_date': '',
+                'whitelist_tags': ['保险咨询', '高意向', 'VIP'],
+                'custom_tags': ['VIP'],
+                'auto_push_after_export': True,
+            },
+        )
+        assert put_res.status_code == 200, put_res.text
+
+        # Trigger local-host skill reload endpoint (simulating loopback reload-skill-rules)
+        rel_res = admin.post(
+            '/api/crm/wechat-sync/local-host/reload-skill-rules',
+            json={'archive_dir': str(tmp_path / 'wx_out_new')},
+        )
+        assert rel_res.status_code == 200, rel_res.text
+        rj = rel_res.json()
+        assert rj['ok'] is True
+        assert rj['skill_reloaded'] is True
+        assert rj['config_written'] is True
+        assert rj['effective_plan']['tags'] == ['保险咨询', '高意向', 'VIP']
+        assert rj['effective_plan']['lookback_days'] == 7
+        assert rj['effective_plan']['time_mode'] == 'recent_days'
+
+        # Verify `~/.workbuddy/skills/crm-wechat-sync/config.json` on disk was updated immediately!
+        disk_cfg = json.loads((fake_home / '.workbuddy' / 'skills' / 'crm-wechat-sync' / 'config.json').read_text(encoding='utf-8'))
+        assert disk_cfg['tags'] == ['保险咨询', '高意向', 'VIP']
+        assert disk_cfg['lookback_days'] == 7
+        assert disk_cfg['time_mode'] == 'recent_days'
+        assert disk_cfg['archive_dir'] == str(tmp_path / 'wx_out_new')
+
+
+
 
 
 

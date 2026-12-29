@@ -3897,6 +3897,28 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         audit(db, user, '本机一键安装配置WorkBuddy技能', user.id)
         return {**res, 'bridge_mode': 'local_host'}
 
+    @app.post('/api/crm/wechat-sync/local-host/reload-skill-rules')
+    def local_host_reload_skill_rules(request: Request, data: dict | None = None, user=Depends(current), db=Depends(get_db)):
+        """Write updated rules into local WorkBuddy skill config.json and run the skill to re-read latest CRM rules."""
+        _require_loopback_host(request)
+        body = data if isinstance(data, dict) else {}
+        cfg_row = get_sync_config_row(db, user)
+        tok = ensure_sync_token(app, db, user)
+        export_defaults = _build_export_config_payload(cfg_row.payload or {})
+        archive_dir = str(body.get('archive_dir') or export_defaults.get('archive_dir') or '').strip()
+        if archive_dir:
+            export_defaults['archive_dir'] = archive_dir
+        base_url = str(request.base_url).rstrip('/')
+        # Commit latest DB state before invoking the skill subprocess which reads `/api/crm/bot/export-config`
+        db.commit()
+        res = workbuddy_bridge.reload_workbuddy_skill_rules(
+            server_url=base_url,
+            sync_token=tok['sync_token'],
+            archive_dir=archive_dir,
+            export_defaults=export_defaults,
+        )
+        return {**res, 'bridge_mode': 'local_host'}
+
     def _validate_since_date(raw: str) -> str:
         s = str(raw or '').strip()
         if not s:

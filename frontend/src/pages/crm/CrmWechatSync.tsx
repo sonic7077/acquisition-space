@@ -257,8 +257,31 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   const [deletingCustomTag, setDeletingCustomTag] = useState<boolean>(false);
   const [savingExportRule, setSavingExportRule] = useState<boolean>(false);
   const [exportRuleSavedAt, setExportRuleSavedAt] = useState<string>("");
+  const [skillReloadNote, setSkillReloadNote] = useState<string>("");
   const [exportRuleError, setExportRuleError] = useState<string>("");
   const sinceDateInputRef = useRef<HTMLInputElement>(null);
+
+  const hasPendingRuleChanges = useMemo(() => {
+    if (!cfg) return false;
+    const savedMode = cfg.export_time_mode === "since_date" ? "since_date" : "recent_days";
+    const savedDays = Math.max(1, Number(cfg.export_lookback_days || 1));
+    const savedSince = String(cfg.export_since_date || "").trim();
+    const savedTagsList: string[] = Array.isArray(cfg.whitelist_tags)
+      ? cfg.whitelist_tags.map((x: any) => String(x || "").trim()).filter(Boolean)
+      : [];
+    const curSince = timeMode === "since_date" ? (sinceDate > todayDate ? todayDate : sinceDate) : "";
+    const normSavedTags = [...savedTagsList].sort().join("\u0001");
+    const normCurTags = [...selectedTags].sort().join("\u0001");
+    const savedDir = String(cfg.local_export_dir || "").trim();
+    const curDir = saveDir.trim();
+    if (customTagInput.trim()) return true;
+    if (savedDir && curDir && savedDir !== curDir) return true;
+    if (timeMode !== savedMode) return true;
+    if (timeMode === "recent_days" && lookbackDays !== savedDays) return true;
+    if (timeMode === "since_date" && curSince !== savedSince) return true;
+    if (normCurTags !== normSavedTags) return true;
+    return false;
+  }, [cfg, timeMode, lookbackDays, sinceDate, todayDate, selectedTags, saveDir, customTagInput]);
 
   async function persistExportRules(patch: Row, toastMsg?: string) {
     setSavingExportRule(true);
@@ -270,10 +293,153 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         new Date().toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }),
       );
       if (toastMsg) c.notify(toastMsg);
+      return next;
     } catch (e) {
       const errMsg = getError(e);
-      setExportRuleError(`自动同步规则保存失败：${errMsg}`);
-      c.notify(`自动同步规则失败：${errMsg}`);
+      setExportRuleError(`规则保存失败：${errMsg}`);
+      c.notify(`规则保存失败：${errMsg}`);
+      return null;
+    } finally {
+      setSavingExportRule(false);
+    }
+  }
+
+  async function triggerLocalSkillReload(exportDefaults: Row, targetDir: string): Promise<{ reloaded: boolean; detail: string }> {
+    if (bridgeSource === "local_host") {
+      try {
+        const res = await post("/crm/wechat-sync/local-host/reload-skill-rules", {
+          archive_dir: targetDir,
+        });
+        if (res?.status) setWbStatus(res.status);
+        const liveOk = Boolean(res?.live_fetched);
+        const cfgWritten = Boolean(res?.config_written);
+        return {
+          reloaded: Boolean(res?.skill_reloaded),
+          detail: liveOk
+            ? "本机 Skill 已实时重新读取 CRM 最新规则并更新 config.json"
+            : cfgWritten
+              ? "已同步最新规则至本机 Skill config.json"
+              : "CRM 最新规则已生效",
+        };
+      } catch {
+        return { reloaded: false, detail: "CRM 最新规则已保存，本机 Skill 下次执行自动读取" };
+      }
+    }
+
+    if (bridgeSource === "agent") {
+      try {
+        const bundle = await post("/crm/wechat-sync/skill-bundle", { archive_dir: targetDir });
+        try {
+          const res = await callLocalAgent<Row>("/local/workbuddy/reload-rules", {
+            server_url: bundle.server_url,
+            sync_token: bundle.sync_token,
+            archive_dir: bundle.archive_dir || targetDir,
+            export_defaults: exportDefaults,
+          });
+          if (res?.status) setWbStatus(res.status);
+          return {
+            reloaded: Boolean(res?.skill_reloaded),
+            detail: res?.live_fetched
+              ? "本机 Skill 已实时重新读取 CRM 最新规则并更新 config.json"
+              : "已同步最新规则至本机 Skill config.json",
+          };
+        } catch {
+          // Compatibility fallback for deployed desktop Agents before `/local/workbuddy/reload-rules`:
+          // lightweight `/local/workbuddy/install-skills` call refreshes `~/.workbuddy/skills/crm-wechat-sync/config.json` immediately!
+          const minimalFiles = bundle?.files?.["SKILL.md"] ? { "SKILL.md": bundle.files["SKILL.md"] } : undefined;
+          const res = await callLocalAgent<Row>("/local/workbuddy/install-skills", {
+            server_url: bundle.server_url,
+            sync_token: bundle.sync_token,
+            archive_dir: bundle.archive_dir || targetDir,
+            export_defaults: exportDefaults,
+            ...(minimalFiles ? { files: minimalFiles } : {}),
+            init_wx4_venv: false,
+          });
+          if (res?.status) setWbStatus(res.status);
+          return {
+            reloaded: true,
+            detail: "已通过本机执行端刷新 Skill 规则缓存（config.json），执行时同步读取最新规则",
+          };
+        }
+      } catch {
+        return { reloaded: false, detail: "CRM 最新规则已保存，本机 Skill 下次执行自动读取" };
+      }
+    }
+
+    return { reloaded: false, detail: "CRM 最新规则已保存，WorkBuddy 下次执行 Skill 时将自动拉取最新规则" };
+  }
+
+  async function handleConfirmRuleChanges(opts?: { silentToast?: boolean }) {
+    if (savingExportRule) return;
+    setSavingExportRule(true);
+    setExportRuleError("");
+    try {
+      const pendingCustom = customTagInput.trim();
+      let nextCustom = [...customTags];
+      let nextSelected = [...selectedTags];
+      if (pendingCustom) {
+        if (!QUICK_TAGS.includes(pendingCustom) && !nextCustom.includes(pendingCustom)) {
+          nextCustom = [...nextCustom, pendingCustom];
+        }
+        if (!nextSelected.includes(pendingCustom)) {
+          nextSelected = [...nextSelected, pendingCustom];
+        }
+        setCustomTags(nextCustom);
+        setSelectedTags(nextSelected);
+        setCustomTagInput("");
+      }
+
+      const clampedSince = timeMode === "since_date" ? (!sinceDate || sinceDate > todayDate ? todayDate : sinceDate) : "";
+      if (timeMode === "since_date" && clampedSince !== sinceDate) {
+        setSinceDate(clampedSince);
+      }
+      const targetDir = saveDir.trim() || wbStatus?.default_suggested_dir || "";
+
+      const nextCfg = await put("/crm/wechat-sync/config", {
+        ...(targetDir ? { local_export_dir: targetDir } : {}),
+        export_time_mode: timeMode,
+        export_lookback_days: lookbackDays,
+        export_since_date: clampedSince,
+        whitelist_tags: nextSelected,
+        custom_tags: nextCustom,
+        auto_push_after_export: true,
+      });
+      if (nextCfg) setCfg(nextCfg);
+
+      const exportDefaults = {
+        tags: nextSelected,
+        time_mode: timeMode,
+        lookback_days: lookbackDays,
+        export_since_date: clampedSince,
+        auto_push_after_export: true,
+      };
+      const reloadRes = await triggerLocalSkillReload(exportDefaults, targetDir);
+      const tsStr = new Date().toLocaleTimeString("zh-CN", {
+        hour12: false,
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+      setExportRuleSavedAt(tsStr);
+      setSkillReloadNote(
+        reloadRes.reloaded
+          ? `Skill 已重新读取最新规则（${tsStr} · ${reloadRes.detail}）`
+          : `规则已保存生效（${tsStr} · ${reloadRes.detail}）`,
+      );
+
+      if (!opts?.silentToast) {
+        const rangeTxt = timeMode === "since_date" ? `从 ${clampedSince} 起` : `最近 ${lookbackDays} 天`;
+        const tagTxt = nextSelected.length ? nextSelected.join("、") : "全部已打标签/备注客户";
+        c.notify(
+          reloadRes.reloaded
+            ? `变更已生效，Skill 已重新读取最新规则（${rangeTxt} · ${tagTxt}）`
+            : `变更已保存至 CRM（${rangeTxt} · ${tagTxt}），WorkBuddy 下次执行自动读取最新规则`,
+        );
+      }
+    } catch (e) {
+      const errMsg = getError(e);
+      setExportRuleError(`变更保存失败：${errMsg}`);
+      c.notify(`变更保存失败：${errMsg}`);
     } finally {
       setSavingExportRule(false);
     }
@@ -282,18 +448,18 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   function handleSinceDateChange(nextVal: string) {
     const clean = String(nextVal || "").trim();
     if (!clean) {
+      setTimeMode("since_date");
       setSinceDate(todayDate);
-      void persistExportRules({ export_time_mode: "since_date", export_since_date: todayDate });
       return;
     }
     if (clean > todayDate) {
+      setTimeMode("since_date");
       setSinceDate(todayDate);
       c.notify(`起始日期不能晚于当天 0 点（已自动调整为 ${todayDate}）`);
-      void persistExportRules({ export_time_mode: "since_date", export_since_date: todayDate });
       return;
     }
+    setTimeMode("since_date");
     setSinceDate(clean);
-    void persistExportRules({ export_time_mode: "since_date", export_since_date: clean });
   }
 
   // Advanced / admin-only tools
@@ -587,15 +753,10 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
     }
     const shortcut = clientOs === "windows" ? "Ctrl+V" : "Cmd+V";
 
-    // 2. Save user preferences in background without blocking clipboard/launch
-    void persistExportRules({
-      local_export_dir: saveDir.trim() || undefined,
-      whitelist_tags: selectedTags,
-      export_time_mode: timeMode,
-      export_lookback_days: lookbackDays,
-      export_since_date: timeMode === "since_date" ? sinceDate : "",
-      auto_push_after_export: true,
-    });
+    // 2. If there are pending unconfirmed rule edits, persist & reload Skill rules in background without blocking launch
+    if (hasPendingRuleChanges) {
+      void handleConfirmRuleChanges({ silentToast: true });
+    }
 
     // 3. Bring WorkBuddy to foreground (only ask local bridge to write clipboard if browser copy failed!)
     try {
@@ -642,7 +803,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   function toggleTag(tag: string) {
     const next = selectedTags.includes(tag) ? selectedTags.filter((x) => x !== tag) : [...selectedTags, tag];
     setSelectedTags(next);
-    void persistExportRules({ whitelist_tags: next, custom_tags: customTags });
   }
 
   async function handleSaveCustomGroups() {
@@ -661,8 +821,10 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
       setCustomTagInput("");
     }
     await persistExportRules(
-      { custom_tags: nextCustom, whitelist_tags: nextSelected },
-      `已保存分组配置（${nextCustom.length} 个自定义分组，当前选中 ${nextSelected.length} 个）`,
+      { custom_tags: nextCustom },
+      pending
+        ? `已添加自定义分组「${pending}」并选中，请点击「确定变更」让 Skill 重新读取最新规则`
+        : `已保存自定义分组列表（共 ${nextCustom.length} 个）`,
     );
   }
 
@@ -961,10 +1123,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                     onClick={() => {
                       setTimeMode("recent_days");
                       setLookbackDays(opt.days);
-                      void persistExportRules({
-                        export_time_mode: "recent_days",
-                        export_lookback_days: opt.days,
-                      });
                     }}
                   >
                     <Clock size={13} /> {opt.label}
@@ -992,10 +1150,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                         // Browser may disallow programmatic showPicker in restricted contexts
                       }
                     }
-                    void persistExportRules({
-                      export_time_mode: "since_date",
-                      export_since_date: nextSince,
-                    });
                   }}
                 >
                   <Calendar size={13} /> 指定起始日期
@@ -1078,14 +1232,67 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                 />
                 <button
                   type="button"
-                  className="primary"
                   onClick={() => void handleSaveCustomGroups()}
                   disabled={savingExportRule}
                   data-testid="wb-save-custom-tags-btn"
                 >
-                  <Save size={13} /> {savingExportRule ? "保存中…" : "保存分组"}
+                  <Save size={13} /> 保存分组
                 </button>
               </div>
+            </div>
+
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 12,
+                flexWrap: "wrap",
+                marginTop: 12,
+                paddingTop: 12,
+                borderTop: "1px dashed #cbd5e1",
+              }}
+            >
+              <div style={{ fontSize: 12.5, lineHeight: 1.5, minWidth: 0 }}>
+                {hasPendingRuleChanges ? (
+                  <span style={{ color: "#b45309", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <AlertTriangle size={14} /> 范围或关键字已修改，请点击「确定变更」让 Skill 重新读取最新规则
+                  </span>
+                ) : skillReloadNote ? (
+                  <span style={{ color: "#047857", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <CheckCircle2 size={14} /> {skillReloadNote}
+                  </span>
+                ) : (
+                  <span style={{ color: "#64748b" }}>
+                    修改时间范围或匹配关键字后，点击「确定变更」即可保存并让本机 Skill 立即重新读取最新规则
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => void handleConfirmRuleChanges()}
+                disabled={savingExportRule}
+                data-testid="wb-confirm-rules-btn"
+                style={
+                  hasPendingRuleChanges
+                    ? {
+                        background: "linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)",
+                        boxShadow: "0 4px 12px rgba(37, 99, 235, 0.3)",
+                      }
+                    : undefined
+                }
+              >
+                {savingExportRule ? (
+                  <>
+                    <RefreshCw size={14} className="crm-spin-icon" /> 正在更新并刷新 Skill…
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 size={14} /> 确定变更
+                  </>
+                )}
+              </button>
             </div>
           </div>
 
@@ -1101,15 +1308,17 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                     fontWeight: 600,
                     padding: "2px 8px",
                     borderRadius: 999,
-                    background: "#ccfbf1",
-                    color: "#0f766e",
+                    background: hasPendingRuleChanges ? "#fef3c7" : "#ccfbf1",
+                    color: hasPendingRuleChanges ? "#92400e" : "#0f766e",
                   }}
                 >
                   {savingExportRule
-                    ? "正在同步规则到 CRM…"
-                    : exportRuleSavedAt
-                      ? `已实时同步规则 (${exportRuleSavedAt})`
-                      : "Skill v2.0 自动读取最新规则"}
+                    ? "正在通知 Skill 重新读取规则…"
+                    : hasPendingRuleChanges
+                      ? "有未确认变更（请点「确定变更」）"
+                      : exportRuleSavedAt
+                        ? `Skill 已读取最新规则 (${exportRuleSavedAt})`
+                        : `Skill v${CRM_SKILL_VERSION} 自动读取最新规则`}
                 </span>
               </div>
               <div style={{ display: "flex", gap: 8 }}>

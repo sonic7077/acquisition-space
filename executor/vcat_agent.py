@@ -4116,6 +4116,22 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                     self._send_json(500, {"detail": str(exc)}, origin=origin)
                 return
 
+            if self.path == "/local/workbuddy/reload-rules":
+                if workbuddy_bridge is None:
+                    self._send_json(501, {"detail": "当前执行端缺少 workbuddy_bridge 模块，请点击「一键升级」更新执行端"}, origin=origin)
+                    return
+                try:
+                    res = workbuddy_bridge.reload_workbuddy_skill_rules(
+                        server_url=str(payload.get("server_url") or runner.server_url or "").strip(),
+                        sync_token=str(payload.get("sync_token") or "").strip(),
+                        archive_dir=str(payload.get("archive_dir") or "").strip(),
+                        export_defaults=payload.get("export_defaults") if isinstance(payload.get("export_defaults"), dict) else None,
+                    )
+                    self._send_json(200, {**res, "node_id": runner.node_id}, origin=origin)
+                except Exception as exc:
+                    self._send_json(500, {"detail": str(exc)}, origin=origin)
+                return
+
             if self.path == "/local/workbuddy/read-export-dir":
                 if workbuddy_bridge is None:
                     self._send_json(501, {"detail": "当前执行端缺少 workbuddy_bridge 模块，请点击「一键升级」更新执行端"}, origin=origin)
