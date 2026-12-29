@@ -658,22 +658,39 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               </thead>
               <tbody>
                 {draftPage.items.map((parent) => {
-                  const hasChildren = parent.children.length > 0;
-                  const open = hasChildren && expanded.includes(parent.id);
+                  const parentChildren = Array.isArray(parent.children) ? parent.children : [];
+                  const parentJobs = Array.isArray(parent.jobs) ? parent.jobs : [];
+                  const totalSubCount = parentChildren.length + parentJobs.length;
+                  const hasSubItems = totalSubCount > 0;
+                  const open = hasSubItems && expanded.includes(parent.id);
+                  const failedJobsCount = parentJobs.filter((j: Row) => j.status === "failed").length;
+                  const runningJobsCount = parentJobs.filter((j: Row) => ["queued", "running"].includes(j.status)).length;
+                  const pendingReviewCount = parentChildren.filter((ch: Row) => !isDraftApproved(ch)).length;
+                  const unfinishedMediaCount =
+                    parentChildren.filter(
+                      (ch: Row) => Boolean(ch.media_job?.active) || ch.media_job?.status === "failed",
+                    ).length + (Boolean(parent.media_job?.active) || parent.media_job?.status === "failed" ? 1 : 0);
+                  const unfinishedCount =
+                    failedJobsCount + runningJobsCount + pendingReviewCount + unfinishedMediaCount;
+                  const hasUnfinished = unfinishedCount > 0;
+                  const unfinishedParts: string[] = [];
+                  if (failedJobsCount > 0) unfinishedParts.push(`${failedJobsCount} 失败`);
+                  if (runningJobsCount > 0) unfinishedParts.push(`${runningJobsCount} 生成中`);
+                  if (pendingReviewCount > 0) unfinishedParts.push(`${pendingReviewCount} 待审核`);
+                  if (unfinishedMediaCount > 0) unfinishedParts.push(`${unfinishedMediaCount} 媒体待完成`);
+                  const unfinishedSummary = unfinishedParts.join(" · ");
                   return (
                     <Fragment key={parent.id}>
-                      <tr>
+                      <tr className={hasUnfinished ? "pending-row-unfinished" : undefined}>
                         <td>
                           <div className="pending-title">
                             <button
-                              className={`pending-expand${hasChildren ? " has-children" : ""}${open ? " is-open" : ""}`}
+                              className={`pending-expand${hasSubItems ? " has-children" : ""}${hasUnfinished ? " has-unfinished" : ""}${open ? " is-open" : ""}`}
                               type="button"
-                              disabled={!hasChildren}
+                              disabled={!hasSubItems}
                               title={
-                                hasChildren
-                                  ? open
-                                    ? `点击收起 ${parent.children.length} 条衍生子稿`
-                                    : `点击展开查看 ${parent.children.length} 条衍生子稿`
+                                hasSubItems
+                                  ? `${open ? "点击收起" : "点击展开查看"} ${totalSubCount} 条衍生任务${hasUnfinished ? `（未完成：${unfinishedSummary}）` : ""}`
                                   : "暂无衍生子稿"
                               }
                               aria-label={`${open ? "收起" : "展开"}${parent.title}的子项`}
@@ -681,10 +698,16 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                               onClick={() => toggle(parent.id)}
                             >
                               <ChevronRight size={15} strokeWidth={2.5} className="pending-expand-icon" />
-                              {hasChildren && (
+                              {hasSubItems && (
                                 <span className="pending-expand-label">
-                                  {open ? "收起" : `展开(${parent.children.length})`}
+                                  {open ? "收起" : `展开(${totalSubCount})`}
                                 </span>
+                              )}
+                              {hasUnfinished && (
+                                <span
+                                  className="pending-expand-alert-dot"
+                                  aria-label={`有 ${unfinishedCount} 项未完成任务`}
+                                />
                               )}
                             </button>
                             <FormatCategoryIcon skill={parent.skill} />
@@ -699,13 +722,24 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                           </div>
                         </td>
                         <td>
-                          {parent.approved_at ? (
-                            <time dateTime={parent.approved_at}>
-                              {approvalTime.format(new Date(parent.approved_at))}
-                            </time>
-                          ) : (
-                            "未记录"
-                          )}
+                          <div className="pending-time-status-cell">
+                            {parent.approved_at ? (
+                              <time dateTime={parent.approved_at}>
+                                {approvalTime.format(new Date(parent.approved_at))}
+                              </time>
+                            ) : (
+                              <span>未记录</span>
+                            )}
+                            {hasUnfinished && (
+                              <span
+                                className="pending-unfinished-pill"
+                                title={`存在 ${unfinishedCount} 项未完成任务：${unfinishedSummary}`}
+                              >
+                                <span className="pending-unfinished-dot" aria-hidden="true" />
+                                未完成 {unfinishedCount} 项{unfinishedSummary ? `（${unfinishedSummary}）` : ""}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td>
                           {(parent.media_status || parent.media_job || (parent.origin_material?.exists && parent.origin_material?.id && c.can("materials"))) && (
@@ -729,8 +763,8 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                           )}
                         </td>
                       </tr>
-                      {(!hasChildren || open) &&
-                        parent.jobs.map((job: Row) => {
+                      {open &&
+                        parentJobs.map((job: Row) => {
                           const activeJob = ["queued", "running"].includes(job.status);
                           const prog = jobDisplayProgress(job, nowMs);
                           return (

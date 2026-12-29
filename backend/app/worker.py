@@ -4,7 +4,8 @@ import json
 import logging
 import os
 import signal
-from threading import Event, Lock, Thread, get_ident
+from contextlib import contextmanager
+from threading import BoundedSemaphore, Event, Lock, Thread, get_ident
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
@@ -360,7 +361,54 @@ def run_primary(app):
 
 
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
-_TRANSIENT_RETRY_DELAYS = (1.5, 3.0, 5.0, 8.0)
+_TRANSIENT_RETRY_DELAYS = (2.0, 4.0, 7.0, 12.0)
+_LLM_HOST_STATE_LOCK = Lock()
+_LLM_HOST_SEMS: dict[str, BoundedSemaphore] = {}
+_LLM_HOST_LAST_START: dict[str, float] = {}
+
+
+def _llm_host_concurrency(has_local_proxy: bool) -> int:
+    raw = os.environ.get('ACQUISITION_LLM_HOST_CONCURRENCY', '').strip()
+    if raw:
+        try:
+            return max(1, min(6, int(raw)))
+        except ValueError:
+            pass
+    # When routing through a local macOS proxy (e.g. Clash/Surge on 127.0.0.1), launching 4-6
+    # simultaneous TLS handshakes to the same gateway triggers proxy 503 / SSL handshake timeouts.
+    return 2 if has_local_proxy else 3
+
+
+@contextmanager
+def _llm_host_slot(host: str, *, has_local_proxy: bool):
+    """Bound concurrent outbound LLM requests per host and gently pace consecutive TLS handshakes."""
+    if os.environ.get('PYTEST_CURRENT_TEST') or not host:
+        yield
+        return
+    key = host.strip().lower()
+    with _LLM_HOST_STATE_LOCK:
+        sem = _LLM_HOST_SEMS.get(key)
+        if sem is None:
+            sem = BoundedSemaphore(_llm_host_concurrency(has_local_proxy))
+            _LLM_HOST_SEMS[key] = sem
+    sem.acquire()
+    try:
+        pace_sec = 0.85 if has_local_proxy else 0.35
+        wait_for = 0.0
+        with _LLM_HOST_STATE_LOCK:
+            now_mono = time.monotonic()
+            prev = _LLM_HOST_LAST_START.get(key, 0.0)
+            target = prev + pace_sec
+            if target > now_mono:
+                wait_for = target - now_mono
+                _LLM_HOST_LAST_START[key] = target
+            else:
+                _LLM_HOST_LAST_START[key] = now_mono
+        if wait_for > 0:
+            time.sleep(wait_for)
+        yield
+    finally:
+        sem.release()
 
 
 def _post_writer_completion(
@@ -388,33 +436,35 @@ def _post_writer_completion(
     from .net_proxy import system_proxy_url
     detected_proxy = None if transport is not None else system_proxy_url(base_url)
 
+    target_host = (urlsplit(base_url).hostname or '').strip().lower()
     for attempt in range(1, max_attempts + 1):
         try:
             # Fresh httpx.Client per attempt avoids reusing a half-closed keep-alive socket after disconnects.
-            # When a local proxy is active, alternate proxy/direct across retries to survive transient proxy TLS drops.
+            # When a local proxy is active, alternate proxy/direct across retries to survive transient proxy TLS drops / 503.
             proxy = detected_proxy if (detected_proxy and attempt % 2 == 1) else None
-            with httpx.Client(
-                transport=transport,
-                proxy=proxy,
-                http2=False,
-                timeout=httpx.Timeout(180, connect=20),
-                follow_redirects=False,
-                trust_env=False,
-            ) as client:
-                can_retry_connect = callable(getattr(client, 'stream', None))
-                resp = post_chat_completions(
-                    app,
-                    base_url=base_url,
-                    api_key=api_key,
-                    model=model_name,
-                    payload=request_body,
-                    client=client,
-                    stream=True,
-                    user_id=str(owner_id or 'system'),
-                    action_key='biz_ai_copywriting',
-                    ref_kind='writing_job',
-                    ref_id=str(job_id),
-                )
+            with _llm_host_slot(target_host, has_local_proxy=bool(detected_proxy)):
+                with httpx.Client(
+                    transport=transport,
+                    proxy=proxy,
+                    http2=False,
+                    timeout=httpx.Timeout(180, connect=30),
+                    follow_redirects=False,
+                    trust_env=False,
+                ) as client:
+                    can_retry_connect = callable(getattr(client, 'stream', None))
+                    resp = post_chat_completions(
+                        app,
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=model_name,
+                        payload=request_body,
+                        client=client,
+                        stream=True,
+                        user_id=str(owner_id or 'system'),
+                        action_key='biz_ai_copywriting',
+                        ref_kind='writing_job',
+                        ref_id=str(job_id),
+                    )
             if resp.status_code in _TRANSIENT_HTTP_STATUSES and attempt < max_attempts:
                 last_resp = resp
                 delay = delays[attempt - 1]
@@ -442,12 +492,13 @@ def _post_writer_completion(
             httpx.ReadTimeout,
             httpx.ConnectError,
             httpx.ConnectTimeout,
+            httpx.ProxyError,
             httpx.PoolTimeout,
             httpx.WriteError,
         ) as exc:
             is_connect_err = isinstance(
                 exc,
-                (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.WriteError),
+                (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError, httpx.PoolTimeout, httpx.WriteError),
             )
             if (is_connect_err and not locals().get('can_retry_connect', False)) or attempt >= max_attempts:
                 raise
@@ -468,7 +519,7 @@ def _post_writer_completion(
                     j.updated_at = now()
                     db.commit()
             if delay > 0:
-                time.sleep(delay + random.uniform(0.0, 0.8))
+                time.sleep(delay + random.uniform(0.5, 2.5))
     assert last_resp is not None
     return last_resp
 

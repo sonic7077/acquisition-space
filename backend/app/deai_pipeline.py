@@ -125,7 +125,7 @@ def extract_deai_logic_outline(
                 transport=transport,
                 proxy=proxy,
                 http2=False,
-                timeout=httpx.Timeout(60.0, connect=18.0),
+                timeout=httpx.Timeout(60.0, connect=25.0),
                 follow_redirects=False,
                 trust_env=False,
             ) as cli:
@@ -151,7 +151,7 @@ def extract_deai_logic_outline(
                 LOGGER.warning('Stage-1 deai outline too short (%d chars); falling back to single-pass', len(content))
                 return None
             return content[:4500]
-        except (httpx.ConnectTimeout, httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
+        except (httpx.ConnectTimeout, httpx.ConnectError, httpx.ProxyError, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
             if attempt < 2:
                 LOGGER.warning('Stage-1 deai outline extract transient error (%s); retrying once', type(exc).__name__)
                 continue

@@ -707,7 +707,8 @@ def enrich_writing_strategy_with_llm(
     proxy = None if (client is not None or transport is not None) else system_proxy_url(base_url)
     own_client = client is None
     http_client = client or httpx.Client(
-        timeout=httpx.Timeout(25.0, connect=10.0),
+        timeout=httpx.Timeout(25.0, connect=18.0),
+        http2=False,
         follow_redirects=False,
         trust_env=False,
         transport=transport,

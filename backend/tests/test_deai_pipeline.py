@@ -335,3 +335,62 @@ def test_worker_auto_retries_truncated_mid_body_json_with_thinking_disabled(env,
     assert seen_reqs[1].get('thinking') == {'type': 'disabled'}
     assert 'reasoning_effort' not in seen_reqs[1]
 
+
+def test_worker_retries_proxy_error_and_falls_back_to_direct(env, monkeypatch):
+    import json
+    import httpx
+    import backend.app.worker as worker
+    import backend.app.net_proxy as net_proxy
+
+    app, client, ip, _ = env
+    app.state.enable_llm_routing = False
+    assert client.put('/api/settings', json={'copywriting': {
+        'enabled': True, 'base_url': 'https://api.apikey.fan/v1', 'model': 'deepseek-flash', 'api_key': 'sk-test',
+    }}).is_success
+    mat = client.post('/api/records/materials', json={
+        'ip_id': ip['id'],
+        'title': '查出结节还能买，月缴十九块',
+        'body': '甲状腺结节也能核保通过的医疗险思路',
+        'platform': '抖音',
+        'status': 'pending_rewrite',
+    }).json()
+
+    monkeypatch.setattr(net_proxy, 'system_proxy_url', lambda _url='': 'http://127.0.0.1:1082')
+    used_proxies: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if len(used_proxies) == 1:
+            raise httpx.ProxyError('503 Service Unavailable', request=request)
+        return httpx.Response(200, json={'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({
+            'title': '查出结节还能买，月缴十九块',
+            'cover': '结节核保思路',
+            'body': '甲状腺结节二级以内也能通过智能核保拿到标准承保或除外承保。',
+            'publish_copy': '查出结节别盲目投保，先看智能核保结论 #医疗险',
+            'tags': ['#医疗险'],
+            'comment_insights': '高频关心结节能否通过核保。',
+            'fact_check': '核保结论以产品智能核保为准。',
+            'extras': '',
+        }, ensure_ascii=False)}}]}, request=request)
+
+    mock_transport = httpx.MockTransport(handler)
+    orig_client = worker.httpx.Client
+
+    def tracking_client(*a, **kw):
+        used_proxies.append(kw.get('proxy'))
+        kw.pop('proxy', None)
+        return orig_client(*a, **{**kw, 'transport': mock_transport})
+
+    monkeypatch.setattr(worker.httpx, 'Client', tracking_client)
+    gen = client.post(f"/api/materials/{mat['id']}/writing", json={
+        'writer_id': 'default:ip-writer-skill-builder',
+        'writer_version': 1,
+        'reference': '查出结节后医疗险应该如何做智能核保？',
+        'request_id': 'req-retry-proxy-503',
+    })
+    assert gen.status_code == 200, gen.text
+    assert worker.run_once(app) is True
+    job = client.get('/api/jobs/' + gen.json()['id']).json()
+    assert job['status'] == 'completed' and job.get('draft_id')
+    assert used_proxies == ['http://127.0.0.1:1082', None]
+
+
