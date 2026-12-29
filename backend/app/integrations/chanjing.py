@@ -1,5 +1,6 @@
 """Server-side client for the 蝉镜 OpenAPI and its independent TTS/video flow."""
 from dataclasses import dataclass
+import fcntl
 import hashlib
 import json
 import math
@@ -9,6 +10,7 @@ import re
 import ssl
 import stat
 from tempfile import TemporaryDirectory
+from threading import Lock
 import time
 from urllib.parse import parse_qsl, unquote, urlsplit
 from xml.etree import ElementTree
@@ -29,6 +31,132 @@ MEDIA_LIMIT = 250 * 1024 * 1024
 MEDIA_DOWNLOAD_TIMEOUT = 600
 RETRY_DELAYS = (3, 6, 10)
 RETRYABLE_MEDIA_STATUS = {408, 429, 500, 502, 503, 504}
+TOKEN_EXPIRED_CODES = frozenset({10400})
+_TOKEN_CACHE_LOCK = Lock()
+_TOKEN_CACHE: dict[str, tuple[str, float]] = {}
+_TOKEN_REFRESH_LOCKS: dict[str, Lock] = {}
+
+
+def _is_access_token_invalid(code, msg, http_status: int = 200) -> bool:
+    if http_status == 401 or (type(code) is int and code in TOKEN_EXPIRED_CODES):
+        return True
+    text = str(msg or '').strip().lower()
+    if not text:
+        return False
+    return ('accesstoken' in text or 'access_token' in text) and any(
+        kw in text for kw in ('失效', '过期', '无效', 'invalid', 'expired')
+    )
+
+
+def _token_cache_key(app_id: str, secret_key: str) -> str:
+    return hashlib.sha256(f'{app_id}\0{secret_key}'.encode('utf-8')).hexdigest()[:24]
+
+
+def _token_cache_file() -> Path:
+    data_dir = Path(os.environ.get('ACQUISITION_DATA_DIR') or (ROOT / '.data'))
+    return data_dir / 'chanjing-token-cache.json'
+
+
+def _token_lock_for(cache_key: str) -> Lock:
+    with _TOKEN_CACHE_LOCK:
+        lk = _TOKEN_REFRESH_LOCKS.get(cache_key)
+        if lk is None:
+            lk = Lock()
+            _TOKEN_REFRESH_LOCKS[cache_key] = lk
+        return lk
+
+
+def _read_shared_token(cache_key: str, now_ts: float) -> tuple[str, float] | None:
+    with _TOKEN_CACHE_LOCK:
+        mem = _TOKEN_CACHE.get(cache_key)
+        if mem and mem[0] and now_ts < mem[1]:
+            return mem
+    path = _token_cache_file()
+    if not path.is_file():
+        return None
+    try:
+        with path.open('r', encoding='utf-8') as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_SH)
+            try:
+                raw = json.load(f)
+            finally:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        entry = raw.get(cache_key) if isinstance(raw, dict) else None
+        if isinstance(entry, dict):
+            tok = str(entry.get('token') or '')
+            ref = float(entry.get('refresh_at') or 0)
+            if tok and now_ts < ref:
+                with _TOKEN_CACHE_LOCK:
+                    _TOKEN_CACHE[cache_key] = (tok, ref)
+                return tok, ref
+    except Exception:
+        pass
+    return None
+
+
+def _write_shared_token(cache_key: str, token: str, refresh_at: float) -> None:
+    with _TOKEN_CACHE_LOCK:
+        _TOKEN_CACHE[cache_key] = (token, float(refresh_at))
+    path = _token_cache_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_suffix('.lock')
+        with lock_path.open('a+', encoding='utf-8') as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                data = {}
+                if path.is_file():
+                    try:
+                        loaded = json.loads(path.read_text(encoding='utf-8'))
+                        if isinstance(loaded, dict):
+                            data = loaded
+                    except Exception:
+                        data = {}
+                data[cache_key] = {'token': token, 'refresh_at': float(refresh_at)}
+                tmp = path.with_suffix(f'.tmp.{os.getpid()}')
+                tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+                tmp.replace(path)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+
+
+def _invalidate_shared_token(cache_key: str, bad_token: str) -> None:
+    if not bad_token:
+        return
+    with _TOKEN_CACHE_LOCK:
+        cur = _TOKEN_CACHE.get(cache_key)
+        if cur and cur[0] == bad_token:
+            _TOKEN_CACHE.pop(cache_key, None)
+    path = _token_cache_file()
+    if not path.is_file():
+        return
+    try:
+        lock_path = path.with_suffix('.lock')
+        with lock_path.open('a+', encoding='utf-8') as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                loaded = json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    entry = loaded.get(cache_key)
+                    if isinstance(entry, dict) and entry.get('token') == bad_token:
+                        loaded.pop(cache_key, None)
+                        tmp = path.with_suffix(f'.tmp.{os.getpid()}')
+                        tmp.write_text(json.dumps(loaded, ensure_ascii=False), encoding='utf-8')
+                        try:
+                            os.chmod(tmp, 0o600)
+                        except OSError:
+                            pass
+                        tmp.replace(path)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
 
 
 class ChanjingError(IntegrationError):
@@ -218,6 +346,8 @@ class ChanjingClient:
             raise ChanjingError('请配置缺少的服务端环境变量', missing=missing)
         self._app_id = app_id
         self._secret = secret_key
+        self._cache_key = _token_cache_key(app_id, secret_key)
+        self._use_shared_cache = transport is None and not os.environ.get('PYTEST_CURRENT_TEST')
         self._token = ''
         self._refresh_at = 0
         self._report = report or (lambda event: None)
@@ -521,23 +651,40 @@ class ChanjingClient:
                 self._emit({**exc.details, 'retry': attempt, 'retry_delay': delay})
                 self._sleep(delay)
 
-    def _token_value(self, deadline):
-        if self._token and self._wall_clock() < self._refresh_at:
+    def _token_value(self, deadline, *, force_refresh: bool = False):
+        now_ts = self._wall_clock()
+        if not force_refresh and self._token and now_ts < self._refresh_at:
             return self._token
+        if self._use_shared_cache:
+            with _token_lock_for(self._cache_key):
+                now_ts = self._wall_clock()
+                if not force_refresh:
+                    cached = _read_shared_token(self._cache_key, now_ts)
+                    if cached:
+                        self._token, self._refresh_at = cached
+                        return self._token
+                return self._fetch_new_token(deadline)
+        return self._fetch_new_token(deadline)
+
+    def _fetch_new_token(self, deadline):
         path = '/access_token'
         result, meta = self._call('POST', path, deadline=deadline,
                                   json={'app_id': self._app_id, 'secret_key': self._secret})
         data = object_data(result, path)
         token, expires = data.get('access_token'), data.get('expire_in')
-        now = self._wall_clock()
-        if not nonempty_text(token) or type(expires) is not int or expires <= now:
+        now_ts = self._wall_clock()
+        if not nonempty_text(token) or type(expires) is not int or expires <= now_ts:
             raise ChanjingError('数字人服务未返回可用的令牌和秒级过期时间', **meta)
+        refresh_at = expires - min(60, (expires - now_ts) * 0.1)
         self._token = token
-        self._refresh_at = expires - min(60, (expires - now) * 0.1)
+        self._refresh_at = refresh_at
+        if self._use_shared_cache:
+            _write_shared_token(self._cache_key, token, refresh_at)
         return self._token
 
-    def _call(self, method, path, *, deadline=None, **options):
-        headers = {'access_token': self._token_value(deadline)} if path != '/access_token' else {}
+    def _call(self, method, path, *, deadline=None, _token_retry: int = 0, **options):
+        used_token = self._token_value(deadline) if path != '/access_token' else ''
+        headers = {'access_token': used_token} if path != '/access_token' else {}
         start = self._clock()
         base = {'method': method, 'path': path}
         submitting = path in ('/create_audio_task', '/create_video')
@@ -570,6 +717,19 @@ class ChanjingClient:
         code = envelope.get('code')
         meta = {**base, 'code': code if type(code) is int else None,
                 'trace_id': self._safe(envelope.get('trace_id')), 'msg': self._safe(envelope.get('msg'))}
+        if path != '/access_token' and _is_access_token_invalid(code, envelope.get('msg'), response.status_code) and _token_retry < 2:
+            if self._token == used_token:
+                self._token = ''
+                self._refresh_at = 0
+            if self._use_shared_cache:
+                _invalidate_shared_token(self._cache_key, used_token)
+            delay = 0.4 * _token_retry
+            if deadline is not None and self._clock() + delay >= deadline:
+                raise PollDeadline from None
+            self._emit({**meta, 'retry': _token_retry + 1, 'retry_delay': delay, 'reason': 'access_token_expired'})
+            if delay > 0:
+                self._sleep(delay)
+            return self._call(method, path, deadline=deadline, _token_retry=_token_retry + 1, **options)
         details = self._task_details(path, data) if type(code) is int and code == 0 else {}
         self._emit({**meta, **details})
         try:

@@ -436,3 +436,82 @@ def test_transition_people_deduplicates_personas_per_gender_and_cleans_names():
         ('f1', '晓洁', 'female'),
         ('f2', '晓静-休闲', 'female'),
     ]
+
+
+def test_access_token_expired_10400_refreshes_and_retries_audio_poll():
+    clock = Clock()
+    token_seq = ['tok-old', 'tok-fresh']
+    seen_calls: list[tuple[str, str]] = []
+    events: list[dict] = []
+
+    def handle(request):
+        path = request.url.path.removeprefix('/open/v1')
+        tok_hdr = request.headers.get('access_token', '')
+        seen_calls.append((path, tok_hdr))
+        if path == '/access_token':
+            tok = token_seq.pop(0)
+            return httpx.Response(200, json={'code': 0, 'trace_id': 'tr-tok', 'data': {
+                'access_token': tok,
+                'expire_in': clock.now() + 3600,
+            }})
+        if path == '/create_audio_task':
+            assert tok_hdr == 'tok-old'
+            return httpx.Response(200, json={'code': 0, 'trace_id': 'tr-create', 'data': {'task_id': 'audio-4fc0'}})
+        if path == '/audio_task_state':
+            if tok_hdr == 'tok-old':
+                return httpx.Response(200, json={
+                    'code': 10400,
+                    'trace_id': '97955a03ae36d1e091b89a5cdab9a0a2',
+                    'msg': 'AccessToken已失效',
+                    'data': None,
+                })
+            assert tok_hdr == 'tok-fresh'
+            return httpx.Response(200, json={'code': 0, 'trace_id': 'tr-ok', 'data': {
+                'id': 'audio-4fc0',
+                'status': 9,
+                'full': {'url': 'https://res.chanjing.cc/ok.wav', 'duration': 4.5},
+            }})
+        raise AssertionError(path)
+
+    with ChanjingClient('test-id', 'test-secret', report=events.append,
+                        clock=clock.now, wall_clock=clock.now, sleep=clock.sleep,
+                        transport=httpx.MockTransport(handle)) as service:
+        created, _ = service._call('POST', '/create_audio_task', json={'audio_man': 'v1'})
+        assert created['task_id'] == 'audio-4fc0'
+        polled, _ = service._call('POST', '/audio_task_state', json={'task_id': 'audio-4fc0'})
+        assert polled['status'] == 9
+        assert polled['full']['url'] == 'https://res.chanjing.cc/ok.wav'
+
+    assert seen_calls == [
+        ('/access_token', ''),
+        ('/create_audio_task', 'tok-old'),
+        ('/audio_task_state', 'tok-old'),
+        ('/access_token', ''),
+        ('/audio_task_state', 'tok-fresh'),
+    ]
+    assert any(ev.get('reason') == 'access_token_expired' and ev.get('code') == 10400 for ev in events)
+
+
+def test_shared_token_cache_reuses_and_prevents_stale_wipe(tmp_path, monkeypatch):
+    from backend.app.integrations import chanjing as cj
+
+    monkeypatch.setenv('ACQUISITION_DATA_DIR', str(tmp_path))
+    cj._TOKEN_CACHE.clear()
+    key = cj._token_cache_key('app-shared', 'sec-shared')
+
+    cj._write_shared_token(key, 'tok-1', 2_000_000_000.0)
+    # Simulate another process reading from disk (empty in-memory dict)
+    cj._TOKEN_CACHE.clear()
+    got = cj._read_shared_token(key, 1_800_000_000.0)
+    assert got == ('tok-1', 2_000_000_000.0)
+
+    # Another worker rotates to tok-2; invalidating tok-1 MUST NOT wipe tok-2!
+    cj._write_shared_token(key, 'tok-2', 2_000_003_600.0)
+    cj._invalidate_shared_token(key, 'tok-1')
+    cj._TOKEN_CACHE.clear()
+    assert cj._read_shared_token(key, 1_800_000_000.0) == ('tok-2', 2_000_003_600.0)
+
+    # Invalidating the actual current tok-2 clears both memory and disk cache
+    cj._invalidate_shared_token(key, 'tok-2')
+    assert cj._read_shared_token(key, 1_800_000_000.0) is None
+
