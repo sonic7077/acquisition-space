@@ -5486,6 +5486,18 @@ class VcatOperationsService:
             target = db.get(PublishTarget, att.target_id)
             acc = db.get(PlatformAccount, target.account_id)
             if att.state != "SUBMITTING":
+                if res.ok and res.status != "IN_PROGRESS" and att.verification_status == "verifying":
+                    pending_verify = (
+                        "draft"
+                        if att.state == "DRAFT_PUSHED"
+                        else ("publish" if att.state in ("PUBLISHING", "PLATFORM_SCHEDULED") else None)
+                    )
+                    if pending_verify == "draft":
+                        db.rollback()
+                        return self._verify_draft_attempt(attempt_id, actor=actor, raise_on_error=False, now_dt=current_dt)
+                    if pending_verify == "publish":
+                        db.rollback()
+                        return self._reconcile_publish_attempt_internal(attempt_id, actor=actor, raise_on_error=False)
                 return _attempt_dict(att, target, acc)
 
             if res.status == "IN_PROGRESS":

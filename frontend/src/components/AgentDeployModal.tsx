@@ -229,8 +229,13 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
         // Auto dual-mode: when loopback is blocked on non-HTTPS public address or after protocol pair,
         // poll same-origin /ops/nodes to detect newly connected/re-paired node heartbeat.
         if (insecureHttp || protocolTriggeredAtRef.current > 0) {
+          const srvCtrl = new AbortController();
+          const srvTimer = window.setTimeout(() => srvCtrl.abort(), 4500);
           try {
-            const nodesRes = await api<Row>("/ops/nodes");
+            const nodesRes = await api<Row>("/ops/nodes", {
+              signal: srvCtrl.signal,
+              retries: 0,
+            });
             const list: Row[] = Array.isArray(nodesRes?.nodes) ? nodesRes.nodes : [];
             latestServerNodesRef.current = list;
             const currentUid = ctx.me?.id ? String(ctx.me.id) : "";
@@ -273,7 +278,9 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
               }
             }
           } catch {
-            // ignore transient server poll error
+            // ignore transient timeout or server poll error
+          } finally {
+            window.clearTimeout(srvTimer);
           }
         }
         return null;
