@@ -283,15 +283,19 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
     return false;
   }, [cfg, timeMode, lookbackDays, sinceDate, todayDate, selectedTags, saveDir, customTagInput]);
 
+  function formatLocalDateTimeNow(): string {
+    const d = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
   async function persistExportRules(patch: Row, toastMsg?: string) {
     setSavingExportRule(true);
     setExportRuleError("");
     try {
       const next = await put("/crm/wechat-sync/config", { auto_push_after_export: true, ...patch });
       if (next) setCfg(next);
-      setExportRuleSavedAt(
-        new Date().toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }),
-      );
+      setExportRuleSavedAt(formatLocalDateTimeNow());
       if (toastMsg) c.notify(toastMsg);
       return next;
     } catch (e) {
@@ -316,9 +320,9 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         return {
           reloaded: Boolean(res?.skill_reloaded),
           detail: liveOk
-            ? "本机 Skill 已实时重新读取 CRM 最新规则并更新 config.json"
+            ? "本机 Skill 已实时重新读取 CRM 最新规则"
             : cfgWritten
-              ? "已同步最新规则至本机 Skill config.json"
+              ? "已同步最新规则至本机 Skill"
               : "CRM 最新规则已生效",
         };
       } catch {
@@ -340,12 +344,12 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
           return {
             reloaded: Boolean(res?.skill_reloaded),
             detail: res?.live_fetched
-              ? "本机 Skill 已实时重新读取 CRM 最新规则并更新 config.json"
-              : "已同步最新规则至本机 Skill config.json",
+              ? "本机 Skill 已实时重新读取 CRM 最新规则"
+              : "已同步最新规则至本机 Skill",
           };
         } catch {
           // Compatibility fallback for deployed desktop Agents before `/local/workbuddy/reload-rules`:
-          // lightweight `/local/workbuddy/install-skills` call refreshes `~/.workbuddy/skills/crm-wechat-sync/config.json` immediately!
+          // lightweight `/local/workbuddy/install-skills` call refreshes local skill rules immediately!
           const minimalFiles = bundle?.files?.["SKILL.md"] ? { "SKILL.md": bundle.files["SKILL.md"] } : undefined;
           const res = await callLocalAgent<Row>("/local/workbuddy/install-skills", {
             server_url: bundle.server_url,
@@ -358,7 +362,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
           if (res?.status) setWbStatus(res.status);
           return {
             reloaded: true,
-            detail: "已通过本机执行端刷新 Skill 规则缓存（config.json），执行时同步读取最新规则",
+            detail: "已通过本机执行端刷新本机 Skill 最新规则",
           };
         }
       } catch {
@@ -414,12 +418,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         auto_push_after_export: true,
       };
       const reloadRes = await triggerLocalSkillReload(exportDefaults, targetDir);
-      const tsStr = new Date().toLocaleTimeString("zh-CN", {
-        hour12: false,
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-      });
+      const tsStr = formatLocalDateTimeNow();
       setExportRuleSavedAt(tsStr);
       setSkillReloadNote(
         reloadRes.reloaded
