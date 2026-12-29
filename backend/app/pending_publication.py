@@ -5,7 +5,7 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from .db import Record, live_record
+from .db import Record, User, live_record
 from .integrations.kepu_caption import MAX_HASHTAGS, extract_source_hashtags
 from .integrations.transcript import (
     manual_transcript_key,
@@ -383,7 +383,9 @@ def register(app, get_db, current, audit, review_image_fields):
             model = resolve_writer_model_config(settings.payload if settings else {}, skill=next(iter(remaining), None))
             if not model.get('enabled') or not all(model.get(field) for field in ('base_url', 'model', 'api_key_encrypted')):
                 raise HTTPException(409, '管理员尚未启用模型配置')
-            writer = rendition_writer(db, user, draft)
+            draft_owner = db.get(User, draft.owner_id) if draft.owner_id else None
+            context_user = draft_owner if (draft_owner and draft_owner.active) else user
+            writer = rendition_writer(db, context_user, draft)
             ip = db.get(Record, draft.ip_id) if draft.ip_id else None
             credits_svc = getattr(app.state, 'credits', None)
             reserved_holds = {}
@@ -450,7 +452,8 @@ def register(app, get_db, current, audit, review_image_fields):
                     ctx['prompt'] += ('\n以以下已审稿件为内容依据，按本次文体重新组织。'
                                       '保留原稿中的事实边界，不添加未经证实的产品、数字、案例或承诺。'
                                       '\n已批准原稿正文：\n' + source['body'])
-                ctx = writer_context(db, user, ctx, writer.id if writer else 'default:' + skill,
+                ctx['source_owner_id'] = context_user.id
+                ctx = writer_context(db, context_user, ctx, writer.id if writer else 'default:' + skill,
                                      writer.payload['version'] if writer else 1,
                                      knowledge_query=source['body'][:5000], generic=ip is None)
                 from .integrations.writing_skills import apply_writing_skill_strategy
@@ -461,7 +464,7 @@ def register(app, get_db, current, audit, review_image_fields):
                     reference_text=str(source.get('body') or ''),
                     koubo_route='auto' if skill in ('original-video-writer', 'viral-rewrite-writer') else None,
                     db=db,
-                    user=user,
+                    user=context_user,
                 )
                 jpayload = {'context': ctx, 'status': 'queued', 'progress': 5, 'stage': '排队等待执行', 'attempts': 0}
                 if skill in reserved_holds:

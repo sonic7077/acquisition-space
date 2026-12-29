@@ -989,7 +989,12 @@ def _execute_writer_job(app, claimed):
         if owner and (not default_inputs_current(db, owner, ctx) or not material_inputs_current(db, owner, ctx)):
             retain_raw = False
             error = '写手规则或素材/评论权限已变更，结果未写入'
-        if not owner or not sources_current(db, owner, ctx):
+        source_owner = (
+            db.get(User, ctx['source_owner_id'])
+            if ctx.get('source_owner_id')
+            else owner
+        ) or owner
+        if not owner or not sources_current(db, source_owner, ctx):
             retain_raw = False
             error = '生成期间引用知识已变更，结果未写入稿件，请重新生成'
         if error:

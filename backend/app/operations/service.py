@@ -4756,9 +4756,14 @@ class VcatOperationsService:
         rules = self._settings(db).get("rules", {})
         if any(not c["passed"] and c["blocking"] for c in draft_checks(db, p, rules)):
             return "稿件不再满足审稿阻塞规则"
+        acked_ids = {
+            str(item.get("id") or "")
+            for item in (p.get("approved_with_warnings") or [])
+            if isinstance(item, dict)
+        }
         for src_id in set(p.get("source_ids", [])) | {x["id"] for x in p.get("sources", [])}:
             src = db.get(Record, src_id)
-            if not verified_document(src):
+            if not verified_document(src) and f"source:{src_id}" not in acked_ids:
                 return "引用知识已失效或过期"
         return None
 

@@ -2930,11 +2930,26 @@ def create_app(data_dir=None):
         if data.get('version') != row.payload['version']:
             raise HTTPException(409, '批准版本已过时')
         confirm_warnings = bool(data.get('confirm_warnings'))
-        unverified_sources = []
-        for source_id in set(row.payload.get('source_ids', [])) | {x['id'] for x in row.payload.get('sources', [])}:
+        unverified_sources: list[tuple[str, str]] = []
+        manual_source_ids = set(row.payload.get('source_ids') or [])
+        for source_id in manual_source_ids:
             source = row_for(db, user, source_id, 'knowledge')
             if not verified_document(source):
-                unverified_sources.append(source)
+                unverified_sources.append((source.id, str((source.payload or {}).get('title') or source.id)))
+        for snap in (row.payload.get('sources') or []):
+            if not isinstance(snap, dict) or not snap.get('id'):
+                continue
+            source_id = str(snap['id'])
+            if source_id in manual_source_ids:
+                continue
+            source = db.get(Record, source_id)
+            if not verified_document(source):
+                safe_title = str(
+                    ((source.payload or {}).get('title') if (live_record(source, 'knowledge') and can_record(db, user, source)) else None)
+                    or snap.get('title')
+                    or source_id
+                )
+                unverified_sources.append((source_id, safe_title))
         results = draft_checks(db, row.payload, setting_data(db).get('rules', {}))
         if any(c['id'] == 'analysis' and not c['passed'] for c in results):
             raise HTTPException(409, '辅助分析结果不能作为发表稿件批准')
@@ -2948,10 +2963,10 @@ def create_app(data_dir=None):
             {'id': c['id'], 'name': c['name'], 'level': 'required' if c['blocking'] else 'warning'}
             for c in results if not c['passed']
         ]
-        for src in unverified_sources:
+        for src_id, src_title in unverified_sources:
             acknowledged.append({
-                'id': f'source:{src.id}',
-                'name': f'引用知识「{(src.payload or {}).get("title") or src.id}」未核验或已过期',
+                'id': f'source:{src_id}',
+                'name': f'引用知识「{src_title}」未核验或已过期',
                 'level': 'required',
             })
         row.payload = {
@@ -3487,9 +3502,24 @@ def create_app(data_dir=None):
             raise HTTPException(409, '当前稿件批准已经失效')
         if any(not result['passed'] and result['blocking'] for result in draft_checks(db, p, setting_data(db).get('rules', {}))):
             raise HTTPException(409, '稿件不再满足当前审稿规则，请重新检查')
-        for source_id in set(p.get('source_ids', [])) | {x['id'] for x in p.get('sources', [])}:
+        acked_ids = {
+            str(item.get('id') or '')
+            for item in (p.get('approved_with_warnings') or [])
+            if isinstance(item, dict)
+        }
+        manual_source_ids = set(p.get('source_ids') or [])
+        for source_id in manual_source_ids:
             source = row_for(db, user, source_id, 'knowledge')
-            if not verified_document(source):
+            if not verified_document(source) and f'source:{source_id}' not in acked_ids:
+                raise HTTPException(409, '引用知识已失效或过期，稿件需要重新审核')
+        for snap in (p.get('sources') or []):
+            if not isinstance(snap, dict) or not snap.get('id'):
+                continue
+            source_id = str(snap['id'])
+            if source_id in manual_source_ids:
+                continue
+            source = db.get(Record, source_id)
+            if not verified_document(source) and f'source:{source_id}' not in acked_ids:
                 raise HTTPException(409, '引用知识已失效或过期，稿件需要重新审核')
 
     def schedule_images(db, user, draft):
