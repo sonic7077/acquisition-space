@@ -62,21 +62,21 @@ function makeSegHUD(badge) {
 }
 
 function makePotHUD(topicLabel) {
-  const g = group({ transform: 'translate(1486 30)' });
-  g.appendChild(roundRect(0, 0, 398, 108, 10, 'rgba(12,14,20,0.78)'));
-  const topLabel = String(topicLabel || '核心拆解').slice(0, 14);
+  const g = group({ transform: 'translate(1474 30)' });
+  g.appendChild(roundRect(0, 0, 410, 108, 10, 'rgba(12,14,20,0.78)'));
+  const topLabel = String(topicLabel || '核心拆解').replace(/[…]+$/g, '').slice(0, 14);
   g.appendChild(text(topLabel, { x: 20, y: 34, size: 19, fill: '#9aa3b5', weight: 500, anchor: 'start' }));
-  const v = text('', { x: 20, y: 86, size: 38, fill: '#f0c25c', weight: 800, anchor: 'start', letter: 1 });
+  const v = text('', { x: 20, y: 84, size: 36, fill: '#f0c25c', weight: 800, anchor: 'start', letter: 1 });
   g.appendChild(v);
   let last = null;
   return {
     node: g,
     set(s) {
-      const txt = String(s || '').slice(0, 10);
+      const txt = String(s || '').replace(/[…]+$/g, '').slice(0, 9);
       if (txt === last) return;
       last = txt;
       v.textContent = txt;
-      const sz = txt.length > 7 ? 30 : txt.length > 5 ? 34 : 38;
+      const sz = txt.length > 7 ? 26 : txt.length > 5 ? 30 : 36;
       v.setAttribute('font-size', String(sz));
     },
   };
@@ -87,16 +87,16 @@ function buildOverlay(ov) {
   const at = Number(ov.at) || 0.35;
   const until = Number(ov.until) || 2.4;
   if (ov.kind === 'huazi') {
-    return huazi(String(ov.text || '').slice(0, 10), Number(ov.x) || 780, Number(ov.y) || 350, {
-      at, until, size: Number(ov.size) || 92, rot: Number(ov.rot) || -4, letter: 5,
+    return huazi(String(ov.text || '').replace(/[…]+$/g, '').slice(0, 8), Number(ov.x) || 740, Number(ov.y) || 300, {
+      at, until, size: Number(ov.size) || 74, rot: Number(ov.rot) || -3, letter: 4,
     });
   }
   if (ov.kind === 'callout') {
     return callout({
-      text: String(ov.text || '').slice(0, 8),
-      x: Number(ov.x) || 1140, y: Number(ov.y) || 510,
-      toX: Number(ov.toX) || 890, toY: Number(ov.toY) || 620,
-      at, until, size: Number(ov.size) || 44,
+      text: String(ov.text || '').replace(/[…]+$/g, '').slice(0, 8),
+      x: Number(ov.x) || 1140, y: Number(ov.y) || 385,
+      toX: Number(ov.toX) || 1140, toY: Number(ov.toY) || 505,
+      at, until, size: Number(ov.size) || 36,
     });
   }
   if (ov.kind === 'burst') {

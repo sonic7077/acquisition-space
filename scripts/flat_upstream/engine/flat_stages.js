@@ -19,8 +19,9 @@ function fitSize(str, maxWidth, baseSize, minSize = 18) {
 }
 
 function clipStr(str, maxChars) {
-  const s = String(str || '').replace(/\s+/g, ' ').trim();
-  return s.length > maxChars ? s.slice(0, maxChars - 1) + '…' : s;
+  const s = String(str || '').replace(/\s+/g, ' ').replace(/[…]+$/g, '').trim();
+  if (s.length <= maxChars) return s;
+  return s.slice(0, maxChars).replace(/[，。、；：,.;: ]+$/g, '');
 }
 
 function rectBlockNight(x, y, w, h) {
@@ -67,22 +68,22 @@ export function makeServiceWindow(cfg = {}) {
   win.appendChild(S('rect', { x: 108, y: 386, width: 328, height: 10, fill: '#7f8fa3' }));
   node.appendChild(win);
 
-  // 3. Business sign + LED screen + Guide board
+  // 3. Business sign + compact LED screen (both positioned cleanly below y=138 HUDs and above y=350 closeup top edge)
   const sign = group({});
-  sign.appendChild(roundRect(498, 120, 490, 96, 14, grad([[0, '#3f85d1'], [1, '#23538f']])));
-  sign.appendChild(T(signTxt, 743, 185, fitSize(signTxt, 450, 46, 26), '#ffffff', { weight: 800, letter: 2 }));
+  sign.appendChild(roundRect(500, 150, 480, 82, 14, grad([[0, '#3f85d1'], [1, '#23538f']])));
+  sign.appendChild(T(signTxt, 740, 206, fitSize(signTxt, 444, 42, 24), '#ffffff', { weight: 800, letter: 2 }));
   node.appendChild(sign);
 
   const screen = group({});
-  screen.appendChild(roundRect(1175, 112, 460, 320, 16, '#0e1a2e'));
-  screen.appendChild(roundRect(1190, 127, 430, 290, 10, grad([[0, '#16263f'], [1, '#0d1a2f']])));
-  screen.appendChild(T(screenTop, 1212, 168, 26, '#8fb0d4', { anchor: 'start', weight: 600, letter: 2 }));
-  const noText = T(screenBig, 1400, 286, fitSize(screenBig, 380, 92, 42), '#ffd166', { weight: 800, letter: 3 });
+  screen.appendChild(roundRect(1130, 148, 484, 200, 14, '#0e1a2e'));
+  screen.appendChild(roundRect(1142, 160, 460, 176, 9, grad([[0, '#16263f'], [1, '#0d1a2f']])));
+  screen.appendChild(T(screenTop, 1162, 194, 22, '#8fb0d4', { anchor: 'start', weight: 600, letter: 2 }));
+  const noText = T(screenBig, 1372, 256, fitSize(screenBig, 410, 62, 34), '#ffd166', { weight: 800, letter: 2 });
   screen.appendChild(noText);
-  screen.appendChild(T(screenSub, 1400, 352, fitSize(screenSub, 390, 32, 22), '#e8eef7', { weight: 600 }));
-  const dot = S('circle', { cx: 1220, cy: 398, r: 8, fill: '#ff6b5b' });
+  screen.appendChild(T(screenSub, 1372, 294, fitSize(screenSub, 420, 26, 18), '#e8eef7', { weight: 600 }));
+  const dot = S('circle', { cx: 1168, cy: 320, r: 6, fill: '#ff6b5b' });
   screen.appendChild(dot);
-  screen.appendChild(T(screenWait, 1240, 409, 26, '#9db4cf', { anchor: 'start', weight: 500 }));
+  screen.appendChild(T(screenWait, 1184, 328, fitSize(screenWait, 396, 22, 16), '#9db4cf', { anchor: 'start', weight: 500 }));
   node.appendChild(screen);
 
   const board = group({});
@@ -117,11 +118,11 @@ export function makeServiceWindow(cfg = {}) {
   glass.appendChild(roundRect(660, 618, 330, 12, 6, '#c9bda6'));
   node.appendChild(glass);
 
-  // 6. Counter
+  // 6. Counter (banner positioned cleanly above bottom subtitle bar even in closeup)
   const counter = group({});
-  counter.appendChild(roundRect(236, 730, 1460, 176, 10, grad([[0, '#8b6444'], [1, '#6a4a30']])));
-  counter.appendChild(roundRect(236, 800, 1460, 106, 0, grad([[0, '#2f6bb0'], [1, '#214f88']])));
-  counter.appendChild(T(bannerTxt, 1080, 870, fitSize(bannerTxt, 1180, 42, 26), '#ffffff', { weight: 700, letter: 3 }));
+  counter.appendChild(roundRect(236, 730, 1460, 162, 10, grad([[0, '#8b6444'], [1, '#6a4a30']])));
+  counter.appendChild(roundRect(236, 788, 1460, 96, 0, grad([[0, '#2f6bb0'], [1, '#214f88']])));
+  counter.appendChild(T(bannerTxt, 1020, 848, fitSize(bannerTxt, 1120, 36, 22), '#ffffff', { weight: 700, letter: 2 }));
   counter.appendChild(roundRect(210, 688, 1512, 48, 8, grad([[0, '#b8916b'], [1, '#8f6a48']])));
   counter.appendChild(roundRect(210, 688, 1512, 11, 6, '#d8b790', { opacity: 0.85 }));
   node.appendChild(counter);
@@ -506,25 +507,25 @@ export function makeLectureHall(cfg = {}) {
   node.appendChild(S('circle', { cx: 120, cy: 330, r: 52, fill: '#ffffff', stroke: '#7d6b52', 'stroke-width': 8 }));
   node.appendChild(S('path', { d: 'M120 330 L120 298 M120 330 L146 342', stroke: '#3f3a33', 'stroke-width': 6, 'stroke-linecap': 'round' }));
 
-  // 2. Top banner (clear of left/right HUDs)
-  node.appendChild(S('path', { d: 'M510 62 L1410 62 L1410 166 Q960 186 510 166 Z', fill: grad([[0, '#cf4a39'], [1, '#a52f21']]) }));
-  node.appendChild(T(bannerTxt, 960, 134, fitSize(bannerTxt, 820, 52, 28), '#ffffff', { weight: 800, letter: 4 }));
+  // 2. Top banner (clear of left/right HUDs, and cleanly above closeup top edge y=156)
+  node.appendChild(S('path', { d: 'M510 46 L1410 46 L1410 138 Q960 154 510 138 Z', fill: grad([[0, '#cf4a39'], [1, '#a52f21']]) }));
+  node.appendChild(T(bannerTxt, 960, 112, fitSize(bannerTxt, 820, 48, 28), '#ffffff', { weight: 800, letter: 4 }));
 
-  // 3. Projection screen
+  // 3. Projection screen (y=260..660 clears HUDs in both wide and closeup views)
   const screen = group({});
-  screen.appendChild(roundRect(1010, 240, 720, 400, 10, '#3d4658'));
-  screen.appendChild(roundRect(1026, 256, 688, 368, 4, grad([[0, '#fdfdf8'], [1, '#ecebdf']])));
-  screen.appendChild(T(screenTitle, 1370, 326, fitSize(screenTitle, 640, 48, 26), '#22345a', { weight: 800, letter: 2 }));
-  screen.appendChild(roundRect(1054, 376, 290, 92, 12, '#e8f1fb', { stroke: '#3f6fa8', 'stroke-width': 4 }));
-  screen.appendChild(T(opt1, 1199, 434, fitSize(opt1, 264, 36, 22), '#274c7c', { weight: 800 }));
-  screen.appendChild(roundRect(1400, 376, 296, 92, 12, '#fdeeea', { stroke: '#c0392b', 'stroke-width': 4 }));
-  screen.appendChild(T(opt2, 1548, 434, fitSize(opt2, 268, 36, 22), '#a52d21', { weight: 800 }));
-  const box1Glow = roundRect(1054, 376, 290, 92, 12, 'none', { stroke: '#3f6fa8', 'stroke-width': 8, opacity: 0 });
-  const box2Glow = roundRect(1400, 376, 296, 92, 12, 'none', { stroke: '#c0392b', 'stroke-width': 8, opacity: 0 });
+  screen.appendChild(roundRect(1010, 260, 720, 400, 10, '#3d4658'));
+  screen.appendChild(roundRect(1026, 276, 688, 368, 4, grad([[0, '#fdfdf8'], [1, '#ecebdf']])));
+  screen.appendChild(T(screenTitle, 1370, 346, fitSize(screenTitle, 640, 48, 26), '#22345a', { weight: 800, letter: 2 }));
+  screen.appendChild(roundRect(1054, 396, 290, 92, 12, '#e8f1fb', { stroke: '#3f6fa8', 'stroke-width': 4 }));
+  screen.appendChild(T(opt1, 1199, 454, fitSize(opt1, 264, 36, 22), '#274c7c', { weight: 800 }));
+  screen.appendChild(roundRect(1400, 396, 296, 92, 12, '#fdeeea', { stroke: '#c0392b', 'stroke-width': 4 }));
+  screen.appendChild(T(opt2, 1548, 454, fitSize(opt2, 268, 36, 22), '#a52d21', { weight: 800 }));
+  const box1Glow = roundRect(1054, 396, 290, 92, 12, 'none', { stroke: '#3f6fa8', 'stroke-width': 8, opacity: 0 });
+  const box2Glow = roundRect(1400, 396, 296, 92, 12, 'none', { stroke: '#c0392b', 'stroke-width': 8, opacity: 0 });
   screen.appendChild(box1Glow); screen.appendChild(box2Glow);
-  const noteHl = roundRect(1130, 526, 480, 54, 12, '#ffe58a', { opacity: 0 });
+  const noteHl = roundRect(1130, 546, 480, 54, 12, '#ffe58a', { opacity: 0 });
   screen.appendChild(noteHl);
-  screen.appendChild(T(noteTxt, 1370, 563, fitSize(noteTxt, 456, 32, 20), '#4a5568', { weight: 700 }));
+  screen.appendChild(T(noteTxt, 1370, 583, fitSize(noteTxt, 456, 32, 20), '#4a5568', { weight: 700 }));
   node.appendChild(screen);
 
   // 4. Presenter + podium
@@ -622,8 +623,8 @@ export function makeMoneyTable(cfg = {}) {
   node.appendChild(roundRect(0, 732, 1920, 20, 0, '#b38961'));
   node.appendChild(S('rect', { x: 0, y: 752, width: 1920, height: 8, fill: '#2c1e11', opacity: 0.28 }));
 
-  // Side-profile advisor reaching toward the highlighted stack with 2-bone IK handAt!
-  const ax = 410, ay = 945, asc = 1.5;
+  // Side-profile advisor reaching toward the highlighted stack (x=305 keeps even outstretched hand cleanly off-frame on closeup!)
+  const ax = 305, ay = 945, asc = 1.48;
   const advisor = person2({
     x: ax, y: ay, s: asc, dir: 1,
     hair: '#323542', hairStyle: 'short', shirt: '#486a8c', pants: '#2f374a',
@@ -631,7 +632,7 @@ export function makeMoneyTable(cfg = {}) {
   });
   node.appendChild(advisor.node);
 
-  // Physical money stacks + standing wooden price tags
+  // Physical money stacks + standing wooden price tags (clear above subtitle bar even in closeup)
   const xs = piles.length === 2 ? [940, 1360] : [780, 1140, 1500];
   const stackNodes = piles.map((p, idx) => {
     const cx = xs[idx];
@@ -646,12 +647,12 @@ export function makeMoneyTable(cfg = {}) {
       bundles.push({ node: b, y: -36 - k * 34 });
     }
     // Standing table card in front of pile
-    const tagG = group({ transform: 'translate(0 46)' });
-    tagG.appendChild(roundRect(-124, -18, 248, 126, 12, '#fffdf6', { stroke: idx === 1 ? '#f0c25c' : '#c9bda4', 'stroke-width': idx === 1 ? 6 : 3 }));
+    const tagG = group({ transform: 'translate(0 30)' });
+    tagG.appendChild(roundRect(-126, -14, 252, 112, 12, '#fffdf6', { stroke: idx === 1 ? '#f0c25c' : '#c9bda4', 'stroke-width': idx === 1 ? 6 : 3 }));
     const lbl = clipStr(p.label || `第${idx + 1}份`, 8);
     const amt = clipStr(p.amount || '', 8);
-    tagG.appendChild(T(lbl, 0, 32, fitSize(lbl, 224, 34, 22), '#2a3347', { weight: 800 }));
-    tagG.appendChild(T(amt, 0, 84, fitSize(amt, 224, 38, 22), idx === 1 ? '#c8462f' : '#2f6bb0', { weight: 800 }));
+    tagG.appendChild(T(lbl, 0, 28, fitSize(lbl, 228, 32, 20), '#2a3347', { weight: 800 }));
+    tagG.appendChild(T(amt, 0, 74, fitSize(amt, 228, 34, 20), idx === 1 ? '#c8462f' : '#2f6bb0', { weight: 800 }));
     stackG.appendChild(tagG);
     stackG.setAttribute('transform', `translate(${cx} 730)`);
     node.appendChild(stackG);
@@ -682,7 +683,7 @@ export function makeMoneyTable(cfg = {}) {
         });
         const tp = kf(local, [[st.t0, 0], [st.t0 + 0.34, 1]], easeOutBack);
         st.tagG.setAttribute('opacity', String(clamp((local - st.t0) / 0.16)));
-        st.tagG.setAttribute('transform', `translate(0 ${(46 + (1 - tp) * 26).toFixed(1)}) scale(${(0.85 + 0.15 * tp).toFixed(3)})`);
+        st.tagG.setAttribute('transform', `translate(0 ${(30 + (1 - tp) * 24).toFixed(1)}) scale(${(0.85 + 0.15 * tp).toFixed(3)})`);
       });
     }
   };

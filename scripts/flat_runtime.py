@@ -44,6 +44,21 @@ VALID_STAGES = ("service_window", "night_desk", "notice_board", "lecture_hall", 
 VALID_TRANS = ("cut", "dissolve", "zoom", "push")
 
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:万|千|百|亿|元|块|岁|年|月|天|%|倍|折|份|种|条|步|层)?")
+_CN_NUM_UNIT_RE = re.compile(
+    r"([零〇一二两三四五六七八九十百千万]{1,6})\s*(多)?\s*(万|千|百)?\s*(块钱|块|元|岁|年后|年|个月|月|份|栏|步|种|项|条)"
+)
+_LEAD_FILLER_RE = re.compile(
+    r"^(?:那么|所以|其实|另外|同时|还有|比如|比如说|但是|不过|如果说|如果你|如果|要是|接下来|然后|首先|其次|最后|"
+    r"你得把|你得先|你得|你要把|你要|你可以|你今天就|今天就|先把|先看|先问清楚|先确认|再看|再要一份|再按|再比|再跟|"
+    r"按同一款|按你准备的|按|照着|查查|找到|看看|翻到|把|用)\s*"
+)
+_DOMAIN_TOKENS: tuple[str, ...] = (
+    "百万医疗险", "癌症复发险", "重疾险", "医疗险", "防癌险", "意外险", "年金险", "养老金",
+    "续保条款", "保证续保", "院外购药", "院外买药", "免赔额", "等待期", "健康告知", "既往症",
+    "费率表", "保费涨幅", "费率可调", "保障范围", "医保报销", "住院费用", "自付费用", "三栏对照",
+    "同条件对比", "预算分配", "身体情况", "核保结论", "合同条款", "家庭保障", "现金价值",
+)
+_OUTRO_NOISE_RE = re.compile(r"(?:我是.{1,10}(?:顾问|规划师|经纪|老师|专家)|欢迎咨询|独立顾问|风险与保障规划)")
 
 
 def runtime_ready() -> bool:
@@ -68,115 +83,459 @@ def runtime_ready() -> bool:
     return markmap_runtime_settings() is not None
 
 
+def _cn_to_int(s: str) -> int | None:
+    digits = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+    units = {"十": 10, "百": 100, "千": 1000, "万": 10000}
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    total = 0
+    section = 0
+    num = 0
+    for ch in s:
+        if ch in digits:
+            num = digits[ch]
+        elif ch in units:
+            u = units[ch]
+            if u == 10000:
+                section = (section + num) * u
+                total += section
+                section = 0
+            else:
+                if num == 0 and u == 10 and section == 0:
+                    num = 1
+                section += num * u
+            num = 0
+        else:
+            return None
+    val = total + section + num
+    return val if val > 0 else None
+
+
+def _extract_numeric_tokens(text: str) -> list[str]:
+    """Extract readable Arabic-normalized figure tokens (supporting both Arabic & Chinese numerals)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    raw = str(text or "")
+    for m in _NUM_RE.finditer(raw):
+        tok = re.sub(r"\s+", "", m.group(0)).replace("块钱", "元").replace("块", "元")
+        if len(tok) >= 2 and tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    for m in _CN_NUM_UNIT_RE.finditer(raw):
+        num_str, approx, scale, unit = m.group(1), m.group(2) or "", m.group(3) or "", m.group(4)
+        val = _cn_to_int(num_str + scale)
+        if val is None:
+            continue
+        norm_u = "元" if unit in ("块", "块钱", "元") else ("月" if unit == "个月" else unit)
+        suffix = "+" if approx else ""
+        if norm_u == "元" and val >= 10000 and val % 10000 == 0:
+            tok = f"{val // 10000}万{suffix}元"
+        elif norm_u in ("年后", "年", "岁", "份", "栏", "步", "种", "项", "条", "月", "元"):
+            tok = f"{val}{suffix}{norm_u}"
+        else:
+            tok = f"{val}{norm_u}"
+        if tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    return out
+
+
 def _clean_text(text: str, limit: int = 18) -> str:
     s = re.sub(r"\s+", " ", str(text or "")).strip()
     s = re.sub(r"[#*`>\[\]]+", "", s).strip()
-    if len(s) > limit:
-        return s[: limit - 1].rstrip("，。、；：,.;:") + "…"
-    return s
+    s = s.rstrip("….")
+    if len(s) <= limit:
+        return s
+    # Prefer cutting at an internal punctuation or space boundary without ugly ellipsis
+    head = s[:limit]
+    for sep in ("，", "、", "。", " ", "：", "的", "和", "与"):
+        pos = head.rfind(sep)
+        if pos >= max(3, int(limit * 0.55)):
+            cand = head[:pos].strip("，。、；：,.;: 的和与")
+            if cand:
+                return cand
+    return head.rstrip("，。、；：,.;: 的和与在把要")
 
 
-def _extract_key_token(text: str, fallback: str = "核心要点") -> str:
-    m = _NUM_RE.search(text or "")
-    if m and len(m.group(0).strip()) >= 2:
-        return _clean_text(m.group(0), 9)
-    clauses = [c.strip() for c in re.split(r"[，。！？、；：,!?;:\n]+", text or "") if c.strip()]
+def _clean_phrase(text: str, limit: int = 10, fallback: str = "") -> str:
+    """Distill a complete, non-ellipsized concise phrase by stripping filler prefixes."""
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    s = re.sub(r"[#*`>\[\]「」\"'“”]+", "", s).strip()
+    s = s.strip("，。！？、；：,.;:!? ")
+    for _ in range(2):
+        stripped = _LEAD_FILLER_RE.sub("", s).strip("，。！？、；：,.;:!? ")
+        if stripped and len(stripped) >= 2:
+            s = stripped
+    if not s:
+        return _clean_text(fallback, limit)
+    if len(s) <= limit:
+        return s
+    # Try domain concepts contained in this text when very tight
+    if limit <= 7:
+        for term in _DOMAIN_TOKENS:
+            if term in s and len(term) <= limit:
+                return term
+    # Split clauses and pick the best-fitting clean clause
+    clauses = [c.strip() for c in re.split(r"[，。！？、；：,!?;:\s]+", s) if len(c.strip()) >= 2]
     for c in clauses:
-        if 3 <= len(c) <= 8:
-            return c
-    if clauses:
-        return _clean_text(clauses[0], 8)
-    return fallback
+        c2 = _LEAD_FILLER_RE.sub("", c).strip() or c
+        if 2 <= len(c2) <= limit:
+            return c2
+    return _clean_text(s, limit)
+
+
+def _extract_key_token(text: str, fallback: str = "核心要点", limit: int = 7) -> str:
+    raw = str(text or "")
+    if _OUTRO_NOISE_RE.search(raw) and len(raw) < 42:
+        return _clean_phrase(fallback, limit, "核心要点")
+    nums = _extract_numeric_tokens(raw)
+    if nums:
+        for tok in nums:
+            if 2 <= len(tok) <= limit:
+                return tok
+    for term in _DOMAIN_TOKENS:
+        if term in raw and len(term) <= limit:
+            return term
+    clauses = [c.strip() for c in re.split(r"[，。！？、；：,!?;:\n]+", raw) if len(c.strip()) >= 2]
+    for c in clauses:
+        ph = _clean_phrase(c, limit)
+        if 2 <= len(ph) <= limit:
+            return ph
+    return _clean_phrase(fallback, limit, "核心要点")
 
 
 def _split_clauses(text: str) -> list[str]:
-    parts = [p.strip() for p in re.split(r"[，。！？；;!?\n]+", text or "") if p.strip()]
+    parts = [p.strip() for p in re.split(r"[，。！？；;!?\n]+", str(text or "")) if len(p.strip()) >= 2]
+    if len(parts) <= 1:
+        parts = [p.strip() for p in re.split(r"\s+", str(text or "")) if len(p.strip()) >= 2]
     return parts or [str(text or "").strip()]
 
 
+def group_caption_sentences(captions: list[list], duration: float, *, max_blocks: int = 36) -> list[dict]:
+    """Merge fragmented Whisper/TTS captions into clean sentence-level blocks covering [0, duration]."""
+    dur = max(1.0, float(duration))
+    norm = [
+        [max(0.0, float(c[0])), min(dur, float(c[1])), str(c[2]).strip()]
+        for c in (captions or [])
+        if len(c) >= 3 and str(c[2]).strip() and float(c[1]) > float(c[0])
+    ]
+    if not norm:
+        return [{"idx": 1, "from": 0.0, "to": round(dur, 2), "text": ""}]
+
+    target_block_chars = 26 if len(norm) <= 40 else 36
+    blocks: list[dict] = []
+    cur_from = norm[0][0]
+    cur_to = norm[0][1]
+    cur_texts = [norm[0][2]]
+
+    for i in range(1, len(norm)):
+        s, e, txt = norm[i]
+        prev_txt = cur_texts[-1]
+        gap = s - cur_to
+        joined_len = sum(len(t) for t in cur_texts)
+        ends_sent = prev_txt.endswith(("。", "！", "？", "!", "?"))
+        if ends_sent or gap >= 0.38 or (joined_len >= target_block_chars and (e - cur_from) >= 2.2):
+            blocks.append({
+                "idx": len(blocks) + 1,
+                "from": round(cur_from, 2),
+                "to": round(cur_to, 2),
+                "text": " ".join(cur_texts)[:72],
+            })
+            cur_from, cur_to, cur_texts = s, e, [txt]
+        else:
+            cur_to = e
+            cur_texts.append(txt)
+
+    blocks.append({
+        "idx": len(blocks) + 1,
+        "from": round(cur_from, 2),
+        "to": round(cur_to, 2),
+        "text": " ".join(cur_texts)[:72],
+    })
+    # If still more than max_blocks, merge adjacent shortest pairs while preserving full timeline coverage
+    while len(blocks) > max_blocks:
+        best_i = min(range(len(blocks) - 1), key=lambda k: (blocks[k + 1]["to"] - blocks[k]["from"]))
+        merged = {
+            "idx": 0,
+            "from": blocks[best_i]["from"],
+            "to": blocks[best_i + 1]["to"],
+            "text": (blocks[best_i]["text"] + " " + blocks[best_i + 1]["text"])[:90],
+        }
+        blocks[best_i : best_i + 2] = [merged]
+    for i, b in enumerate(blocks, 1):
+        b["idx"] = i
+    return blocks
+
+
 def _stage_closeup_cam(stage: str) -> dict[str, float]:
+    """Safe closeup camera calibrated to clear segHUD (top-left), potHUD (top-right), subtitle (bottom), and never slice characters."""
     if stage == "service_window":
-        return {"cx": 960, "cy": 540, "k": 1.48}
+        return {"cx": 810, "cy": 715, "k": 1.48}
     if stage == "night_desk":
-        return {"cx": 980, "cy": 670, "k": 1.56}
+        return {"cx": 960, "cy": 675, "k": 1.48}
     if stage == "notice_board":
-        return {"cx": 1047, "cy": 510, "k": 1.50}
+        return {"cx": 1047, "cy": 540, "k": 1.28}
     if stage == "lecture_hall":
-        return {"cx": 1320, "cy": 450, "k": 1.52}
-    return {"cx": 1120, "cy": 610, "k": 1.42}
+        return {"cx": 1245, "cy": 548, "k": 1.38}
+    # money_table: shifts advisor (x=305) + outstretched hand cleanly off left frame & keeps banner above top edge
+    return {"cx": 1185, "cy": 640, "k": 1.38}
 
 
-def _stage_props_from_text(stage: str, title: str, chunk_text: str, idx: int) -> dict:
-    clauses = _split_clauses(chunk_text)
-    c0 = clauses[0] if clauses else title
-    c1 = clauses[1] if len(clauses) > 1 else c0
-    c2 = clauses[2] if len(clauses) > 2 else c1
-    key_tok = _extract_key_token(chunk_text, _clean_text(title, 6))
+def _closeup_overlays(stage: str, callout_txt: str, close_span: float) -> list[dict]:
+    until = round(max(0.95, min(2.6, close_span - 0.15)), 2)
+    lbl = _clean_phrase(callout_txt, 6)
+    if stage == "night_desk":
+        return [
+            {"kind": "sparks", "x": 940, "y": 725, "at": 0.28, "color": "#ffcf6a"},
+            {"kind": "burst", "ch": "!", "x": 1140, "y": 525, "at": 0.36, "until": until},
+        ]
+    if stage == "notice_board":
+        return [{"kind": "ring", "x": 849, "y": 479, "rx": 165, "ry": 82, "at": 0.26, "color": "#3d8f4f"}]
+    if stage == "lecture_hall":
+        return [
+            {"kind": "ring", "x": 1199, "y": 442, "rx": 135, "ry": 46, "at": 0.26, "color": "#3f6fa8"},
+            {"kind": "sparks", "x": 1548, "y": 442, "at": 0.72, "color": "#f0c25c"},
+        ]
+    if stage == "money_table":
+        if lbl:
+            return [{"kind": "callout", "text": lbl, "x": 1140, "y": 382, "toX": 1140, "toY": 502, "at": 0.32, "until": until, "size": 36}]
+        return [{"kind": "sparks", "x": 1140, "y": 520, "at": 0.3, "color": "#f0c25c"}]
+    # service_window
+    if lbl:
+        return [{"kind": "callout", "text": lbl, "x": 1145, "y": 540, "toX": 872, "toY": 625, "at": 0.32, "until": until, "size": 36}]
+    return [{"kind": "sparks", "x": 806, "y": 634, "at": 0.3, "color": "#f0c25c"}]
+
+
+def _extract_distinct_points(act_caps: list[list], chunk_text: str, title: str) -> list[str]:
+    """Extract 3+ distinct short phrases from an act's captions so props never duplicate one truncated clause."""
+    raw_items: list[str] = []
+    for c in act_caps:
+        t = str(c[2] if len(c) >= 3 else "").strip()
+        if t and not _OUTRO_NOISE_RE.search(t):
+            raw_items.extend(_split_clauses(t))
+    if len(raw_items) < 3:
+        raw_items.extend(_split_clauses(chunk_text))
+
+    points: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        ph = _clean_phrase(item, 9)
+        if ph and len(ph) >= 2 and ph not in seen:
+            seen.add(ph)
+            points.append(ph)
+    for term in _DOMAIN_TOKENS:
+        if term in chunk_text and term not in seen:
+            seen.add(term)
+            points.append(term)
+    defaults = [_clean_phrase(title, 8, "核心要点"), "核对条款", "算清预算"]
+    for d in defaults:
+        if len(points) >= 3:
+            break
+        if d and d not in seen:
+            seen.add(d)
+            points.append(d)
+    return points
+
+
+def _build_distinct_money_piles(chunk_text: str, points: list[str], nums: list[str]) -> list[dict]:
+    """Build 3 guaranteed-distinct money_table piles tailored to the act's real numbers/timeframes."""
+    # Recognize common 3-timepoint pattern (今年 / 三年后 / 十年后)
+    if "今年" in chunk_text and ("三年" in chunk_text or "十年" in chunk_text):
+        return [
+            {"label": "今年", "amount": nums[0] if nums else "先看现价", "count": 2},
+            {"label": "三年后", "amount": "看年龄涨幅", "count": 3},
+            {"label": "十年后", "amount": "看续保费率", "count": 4},
+        ]
+    # Recognize budget breakdown pattern (每人 / 两份 / 每月)
+    if any(k in chunk_text for k in ("预算", "每人", "两份", "四千", "两千", "三百")):
+        return [
+            {"label": "每人每年", "amount": nums[0] if len(nums) >= 1 else "单人保费", "count": 2},
+            {"label": "两份合计", "amount": nums[1] if len(nums) >= 2 else "家庭总预算", "count": 4},
+            {"label": "摊到每月", "amount": nums[2] if len(nums) >= 3 else "月均留存", "count": 3},
+        ]
+    # Recognize compare/claim items
+    p0 = _clean_phrase(points[0], 6, "第一项")
+    p1 = _clean_phrase(points[1] if len(points) > 1 else "核心责任", 6, "第二项")
+    p2 = _clean_phrase(points[2] if len(points) > 2 else "长期续保", 6, "第三项")
+    if p1 == p0:
+        p1 = "重点核对"
+    if p2 in (p0, p1):
+        p2 = "长期稳定"
+    a0 = nums[0] if len(nums) >= 1 else "基础核对"
+    a1 = nums[1] if len(nums) >= 2 else "关键支出"
+    a2 = nums[2] if len(nums) >= 3 else "提前预留"
+    return [
+        {"label": p0, "amount": _clean_text(a0, 6), "count": 2},
+        {"label": p1, "amount": _clean_text(a1, 6), "count": 4},
+        {"label": p2, "amount": _clean_text(a2, 6), "count": 3},
+    ]
+
+
+def _stage_props_from_text(
+    stage: str,
+    title: str,
+    chunk_text: str,
+    idx: int,
+    *,
+    act_caps: list[list] | None = None,
+    desk_step_no: int = 1,
+) -> dict:
+    points = _extract_distinct_points(act_caps or [], chunk_text, title)
+    nums = _extract_numeric_tokens(chunk_text)
+    p0 = points[0]
+    p1 = points[1] if len(points) > 1 else "核对条款细节"
+    p2 = points[2] if len(points) > 2 else "结合预算规划"
+    key_tok = _extract_key_token(chunk_text, _clean_phrase(title, 6, "核心要点"), limit=6)
+    short_title = _clean_phrase(title, 10, "保障规划拆解")
 
     if stage == "service_window":
         return {
-            "sign": _clean_text(title, 12) or "保障办理窗口",
+            "sign": short_title,
             "screen_top": "核 验 重 点",
-            "screen_big": _clean_text(key_tok, 7),
-            "screen_sub": _clean_text(c0, 11),
-            "screen_wait": _clean_text(c1, 11),
-            "banner": _clean_text(f"{title[:10]} · 核心要点核对", 20),
-            "doc_text": _clean_text(key_tok, 5),
-            "stamp": "已核验",
-            "guide": "重点清单",
+            "screen_big": _clean_text(nums[0] if nums else key_tok, 6),
+            "screen_sub": _clean_phrase(p0, 10),
+            "screen_wait": _clean_phrase(p1, 10),
+            "banner": _clean_text(f"{short_title} · 核心核对", 18),
+            "doc_text": _clean_phrase(key_tok, 4, "方案单"),
+            "stamp": "先查清",
+            "guide": "核对清单",
         }
     if stage == "night_desk":
-        num_m = _NUM_RE.search(chunk_text)
-        calc_num = _clean_text(num_m.group(0), 7) if num_m else f"STEP {idx + 1}"
+        calc_num = _clean_text(nums[0], 7) if nums else f"第{desk_step_no}步"
         return {
             "calc_num": calc_num,
-            "paper_title": _clean_text(title, 12),
-            "paper_expr": _clean_text(c0, 16),
-            "paper_result": _clean_text(key_tok if len(key_tok) >= 4 else c1, 13),
+            "paper_title": short_title,
+            "paper_expr": _clean_phrase(p0, 14),
+            "paper_result": _clean_phrase(p1 if len(p1) >= 3 else key_tok, 10),
         }
     if stage == "notice_board":
+        chips = [_clean_phrase(p, 6) for p in points[:3]]
+        while len(chips) < 3:
+            chips.append(("先看条款", "对齐条件", "量力预算")[len(chips)])
         return {
-            "board_title": _clean_text(title, 12),
-            "ok_title": "推荐做法",
-            "ok_sub": _clean_text(c0, 8),
-            "no_title": "常见误区",
-            "no_sub": _clean_text(c1, 8),
-            "chips": [
-                _clean_text(c0, 7) or "先看保障",
-                _clean_text(c1, 7) or "核对条款",
-                _clean_text(c2, 7) or "量力规划",
-            ],
+            "board_title": short_title,
+            "ok_title": "正确做法",
+            "ok_sub": _clean_phrase(p0, 8),
+            "no_title": "避坑提醒",
+            "no_sub": _clean_phrase(p1, 8),
+            "chips": chips,
         }
     if stage == "lecture_hall":
         return {
-            "banner": _clean_text(title, 12),
-            "screen_title": _clean_text(c0, 13),
-            "opt1": "① " + _clean_text(c1, 8),
-            "opt2": "② " + _clean_text(c2, 8),
-            "note": "具体以合同条款与最终承保为准",
+            "banner": short_title,
+            "screen_title": _clean_phrase(p0, 12),
+            "opt1": "① " + _clean_phrase(p1, 7),
+            "opt2": "② " + _clean_phrase(p2, 7),
+            "note": "具体以合同条款与承保结果为准",
             "podium_label": "拆 解",
         }
     return {
-        "table_title": _clean_text(title, 13),
-        "piles": [
-            {"label": _clean_text(c0, 7) or "第一笔", "amount": _extract_key_token(c0, "基础打底"), "count": 2},
-            {"label": _clean_text(c1, 7) or "第二笔", "amount": _extract_key_token(c1, "核心兜底"), "count": 4},
-            {"label": _clean_text(c2, 7) or "第三笔", "amount": _extract_key_token(c2, "长期稳固"), "count": 3},
-        ],
+        "table_title": short_title,
+        "piles": _build_distinct_money_piles(chunk_text, points, nums),
     }
 
 
-def _choose_stage_for_text(text: str, group_idx: int) -> str:
+def _choose_stage_for_text(
+    text: str,
+    group_idx: int,
+    used_counts: dict[str, int] | None = None,
+    prev_stage: str = "",
+) -> str:
+    """Balanced semantic stage picker across all 5 physical stages so none are starved."""
     low = text or ""
     if group_idx == 0:
         return "service_window"
-    if any(k in low for k in ("算", "块", "元", "万", "除以", "保费", "多少钱", "预算", "比例", "%")):
-        return "night_desk" if group_idx % 2 == 1 else "money_table"
-    if any(k in low for k in ("误区", "避坑", "对比", "不要", "区别", "补贴", "坑", "免责", "拒赔")):
-        return "notice_board"
-    if any(k in low for k in ("三步", "清单", "总结", "建议", "记住", "条款", "最后", "核对")):
-        return "lecture_hall"
-    return VALID_STAGES[group_idx % len(VALID_STAGES)]
+    counts = used_counts or {}
+    scores: dict[str, float] = {s: -3.2 * counts.get(s, 0) for s in VALID_STAGES}
+    # Encourage unused stages to appear at least once
+    for s in VALID_STAGES:
+        if counts.get(s, 0) == 0:
+            scores[s] += 2.6
+
+    if any(k in low for k in ("预算", "两千", "四千", "三百", "两份", "今年", "三年后", "十年后", "分配", "三栏", "相加")):
+        scores["money_table"] += 4.2
+    if any(k in low for k in ("费率表", "纸", "写", "填", "算", "年龄", "价格表", "估算", "多少钱")):
+        scores["night_desk"] += 3.8
+    if any(k in low for k in ("对比", "两份报价", "对齐", "续保", "调整保费", "误区", "避坑", "不在保障", "免责", "区别")):
+        scores["notice_board"] += 4.6
+    if any(k in low for k in ("住院", "医保", "免赔额", "院外", "报销", "合同", "责任", "条款", "总结", "肺炎", "药")):
+        scores["lecture_hall"] += 4.6
+    if any(k in low for k in ("身体情况", "能不能买", "窗口", "核验", "问清楚", "材料", "办理")):
+        scores["service_window"] += 3.8
+
+    if prev_stage in scores:
+        scores[prev_stage] -= 10.0
+
+    return max(VALID_STAGES, key=lambda s: (scores[s], -counts.get(s, 0)))
+
+
+def _snap_split_time(target_t: float, norm_caps: list[list], min_t: float, max_t: float) -> float:
+    """Snap a planned act boundary to the nearest natural caption pause within ±1.8s."""
+    best_t = target_t
+    best_score = 999.0
+    for i in range(len(norm_caps) - 1):
+        cand = norm_caps[i][1]
+        if not (min_t <= cand <= max_t):
+            continue
+        dist = abs(cand - target_t)
+        if dist > 2.2:
+            continue
+        gap = max(0.0, norm_caps[i + 1][0] - cand)
+        ends_sent = str(norm_caps[i][2]).endswith(("。", "！", "？", "!", "?"))
+        score = dist - (0.9 if ends_sent else 0.0) - min(0.8, gap * 1.5)
+        if score < best_score:
+            best_score = score
+            best_t = cand
+    return round(best_t, 3)
+
+
+def _repair_stage_props(stage: str, props: dict, fallback_props: dict) -> dict:
+    """Eliminate ellipsis-truncated strings and duplicate money_table cards even on imperfect LLM output."""
+    merged = {**fallback_props, **{k: v for k, v in (props or {}).items() if v is not None}}
+    if stage == "money_table":
+        piles = merged.get("piles")
+        if not isinstance(piles, list) or len(piles) < 2:
+            merged["piles"] = fallback_props["piles"]
+        else:
+            clean_piles = []
+            labels_seen: set[str] = set()
+            for idx, item in enumerate(piles[:3]):
+                fb_item = fallback_props["piles"][min(idx, len(fallback_props["piles"]) - 1)]
+                if not isinstance(item, dict):
+                    clean_piles.append(fb_item)
+                    continue
+                lbl = _clean_text(item.get("label") or fb_item["label"], 7)
+                amt = _clean_text(item.get("amount") or fb_item["amount"], 7)
+                if not lbl or lbl in labels_seen:
+                    lbl = fb_item["label"]
+                labels_seen.add(lbl)
+                cnt = max(1, min(5, int(item.get("count") or fb_item.get("count") or (idx + 2))))
+                clean_piles.append({"label": lbl, "amount": amt or fb_item["amount"], "count": cnt})
+            while len(clean_piles) < 3:
+                clean_piles.append(fallback_props["piles"][len(clean_piles)])
+            if all(int(p.get("count") or 1) <= 1 for p in clean_piles):
+                for idx_p, p_item in enumerate(clean_piles):
+                    p_item["count"] = [2, 3, 4][idx_p % 3]
+            merged["piles"] = clean_piles
+            if isinstance(merged.get("table_title"), str):
+                merged["table_title"] = merged["table_title"].rstrip("…").strip() or fallback_props.get("table_title", "")
+    elif stage == "notice_board":
+        chips = merged.get("chips")
+        if not isinstance(chips, list) or len(chips) < 3:
+            merged["chips"] = fallback_props["chips"]
+        else:
+            cleaned_chips = [_clean_text(c, 7) for c in chips[:3]]
+            if len(set(cleaned_chips)) < 2:
+                merged["chips"] = fallback_props["chips"]
+            else:
+                merged["chips"] = cleaned_chips
+    else:
+        for k, v in list(merged.items()):
+            if isinstance(v, str):
+                merged[k] = v.rstrip("…").strip() or fallback_props.get(k, "")
+    return merged
 
 
 def _build_badge(owner_persona: dict | None) -> dict | None:
@@ -189,6 +548,108 @@ def _build_badge(owner_persona: dict | None) -> dict | None:
     return {"name": name or "主讲顾问", "role": role}
 
 
+def _expand_act_to_shots(
+    *,
+    act_idx: int,
+    t_from: float,
+    t_to: float,
+    stage: str,
+    props: dict,
+    pot: str,
+    punch: str,
+    callout_txt: str,
+    shot_no_start: int,
+) -> tuple[list[dict], list[dict], int]:
+    """Expand one semantic Act into a Wide Shot + Safe Closeup Shot sharing sceneAt."""
+    g_span = max(0.8, t_to - t_from)
+    shot_no = shot_no_start
+    out_shots: list[dict] = []
+    out_actions: list[dict] = []
+    clean_pot = _clean_text(pot, 7) or "核心要点"
+    clean_punch = _clean_text(punch, 6)
+
+    # Stage-safe coordinates for transient wide-shot huazi (avoids signs, bulletin boards, screens & HUDs)
+    huazi_pos = {
+        "service_window": (740, 340),
+        "night_desk": (880, 320),
+        "notice_board": (420, 255),
+        "lecture_hall": (590, 290),
+        "money_table": (760, 355),
+    }
+    hx, hy = huazi_pos.get(stage, (740, 320))
+    # Transient punchy huazi (1.35s) ONLY when there is a meaningful punch word different from noise
+    wide_overlays: list[dict] = []
+    if clean_punch and len(clean_punch) >= 2 and "…" not in clean_punch:
+        wide_overlays.append({
+            "kind": "huazi",
+            "text": clean_punch,
+            "x": hx,
+            "y": hy,
+            "at": round(min(0.55, g_span * 0.16), 2),
+            "until": round(min(1.95, max(1.15, g_span * 0.42)), 2),
+            "size": 74,
+            "rot": -3 if act_idx % 2 == 0 else 3,
+        })
+
+    if g_span >= 4.4:
+        mid = round(t_from + g_span * 0.52, 3)
+        shot_no += 1
+        trans_a = "cut" if act_idx == 0 else ("push" if act_idx % 3 == 0 else "dissolve")
+        out_shots.append({
+            "from": round(t_from, 3),
+            "to": mid,
+            "sceneAt": round(t_from, 3),
+            "stage": stage,
+            "props": props,
+            "cam": {"cx": 960, "cy": 540, "k": 1.0},
+            "trans": trans_a,
+            "tab": f"镜 {shot_no:02d}",
+            "pot": clean_pot,
+            "overlays": wide_overlays,
+        })
+        if act_idx > 0:
+            out_actions.append({
+                "t": round(max(0.05, t_from - 0.08), 3),
+                "action": "whoosh",
+                "variant": "short",
+                "direction": "ltr" if act_idx % 2 == 0 else "rtl",
+            })
+        shot_no += 1
+        close_span = t_to - mid
+        out_shots.append({
+            "from": mid,
+            "to": round(t_to, 3),
+            "sceneAt": round(t_from, 3),
+            "stage": stage,
+            "props": props,
+            "cam": _stage_closeup_cam(stage),
+            "trans": "cut",
+            "tab": f"镜 {shot_no:02d}",
+            "pot": clean_pot,
+            "overlays": _closeup_overlays(stage, callout_txt or clean_pot, close_span),
+        })
+        out_actions.append({"t": round(mid + 0.12, 3), "action": "click"})
+    else:
+        shot_no += 1
+        trans = "cut" if act_idx == 0 else ("dissolve" if act_idx % 2 == 1 else "push")
+        out_shots.append({
+            "from": round(t_from, 3),
+            "to": round(t_to, 3),
+            "sceneAt": round(t_from, 3),
+            "stage": stage,
+            "props": props,
+            "cam": {"cx": 960, "cy": 540, "k": 1.0},
+            "trans": trans,
+            "tab": f"镜 {shot_no:02d}",
+            "pot": clean_pot,
+            "overlays": wide_overlays,
+        })
+        if act_idx > 0:
+            out_actions.append({"t": round(max(0.05, t_from), 3), "action": "whoosh", "variant": "short", "direction": "ltr"})
+
+    return out_shots, out_actions, shot_no
+
+
 def build_default_flat_plan(
     title: str,
     body: str,
@@ -196,7 +657,7 @@ def build_default_flat_plan(
     duration: float,
     owner_persona: dict | None = None,
 ) -> dict:
-    """Build a multi-stage, wide->closeup stagekit-texture shot plan directly from narration captions."""
+    """Build a balanced, speech-aligned multi-stage stagekit-texture shot plan directly from narration captions."""
     dur = max(2.0, float(duration))
     norm_caps = [
         [max(0.0, float(c[0])), min(dur, float(c[1])), str(c[2]).strip()]
@@ -206,122 +667,67 @@ def build_default_flat_plan(
     if not norm_caps:
         norm_caps = [[0.0, dur, _clean_text(body or title, 28)]]
 
-    # Group captions into physical scene acts (~5.0-8.5s each), then split long acts into wide + closeup shots (~2.4-4.2s)
-    target_groups = max(2, min(8, int(round(dur / 6.2))))
+    # Dynamic natural act count (~8-11s per act; never hard-capped at 8 for long videos!)
     if dur <= 8.0:
-        target_groups = min(3, max(2, len(norm_caps)))
-    group_dur = dur / target_groups
+        target_acts = min(3, max(2, len(norm_caps)))
+    else:
+        target_acts = max(3, min(12, int(round(dur / 9.2))))
+
+    # Compute act boundaries snapped to natural caption sentence pauses
+    boundaries = [0.0]
+    for k in range(1, target_acts):
+        ideal = dur * k / target_acts
+        prev_b = boundaries[-1]
+        snapped = _snap_split_time(ideal, norm_caps, prev_b + 3.0, dur - 2.5)
+        boundaries.append(snapped)
+    boundaries.append(round(dur, 3))
 
     shots: list[dict] = []
     actions: list[dict] = []
     shot_no = 0
     prev_stage = ""
+    used_counts: dict[str, int] = {}
+    desk_step_no = 0
 
-    for g_idx in range(target_groups):
-        g_from = round(g_idx * group_dur, 3)
-        g_to = round(dur if g_idx == target_groups - 1 else (g_idx + 1) * group_dur, 3)
-        g_span = max(1.0, g_to - g_from)
+    for g_idx in range(len(boundaries) - 1):
+        g_from = boundaries[g_idx]
+        g_to = boundaries[g_idx + 1]
+        if g_to <= g_from + 0.3:
+            continue
         g_caps = [c for c in norm_caps if c[1] > g_from + 0.05 and c[0] < g_to - 0.05]
-        g_text = " ".join(c[2] for c in g_caps) or body or title
-        stage = _choose_stage_for_text(g_text, g_idx)
-        if stage == prev_stage:
-            stage = VALID_STAGES[(VALID_STAGES.index(stage) + 1) % len(VALID_STAGES)]
-        prev_stage = stage
-        props = _stage_props_from_text(stage, title, g_text, g_idx)
-        pot_wide = _extract_key_token(g_text, _clean_text(title, 7))
+        # Exclude trailing owner self-intro sentence from visual prop text
+        content_caps = [c for c in g_caps if not _OUTRO_NOISE_RE.search(c[2])] or g_caps
+        g_text = " ".join(c[2] for c in content_caps) or body or title
 
-        if g_span >= 4.2:
-            mid = round(g_from + g_span * 0.52, 3)
-            # Shot A: Wide establishing physical stage
-            shot_no += 1
-            trans_a = "cut" if g_idx == 0 else ("push" if g_idx % 3 == 0 else "dissolve")
-            shots.append({
-                "from": g_from,
-                "to": mid,
-                "sceneAt": g_from,
-                "stage": stage,
-                "props": props,
-                "cam": {"cx": 960, "cy": 540, "k": 1.0},
-                "trans": trans_a,
-                "tab": f"镜 {shot_no:02d}",
-                "pot": pot_wide,
-                "overlays": [
-                    {
-                        "kind": "huazi",
-                        "text": _clean_text(pot_wide, 7),
-                        "x": 760 if stage != "lecture_hall" else 560,
-                        "y": 350,
-                        "at": min(0.85, (mid - g_from) * 0.35),
-                        "until": max(1.1, (mid - g_from) - 0.12),
-                        "size": 92,
-                        "rot": -4 if g_idx % 2 == 0 else 4,
-                    }
-                ],
-            })
-            if g_idx > 0:
-                actions.append({
-                    "t": round(max(0.05, g_from - 0.08), 3),
-                    "action": "whoosh",
-                    "variant": "short",
-                    "direction": "ltr" if g_idx % 2 == 0 else "rtl",
-                })
-            # Shot B: Tight closeup on physical prop / calculation / plaque
-            shot_no += 1
-            pot_close = _extract_key_token(g_caps[-1][2] if g_caps else g_text, pot_wide)
-            close_span = g_to - mid
-            close_ovs = (
-                [{"kind": "sparks", "x": 920, "y": 720, "at": 0.3, "color": "#ffcf6a"},
-                 {"kind": "burst", "ch": "!", "x": 1150, "y": 530, "at": 0.4, "until": max(0.9, close_span - 0.1)}]
-                if stage == "night_desk"
-                else [{"kind": "ring", "x": 1000, "y": 440, "rx": 90, "ry": 58, "at": 0.25, "color": "#3d8f4f"}]
-                if stage == "notice_board"
-                else [{"kind": "callout", "text": _clean_text(pot_close, 6), "x": 1160, "y": 500, "toX": 890, "toY": 620,
-                       "at": 0.35, "until": max(0.9, close_span - 0.1)}]
-            )
-            shots.append({
-                "from": mid,
-                "to": g_to,
-                "sceneAt": g_from,
-                "stage": stage,
-                "props": props,
-                "cam": _stage_closeup_cam(stage),
-                "trans": "cut",
-                "tab": f"镜 {shot_no:02d}",
-                "pot": pot_close,
-                "overlays": close_ovs,
-            })
-            actions.append({"t": round(mid + 0.12, 3), "action": "click"})
-        else:
-            shot_no += 1
-            trans = "cut" if g_idx == 0 else ("dissolve" if g_idx % 2 == 1 else "push")
-            shots.append({
-                "from": g_from,
-                "to": g_to,
-                "sceneAt": g_from,
-                "stage": stage,
-                "props": props,
-                "cam": {"cx": 960, "cy": 540, "k": 1.0} if g_idx % 2 == 0 else _stage_closeup_cam(stage),
-                "trans": trans,
-                "tab": f"镜 {shot_no:02d}",
-                "pot": pot_wide,
-                "overlays": [
-                    {
-                        "kind": "huazi" if g_idx % 2 == 0 else "burst",
-                        "text": _clean_text(pot_wide, 7),
-                        "ch": "!",
-                        "x": 760 if g_idx % 2 == 0 else 1120,
-                        "y": 360 if g_idx % 2 == 0 else 520,
-                        "at": min(0.55, g_span * 0.28),
-                        "until": max(0.9, g_span - 0.12),
-                    }
-                ],
-            })
-            if g_idx > 0:
-                actions.append({"t": round(max(0.05, g_from), 3), "action": "whoosh", "variant": "short", "direction": "ltr"})
+        stage = _choose_stage_for_text(g_text, g_idx, used_counts=used_counts, prev_stage=prev_stage)
+        prev_stage = stage
+        used_counts[stage] = used_counts.get(stage, 0) + 1
+        if stage == "night_desk":
+            desk_step_no += 1
+
+        props = _stage_props_from_text(stage, title, g_text, g_idx, act_caps=content_caps, desk_step_no=desk_step_no)
+        pot_word = _extract_key_token(g_text, _clean_phrase(title, 6, "核心要点"), limit=6)
+        nums_in_act = _extract_numeric_tokens(g_text)
+        punch_word = nums_in_act[0] if nums_in_act else (pot_word if g_idx % 2 == 0 else "")
+        callout_word = _extract_key_token(content_caps[-1][2] if content_caps else g_text, pot_word, limit=6)
+
+        act_shots, act_actions, shot_no = _expand_act_to_shots(
+            act_idx=g_idx,
+            t_from=g_from,
+            t_to=g_to,
+            stage=stage,
+            props=props,
+            pot=pot_word,
+            punch=punch_word,
+            callout_txt=callout_word,
+            shot_no_start=shot_no,
+        )
+        shots.extend(act_shots)
+        actions.extend(act_actions)
 
     return {
         "title": _clean_text(title, 20),
-        "topic": _clean_text(title, 14),
+        "topic": _clean_phrase(title, 12, "核心拆解"),
         "duration": round(dur, 3),
         "badge": _build_badge(owner_persona),
         "shots": shots,
@@ -340,51 +746,125 @@ def sanitize_flat_plan(
     duration: float,
     owner_persona: dict | None = None,
 ) -> dict:
-    """Validate and normalize an AI-directed flat plan so it renders cleanly across [0, duration]."""
+    """Validate and normalize an AI-directed flat plan (new compact `acts[]` or legacy `shots[]`) across [0, duration]."""
     fallback = build_default_flat_plan(title, body, captions, duration, owner_persona=owner_persona)
-    if not isinstance(raw, dict) or not isinstance(raw.get("shots"), list) or len(raw["shots"]) < 2:
+    if not isinstance(raw, dict):
         return fallback
-
     dur = max(2.0, float(duration))
+    norm_caps = fallback["subtitles"]
+
+    # Path A: New semantic Act-based AI director output (`acts[]`)
+    if isinstance(raw.get("acts"), list) and len(raw["acts"]) >= 2:
+        raw_acts = [a for a in raw["acts"] if isinstance(a, dict)]
+        if len(raw_acts) < 2:
+            return fallback
+        shots: list[dict] = []
+        actions: list[dict] = []
+        shot_no = 0
+        prev_stage = ""
+        used_counts: dict[str, int] = {}
+        desk_step_no = 0
+        n = len(raw_acts)
+        prev_end = 0.0
+
+        for i, act in enumerate(raw_acts):
+            t_from = prev_end
+            if i == n - 1:
+                t_to = round(dur, 3)
+            else:
+                raw_to = act.get("to")
+                ideal_to = float(raw_to) if isinstance(raw_to, (int, float)) else (dur * (i + 1) / n)
+                ideal_to = max(t_from + 2.4, min(dur - 2.0, ideal_to))
+                t_to = _snap_split_time(ideal_to, norm_caps, t_from + 2.4, dur - 2.0)
+            if t_to <= t_from + 0.4:
+                continue
+            prev_end = t_to
+
+            act_caps = [c for c in norm_caps if c[1] > t_from + 0.05 and c[0] < t_to - 0.05]
+            content_caps = [c for c in act_caps if not _OUTRO_NOISE_RE.search(c[2])] or act_caps
+            act_text = " ".join(c[2] for c in content_caps) or body or title
+
+            stage = str(act.get("stage") or "").strip()
+            if stage not in VALID_STAGES or stage == prev_stage:
+                stage = _choose_stage_for_text(act_text, i, used_counts=used_counts, prev_stage=prev_stage)
+            prev_stage = stage
+            used_counts[stage] = used_counts.get(stage, 0) + 1
+            if stage == "night_desk":
+                desk_step_no += 1
+
+            fb_props = _stage_props_from_text(stage, title, act_text, i, act_caps=content_caps, desk_step_no=desk_step_no)
+            props = _repair_stage_props(stage, act.get("props") if isinstance(act.get("props"), dict) else {}, fb_props)
+            pot = _clean_text(act.get("pot") or _extract_key_token(act_text, title, limit=6), 7)
+            if _OUTRO_NOISE_RE.search(pot):
+                pot = _extract_key_token(act_text, title, limit=6)
+            punch = _clean_text(act.get("punch") or "", 6)
+            callout_txt = _clean_text(act.get("callout") or pot, 6)
+
+            act_shots, act_actions, shot_no = _expand_act_to_shots(
+                act_idx=i,
+                t_from=t_from,
+                t_to=t_to,
+                stage=stage,
+                props=props,
+                pot=pot,
+                punch=punch,
+                callout_txt=callout_txt,
+                shot_no_start=shot_no,
+            )
+            shots.extend(act_shots)
+            actions.extend(act_actions)
+
+        if not shots:
+            return fallback
+        shots[-1]["to"] = round(dur, 3)
+        return {
+            "title": _clean_text(raw.get("title") or title, 20),
+            "topic": _clean_phrase(raw.get("topic") or title, 12, "核心拆解"),
+            "duration": round(dur, 3),
+            "badge": _build_badge(owner_persona),
+            "shots": shots,
+            "subtitles": norm_caps,
+            "actions": actions,
+            "source": "ai_flat_storyboard",
+        }
+
+    # Path B: Legacy direct `shots[]` compatibility
+    if not isinstance(raw.get("shots"), list) or len(raw["shots"]) < 2:
+        return fallback
     raw_shots = [s for s in raw["shots"] if isinstance(s, dict)]
     if len(raw_shots) < 2:
         return fallback
 
-    # Normalize shot timestamps continuously across [0, dur]
     cleaned: list[dict] = []
-    actions: list[dict] = []
+    actions = []
     n = len(raw_shots)
+    desk_step_no = 0
     for i, item in enumerate(raw_shots):
         stage = str(item.get("stage") or "").strip()
         if stage not in VALID_STAGES:
             stage = VALID_STAGES[i % len(VALID_STAGES)]
+        if stage == "night_desk":
+            desk_step_no += 1
         trans = str(item.get("trans") or "cut").strip().lower()
         if trans not in VALID_TRANS:
             trans = "cut"
         if i == 0:
             trans = "cut"
-        t_from = round((i / n) * dur, 3) if not isinstance(item.get("from"), (int, float)) else max(0.0, float(item["from"]))
-        t_to = round(((i + 1) / n) * dur, 3) if not isinstance(item.get("to"), (int, float)) else min(dur, float(item["to"]))
-        if i == 0:
-            t_from = 0.0
-        else:
-            t_from = cleaned[-1]["to"]
-        if i == n - 1:
-            t_to = round(dur, 3)
-        elif t_to <= t_from + 0.8:
+        t_from = 0.0 if i == 0 else cleaned[-1]["to"]
+        t_to = round(dur, 3) if i == n - 1 else (
+            min(dur, float(item["to"])) if isinstance(item.get("to"), (int, float)) else round(((i + 1) / n) * dur, 3)
+        )
+        if t_to <= t_from + 0.8 and i < n - 1:
             t_to = round(min(dur, t_from + max(1.2, (dur - t_from) / max(1, n - i))), 3)
         if t_to <= t_from + 0.2:
             continue
         cam_raw = item.get("cam") if isinstance(item.get("cam"), dict) else {}
-        k = max(1.0, min(2.0, float(cam_raw.get("k") or 1.0)))
-        cam = {
-            "cx": float(cam_raw.get("cx") or 960),
-            "cy": float(cam_raw.get("cy") or 540),
-            "k": k,
-        }
-        props_raw = item.get("props") if isinstance(item.get("props"), dict) else {}
-        base_props = _stage_props_from_text(stage, title, body, i)
-        props = {**base_props, **{pk: pv for pk, pv in props_raw.items() if pv is not None}}
+        k = max(1.0, min(1.6, float(cam_raw.get("k") or 1.0)))
+        cam = _stage_closeup_cam(stage) if k > 1.15 else {"cx": 960, "cy": 540, "k": 1.0}
+        act_caps = [c for c in norm_caps if c[1] > t_from + 0.05 and c[0] < t_to - 0.05]
+        act_text = " ".join(c[2] for c in act_caps) or body or title
+        fb_props = _stage_props_from_text(stage, title, act_text, i, act_caps=act_caps, desk_step_no=desk_step_no)
+        props = _repair_stage_props(stage, item.get("props") if isinstance(item.get("props"), dict) else {}, fb_props)
         ovs = []
         for ov in (item.get("overlays") or [])[:2]:
             if isinstance(ov, dict) and ov.get("kind") in ("huazi", "callout", "burst", "ring", "sparks"):
@@ -401,7 +881,7 @@ def sanitize_flat_plan(
             "cam": cam,
             "trans": trans,
             "tab": f"镜 {len(cleaned) + 1:02d}",
-            "pot": _clean_text(item.get("pot") or _extract_key_token(title, "要点"), 9),
+            "pot": _clean_text(item.get("pot") or _extract_key_token(act_text, title, limit=6), 7),
             "overlays": ovs,
         })
         if len(cleaned) > 1 and trans in ("push", "dissolve", "zoom"):
@@ -415,11 +895,11 @@ def sanitize_flat_plan(
 
     return {
         "title": _clean_text(raw.get("title") or title, 20),
-        "topic": _clean_text(raw.get("topic") or title, 14),
+        "topic": _clean_phrase(raw.get("topic") or title, 12, "核心拆解"),
         "duration": round(dur, 3),
         "badge": _build_badge(owner_persona),
         "shots": cleaned,
-        "subtitles": fallback["subtitles"],
+        "subtitles": norm_caps,
         "actions": actions,
         "source": "ai_flat_storyboard",
     }

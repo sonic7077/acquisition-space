@@ -774,33 +774,46 @@ def direct_flat_storyboard(
     prompt: str = '',
     owner_persona: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """Use the system LLM director to plan a multi-stage Flat Vector (stagekit-texture) storyboard."""
+    """Use the system LLM director to plan a semantic Act-based Flat Vector (stagekit-texture) storyboard."""
     if not llm_director_ready(app):
         return None
-    from scripts.flat_runtime import sanitize_flat_plan
+    from scripts.flat_runtime import group_caption_sentences, sanitize_flat_plan
+
+    dur = max(2.0, float(duration))
+    target_acts = max(3, min(12, int(round(dur / 9.2))))
+    if dur <= 12.0:
+        target_acts = max(2, min(3, int(round(dur / 4.0))))
+    timeline_blocks = group_caption_sentences(captions, dur, max_blocks=36)
 
     sys_prompt = (
-        '你是「平涂矢量信息动画（stagekit-texture 质感档）」导演。请按“画面拍实景、文字落实物、绝不做PPT表格”的铁律，'
-        '把口播稿编排为多镜头 JSON 分镜方案（覆盖 0 到 total_duration 秒）。\n'
-        '可用 5 套实景舞台 stage 及各自 props 字段：\n'
-        '1. "service_window"（服务窗口实景）：props={sign(<=12字), screen_top, screen_big(<=7字), screen_sub(<=11字), screen_wait(<=11字), banner(<=20字), doc_text(<=5字), stamp(<=4字)}\n'
-        '2. "night_desk"（深夜台灯书桌算账）：props={calc_num(<=7字), paper_title(<=12字), paper_expr(<=16字), paper_result(<=13字)}\n'
-        '3. "notice_board"（社区宣传栏对比）：props={board_title(<=12字), ok_title(<=8字), ok_sub(<=8字), no_title(<=8字), no_sub(<=8字), chips:[3个<=7字要点]}\n'
-        '4. "lecture_hall"（专业讲堂投影幕）：props={banner(<=12字), screen_title(<=13字), opt1("① "+<=8字), opt2("② "+<=8字), note(<=16字), podium_label(<=4字)}\n'
-        '5. "money_table"（木桌资金分配三摞钱）：props={table_title(<=13字), piles:[{label(<=7字), amount(<=7字), count(1-5)} × 3]}\n'
-        '硬性要求：\n'
-        '1. 只输出纯 JSON 对象（不要代码围栏），包含 title、topic、shots 数组。\n'
-        '2. 每镜时长 2.0–4.5 秒，同一场景可先全景(k=1.0)再硬切特写(k=1.45~1.65 对准实物道具)；trans 选 "cut"|"dissolve"|"zoom"|"push"。\n'
-        '3. 每镜提供右上角钥匙词 pot（<=8字关键数字或结论），并可配 1 个 overlays（kind 为 "huazi"|"callout"|"burst"|"ring"|"sparks"）。\n'
-        '4. 严禁编造原稿没有的数字、费率或第三方人名。'
+        '你是「平涂矢量信息动画（stagekit-texture 质感档）」总导演。请严格遵循“画面拍实景、文字落实物、一幕讲透一件事、绝不出现残句与省略号”的铁律，'
+        f'按口播时间轴把全片编排为约 {target_acts} 幕（acts）语义分镜（完整覆盖 0 到 total_duration 秒）。\n'
+        '可用 5 套实景舞台 stage 及各自 props（文字必须精炼完整，严禁出现省略号「…」，严禁把长口播句子硬截半截）：\n'
+        '1. "service_window"（服务窗口实景，适合开场提问/身体核查/办理核验）：\n'
+        '   props={sign(<=10字完整短语), screen_top(4字如"核 验 重 点"), screen_big(2-6字数字或核心词如"60岁+"/"4000元"), screen_sub(4-10字完整短句), screen_wait(4-10字完整短句), banner(6-16字), doc_text(2-4字如"费率表"/"核保单"), stamp(2-4字如"先查清"/"已核验"), guide(4字)}\n'
+        '2. "money_table"（木桌三摞资金/三栏分配实景，适合预算拆分/今年·三年后·十年后/多档对比）：\n'
+        '   props={table_title(4-12字完整标题), piles:[恰好3个互不相同的对象：{label(2-6字完整词), amount(2-6字数字或结论), count(1-5)}]}（严禁3个卡片文字重复！）\n'
+        '3. "night_desk"（深夜台灯书桌算账实景，适合查费率表/算账/纸笔实操）：\n'
+        '   props={calc_num(2-7字具体数字或短词如"4000元"/"330/月"/"60岁"/"看费率",禁止跳号STEP), paper_title(4-10字完整标题), paper_expr(4-14字清晰算式或要点), paper_result(3-10字完整结论)}\n'
+        '4. "notice_board"（社区红绿对比宣传栏实景，适合避坑对比/续保条款/两份报价对齐条件）：\n'
+        '   props={board_title(4-10字完整标题), ok_title(2-6字推荐做法), ok_sub(4-8字完整要点), no_title(2-6字常见误区), no_sub(4-8字完整要点), chips:[3个互不相同的2-6字关键词]}\n'
+        '5. "lecture_hall"（专业讲堂投影幕实景，适合住院报销机制/两项核心拆解/总结行动）：\n'
+        '   props={banner(4-10字), screen_title(4-12字完整问题或标题), opt1("① "+3-8字完整要点), opt2("② "+3-8字完整要点), note(6-14字底线提示), podium_label(2-4字)}\n'
+        '硬性导演规范：\n'
+        '1. 只输出纯 JSON 对象（不要代码围栏或解释），格式：{"title":"...","topic":"<=12字","acts":[{"from":0.0,"to":9.5,"stage":"...","pot":"2-6字右上角锚点","punch":"可选2-6字瞬时弹字或空串","callout":"可选2-6字特写标注或空串","props":{...}}]}。\n'
+        '2. 每幕的 from/to 必须严格卡在 timeline 给定句子的起止时间点上，确保画面内容与该时间段口播 100% 同步；每幕时长建议 6–14 秒（系统会自动拆成「全景+特写」双镜，无需重复输出同一幕的 props）。\n'
+        '3. 45 秒以上视频必须轮换使用至少 4–5 套不同舞台 stage，严禁连续两幕重复同一舞台，严禁只在 night_desk 和 money_table 之间来回切。\n'
+        '4. 必须把口播中的中文数字转换为醒目阿拉伯数字上屏（如“六十岁”→“60岁”、“每人两千”→“2000元/人”、“两份四千”→“4000元/年”、“三百多块”→“300+元/月”），严禁编造原稿不存在的产品名、费率或第三方人名。\n'
+        '5. 右上角 pot 固定 2–6 字（如"4000元/年"、"看三年十年"、"身体+费率"、"续保条款"、"同条件对比"、"住院报销"、"三栏算账表"），严禁把结尾主讲人自我介绍截进 pot。'
     )
     user_payload = json.dumps(
         {
             'title': title,
-            'total_duration': round(float(duration), 2),
-            'body': body[:3000],
-            'captions': [[round(float(c[0]), 2), round(float(c[1]), 2), str(c[2])[:42]] for c in (captions or [])[:45]],
-            'director_prompt': prompt or '每场先全景交代人物和实景，再特写实物算式或对比牌，节奏干脆。',
+            'total_duration': round(dur, 2),
+            'target_acts': target_acts,
+            'body': body[:3200],
+            'timeline': timeline_blocks,
+            'director_prompt': prompt or '五套实景舞台均衡轮换，把预算数字、今年/三年后/十年后、条款对比和实操清单真正落到实物道具上，杜绝残句和重复。',
             'owner_persona': owner_persona,
         },
         ensure_ascii=False,
@@ -809,13 +822,19 @@ def direct_flat_storyboard(
         app,
         system_prompt=sys_prompt,
         user_payload=user_payload,
-        max_tokens=2600,
-        temperature=0.3,
-        timeout=85,
+        max_tokens=4800,
+        temperature=0.25,
+        timeout=115,
     )
     if not raw:
         return None
     parsed = _extract_json_object(raw)
-    if not parsed or not isinstance(parsed.get('shots'), list) or len(parsed['shots']) < 2:
+    if not parsed:
+        LOG.warning('Flat AI director returned unparseable JSON (len=%d)', len(raw))
         return None
-    return sanitize_flat_plan(parsed, title=title, body=body, captions=captions, duration=duration, owner_persona=owner_persona)
+    has_acts = isinstance(parsed.get('acts'), list) and len(parsed['acts']) >= 2
+    has_shots = isinstance(parsed.get('shots'), list) and len(parsed['shots']) >= 2
+    if not (has_acts or has_shots):
+        LOG.warning('Flat AI director returned neither acts nor shots')
+        return None
+    return sanitize_flat_plan(parsed, title=title, body=body, captions=captions, duration=dur, owner_persona=owner_persona)
