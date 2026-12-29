@@ -22,10 +22,12 @@ import wave
 from PIL import Image, ImageDraw
 
 if __package__:
+    from .jaycen_bridge import jaycen_ready, render_jaycen_scene_lo
     from .video_schemes import normalize_aspect_ratio, render_options, split_emphasis_terms
     from .video_story import _enrich_beat, prepare_storyboard
     from .video_validation import verify_render
 else:
+    from jaycen_bridge import jaycen_ready, render_jaycen_scene_lo
     from video_schemes import normalize_aspect_ratio, render_options, split_emphasis_terms
     from video_story import _enrich_beat, prepare_storyboard
     from video_validation import verify_render
@@ -990,6 +992,15 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                     px.LW, px.LH = orig_dims
                 return _tint_and_fit_bg(px, raw_frame, variant, palette)
 
+            # Upgraded 16:9 path: harness Jaycen v5.0 (hongguo_kit / scene_kit / chart_kit / motion_kit / film_kit)
+            if landscape and jaycen_ready():
+                jc_img = render_jaycen_scene_lo(
+                    variant, layout, scene_bg, t, start, end, trigger, beat, accent,
+                    part=index, parts=len(enriched_beats),
+                )
+                if jc_img is not None:
+                    return jc_img
+
             image = background.copy()
             draw_lo = ImageDraw.Draw(image)
             if landscape:
@@ -1536,6 +1547,7 @@ def render(manifest_path: Path, skill_dir: Path):
     timeline = offline_timeline(px, skill_dir, voice, body, duration)
     (directory / 'pixel-render.json').write_text(json.dumps({
         'timing': 'offline_word_alignment' if timeline else 'measured_narration_segments',
+        'pixel_engine': 'pixkit+jaycen-v5' if jaycen_ready() else 'pixkit',
         'aspect_ratio': aspect_ratio,
         'storyboard_source': story.get('source', 'rule_storyboard'),
         'resolution': f'{px.W}x{px.H}',

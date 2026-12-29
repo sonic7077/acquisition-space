@@ -394,3 +394,103 @@ def test_worker_retries_proxy_error_and_falls_back_to_direct(env, monkeypatch):
     assert used_proxies == ['http://127.0.0.1:1082', None]
 
 
+def test_hybrid_copywriting_stage1_deepseek_stage2_sonnet_with_json_fallback(env, monkeypatch):
+    """Hybrid copywriting routes Stage-1 outline to deepseek-flash and Stage-2 off-script drafting to claude-sonnet-5-6."""
+    app, client, ip, _ = env
+    app.state.enable_llm_routing = True
+    put_res = client.put('/api/settings', json={
+        'model': {
+            'enabled': True, 'base_url': 'https://api.apikey.fan/v1', 'model': 'gpt-6.2-sol', 'api_key': 'sk-main',
+        },
+        'copywriting': {
+            'enabled': True,
+            'base_url': 'https://api.apikey.fan/v1',
+            'model': 'deepseek-flash',
+            'api_key': 'sk-ds',
+            'stage2_enabled': True,
+            'stage2_base_url': 'https://api.apikey.fan/v1',
+            'stage2_model': 'claude-sonnet-5-6',
+            'stage2_api_key': 'sk-sonnet',
+        },
+    })
+    assert put_res.is_success, put_res.text
+    masked = put_res.json()['copywriting']
+    assert masked['model'] == 'deepseek-flash'
+    assert masked['stage2_enabled'] is True
+    assert masked['stage2_model'] == 'claude-sonnet-5-6'
+    assert masked['api_key_configured'] is True
+    assert masked['stage2_api_key_configured'] is True
+    assert 'stage2_api_key_encrypted' not in masked
+
+    long_transcript = ('很多家长给孩子买少儿百万医疗，最容易忽略外购药和保证续保这两个核心条款。' * 16).strip()
+    mat = client.post('/api/records/materials', json={
+        'title': '少儿百万医疗怎么避坑',
+        'body': '视频简介',
+        'platform': '抖音',
+        'author': '测评博主',
+    }).json()
+    assert client.patch(f"/api/records/materials/{mat['id']}", json={'status': 'pending_rewrite'}).is_success
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        req = json.loads(request.content.decode('utf-8'))
+        auth = request.headers.get('authorization', '')
+        calls.append({'model': req.get('model'), 'auth': auth, 'max_tokens': req.get('max_tokens'), 'has_rf': 'response_format' in req})
+        if req.get('model') == 'claude-sonnet-5-6' and 'response_format' in req:
+            return httpx.Response(400, json={'error': {'message': 'response_format json_object unsupported'}}, request=request)
+        if req.get('max_tokens', 0) <= 400:
+            body = json.dumps({'route': 'B2', 'reason': '少儿医疗配置', 'audience_angle': '条款核查'}, ensure_ascii=False)
+        elif req.get('max_tokens') == 2200:
+            body = (
+                '一、开场痛点：指出家长给孩子选医疗险常只看保额不看外购药和续保条件。\n'
+                '二、核心拆解：第一项核查保证续保期限（占40%）；第二项核查院外特药清单与比例（占40%）；'
+                '第三项核对免赔额与门诊衔接（占20%）。\n'
+                '三、结尾落点：落回合同白纸黑字核对。'
+            )
+        else:
+            body = json.dumps({
+                'title': '给孩子配医疗险，先核对这两条',
+                'cover': '少儿医疗别买偏',
+                'body': '给小朋友配医疗险，真正拉开差距的从来不是几百万保额数字，而是能不能稳定续保和外购药报不报。' * 16,
+                'publish_copy': '少儿百万医疗怎么选才不踩续保和外购药的坑？#少儿医疗险 #保险避坑',
+                'tags': ['少儿医疗险', '保险避坑'],
+                'comment_insights': '',
+                'fact_check': '以产品条款与核保结论为准。',
+                'extras': '',
+            }, ensure_ascii=False)
+        return httpx.Response(200, json={'choices': [{'message': {'content': body}}]}, request=request)
+
+    mock_transport = httpx.MockTransport(handler)
+    app.state.integration_transport = mock_transport
+    orig_client = worker.httpx.Client
+    monkeypatch.setattr(
+        worker.httpx,
+        'Client',
+        lambda *a, **kw: orig_client(*a, **{**kw, 'transport': mock_transport}),
+    )
+
+    gen = client.post(f"/api/materials/{mat['id']}/writing", json={
+        'writer_id': 'default:ip-writer-skill-builder',
+        'writer_version': 1,
+        'reference': long_transcript,
+        'request_id': 'req-hybrid-ds-sonnet',
+    })
+    assert gen.is_success, gen.text
+    assert worker.run_once(app) is True
+    job = client.get('/api/jobs/' + gen.json()['id']).json()
+    assert job['status'] == 'completed' and job.get('draft_id')
+
+    stage1_calls = [c for c in calls if c['max_tokens'] == 2200]
+    stage2_calls = [c for c in calls if c['model'] == 'claude-sonnet-5-6']
+    assert stage1_calls and stage1_calls[0]['model'] == 'deepseek-flash' and 'sk-ds' in stage1_calls[0]['auth']
+    assert len(stage2_calls) == 2
+    assert stage2_calls[0]['has_rf'] is True and stage2_calls[1]['has_rf'] is False
+    assert all('sk-sonnet' in c['auth'] for c in stage2_calls)
+
+    saved = client.get(f"/api/drafts/{job['draft_id']}").json()
+    assert saved['writing_strategy'].get('hybrid_two_stage') is True
+    assert saved['writing_strategy'].get('stage1_model') == 'deepseek-flash'
+    assert saved['writing_strategy'].get('stage2_model') == 'claude-sonnet-5-6'
+
+

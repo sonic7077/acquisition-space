@@ -27,7 +27,7 @@ def test_unified_16x9_aspect_ratio_and_markmap_in_catalog():
 
     items = catalog(framevideo_available=True)
     by_id = {s['id']: s for s in items}
-    assert set(by_id) == {'pixel', 'lanshu', 'markmap', 'framevideo'}
+    assert set(by_id) == {'pixel', 'lanshu', 'markmap', 'flat', 'framevideo'}
     for s in items:
         assert s['aspect'] == '16:9'
         assert s['supported_aspects'] == ['16:9']

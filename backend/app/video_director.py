@@ -12,10 +12,16 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import random
 import re
+import time
 from typing import Any
+from urllib.parse import urlsplit
 
-from .integrations.common import client as http_client, config as integration_config
+import httpx
+
+from .integrations.common import config as integration_config
 from scripts.video_schemes import render_options
 from scripts.video_story import enrich_storyboard, plan_storyboard
 
@@ -229,7 +235,7 @@ def orchestrate_video_script(
         user_payload=user_payload,
         max_tokens=max(2800, min(6000, int(len(raw_body) * 2.2) + 1000)),
         temperature=0.2,
-        timeout=55,
+        timeout=85,
     )
     if not raw:
         return fallback
@@ -371,6 +377,10 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
     return None
 
 
+_DIRECTOR_TRANSIENT_STATUSES = frozenset({429, 502, 503, 504})
+_DIRECTOR_RETRY_DELAYS = (1.5, 3.5)
+
+
 def _call_director_llm(
     app: Any,
     *,
@@ -378,7 +388,7 @@ def _call_director_llm(
     user_payload: str,
     max_tokens: int = 3200,
     temperature: float = 0.35,
-    timeout: int = 60,
+    timeout: int = 90,
 ) -> str | None:
     cfg = integration_config(app, 'model')
     if not (
@@ -388,11 +398,14 @@ def _call_director_llm(
         and cfg.get('model')
     ):
         return None
+    from .credits import post_chat_completions
+    from .deai_pipeline import is_reasoning_model_name
+    from .net_proxy import system_proxy_url
     from .worker import model_body
 
-    endpoint = str(cfg['base_url']).rstrip('/') + '/chat/completions'
+    base_url = str(cfg['base_url']).strip()
     api_key = app.state.secrets.decrypt(cfg['api_key_encrypted'])
-    model_name = str(cfg['model'])
+    model_name = str(cfg['model']).strip()
     body: dict[str, Any] = {
         'model': model_name,
         'max_tokens': max_tokens,
@@ -402,23 +415,72 @@ def _call_director_llm(
             {'role': 'user', 'content': user_payload},
         ],
     }
-    from .credits import post_chat_completions
-    try:
-        with http_client(app, timeout=timeout) as client:
-            resp = post_chat_completions(
-                app,
-                base_url=str(cfg['base_url']),
-                api_key=api_key,
-                model=model_name,
-                payload=body,
-                client=client,
-                action_key='biz_video_generate',
-            )
+    if is_reasoning_model_name(model_name) and urlsplit(base_url).hostname == 'api.apikey.fan':
+        body['thinking'] = {'type': 'disabled'}
+
+    transport = getattr(getattr(app, 'state', None), 'integration_transport', None)
+    detected_proxy = None if transport is not None else system_proxy_url(base_url)
+    in_pytest = bool(os.environ.get('PYTEST_CURRENT_TEST'))
+    delays = (0.0, 0.0) if in_pytest else _DIRECTOR_RETRY_DELAYS
+    max_attempts = len(delays) + 1
+    read_timeout = max(float(timeout), 90.0)
+
+    for attempt in range(1, max_attempts + 1):
+        proxy = detected_proxy if (detected_proxy and attempt % 2 == 1) else None
+        try:
+            with httpx.Client(
+                transport=transport,
+                proxy=proxy,
+                http2=False,
+                timeout=httpx.Timeout(read_timeout, connect=25.0),
+                follow_redirects=False,
+                trust_env=False,
+            ) as client:
+                resp = post_chat_completions(
+                    app,
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model_name,
+                    payload=body,
+                    client=client,
+                    stream=True,
+                    action_key='biz_video_generate',
+                )
+            if resp.status_code in _DIRECTOR_TRANSIENT_STATUSES and attempt < max_attempts:
+                delay = delays[attempt - 1]
+                LOG.warning(
+                    'Video director LLM got transient HTTP %s (attempt %d/%d); retrying in %.1fs',
+                    resp.status_code, attempt, max_attempts, delay,
+                )
+                if delay > 0:
+                    time.sleep(delay + random.uniform(0.2, 1.0))
+                continue
             resp.raise_for_status()
             return model_body(resp, structured=False, model_name=model_name)
-    except Exception as exc:
-        LOG.warning('Video director LLM call failed (%s): %s', type(exc).__name__, str(exc)[:200])
-        return None
+        except (
+            httpx.ConnectTimeout,
+            httpx.ConnectError,
+            httpx.ProxyError,
+            httpx.ReadTimeout,
+            httpx.ReadError,
+            httpx.RemoteProtocolError,
+            httpx.WriteError,
+        ) as exc:
+            if attempt < max_attempts:
+                delay = delays[attempt - 1]
+                LOG.warning(
+                    'Video director LLM hit transient %s (attempt %d/%d): %s; retrying in %.1fs',
+                    type(exc).__name__, attempt, max_attempts, str(exc)[:160], delay,
+                )
+                if delay > 0:
+                    time.sleep(delay + random.uniform(0.2, 1.0))
+                continue
+            LOG.warning('Video director LLM call failed after %d attempts (%s): %s', max_attempts, type(exc).__name__, str(exc)[:200])
+            return None
+        except Exception as exc:
+            LOG.warning('Video director LLM call failed (%s): %s', type(exc).__name__, str(exc)[:200])
+            return None
+    return None
 
 
 def direct_storyboard(
@@ -541,7 +603,7 @@ def direct_storyboard(
         user_payload=json.dumps(user_data, ensure_ascii=False),
         max_tokens=3600 if quality == 'refined' else 2600,
         temperature=0.35 if quality == 'refined' else 0.25,
-        timeout=75 if quality == 'refined' else 50,
+        timeout=110 if quality == 'refined' else 90,
     )
     if not raw:
         return baseline
@@ -637,7 +699,7 @@ def author_lanshu_beats_js(
         user_payload=user_payload,
         max_tokens=4000,
         temperature=0.3,
-        timeout=75,
+        timeout=110,
     )
     if not raw:
         return None
@@ -690,7 +752,7 @@ def direct_markmap_outline(
         user_payload=user_payload,
         max_tokens=2200,
         temperature=0.3,
-        timeout=60,
+        timeout=85,
     )
     if not raw:
         return None
@@ -700,3 +762,60 @@ def direct_markmap_outline(
     if len(content_lines) < 5:
         return None
     return cleaned
+
+
+def direct_flat_storyboard(
+    app: Any,
+    *,
+    title: str,
+    body: str,
+    captions: list[list],
+    duration: float,
+    prompt: str = '',
+    owner_persona: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Use the system LLM director to plan a multi-stage Flat Vector (stagekit-texture) storyboard."""
+    if not llm_director_ready(app):
+        return None
+    from scripts.flat_runtime import sanitize_flat_plan
+
+    sys_prompt = (
+        '你是「平涂矢量信息动画（stagekit-texture 质感档）」导演。请按“画面拍实景、文字落实物、绝不做PPT表格”的铁律，'
+        '把口播稿编排为多镜头 JSON 分镜方案（覆盖 0 到 total_duration 秒）。\n'
+        '可用 5 套实景舞台 stage 及各自 props 字段：\n'
+        '1. "service_window"（服务窗口实景）：props={sign(<=12字), screen_top, screen_big(<=7字), screen_sub(<=11字), screen_wait(<=11字), banner(<=20字), doc_text(<=5字), stamp(<=4字)}\n'
+        '2. "night_desk"（深夜台灯书桌算账）：props={calc_num(<=7字), paper_title(<=12字), paper_expr(<=16字), paper_result(<=13字)}\n'
+        '3. "notice_board"（社区宣传栏对比）：props={board_title(<=12字), ok_title(<=8字), ok_sub(<=8字), no_title(<=8字), no_sub(<=8字), chips:[3个<=7字要点]}\n'
+        '4. "lecture_hall"（专业讲堂投影幕）：props={banner(<=12字), screen_title(<=13字), opt1("① "+<=8字), opt2("② "+<=8字), note(<=16字), podium_label(<=4字)}\n'
+        '5. "money_table"（木桌资金分配三摞钱）：props={table_title(<=13字), piles:[{label(<=7字), amount(<=7字), count(1-5)} × 3]}\n'
+        '硬性要求：\n'
+        '1. 只输出纯 JSON 对象（不要代码围栏），包含 title、topic、shots 数组。\n'
+        '2. 每镜时长 2.0–4.5 秒，同一场景可先全景(k=1.0)再硬切特写(k=1.45~1.65 对准实物道具)；trans 选 "cut"|"dissolve"|"zoom"|"push"。\n'
+        '3. 每镜提供右上角钥匙词 pot（<=8字关键数字或结论），并可配 1 个 overlays（kind 为 "huazi"|"callout"|"burst"|"ring"|"sparks"）。\n'
+        '4. 严禁编造原稿没有的数字、费率或第三方人名。'
+    )
+    user_payload = json.dumps(
+        {
+            'title': title,
+            'total_duration': round(float(duration), 2),
+            'body': body[:3000],
+            'captions': [[round(float(c[0]), 2), round(float(c[1]), 2), str(c[2])[:42]] for c in (captions or [])[:45]],
+            'director_prompt': prompt or '每场先全景交代人物和实景，再特写实物算式或对比牌，节奏干脆。',
+            'owner_persona': owner_persona,
+        },
+        ensure_ascii=False,
+    )
+    raw = _call_director_llm(
+        app,
+        system_prompt=sys_prompt,
+        user_payload=user_payload,
+        max_tokens=2600,
+        temperature=0.3,
+        timeout=85,
+    )
+    if not raw:
+        return None
+    parsed = _extract_json_object(raw)
+    if not parsed or not isinstance(parsed.get('shots'), list) or len(parsed['shots']) < 2:
+        return None
+    return sanitize_flat_plan(parsed, title=title, body=body, captions=captions, duration=duration, owner_persona=owner_persona)

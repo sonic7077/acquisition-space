@@ -152,15 +152,18 @@ const AI_MODEL_SUBTABS: ReadonlyArray<{
   },
   {
     key: "copywriting",
-    name: "文案转写模型",
+    name: "文案转写模型（支持两阶段混搭）",
     shortLabel: "文案转写",
-    desc: "专用于爆款口播复写、去 AI 味两阶段写手成稿；留空或取消启用时自动复用「通用与 CRM 模型」。",
-    enableLabel: "启用独立文案转写模型（推荐 deepseek-flash；关闭时复用通用主模型）",
-    modelPlaceholder: "例如 deepseek-flash（推荐）或 gpt-6.2-sol",
+    desc: "专用于爆款口播复写与去 AI 味两阶段成稿：阶段 1（拆逻辑骨架与策略匹配）使用主配置（推荐 deepseek-flash），开启混搭后阶段 2（脱稿成文）切换为去 AI 味质感模型（推荐 claude-sonnet-5-6），兼顾低成本与真人质感。",
+    enableLabel: "启用独立文案转写模型（阶段 1 拆骨架推荐 deepseek-flash；关闭时复用通用主模型）",
+    modelPlaceholder: "例如 deepseek-flash（阶段 1 推荐）或 claude-sonnet-5-6",
     fields: [
-      ["base_url", "服务地址（包含 /v1）"],
-      ["model", "文案模型名称"],
-      ["api_key", "API Key", "password"],
+      ["base_url", "阶段 1 服务地址（包含 /v1）"],
+      ["model", "阶段 1 模型名称（拆骨架 / 策略匹配）"],
+      ["api_key", "阶段 1 API Key", "password"],
+      ["stage2_base_url", "阶段 2 服务地址（混搭脱稿成文，留空复用阶段 1）"],
+      ["stage2_model", "阶段 2 模型名称（推荐 claude-sonnet-5-6）"],
+      ["stage2_api_key", "阶段 2 API Key（留空复用阶段 1）", "password"],
     ],
   },
   {
@@ -584,6 +587,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
       });
     }
     if (isChanjing || isAiModelTab || ["collection","feishu","minimax_tts","wechat","oss"].includes(tab)) data.enabled = f.get("enabled") === "on";
+    if (isAiModelTab && effectiveSection === "copywriting") data.stage2_enabled = f.get("stage2_enabled") === "on";
     if (tab === "collection") {
       data.backup_enabled = f.get("backup_enabled") === "on";
       const lowFanRules: Row = {};
@@ -711,11 +715,20 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                       const sec = settings[spec.key] || {};
                       const active = aiSubTab === spec.key;
                       const isReady = Boolean(sec.enabled && sec.model && sec.api_key_configured);
-                      const statusText = isReady
-                        ? String(sec.model)
-                        : spec.key === "model" || spec.key === "image_generation"
-                          ? (sec.model ? `${sec.model}（未启用）` : "未配置")
-                          : "复用通用主模型";
+                      const isHybridReady = Boolean(
+                        spec.key === "copywriting" &&
+                        isReady &&
+                        sec.stage2_enabled &&
+                        sec.stage2_model &&
+                        (sec.stage2_api_key_configured || sec.api_key_configured),
+                      );
+                      const statusText = isHybridReady
+                        ? `${sec.model} → ${sec.stage2_model}`
+                        : isReady
+                          ? String(sec.model)
+                          : spec.key === "model" || spec.key === "image_generation"
+                            ? (sec.model ? `${sec.model}（未启用）` : "未配置")
+                            : "复用通用主模型";
                       return (
                         <button
                           key={spec.key}
@@ -905,8 +918,10 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                         ? "留空保留原值，输入新值替换"
                         : isAiModelTab && key === "model"
                           ? activeAiSpec.modelPlaceholder
-                          : isAiModelTab && key === "base_url"
-                            ? "例如 https://api.apikey.fan/v1"
+                          : isAiModelTab && key === "stage2_model"
+                            ? "例如 claude-sonnet-5-6（推荐去 AI 味脱稿成文模型）"
+                            : isAiModelTab && (key === "base_url" || key === "stage2_base_url")
+                              ? "例如 https://api.apikey.fan/v1"
                             : key === "backup_base_url"
                               ? "例如 https://api.justoneapi.com 或 https://api.302.ai（留空自动填充）"
                               : tab === "oss" && key === "bucket"
@@ -948,14 +963,26 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                 );
               })}
               {isAiModelTab && (
-                <label className="check-row">
-                  <input
-                    name="enabled"
-                    type="checkbox"
-                    defaultChecked={Boolean(settings[effectiveSection]?.enabled)}
-                  />
-                  {activeAiSpec.enableLabel}
-                </label>
+                <>
+                  <label className="check-row">
+                    <input
+                      name="enabled"
+                      type="checkbox"
+                      defaultChecked={Boolean(settings[effectiveSection]?.enabled)}
+                    />
+                    {activeAiSpec.enableLabel}
+                  </label>
+                  {effectiveSection === "copywriting" && (
+                    <label className="check-row">
+                      <input
+                        name="stage2_enabled"
+                        type="checkbox"
+                        defaultChecked={Boolean(settings.copywriting?.stage2_enabled)}
+                      />
+                      启用两阶段混搭降本方案（阶段 1 拆骨架用上方模型，阶段 2 脱稿成文自动切换为阶段 2 模型如 claude-sonnet-5-6）
+                    </label>
+                  )}
+                </>
               )}
               {['collection','feishu'].includes(tab) && <label className="check-row"><input name="enabled" type="checkbox" defaultChecked={settings[tab]?.enabled}/>{tab==='collection'?'启用采集服务（主源 TikHub）':'启用飞书同步（采集完成后自动同步三表）'}</label>}
               {tab === "collection" && (

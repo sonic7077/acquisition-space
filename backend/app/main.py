@@ -544,6 +544,8 @@ def create_app(data_dir=None):
             'video_runtime': {
                 'lanshu_engine': vr['lanshu_engine'],
                 'markmap_ready': vr['markmap_ready'],
+                'flat_ready': vr['flat_ready'],
+                'jaycen_ready': vr['jaycen_ready'],
                 'word_align': vr['word_align'],
                 'full_ready': vr['full_ready'],
                 'setup_state': vr['state'],
@@ -559,6 +561,7 @@ def create_app(data_dir=None):
                 'fresh_pixel': ds['fresh_pixel'],
                 'fresh_hyperframes': ds['fresh_hyperframes'],
                 'fresh_markmap': ds['fresh_markmap'],
+                'fresh_flat': ds['fresh_flat'],
                 'builtin_fallback': ds['builtin_fallback'],
                 'current': ds['current'],
                 'errors': ds['errors'],
@@ -976,7 +979,10 @@ def create_app(data_dir=None):
         admin_only(user)
         fields = {
             'model': {'base_url', 'model', 'api_key', 'enabled'},
-            'copywriting': {'base_url', 'model', 'api_key', 'enabled'},
+            'copywriting': {
+                'base_url', 'model', 'api_key', 'enabled',
+                'stage2_enabled', 'stage2_base_url', 'stage2_model', 'stage2_api_key',
+            },
             'vision': {'base_url', 'model', 'api_key', 'enabled'},
             'feishu': {'url', 'app_id', 'app_secret', 'enabled', 'authors_table_id', 'works_table_id', 'comments_table_id', 'field_mapping', 'auth_mode'},
             'collection': {
@@ -1049,7 +1055,7 @@ def create_app(data_dir=None):
                         prev_urls.update(cleaned_urls)
                         merged['agent_download_urls'] = {k: v for k, v in prev_urls.items() if v}
                     continue
-                if key in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled', 'path_style', 'direct_upload') and not isinstance(val, bool):
+                if key in ('enabled', 'stage2_enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled', 'path_style', 'direct_upload') and not isinstance(val, bool):
                     raise HTTPException(422, '启用开关必须是布尔值')
                 if key == 'daily_budget' and (not isinstance(val, (int, float)) or isinstance(val, bool) or not 1 <= val <= 100000):
                     raise HTTPException(422, '每日调用预算须为1至100000')
@@ -1063,7 +1069,7 @@ def create_app(data_dir=None):
                     raise HTTPException(422, '草稿重试间隔须为1至120分钟')
                 if key == 'voice_source' and (not isinstance(val, int) or isinstance(val, bool) or val not in (0, 1)):
                     raise HTTPException(422, '禅境音色来源须为 0（公共音色）或 1（定制音色）')
-                if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled', 'path_style', 'direct_upload', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'account_active_probe_interval_minutes', 'draft_retry_max', 'draft_retry_interval_minutes', 'voice_source') and val is not None and (not isinstance(val, str) or len(val) > 10000):
+                if key not in ('enabled', 'stage2_enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled', 'path_style', 'direct_upload', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'account_active_probe_interval_minutes', 'draft_retry_max', 'draft_retry_interval_minutes', 'voice_source') and val is not None and (not isinstance(val, str) or len(val) > 10000):
                     raise HTTPException(422, '配置字段必须为文本且不超过10000字符')
                 if section in ('model', 'copywriting', 'vision', 'image_generation', 'transcription', 'framevideo', 'chanjing_agent', 'minimax_tts', 'wechat', 'oss') and isinstance(val, str):
                     val = val.strip()
@@ -1089,7 +1095,7 @@ def create_app(data_dir=None):
                 ):
                     for vk in ('audio_verified', 'audio_verified_app_id', 'audio_common_count', 'audio_custom_count', 'audio_verified_at'):
                         merged.pop(vk, None)
-                if key in ('api_key', 'backup_api_key', 'app_secret', 'token', 'webhook', 'secret_key', 'access_key_secret'):
+                if key in ('api_key', 'stage2_api_key', 'backup_api_key', 'app_secret', 'token', 'webhook', 'secret_key', 'access_key_secret'):
                     if val is None:
                         merged.pop(key + '_encrypted', None)
                     elif isinstance(val, str) and val:
@@ -1165,6 +1171,9 @@ def create_app(data_dir=None):
         copywriting_url = (value.get('copywriting', {}).get('base_url') or '').strip()
         if copywriting_url:
             _validate_http_service_url(copywriting_url, '文案转写模型服务地址')
+        copywriting_s2_url = (value.get('copywriting', {}).get('stage2_base_url') or '').strip()
+        if copywriting_s2_url:
+            _validate_http_service_url(copywriting_s2_url, '文案转写阶段2模型服务地址')
         vision_url = (value.get('vision', {}).get('base_url') or '').strip()
         if vision_url:
             _validate_http_service_url(vision_url, '视觉识别 OCR 服务地址')

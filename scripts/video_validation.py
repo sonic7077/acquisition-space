@@ -18,6 +18,8 @@ RENDER_FORMATS = {
     ('lanshu', '16:9'): (1920, 1080, 30),
     'markmap': (1920, 1080, 30),
     ('markmap', '16:9'): (1920, 1080, 30),
+    'flat': (1920, 1080, 30),
+    ('flat', '16:9'): (1920, 1080, 30),
 }
 SAMPLING_WIDTH = 64
 SAMPLING_HEIGHT = 36

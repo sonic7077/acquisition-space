@@ -354,19 +354,33 @@ def _read_raw_status(data_dir: Path) -> dict:
 
 def runtime_status(data_dir: Path, *, include_logs: bool = False) -> dict:
     """Return live video runtime status combining real probes with installer progress."""
-    from .pixel_media import lanshu_engine_mode, markmap_runtime_ready, pixel_word_align_ready
+    from .pixel_media import (
+        flat_runtime_ready,
+        jaycen_pixel_ready,
+        lanshu_engine_mode,
+        markmap_runtime_ready,
+        pixel_word_align_ready,
+    )
 
     configure_runtime_env(data_dir)
     lanshu_engine = lanshu_engine_mode()
     markmap_ready = markmap_runtime_ready()
+    flat_ready = flat_runtime_ready()
+    jaycen_ready = jaycen_pixel_ready()
     word_align = pixel_word_align_ready()
-    full_ready = lanshu_engine == "hyperframes" and markmap_ready and word_align
+    full_ready = (
+        lanshu_engine == "hyperframes"
+        and markmap_ready
+        and flat_ready
+        and jaycen_ready
+        and word_align
+    )
     raw = _read_raw_status(data_dir)
     locked = _is_install_locked(data_dir)
 
     if full_ready and not locked:
         state = "ready"
-        stage = "线上完全体已就绪（HyperFrames + Markmap 思维导图 + Whisper 词级对齐）"
+        stage = "线上完全体已就绪（HyperFrames + Jaycen 像素 + Markmap 导图 + Flat 平涂矢量 + Whisper 对齐）"
         progress = 100
         error = None
     elif locked:
@@ -384,8 +398,12 @@ def runtime_status(data_dir: Path, *, include_logs: bool = False) -> dict:
         missing = []
         if lanshu_engine != "hyperframes":
             missing.append("HyperFrames")
+        if not jaycen_ready:
+            missing.append("Jaycen 像素套件")
         if not markmap_ready:
             missing.append("Markmap 思维导图")
+        if not flat_ready:
+            missing.append("Flat 平涂矢量")
         if not word_align:
             missing.append("Whisper 词级模型")
         stage = f"待补齐：{' + '.join(missing)}" if missing else "已就绪"
@@ -399,6 +417,8 @@ def runtime_status(data_dir: Path, *, include_logs: bool = False) -> dict:
         "error": error,
         "lanshu_engine": lanshu_engine,
         "markmap_ready": markmap_ready,
+        "flat_ready": flat_ready,
+        "jaycen_ready": jaycen_ready,
         "word_align": word_align,
         "full_ready": full_ready,
         "updated_at": raw.get("updated_at"),
@@ -1003,10 +1023,10 @@ def provision_full_runtime(data_dir: Path, *, force: bool = False) -> dict:
                     return _write_status(
                         data_dir,
                         state="ready",
-                        stage="线上完全体已就绪（HyperFrames + Markmap 思维导图 + Whisper 词级对齐）",
+                        stage="线上完全体已就绪（HyperFrames + Jaycen 像素 + Markmap 导图 + Flat 平涂矢量 + Whisper 对齐）",
                         progress=100,
                         error=None,
-                        logs=["已检测到完整 HyperFrames + Markmap + Whisper 运行环境"],
+                        logs=["已检测到完整 HyperFrames + Jaycen + Markmap + Flat + Whisper 运行环境"],
                     )
 
             logs: list[str] = []
@@ -1148,16 +1168,24 @@ def provision_full_runtime(data_dir: Path, *, force: bool = False) -> dict:
                 except Exception:
                     pass
 
-            from .pixel_media import lanshu_engine_mode, markmap_runtime_ready, pixel_word_align_ready
+            from .pixel_media import (
+                flat_runtime_ready,
+                jaycen_pixel_ready,
+                lanshu_engine_mode,
+                markmap_runtime_ready,
+                pixel_word_align_ready,
+            )
 
             final_hf = lanshu_engine_mode() == "hyperframes"
             final_mm = markmap_runtime_ready()
+            final_flat = flat_runtime_ready()
+            final_jc = jaycen_pixel_ready()
             final_word = pixel_word_align_ready()
-            if final_hf and final_mm and final_word:
+            if final_hf and final_mm and final_flat and final_jc and final_word:
                 return _write_status(
                     data_dir,
                     state="ready",
-                    stage="线上完全体已就绪（HyperFrames + Markmap 思维导图 + Whisper 词级对齐）",
+                    stage="线上完全体已就绪（HyperFrames + Jaycen 像素 + Markmap 导图 + Flat 平涂矢量 + Whisper 对齐）",
                     progress=100,
                     error=None,
                     logs=logs,
@@ -1168,7 +1196,7 @@ def provision_full_runtime(data_dir: Path, *, force: bool = False) -> dict:
                 data_dir,
                 state="failed",
                 stage="完全体自动补齐存在失败项",
-                progress=90 if (final_hf or final_mm or final_word) else 50,
+                progress=90 if (final_hf or final_mm or final_flat or final_word) else 50,
                 error=err_text,
                 logs=logs,
             )

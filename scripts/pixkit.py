@@ -38,6 +38,10 @@ def _import_pyav_media():
 
 
 def find_font():
+    # Prioritize bundled Jaycen v5 authentic pixel font (Zpix.ttf) for crisp cross-platform pixel typography.
+    zpix = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jaycen_upstream", "fonts", "Zpix.ttf")
+    if os.path.isfile(zpix):
+        return zpix
     try:
         found = _import_pyav_media().find_any_font(allow_download=True)
         if found:
@@ -1349,19 +1353,55 @@ class Video:
             rc = p.wait()
             if rc != 0:
                 raise RuntimeError(f"ffmpeg 渲染画面失败（退出码 {rc}）")
-            build_audio(sfx, self.duration, SFX_EVENTS, self.chapters, self.cuts, self.bgm, self.bgm_vol, self.extra_sfx)
-            inputs = ["-i", silent]
-            if self.voice:
-                inputs += ["-ss", str(t_from), "-i", self.voice]
-            inputs += ["-ss", str(t_from), "-i", sfx]
-            if self.voice:
-                fc = ("[1:a]apad,aformat=channel_layouts=stereo[v];[2:a]aformat=channel_layouts=stereo[s];"
-                      "[v][s]amix=inputs=2:normalize=0:duration=first,volume=3dB,alimiter=limit=0.95[a]")
+            # Prefer Jaycen v5 audio mastering (sweet-september voice-ducked BGM + 8-bit SFX + two-pass loudnorm -16 LUFS)
+            mastered_wav = base + "_jaycen_master.wav"
+            used_jaycen_audio = False
+            if self.voice and os.path.isfile(str(self.voice)) and t_from <= 0.01:
+                try:
+                    try:
+                        from scripts.jaycen_bridge import master_pixel_audio
+                    except ImportError:
+                        from jaycen_bridge import master_pixel_audio
+                    # Build SFX-only track (bgm=False) so Jaycen's sweet-september BGM handles voice ducking cleanly
+                    build_audio(sfx, self.duration, SFX_EVENTS, self.chapters, self.cuts, False, 0.0, self.extra_sfx)
+                    used_jaycen_audio = master_pixel_audio(
+                        self.voice,
+                        sfx,
+                        mastered_wav,
+                        self.duration,
+                        ffmpeg_bin=ff,
+                        enable_bgm=bool(self.bgm),
+                    )
+                except Exception:
+                    used_jaycen_audio = False
+            if used_jaycen_audio:
+                subprocess.run(
+                    [
+                        ff, "-y", "-v", "error", "-i", silent, "-i", mastered_wav,
+                        "-map", "0:v", "-map", "1:a", "-t", str(t_to - t_from),
+                        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                        "-movflags", "+faststart", out,
+                    ],
+                    check=True,
+                )
             else:
-                fc = "[1:a]aformat=channel_layouts=stereo,volume=3dB,alimiter=limit=0.95[a]"
-            subprocess.run([ff, "-y", "-v", "error"] + inputs + ["-filter_complex", fc, "-map", "0:v", "-map", "[a]",
-                            "-t", str(t_to - t_from), "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                            "-movflags", "+faststart", out], check=True)
+                build_audio(sfx, self.duration, SFX_EVENTS, self.chapters, self.cuts, self.bgm, self.bgm_vol, self.extra_sfx)
+                inputs = ["-i", silent]
+                if self.voice:
+                    inputs += ["-ss", str(t_from), "-i", self.voice]
+                inputs += ["-ss", str(t_from), "-i", sfx]
+                if self.voice:
+                    fc = ("[1:a]apad,aformat=channel_layouts=stereo[v];[2:a]aformat=channel_layouts=stereo[s];"
+                          "[v][s]amix=inputs=2:normalize=0:duration=first,volume=3dB,alimiter=limit=0.95[a]")
+                else:
+                    fc = "[1:a]aformat=channel_layouts=stereo,volume=3dB,alimiter=limit=0.95[a]"
+                subprocess.run([ff, "-y", "-v", "error"] + inputs + ["-filter_complex", fc, "-map", "0:v", "-map", "[a]",
+                                "-t", str(t_to - t_from), "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                                "-movflags", "+faststart", out], check=True)
+            try:
+                os.remove(mastered_wav)
+            except OSError:
+                pass
         else:
             # Pure-Python PyAV path (zero external ffmpeg binary dependency).
             pyav_media = _import_pyav_media()

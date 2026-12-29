@@ -5,7 +5,7 @@ import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import type { Ctx } from "../context";
 
-const ANIMATION_SCHEME_IDS = new Set(["pixel", "lanshu", "markmap"]);
+const ANIMATION_SCHEME_IDS = new Set(["pixel", "lanshu", "markmap", "flat"]);
 
 type Gender = "male" | "female";
 type AudioProvider = "" | "minimax" | "chanjing";
@@ -77,6 +77,8 @@ type RuntimeSetup = {
   error?: string | null;
   lanshu_engine?: "hyperframes" | "builtin" | "none";
   markmap_ready?: boolean;
+  flat_ready?: boolean;
+  jaycen_ready?: boolean;
   word_align?: boolean;
   full_ready?: boolean;
   log_tail?: string[];
@@ -95,6 +97,8 @@ type PixelConfig = {
   using_system_media?: boolean;
   lanshu_engine?: "hyperframes" | "builtin" | "none";
   markmap_ready?: boolean;
+  flat_ready?: boolean;
+  jaycen_ready?: boolean;
   llm_director_ready?: boolean;
   pixel_word_align_ready?: boolean;
   runtime_setup?: RuntimeSetup;
@@ -579,8 +583,9 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     payload.append("scheme", scheme.id);
     payload.append("variant", variant.id);
     payload.append("aspect_ratio", "16:9");
+    const supportsRefinedDirector = scheme.id === "lanshu";
     if (!isFramevideo) {
-      payload.append("quality", quality);
+      payload.append("quality", supportsRefinedDirector ? quality : "ai");
     }
     if (supportsTransition && transition) payload.append("transition_person", digitalPerson);
     if (pickTransitionGender) payload.append("transition_gender", transitionGender);
@@ -878,21 +883,26 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       </p>
       {!isFramevideo && (
         <>
-          <fieldset className="field" disabled={busy}>
-            <legend>导演编排模式</legend>
-            <div className="media-mode-options">
-              <label>
-                <input type="radio" name="video-quality" checked={quality === "ai"}
-                  onChange={() => setQuality("ai")} />
-                AI 智能分镜（推荐 · 自动编排图表/节奏）
-              </label>
-              <label>
-                <input type="radio" name="video-quality" checked={quality === "refined"}
-                  onChange={() => setQuality("refined")} />
-                官方精制模式（深度编排{scheme.id === "lanshu" ? " + 逐集脚本" : scheme.id === "markmap" ? " + 导图架构" : ""}）
-              </label>
-            </div>
-          </fieldset>
+          {scheme.id === "lanshu" && (
+            <fieldset className="field" disabled={busy}>
+              <legend>导演编排模式</legend>
+              <div className="media-mode-options">
+                <label>
+                  <input type="radio" name="video-quality" checked={quality === "ai"}
+                    onChange={() => setQuality("ai")} />
+                  标准智能编排（推荐 · 省时稳定，适合日常出片）
+                </label>
+                <label>
+                  <input type="radio" name="video-quality" checked={quality === "refined"}
+                    onChange={() => setQuality("refined")} />
+                  深度定制动效（单集精修 · 多耗时约 1–2 分钟，适合重点爆款）
+                </label>
+              </div>
+              <p className="muted pixel-scheme-note" style={{ marginTop: 6, marginBottom: 0 }}>
+                说明：两种模式扣除积分相同，均由 AI 自动编排视觉节奏与图表；深度定制会额外编写本集专属动效脚本，若校验未通过将自动回退标准版，不影响出片。
+              </p>
+            </fieldset>
+          )}
           <div className="pixel-inline-flags">
             <span
               className="pill"
@@ -926,7 +936,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           )}
           {!config.using_system_media
             && runtimeSetup?.state !== "installing"
-            && (config.lanshu_engine !== "hyperframes" || config.markmap_ready === false || !config.pixel_word_align_ready) && (
+            && (config.lanshu_engine !== "hyperframes" || config.markmap_ready === false || config.flat_ready === false || config.jaycen_ready === false || !config.pixel_word_align_ready) && (
             <div style={{ marginBottom: 8, padding: "8px 10px", borderRadius: 8, background: "rgba(217,119,6,0.08)", border: "1px solid rgba(217,119,6,0.22)", display: "flex", flexDirection: "column", gap: 6 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                 <span style={{ fontSize: 12, color: "#92400e" }}>

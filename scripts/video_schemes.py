@@ -5,9 +5,9 @@ NARRATION_SPEED = 1.1
 
 # Local adaptations of the two upstream skills. Stable variant names are API identifiers.
 PIXEL_STYLES = {
-    'arcade': ('街机闯关', '红金霓虹像素、横版闯关卷轴、升级光束、卡牌对比与成就徽章'),
-    'console': ('科技终端', '清透暗青科技面板、数据柱状图、命令行黑板推演与进度遥测'),
-    'quest': ('冒险图鉴', '暖琥珀 RPG 地图、像素地标卷轴、角色对话气泡与金柱财宝'),
+    'arcade': ('街机闯关', 'Jaycen v5 红果夜城像素表演：Zpix 像素字体、人物反应气泡、升牌木匾、金币闪星与广播级混音'),
+    'console': ('科技终端', 'Jaycen v3 交易所像素数据台：动态像素仪表盘/折线图/数据条、无扫线高对比与广播级混音'),
+    'quest': ('冒险图鉴', 'Jaycen v3 夜市账房与 RPG 地图：侧脸主角表演、表情黑团、保单印章、金币流与闯关卷轴'),
 }
 LANSHU_STYLES = {
     'editorial': ('留白', '暖白纸与朱红重点，支持数据条、账单小票、印章与公式拆解'),
@@ -24,22 +24,33 @@ LANSHU_STYLES = {
 MARKMAP_STYLES = {
     'mindmap': ('思维导图', '卡片式双向思维导图，随口播镜头推近聚焦重点分支，手绘红圈、荧光高亮、对勾叉号、大括号与便签圈注'),
 }
+FLAT_STYLES = {
+    'vector': ('平涂矢量', '质感档平涂矢量动画：实景窗口/夜桌/宣传栏/讲堂/资金桌道具演绎、侧身人物表演、推近特写与三轨拟真音效'),
+}
 FRAMEVIDEO_STYLES = {
     'presenter': ('数字人口播', '用数字人形象和统一音频生成 16:9 口播'),
     'agent': ('数字人口播', '用数字人形象和统一音频生成 16:9 口播'),
 }
-STYLES = {'pixel': PIXEL_STYLES, 'lanshu': LANSHU_STYLES, 'markmap': MARKMAP_STYLES, 'framevideo': FRAMEVIDEO_STYLES}
+STYLES = {
+    'pixel': PIXEL_STYLES,
+    'lanshu': LANSHU_STYLES,
+    'markmap': MARKMAP_STYLES,
+    'flat': FLAT_STYLES,
+    'framevideo': FRAMEVIDEO_STYLES,
+}
 
 VALID_ASPECT_RATIOS = {
     'pixel': ('16:9',),
     'lanshu': ('16:9',),
     'markmap': ('16:9',),
+    'flat': ('16:9',),
     'framevideo': ('16:9',),
 }
 DEFAULT_ASPECT_RATIO = {
     'pixel': '16:9',
     'lanshu': '16:9',
     'markmap': '16:9',
+    'flat': '16:9',
     'framevideo': '16:9',
 }
 VALID_QUALITIES = ('ai', 'refined')
@@ -78,6 +89,12 @@ def catalog(*, framevideo_available=False, framevideo_description='需管理员�
          'variants': [
              {'id': key, 'name': name, 'description': description}
              for key, (name, description) in MARKMAP_STYLES.items()
+         ]},
+        {'id': 'flat', 'name': '平涂矢量', 'aspect': '16:9',
+         'supported_aspects': ['16:9'], 'default_aspect': '16:9',
+         'variants': [
+             {'id': key, 'name': name, 'description': description}
+             for key, (name, description) in FLAT_STYLES.items()
          ]},
         {'id': 'framevideo', 'name': '数字人', 'aspect': '16:9',
          'supported_aspects': ['16:9'], 'default_aspect': '16:9',
