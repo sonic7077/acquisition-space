@@ -403,7 +403,7 @@ export default function PersonalChanjingAudioSection({
       {voice?.preview_url && (
         <div className="pixel-voice-sample" style={{ marginTop: 8 }}>
           <span className="muted">已绑定声音试听</span>
-          <audio key={voice.preview_url} controls preload="none" src={voice.preview_url} style={{ height: 32 }} />
+          <audio key={voice.preview_url} controls preload="metadata" src={voice.preview_url} style={{ height: 32 }} />
         </div>
       )}
 

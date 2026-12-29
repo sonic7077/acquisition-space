@@ -1215,7 +1215,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                   key={activeChanjingPreviewUrl}
                   aria-label={`试听禅境音频：${activeChanjingPreviewName}`}
                   controls
-                  preload="none"
+                  preload="metadata"
                   src={activeChanjingPreviewUrl}
                 />
               )}
@@ -1228,7 +1228,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       )}
       {sample && <div className="pixel-voice-sample" data-testid="audio-audition-section">
         <span className="muted">{sample.label}</span>
-        <audio key={sample.url} aria-label={sample.label} controls preload="none" src={sample.url} />
+        <audio key={sample.url} aria-label={sample.label} controls preload="metadata" src={sample.url} />
       </div>}
       {showPublicAvatars && <fieldset className="field" disabled={busy}>
         <legend>选择公共数字人形象</legend>
