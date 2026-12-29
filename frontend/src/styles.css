@@ -3658,25 +3658,25 @@ button.pending-media-progress.is-ready:hover:not(:disabled) {
   border-color: #1d4ed8;
   color: #ffffff;
 }
-.pending-expand.has-children.has-unfinished {
+.pending-expand.has-children.has-failed {
   color: #dc2626;
   background: #fef2f2;
   border-color: #fca5a5;
   box-shadow: 0 1px 2px rgba(220, 38, 38, 0.14);
 }
-.pending-expand.has-children.has-unfinished:hover {
+.pending-expand.has-children.has-failed:hover {
   background: #fee2e2;
   border-color: #ef4444;
   color: #b91c1c;
   box-shadow: 0 2px 6px rgba(220, 38, 38, 0.22);
 }
-.pending-expand.has-children.has-unfinished.is-open {
+.pending-expand.has-children.has-failed.is-open {
   background: #dc2626;
   border-color: #dc2626;
   color: #ffffff;
   box-shadow: 0 2px 6px rgba(220, 38, 38, 0.28);
 }
-.pending-expand.has-children.has-unfinished.is-open:hover {
+.pending-expand.has-children.has-failed.is-open:hover {
   background: #b91c1c;
   border-color: #b91c1c;
   color: #ffffff;
@@ -3704,9 +3704,9 @@ button.pending-media-progress.is-ready:hover:not(:disabled) {
   gap: 5px;
   padding: 2px 8px;
   border-radius: 999px;
-  border: 1px solid #fecaca;
-  background: #fef2f2;
-  color: #dc2626;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #475569;
   font-size: 11.5px;
   font-weight: 600;
   line-height: 1.45;
@@ -3716,8 +3716,24 @@ button.pending-media-progress.is-ready:hover:not(:disabled) {
   width: 6px;
   height: 6px;
   border-radius: 999px;
-  background: #ef4444;
+  background: #64748b;
   flex: none;
+}
+.pending-unfinished-pill.is-failed {
+  border-color: #fecaca;
+  background: #fef2f2;
+  color: #dc2626;
+}
+.pending-unfinished-pill.is-failed .pending-unfinished-dot {
+  background: #ef4444;
+}
+.pending-unfinished-pill.is-hint {
+  border-color: #cbd5e1;
+  background: #f8fafc;
+  color: #475569;
+}
+.pending-unfinished-pill.is-hint .pending-unfinished-dot {
+  background: #3b82f6;
 }
 .pending-expand-icon {
   flex: none;
