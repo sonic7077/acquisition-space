@@ -2,24 +2,18 @@ import { Pagination, usePagination } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown,
-  ArrowUp,
   ArrowUpRight,
   ChevronRight,
   FolderOpen,
   HardDrive,
-  Image as ImageIcon,
   LayoutTemplate,
   Sparkles,
-  Trash2,
   Upload,
-  Video,
 } from "lucide-react";
 import {
   api,
   callLocalAgent,
   issueLocalAgentTicket,
-  patch,
   post,
   uploadAsset,
   type Row,
@@ -127,8 +121,6 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [expanded, setExpanded] = useState<string[]>([]);
   const [uploading, setUploading] = useState(false);
   const [localBusy, setLocalBusy] = useState(false);
-  const [confirmDeleteId, setConfirmDeleteId] = useState("");
-  const [deletingAssetId, setDeletingAssetId] = useState("");
   const [retryingJobId, setRetryingJobId] = useState("");
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const [studioTab, setStudioTab] = useState<StudioTab>("primary");
@@ -294,7 +286,6 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   function openUpload(draftId: string) {
     setUploads([]);
     setPastePaths("");
-    setConfirmDeleteId("");
     const d = uploadOptions.find((item) => item.id === draftId);
     setStudioTab("primary");
     setWechatCoverStyle("card");
@@ -539,33 +530,6 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
     await c.run(async () => {
       await callLocalAgent("/local/reveal", { path: localPath });
     }, "已在本机打开文件所在位置");
-  }
-
-  async function moveImage(index: number, delta: number) {
-    if (!selectedDraft) return;
-    const targetIdx = index + delta;
-    if (targetIdx < 0 || targetIdx >= selectedDraftImages.length) return;
-    const nextOrder = [...selectedDraftImages];
-    const [moved] = nextOrder.splice(index, 1);
-    nextOrder.splice(targetIdx, 0, moved);
-    await c.run(async () => {
-      await patch("/assets/reorder", {
-        draft_id: selectedDraft.id,
-        asset_ids: nextOrder.map((a) => a.id),
-      });
-    }, "图文顺序已更新");
-  }
-
-  async function deleteDraftImage(img: Row) {
-    setDeletingAssetId(img.id);
-    try {
-      const removed = await c.run(async () => {
-        return await api(`/assets/${img.id}`, { method: "DELETE" });
-      }, "媒体已删除");
-      if (removed) setConfirmDeleteId("");
-    } finally {
-      setDeletingAssetId("");
-    }
   }
 
   const draftPage = usePagination(drafts);
@@ -924,191 +888,15 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
             )}
 
             {totalAttachedForSelected > 0 && (
-              <section className="media-attached-strip" aria-label="当前已关联媒体">
-                <div className="media-attached-strip-head">
-                  <strong>
-                    当前已关联媒体（共 {totalAttachedForSelected} 项
-                    {selectedDraftVideos.length > 0 ? ` · 视频 ${selectedDraftVideos.length}` : ""}
-                    {selectedDraftCovers.length > 0 ? ` · 封面 ${selectedDraftCovers.length}` : ""}
-                    {selectedDraftImages.length > 0 ? ` · 配图 ${selectedDraftImages.length}` : ""}）
-                  </strong>
-                  <small className="muted">点击任意封面或配图可居中放大预览</small>
-                </div>
-                <div className="media-attached-grid">
-                  {selectedDraftVideos.map((vid) => (
-                    <div key={vid.id} className="media-attached-card is-video">
-                      <div className="media-attached-thumb is-video-placeholder">
-                        <Video size={20} />
-                        <span>视频</span>
-                      </div>
-                      <div className="media-attached-info">
-                        <strong title={vid.filename}>{vid.filename}</strong>
-                        <small className="muted">
-                          {vid.storage_mode === "local_path" ? "本机零上传" : "服务端"} · {formatSize(vid.bytes)}
-                        </small>
-                      </div>
-                    </div>
-                  ))}
-                  {selectedDraftCovers.map((cov) => {
-                    const isLocal = cov.storage_mode === "local_path";
-                    const previewUrl = !isLocal ? `/api/assets/${encodeURIComponent(cov.id)}/preview` : "";
-                    const roleTxt = cov.type === "cover2" ? "第二封面" : "主封面";
-                    return (
-                      <div key={cov.id} className="media-attached-card">
-                        {previewUrl ? (
-                          <img
-                            src={previewUrl}
-                            alt={cov.filename}
-                            className="media-attached-thumb"
-                            title="点击放大查看封面"
-                            onClick={() =>
-                              setZoomImg({
-                                src: previewUrl,
-                                alt: `${roleTxt}：${cov.filename}`,
-                                subtitle: formatSize(cov.bytes),
-                              })
-                            }
-                          />
-                        ) : (
-                          <div className="media-attached-thumb is-local-placeholder">
-                            <ImageIcon size={18} />
-                            <span>本机封面</span>
-                          </div>
-                        )}
-                        <div className="media-attached-info">
-                          <strong title={cov.filename}>
-                            [{roleTxt}] {cov.filename}
-                          </strong>
-                          <small className="muted">
-                            {isLocal ? "本机路径" : "服务端"} · {formatSize(cov.bytes)}
-                          </small>
-                          {c.me.role !== "member" && (
-                            <div className="button-row" style={{ marginTop: 2 }}>
-                              {confirmDeleteId === cov.id ? (
-                                <>
-                                  <button
-                                    type="button"
-                                    className="text-button danger"
-                                    disabled={busy || deletingAssetId === cov.id}
-                                    onClick={() => void deleteDraftImage(cov)}
-                                  >
-                                    {deletingAssetId === cov.id ? "删除中…" : "确认"}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="text-button"
-                                    onClick={() => setConfirmDeleteId("")}
-                                  >
-                                    取消
-                                  </button>
-                                </>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="text-button danger"
-                                  disabled={busy || Boolean(deletingAssetId)}
-                                  onClick={() => setConfirmDeleteId(cov.id)}
-                                >
-                                  <Trash2 size={12} /> 删除
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                  {selectedDraftImages.map((img, idx) => {
-                    const isLocal = img.storage_mode === "local_path";
-                    const previewUrl = !isLocal ? `/api/assets/${encodeURIComponent(img.id)}/preview` : "";
-                    return (
-                      <div key={img.id} className="media-attached-card">
-                        {previewUrl ? (
-                          <img
-                            src={previewUrl}
-                            alt={img.filename}
-                            className="media-attached-thumb"
-                            title="点击放大查看配图"
-                            onClick={() =>
-                              setZoomImg({
-                                src: previewUrl,
-                                alt: `配图 #${idx + 1}：${img.filename}`,
-                                subtitle: formatSize(img.bytes),
-                              })
-                            }
-                          />
-                        ) : (
-                          <div className="media-attached-thumb is-local-placeholder">
-                            <ImageIcon size={18} />
-                            <span>#{idx + 1}</span>
-                          </div>
-                        )}
-                        <div className="media-attached-info">
-                          <strong title={img.filename}>
-                            #{idx + 1} {img.filename}
-                          </strong>
-                          <small className="muted">
-                            {isLocal ? "本机路径" : "服务端"} · {formatSize(img.bytes)}
-                          </small>
-                          <div className="button-row" style={{ marginTop: 2 }}>
-                            <button
-                              type="button"
-                              className="text-button"
-                              disabled={idx === 0 || busy || Boolean(deletingAssetId)}
-                              onClick={() => moveImage(idx, -1)}
-                              title="前移"
-                              aria-label="上移图片"
-                            >
-                              <ArrowUp size={12} />
-                            </button>
-                            <button
-                              type="button"
-                              className="text-button"
-                              disabled={idx === selectedDraftImages.length - 1 || busy || Boolean(deletingAssetId)}
-                              onClick={() => moveImage(idx, 1)}
-                              title="后移"
-                              aria-label="下移图片"
-                            >
-                              <ArrowDown size={12} />
-                            </button>
-                            {c.me.role !== "member" &&
-                              (img.review_image ? (
-                                <small className="muted">稿内配图</small>
-                              ) : confirmDeleteId === img.id ? (
-                                <>
-                                  <button
-                                    type="button"
-                                    className="text-button danger"
-                                    disabled={busy || deletingAssetId === img.id}
-                                    onClick={() => void deleteDraftImage(img)}
-                                  >
-                                    确认
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="text-button"
-                                    onClick={() => setConfirmDeleteId("")}
-                                  >
-                                    取消
-                                  </button>
-                                </>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="text-button danger"
-                                  disabled={busy || Boolean(deletingAssetId)}
-                                  onClick={() => setConfirmDeleteId(img.id)}
-                                >
-                                  <Trash2 size={12} />
-                                </button>
-                              ))}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
+              <div className="media-attached-hint" role="status" aria-label="当前已关联媒体">
+                <span className="media-attached-hint-dot" aria-hidden="true" />
+                <span>
+                  当前已关联媒体：共 {totalAttachedForSelected} 项
+                  {selectedDraftVideos.length > 0 ? ` · 视频 ${selectedDraftVideos.length}` : ""}
+                  {selectedDraftCovers.length > 0 ? ` · 封面 ${selectedDraftCovers.length}` : ""}
+                  {selectedDraftImages.length > 0 ? ` · 配图 ${selectedDraftImages.length}` : ""}
+                </span>
+              </div>
             )}
 
             {/* Single-level clean workflow switcher */}
