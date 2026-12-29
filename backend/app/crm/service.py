@@ -2252,10 +2252,13 @@ def ingest_wechat_daily_to_followups(
                         existing_by_day[cdate] = frow
                 elif rtype in ('manual', 'meeting_minutes', 'proposal_comm'):
                     m_sum = str(fp.get('summary') or '').strip()
-                    if m_sum:
+                    m_raw = str(fp.get('raw_content') or '').strip()
+                    if m_sum or m_raw:
                         manual_followups.append({
                             'contact_date': str(fp.get('contact_date') or '').strip(),
                             'summary': m_sum,
+                            'raw_content': m_raw[:260],
+                            'next_follow_up_at': str(fp.get('next_follow_up_at') or '').strip(),
                             'record_type': rtype,
                         })
             manual_followups.sort(key=lambda x: x.get('contact_date') or '', reverse=True)
@@ -2554,6 +2557,7 @@ def ingest_wechat_daily_to_followups(
                 or not (cust.payload or {}).get('ai_insight')
             )
             insight_obj = dict((cust.payload or {}).get('ai_insight') or {})
+            fresh_cust_sum = ''
             if should_refresh_ai and analysis_buckets:
                 media_excerpts = collect_customer_kb_media_excerpts(
                     db,
@@ -2561,6 +2565,7 @@ def ingest_wechat_daily_to_followups(
                     customer_id=cust.id,
                     category_id=dest['category_id'],
                 )
+                customer_context = _collect_customer_archive_context(db, user, cust)
                 analysis = analyze_customer_mindset_and_daily_logs(
                     app,
                     db,
@@ -2573,10 +2578,15 @@ def ingest_wechat_daily_to_followups(
                     wechat_tags=conv.get('wechat_tags') or [],
                     media_excerpts=media_excerpts,
                     manual_followups=manual_followups,
+                    customer_context=customer_context,
                 )
+                fresh_cust_sum = sanitize_followup_summary_pii(
+                    str(analysis.get('customer_summary') or analysis.get('thought_process') or '').strip()
+                )[:220]
                 insight_obj = {
                     'ai_mode': analysis.get('ai_mode') or 'heuristic',
                     'followup_skill_version': analysis.get('followup_skill_version') or FOLLOWUP_SKILL_VERSION,
+                    'customer_summary': fresh_cust_sum,
                     'thought_process': analysis['thought_process'],
                     'intent_level': analysis['intent_level'],
                     'intent_signals': analysis['intent_signals'],
@@ -2594,6 +2604,8 @@ def ingest_wechat_daily_to_followups(
             cp_now = dict(cust.payload or {})
             if insight_obj:
                 cp_now['ai_insight'] = insight_obj
+            if fresh_cust_sum:
+                cp_now['summary'] = fresh_cust_sum
             cp_now['last_chat_sync_at'] = sync_clock
             cust.payload = cp_now
             cust.updated_at = now()
@@ -2654,7 +2666,8 @@ def ingest_wechat_daily_to_followups(
             'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
         })
 
-        # Step 2: Analyze customer mindset, intent & per-day summaries using BOTH chat logs AND extracted file/OCR contents
+        # Step 2: Analyze customer mindset, intent & per-day summaries using BOTH chat logs, archive context AND extracted file/OCR contents
+        customer_context = _collect_customer_archive_context(db, user, cust)
         analysis = analyze_customer_mindset_and_daily_logs(
             app,
             db,
@@ -2667,6 +2680,7 @@ def ingest_wechat_daily_to_followups(
             wechat_tags=conv.get('wechat_tags') or [],
             media_excerpts=media_excerpts,
             manual_followups=manual_followups,
+            customer_context=customer_context,
         )
 
         _emit({
@@ -2680,9 +2694,13 @@ def ingest_wechat_daily_to_followups(
             'completed_customers': idx - 1,
             'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
         })
+        fresh_cust_sum = sanitize_followup_summary_pii(
+            str(analysis.get('customer_summary') or analysis.get('thought_process') or '').strip()
+        )[:220]
         insight_obj = {
             'ai_mode': analysis.get('ai_mode') or 'heuristic',
             'followup_skill_version': analysis.get('followup_skill_version') or FOLLOWUP_SKILL_VERSION,
+            'customer_summary': fresh_cust_sum,
             'thought_process': analysis['thought_process'],
             'intent_level': analysis['intent_level'],
             'intent_signals': analysis['intent_signals'],
@@ -2709,7 +2727,7 @@ def ingest_wechat_daily_to_followups(
             cp['source'] = tag_derived_source
             cp['follow_level'] = analysis.get('suggested_follow_level') or 'B-持续跟进'
             cp['next_follow_up_at'] = analysis.get('suggested_next_follow_up') or None
-            cp['summary'] = analysis['thought_process'][:300]
+            cp['summary'] = fresh_cust_sum
             cp['last_contact_at'] = latest_day
         else:
             merged_tags = list(dict.fromkeys([*(cp.get('wechat_tags') or []), *conv_tag_list]))
@@ -2722,8 +2740,8 @@ def ingest_wechat_daily_to_followups(
                 cp['wechat_id'] = conv['wechat_id']
             if latest_day >= str(cp.get('last_contact_at') or ''):
                 cp['last_contact_at'] = latest_day
-            if not cp.get('summary'):
-                cp['summary'] = analysis['thought_process'][:300]
+            if fresh_cust_sum:
+                cp['summary'] = fresh_cust_sum
         cp['ai_insight'] = insight_obj
         cust.payload = cp
         cust.updated_at = ts_now
@@ -2961,6 +2979,70 @@ def _begin_immediate_sqlite(db) -> None:
             raise
 
 
+def _collect_customer_archive_context(db, user, customer_row: Record) -> dict[str, Any]:
+    """Collect a non-PII snapshot of a customer's family members, policies, medical reports & proposals."""
+    cid = customer_row.id
+    cp = customer_row.payload or {}
+    policies_out: list[dict[str, Any]] = []
+    for pr in visible_crm(db, user, 'crm_policy'):
+        pp = pr.payload or {}
+        if pp.get('customer_id') != cid:
+            continue
+        policies_out.append({
+            'insured_name': str(pp.get('member_name') or pp.get('insured_name') or pp.get('relation') or '').strip(),
+            'category': str(pp.get('category') or '').strip(),
+            'product_name': str(pp.get('product_name') or '').strip(),
+            'insurer': str(pp.get('insurer') or '').strip(),
+            'status': str(pp.get('status') or '').strip(),
+            'renewal_date': str(pp.get('renewal_date') or '').strip(),
+        })
+    meds_out: list[dict[str, Any]] = []
+    for mr in visible_crm(db, user, 'crm_medical_report'):
+        mp = mr.payload or {}
+        if mp.get('customer_id') != cid:
+            continue
+        td = mp.get('timeline_data') if isinstance(mp.get('timeline_data'), dict) else {}
+        oj = td.get('overall_judgments') if isinstance(td.get('overall_judgments'), list) else []
+        ab_items = mp.get('abnormal_items') if isinstance(mp.get('abnormal_items'), list) else []
+        brief = ''
+        if oj:
+            brief = '；'.join(str(x).strip() for x in oj[:2] if str(x).strip())
+        elif ab_items:
+            brief = '、'.join(
+                str(it.get('item') or it.get('name') or '').strip()
+                for it in ab_items[:4]
+                if isinstance(it, dict) and (it.get('item') or it.get('name'))
+            )
+        else:
+            brief = str(mp.get('summary') or '').strip()[:120]
+        meds_out.append({
+            'member_name': str(mp.get('member_name') or '').strip(),
+            'checkup_date': str(mp.get('checkup_date') or '').strip(),
+            'overall_risk': str(mp.get('overall_risk') or '').strip(),
+            'summary': brief[:160],
+        })
+    props_out: list[dict[str, Any]] = []
+    for ppr in visible_crm(db, user, 'crm_proposal'):
+        ppp = ppr.payload or {}
+        if ppp.get('customer_id') != cid:
+            continue
+        props_out.append({
+            'title': str(ppp.get('title') or '').strip()[:80],
+            'status': str(ppp.get('status') or '').strip(),
+        })
+    return {
+        'follow_level': str(cp.get('follow_level') or '').strip(),
+        'proposal_need': str(cp.get('proposal_need') or '').strip(),
+        'deal_status': str(cp.get('deal_status') or '').strip(),
+        'budget': str(cp.get('budget') or '').strip(),
+        'next_follow_up_at': str(cp.get('next_follow_up_at') or '').strip(),
+        'family_members': cp.get('family_members') if isinstance(cp.get('family_members'), list) else [],
+        'policies': policies_out,
+        'medical_reports': meds_out,
+        'proposals': props_out,
+    }
+
+
 def reanalyze_customer_intent(
     app,
     db,
@@ -2971,7 +3053,7 @@ def reanalyze_customer_intent(
     force_refresh_summaries: bool = True,
     release_snapshot_for_llm: bool = False,
 ) -> dict[str, Any]:
-    """Re-analyze a customer's thought process, mindset, intent & upgrade wechat_daily follow-ups to `insurance-crm-followup`."""
+    """Re-analyze a customer's summary, mindset, intent & upgrade wechat_daily follow-ups to `insurance-crm-followup-v3`."""
     cid = customer_row.id
     followups = [
         r for r in visible_crm(db, user, 'crm_followup')
@@ -2989,11 +3071,13 @@ def reanalyze_customer_intent(
         {
             'contact_date': str((r.payload or {}).get('contact_date') or '').strip(),
             'summary': str((r.payload or {}).get('summary') or '').strip(),
+            'raw_content': str((r.payload or {}).get('raw_content') or '').strip()[:260],
+            'next_follow_up_at': str((r.payload or {}).get('next_follow_up_at') or '').strip(),
             'record_type': str((r.payload or {}).get('record_type') or 'manual'),
         }
         for r in followups
         if (r.payload or {}).get('record_type') in ('manual', 'meeting_minutes', 'proposal_comm')
-        and str((r.payload or {}).get('summary') or '').strip()
+        and (str((r.payload or {}).get('summary') or '').strip() or str((r.payload or {}).get('raw_content') or '').strip())
     ]
     manual_followups.sort(key=lambda x: x.get('contact_date') or '', reverse=True)
 
@@ -3018,6 +3102,7 @@ def reanalyze_customer_intent(
         for d, txts in sorted(by_day.items())
     ]
     cp = dict(customer_row.payload or {})
+    prev_insight_ver = str((cp.get('ai_insight') or {}).get('followup_skill_version') or '')
     wname = str(cp.get('wechat_name') or cp.get('name') or '微信客户')
     cfg = dict(get_sync_config_row(db, user).payload or {})
     owner_manual = get_owner_manual_context(db, user)
@@ -3031,6 +3116,7 @@ def reanalyze_customer_intent(
         customer_id=cid,
         category_id=cp.get('kb_category_id'),
     )
+    customer_context = _collect_customer_archive_context(db, user, customer_row)
     if release_snapshot_for_llm:
         # Release any SQLite read snapshot BEFORE the multi-second LLM HTTP call to avoid WAL BUSY_SNAPSHOT
         if db.new or db.dirty or db.deleted:
@@ -3050,6 +3136,7 @@ def reanalyze_customer_intent(
         wechat_tags=cp.get('wechat_tags') or [],
         media_excerpts=media_excerpts,
         manual_followups=manual_followups,
+        customer_context=customer_context,
     )
     if release_snapshot_for_llm:
         # Discard the stale read snapshot opened by get_llm_config() and open a fresh BEGIN IMMEDIATE write transaction
@@ -3065,9 +3152,13 @@ def reanalyze_customer_intent(
             if (r := db.get(Record, fid)) is not None and live_record(r, 'crm_followup')
         ]
     ts_now = now()
+    fresh_cust_sum = sanitize_followup_summary_pii(
+        str(analysis.get('customer_summary') or analysis.get('thought_process') or '').strip()
+    )[:220]
     insight_obj = {
         'ai_mode': analysis.get('ai_mode') or 'heuristic',
         'followup_skill_version': analysis.get('followup_skill_version') or FOLLOWUP_SKILL_VERSION,
+        'customer_summary': fresh_cust_sum,
         'thought_process': analysis['thought_process'],
         'intent_level': analysis['intent_level'],
         'intent_signals': analysis['intent_signals'],
@@ -3084,10 +3175,16 @@ def reanalyze_customer_intent(
     }
     cp['ai_insight'] = insight_obj
     cur_cust_summary = str(cp.get('summary') or '').strip()
-    if not cur_cust_summary or is_raw_chat_markdown_summary(cur_cust_summary):
-        cp['summary'] = sanitize_followup_summary_pii(str(analysis.get('thought_process') or ''))[:300]
-    else:
-        cp['summary'] = sanitize_followup_summary_pii(cur_cust_summary)[:300] or cur_cust_summary[:300]
+    should_refresh_cust_summary = (
+        force_refresh_summaries
+        or prev_insight_ver != FOLLOWUP_SKILL_VERSION
+        or not cur_cust_summary
+        or is_raw_chat_markdown_summary(cur_cust_summary)
+    )
+    if should_refresh_cust_summary and fresh_cust_sum:
+        cp['summary'] = fresh_cust_sum
+    elif cur_cust_summary:
+        cp['summary'] = sanitize_followup_summary_pii(cur_cust_summary)[:220] or cur_cust_summary[:220]
 
     # Upgrade `wechat_daily` / `wechat_ai` follow-up rows to the frontline-agent note style (never touching manual records!)
     daily_notes = analysis.get('daily_notes') or {}
@@ -3211,11 +3308,15 @@ def upgrade_existing_customers_followups(
             if live_record(r, 'crm_followup')
         ]
 
+    all_fus_by_cid: dict[str, list[Record]] = {}
     wechat_fus_by_cid: dict[str, list[Record]] = {}
     for fu in all_fus:
         fp = fu.payload or {}
         cid = str(fp.get('customer_id') or '').strip()
-        if cid and fp.get('record_type') in ('wechat_daily', 'wechat_ai'):
+        if not cid:
+            continue
+        all_fus_by_cid.setdefault(cid, []).append(fu)
+        if fp.get('record_type') in ('wechat_daily', 'wechat_ai'):
             wechat_fus_by_cid.setdefault(cid, []).append(fu)
 
     result: dict[str, Any] = {
@@ -3234,10 +3335,11 @@ def upgrade_existing_customers_followups(
     candidate_specs: list[tuple[str, str]] = []
     for cust in customers[:limit]:
         result['total_scanned'] += 1
-        wfus = wechat_fus_by_cid.get(cust.id) or []
-        if not wfus:
+        cfus = all_fus_by_cid.get(cust.id) or []
+        if not cfus:
             result['skipped_no_wechat'] += 1
             continue
+        wfus = wechat_fus_by_cid.get(cust.id) or []
         cp = cust.payload or {}
         insight_ver = str((cp.get('ai_insight') or {}).get('followup_skill_version') or '')
         needs_upgrade = force or insight_ver != FOLLOWUP_SKILL_VERSION or any(

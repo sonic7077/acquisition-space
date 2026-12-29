@@ -2691,37 +2691,48 @@ export default function CrmCustomers(
                               )}
                             </div>
                           </div>
-                          <p className="crm-timeline-summary">{formatFollowupSummary(fu.summary)}</p>
-                          {(fu.next_action || fu.conflict_note) && (
-                            <div
-                              style={{
-                                display: "flex",
-                                flexWrap: "wrap",
-                                gap: 6,
-                                marginBottom: 6,
-                                fontSize: 12,
-                              }}
-                            >
-                              {fu.next_action && (
-                                <span
-                                  className="crm-chip teal"
-                                  style={{ whiteSpace: "normal", textAlign: "left" }}
-                                  title="聊天中明确约定的下一步跟进安排"
-                                >
-                                  约定下一步：{fu.next_action}
-                                </span>
-                              )}
-                              {fu.conflict_note && (
-                                <span
-                                  className="crm-chip warn"
-                                  style={{ whiteSpace: "normal", textAlign: "left" }}
-                                  title="与人工手写备注存在待核对冲突，未自动覆盖历史手工记录"
-                                >
-                                  待核对：{fu.conflict_note}
-                                </span>
-                              )}
-                            </div>
-                          )}
+                          {(() => {
+                            const formattedSummary = formatFollowupSummary(fu.summary);
+                            const rawNext = String(fu.next_action || "").trim();
+                            const showNextChip =
+                              Boolean(rawNext) &&
+                              !formattedSummary.replace(/\s+/g, "").includes(rawNext.replace(/\s+/g, ""));
+                            return (
+                              <>
+                                <p className="crm-timeline-summary">{formattedSummary}</p>
+                                {(showNextChip || fu.conflict_note) && (
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      flexWrap: "wrap",
+                                      gap: 6,
+                                      marginBottom: 6,
+                                      fontSize: 12,
+                                    }}
+                                  >
+                                    {showNextChip && (
+                                      <span
+                                        className="crm-chip teal"
+                                        style={{ whiteSpace: "normal", textAlign: "left" }}
+                                        title="聊天中明确约定的下一步跟进安排"
+                                      >
+                                        约定下一步：{rawNext}
+                                      </span>
+                                    )}
+                                    {fu.conflict_note && (
+                                      <span
+                                        className="crm-chip warn"
+                                        style={{ whiteSpace: "normal", textAlign: "left" }}
+                                        title="与人工手写备注存在待核对冲突，未自动覆盖历史手工记录"
+                                      >
+                                        待核对：{fu.conflict_note}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </>
+                            );
+                          })()}
                           {(fu.thought_analysis || fu.intent_analysis) && (
                             <div
                               style={{

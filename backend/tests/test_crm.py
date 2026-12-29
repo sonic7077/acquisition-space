@@ -4251,18 +4251,26 @@ def test_insurance_crm_followup_skill_filtering_pii_and_existing_upgrade(tmp_pat
     import httpx
     from backend.app.crm.ai_pipeline import (
         FOLLOWUP_SKILL_VERSION,
+        get_followup_skill_spec,
         is_substantive_day_chat,
         sanitize_followup_summary_pii,
     )
     from backend.app.db import Record
 
+    assert FOLLOWUP_SKILL_VERSION == 'insurance-crm-followup-v3'
+    skill_spec = get_followup_skill_spec()
+    assert '一天一行，通常 15～40 个字' in skill_spec
+    assert '预核反馈标体仍带「预核」' in skill_spec
+    assert '跳过同行间的平台佣金讨论' in skill_spec
+
     # Unit checks for PII sanitizer & chitchat filter
     cleaned = sanitize_followup_summary_pii(
-        '2026.12.21｜孩子重疾已出单，身份证号：11010119900101123X，手机号：13812345678，保单号：H302315587，约明天跟进回执'
+        '2026.12.21｜【已成交】孩子重疾已出单，身份证号：11010119900101123X，手机号：13812345678，保单号：H302315587，约明天跟进回执'
     )
     assert '11010119900101123X' not in cleaned
     assert '13812345678' not in cleaned
     assert 'H302315587' not in cleaned
+    assert '【已成交】' not in cleaned
     assert not cleaned.startswith('2026.12.21')
     assert '孩子重疾已出单' in cleaned and '约明天跟进回执' in cleaned
 
@@ -4280,6 +4288,7 @@ def test_insurance_crm_followup_skill_filtering_pii_and_existing_upgrade(tmp_pat
         llm_calls.append(user_prompt)
         # Return different payloads depending on which customer is being analyzed
         if '赵女士' in user_prompt:
+            cust_summary_out = '孩子重疾暂定50万约明晚操作，保单及体检资料已收'
             daily_notes = {
                 '2026-12-20': {
                     'is_substantive': False,
@@ -4299,14 +4308,18 @@ def test_insurance_crm_followup_skill_filtering_pii_and_existing_upgrade(tmp_pat
                 },
                 '2026-12-22': {
                     'is_substantive': True,
-                    'summary': '客户确认保单及体检资料均已收到，暂未约下一步',
+                    'summary': '保单及体检资料已收，暂未约下一步',
                     'thought_analysis': '资料交接顺畅',
                     'intent_analysis': '配合度高',
                     'next_action': '',
                     'conflict_note': '',
                 },
             }
+        elif '手工客户花花' in user_prompt:
+            cust_summary_out = '母亲医疗险待补22年体检报告，周一收齐后出保证续保方案'
+            daily_notes = {}
         else:
+            cust_summary_out = '配偶百万医疗方案已发等回复，人工备注已签字待核对'
             daily_notes = {
                 '2026-12-18': {
                     'is_substantive': False,
@@ -4333,6 +4346,7 @@ def test_insurance_crm_followup_skill_filtering_pii_and_existing_upgrade(tmp_pat
                         'message': {
                             'content': json.dumps(
                                 {
+                                    'customer_summary': cust_summary_out,
                                     'thought_process': '客户决策路径清晰，先落地核心保障再逐步完善家庭配置。',
                                     'intent_level': '高意向·临近成交',
                                     'intent_signals': '主动约定办理时间并核对保额。',
@@ -4411,13 +4425,16 @@ def test_insurance_crm_followup_skill_filtering_pii_and_existing_upgrade(tmp_pat
         assert sr2.json()['customers_unchanged'] == 1
         assert len(llm_calls) == calls_before
 
-        # 2. Seed a legacy existing customer with raw-markdown summary, old chitchat row & manual remark
-        legacy_cust = admin.post('/api/crm/customers', json={'name': '老客户孙先生', 'wechat_name': '老客户孙先生'}).json()
+        # 2. Seed a legacy existing customer (stale v1 summary + raw-markdown + chitchat + manual remark)
+        legacy_cust = admin.post(
+            '/api/crm/customers',
+            json={'name': '老客户孙先生', 'wechat_name': '老客户孙先生', 'summary': '旧版冗长心理分析摘要等待刷新'},
+        ).json()
         legacy_id = legacy_cust['id']
         # Manual remark (MUST NEVER be modified by AI upgrade!)
         manual_fu = admin.post(
             f'/api/crm/customers/{legacy_id}/followups',
-            json={'record_type': 'manual', 'contact_date': '2026-12-17', 'summary': '手写老备注：已签字待核对'},
+            json={'record_type': 'manual', 'contact_date': '2026-12-17', 'summary': '手写老备注：已签字待核对', 'next_follow_up_at': '2026-12-25'},
         ).json()
         # Legacy raw-markdown & old chitchat rows injected directly like pre-upgrade DB rows
         with app.state.Session.begin() as db:
@@ -4453,20 +4470,46 @@ def test_insurance_crm_followup_skill_filtering_pii_and_existing_upgrade(tmp_pat
                 },
             ))
 
-        # Run batch upgrade on existing customers -> ONLY upgrades legacy customer (skips already-upgraded 赵女士!)
+        # 3. Seed a manual-only customer (NO wechat_daily rows, only manual followups + policy + stale summary)
+        manual_only_cust = admin.post(
+            '/api/crm/customers',
+            json={'name': '手工客户花花', 'wechat_name': '手工客户花花', 'summary': '旧手工客户初始摘要'},
+        ).json()
+        manual_only_id = manual_only_cust['id']
+        mo_fu1 = admin.post(
+            f'/api/crm/customers/{manual_only_id}/followups',
+            json={'record_type': 'manual', 'contact_date': '2026-12-26', 'summary': '母亲原医疗险已退，需要买保证续保产品'},
+        ).json()
+        mo_fu2 = admin.post(
+            f'/api/crm/customers/{manual_only_id}/followups',
+            json={'record_type': 'manual', 'contact_date': '2026-12-27', 'summary': '已提供部分体检报告，缺22年体检待周一提供'},
+        ).json()
+        pol_res = admin.post(
+            f'/api/crm/customers/{manual_only_id}/policies',
+            data={'member_name': '手工客户花花', 'category': '医疗险', 'product_name': '平安e生保2025', 'insurer': '平安健康', 'status': '生效中'},
+        )
+        assert pol_res.status_code == 200, pol_res.text
+
+        # Run batch upgrade -> upgrades BOTH legacy WeChat customer AND manual-only customer (skips already-upgraded 赵女士!)
         up1 = admin.post('/api/crm/customers/upgrade-followups', json={'force': False})
         assert up1.status_code == 200, up1.text
         u1 = up1.json()
-        assert u1['upgraded_customers'] == 1
+        assert u1['upgraded_customers'] == 2
         assert u1['skipped_already_upgraded'] == 1
         assert u1['upgraded_followups'] == 1
         assert u1['filtered_chitchat_days'] == 1
 
-        # Verify manual followups were passed to LLM prompt for conflict detection
-        assert '手写老备注：已签字待核对' in llm_calls[-1]
+        # Verify canonical v3 SKILL.md rules, manual followups (with reminder date) & policy context were passed into LLM prompts
+        all_upgrade_prompts = '\n'.join(llm_calls[-2:])
+        assert '一天一行，通常 15～40 个字' in all_upgrade_prompts
+        assert '手写老备注：已签字待核对' in all_upgrade_prompts
+        assert '提醒栏日期：2026-12-25' in all_upgrade_prompts
+        assert '平安e生保2025' in all_upgrade_prompts
 
-        # Inspect upgraded legacy customer detail
+        # Inspect upgraded legacy customer detail (stale customer.summary refreshed!)
         leg_detail = admin.get(f'/api/crm/customers/{legacy_id}').json()
+        assert leg_detail['customer']['summary'] == '配偶百万医疗方案已发等回复，人工备注已签字待核对'
+        assert leg_detail['customer']['ai_insight']['followup_skill_version'] == FOLLOWUP_SKILL_VERSION
         assert leg_detail['filtered_chitchat_count'] == 1
         leg_fus = leg_detail['followups']
         assert len(leg_fus) == 2  # manual (12-17) + substantive wechat_daily (12-19); chitchat (12-18) hidden!
@@ -4479,6 +4522,14 @@ def test_insurance_crm_followup_skill_filtering_pii_and_existing_upgrade(tmp_pat
         assert leg_by_dt['2026-12-19']['next_action'] == ''  # legacy fabricated next_action wiped!
         assert '待核对' in leg_by_dt['2026-12-19']['conflict_note']
 
+        # Inspect upgraded manual-only customer: summary refreshed to v3, manual notes untouched!
+        mo_detail = admin.get(f'/api/crm/customers/{manual_only_id}').json()
+        assert mo_detail['customer']['summary'] == '母亲医疗险待补22年体检报告，周一收齐后出保证续保方案'
+        assert mo_detail['customer']['ai_insight']['followup_skill_version'] == FOLLOWUP_SKILL_VERSION
+        mo_by_id = {f['id']: f for f in mo_detail['followups']}
+        assert mo_by_id[mo_fu1['id']]['summary'] == '母亲原医疗险已退，需要买保证续保产品'
+        assert mo_by_id[mo_fu2['id']]['summary'] == '已提供部分体检报告，缺22年体检待周一提供'
+
         # Customer list followup_count excludes hidden chitchat day!
         cust_list = admin.get('/api/crm/customers').json()
         leg_list_row = next(c for c in cust_list if c['id'] == legacy_id)
@@ -4488,7 +4539,7 @@ def test_insurance_crm_followup_skill_filtering_pii_and_existing_upgrade(tmp_pat
         calls_after_up1 = len(llm_calls)
         up2 = admin.post('/api/crm/customers/upgrade-followups', json={'force': False}).json()
         assert up2['upgraded_customers'] == 0
-        assert up2['skipped_already_upgraded'] == 2
+        assert up2['skipped_already_upgraded'] == 3
         assert len(llm_calls) == calls_after_up1
 
 
