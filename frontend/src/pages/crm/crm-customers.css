@@ -1327,7 +1327,7 @@ table.crm-med-doc-table td:first-child {
   gap: 5px;
   font-size: 12px;
   font-weight: 500;
-  color: #7f1d1d;
+  color: #475569;
   cursor: pointer;
   user-select: none;
 }
@@ -1336,7 +1336,7 @@ table.crm-med-doc-table td:first-child {
   width: 14px;
   height: 14px;
   margin: 0;
-  accent-color: #dc2626;
+  accent-color: #2563eb;
   cursor: pointer;
 }
 
@@ -1372,8 +1372,8 @@ button.crm-med-att-batch-del-btn:hover:not(:disabled) {
 }
 
 .crm-med-att-img-card.is-selected {
-  border-color: #dc2626;
-  box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.16);
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16);
 }
 
 .crm-med-att-img-check {
@@ -1397,7 +1397,7 @@ button.crm-med-att-batch-del-btn:hover:not(:disabled) {
   width: 14px;
   height: 14px;
   margin: 0;
-  accent-color: #dc2626;
+  accent-color: #2563eb;
   cursor: pointer;
 }
 
@@ -1407,20 +1407,20 @@ button.crm-med-att-batch-del-btn:hover:not(:disabled) {
   gap: 5px;
   padding: 2px 6px;
   border-radius: 6px;
-  border: 1px solid #fecaca;
+  border: 1px solid #cbd5e1;
   background: #ffffff;
 }
 
 .crm-med-att-zip-pill.is-selected {
-  border-color: #dc2626;
-  background: #fff1f2;
+  border-color: #2563eb;
+  background: #eff6ff;
 }
 
 .crm-med-att-zip-pill input[type="checkbox"] {
   width: 13px;
   height: 13px;
   margin: 0;
-  accent-color: #dc2626;
+  accent-color: #2563eb;
   cursor: pointer;
 }
 
