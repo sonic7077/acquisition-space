@@ -240,3 +240,98 @@ def test_active_material_writing_jobs_and_pending_rewrite_reconciliation(tmp_pat
         assert 'mat-still-pending' in jobs_map
         assert jobs_map['mat-still-pending']['active_job']['id'] == 'job-running-1'
         assert jobs_map['mat-still-pending']['active_job']['progress'] == 56
+
+
+def test_parse_output_recovers_trailing_truncated_json_and_rejects_half_body():
+    import pytest
+    from backend.app.rewrite import parse_output
+
+    # 1) Truncated right after comment_insights (leaving trailing `,"`) -> full draft cleanly recovered!
+    truncated_tail = (
+        '{"title":"一家三口配医疗险，先保挣钱的",'
+        '"cover":"家庭医疗险｜孩子先配还是大人先配？",'
+        '"body":"第一段正文内容完整闭合。\\n\\n第二段结尾也很完整。",'
+        '"publish_copy":"一家三口医疗险顺序看这篇就懂了 #家庭医疗险 #医疗险怎么买",'
+        '"tags":["家庭医疗险","医疗险怎么买","未闭合标签'
+    )
+    parsed = parse_output(truncated_tail, 'viral-rewrite-writer')
+    assert parsed['title'] == '一家三口配医疗险，先保挣钱的'
+    assert parsed['cover'] == '家庭医疗险｜孩子先配还是大人先配？'
+    assert parsed['body'].endswith('第二段结尾也很完整。')
+    assert parsed['tags'] == ['家庭医疗险', '医疗险怎么买']
+
+    truncated_comma_quote = (
+        '{"title":"测试标题","body":"完整正文内容。","publish_copy":"发布文案","comment_insights":"洞察完整。","'
+    )
+    parsed2 = parse_output(truncated_comma_quote, 'viral-rewrite-writer')
+    assert parsed2['title'] == '测试标题'
+    assert parsed2['body'] == '完整正文内容。'
+    assert parsed2['comment_insights'] == '洞察完整。'
+
+    # 2) Truncated mid-body -> MUST raise ValueError (never accept half-written body!)
+    truncated_mid_body = '{"title":"测试标题","body":"正文写到一半突然被截断了'
+    with pytest.raises(ValueError, match='模型未按JSON格式返回'):
+        parse_output(truncated_mid_body, 'viral-rewrite-writer')
+
+
+def test_worker_auto_retries_truncated_mid_body_json_with_thinking_disabled(env, monkeypatch):
+    import json
+    import httpx
+    import backend.app.worker as worker
+
+    app, client, ip, _ = env
+    app.state.enable_llm_routing = False
+    assert client.put('/api/settings', json={'copywriting': {
+        'enabled': True, 'base_url': 'https://api.apikey.fan/v1', 'model': 'deepseek-flash', 'api_key': 'sk-test',
+    }}).is_success
+    mat = client.post('/api/records/materials', json={
+        'ip_id': ip['id'],
+        'title': '一家三口健康风险不同，医疗险这样配才对',
+        'body': '一家三口生病特点大不同，保障重点千万别配错！',
+        'platform': '小红书',
+        'status': 'pending_rewrite',
+    }).json()
+
+    seen_reqs: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode('utf-8'))
+        seen_reqs.append(body)
+        if len(seen_reqs) == 1:
+            # First call truncated mid-body (cannot be salvaged directly -> must auto-retry with thinking disabled!)
+            return httpx.Response(200, json={'choices': [{'finish_reason': 'length', 'message': {'content': '{"title":"一家三口医疗险","body":"正文刚写到一半'}}]}, request=request)
+        return httpx.Response(200, json={'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({
+            'title': '一家三口医疗险这样配',
+            'cover': '一家三口医疗险顺序',
+            'body': '先把挣钱的大人保稳，再配孩子的小额住院医疗。',
+            'publish_copy': '一家三口医疗险顺序看懂不踩坑 #家庭医疗险',
+            'tags': ['#家庭医疗险'],
+            'comment_insights': '高频关心先保大人还是孩子。',
+            'fact_check': '以合同条款为准。',
+            'extras': '',
+        }, ensure_ascii=False)}}]}, request=request)
+
+    mock_transport = httpx.MockTransport(handler)
+    app.state.integration_transport = mock_transport
+    orig_client = worker.httpx.Client
+    monkeypatch.setattr(
+        worker.httpx,
+        'Client',
+        lambda *a, **kw: orig_client(*a, **{**kw, 'transport': mock_transport}),
+    )
+    gen = client.post(f"/api/materials/{mat['id']}/writing", json={
+        'writer_id': 'default:ip-writer-skill-builder',
+        'writer_version': 1,
+        'reference': '一家三口医疗险先保大人还是孩子？',
+        'request_id': 'req-retry-truncated-json',
+    })
+    assert gen.status_code == 200, gen.text
+    assert worker.run_once(app) is True
+    job = client.get('/api/jobs/' + gen.json()['id']).json()
+    assert job['status'] == 'completed' and job.get('draft_id')
+    assert len(seen_reqs) == 2
+    assert seen_reqs[0]['max_tokens'] >= 20000
+    assert seen_reqs[0].get('reasoning_effort') == 'minimal'
+    assert seen_reqs[1].get('thinking') == {'type': 'disabled'}
+    assert 'reasoning_effort' not in seen_reqs[1]
+

@@ -571,7 +571,7 @@ def _execute_writer_job(app, claimed):
         is_reasoning_model = is_reasoning_model_name(model_name)
         output_max_tokens = 8000 if source_chars >= 2600 else (6400 if source_chars >= 1200 else 4500)
         if needs_large_output_budget(model_name):
-            output_max_tokens = max(output_max_tokens, 16000 if source_chars >= 2000 else 14000)
+            output_max_tokens = max(output_max_tokens, 24000 if source_chars >= 2000 else 20000)
         request_body = {
             'model': model_name,
             'messages': [
@@ -598,6 +598,21 @@ def _execute_writer_job(app, claimed):
             lease_until=lease_until,
             session_factory=Session,
         )
+        # Some gateways cap max_tokens at 16384 or 8192; gracefully step down on 400 max_tokens errors.
+        if response.status_code == 400 and output_max_tokens > 16000 and 'max_tokens' in (response.text or '').lower():
+            output_max_tokens = 16000
+            request_body = {**request_body, 'max_tokens': output_max_tokens}
+            response = _post_writer_completion(
+                app,
+                base_url=config['base_url'],
+                api_key=key,
+                model_name=model_name,
+                request_body=request_body,
+                job_id=job_id,
+                owner_id=owner_id,
+                lease_until=lease_until,
+                session_factory=Session,
+            )
         response.raise_for_status()
         try:
             body = model_body(response, structured=structured, model_name=model_name)
@@ -667,8 +682,69 @@ def _execute_writer_job(app, claimed):
         if structured:
             try:
                 parsed = parse_output(body, ctx['skill'])
-            except ValueError as exc:
-                raise ModelResponseError(str(exc)) from exc
+            except ValueError as first_parse_exc:
+                # Auto-retry once when the structured JSON was truncated mid-body or malformed:
+                # disable internal thinking tokens for reasoning models on api.apikey.fan so the entire
+                # token budget goes directly into a cleanly closed JSON draft.
+                logging.getLogger(__name__).warning(
+                    'Writer job %s failed JSON parse (%s, len=%d, model=%s); retrying once with strict JSON mode',
+                    job_id,
+                    str(first_parse_exc)[:80],
+                    len(body or ''),
+                    model_name,
+                )
+                with Session() as db:
+                    j = db.get(Record, job_id)
+                    if j and j.payload.get('status') == 'running' and j.payload.get('lease_until') == lease_until:
+                        j.payload = {**j.payload, 'progress': 66, 'stage': '模型输出格式不完整，正在自动调整并重试生成'}
+                        j.updated_at = now()
+                        db.commit()
+                json_retry_body = {
+                    'model': model_name,
+                    'messages': [
+                        {
+                            'role': 'system',
+                            'content': (
+                                '你是严谨的中文内容写作助手。必须且只能输出一个合法、完整闭合的纯 JSON 对象，'
+                                '严禁输出代码围栏、解释说明或工具调用；务必保证 title、cover、body、publish_copy、tags、comment_insights、fact_check 字段完整闭合。'
+                            ),
+                        },
+                        {
+                            'role': 'user',
+                            'content': (
+                                writer_user_prompt
+                                + '\n\n【重要格式纠偏】请直接输出单个合法且完整闭合的 JSON 对象（以 { 开头、} 结尾，不加 ```json 围栏）；'
+                                'comment_insights、fact_check 与 extras 保持简洁（各不超过200字），避免输出过长被截断。'
+                            ),
+                        },
+                    ],
+                    'max_tokens': max(output_max_tokens, 8000),
+                }
+                if not any(tok in model_lower for tok in ('o1-', 'o3-', 'o4-')):
+                    json_retry_body['temperature'] = 0.6
+                if urlsplit(endpoint).hostname == 'api.apikey.fan':
+                    json_retry_body['response_format'] = {'type': 'json_object'}
+                    if is_reasoning_model:
+                        json_retry_body['thinking'] = {'type': 'disabled'}
+                try:
+                    j_retry_resp = _post_writer_completion(
+                        app,
+                        base_url=config['base_url'],
+                        api_key=key,
+                        model_name=model_name,
+                        request_body=json_retry_body,
+                        job_id=job_id,
+                        owner_id=owner_id,
+                        lease_until=lease_until,
+                        session_factory=Session,
+                        progress_on_retry=72,
+                    )
+                    j_retry_resp.raise_for_status()
+                    retry_text = model_body(j_retry_resp, structured=True, model_name=model_name)
+                    parsed = parse_output(retry_text, ctx['skill'])
+                    body = retry_text
+                except Exception:
+                    raise ModelResponseError(str(first_parse_exc)) from first_parse_exc
             src_hashtags = ctx.get('source_hashtags') or ()
             if (
                 src_hashtags
