@@ -2366,7 +2366,6 @@ export default function CrmCustomers(
                                   </option>
                                 ))}
                               </select>
-                              <ChevronDown size={11} className="crm-hl-select-caret" />
                             </label>
                           </>
                         );
