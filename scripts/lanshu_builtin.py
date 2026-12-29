@@ -489,21 +489,25 @@ def _render_frame(
             fallback_items = points if points else list(wrap((summary,), fonts['body'], card[2] - card[0] - int(160 * s)))[:3]
             step_entries = [(i + 1, '', item, None) for i, item in enumerate(fallback_items[:4])]
         outro_text = (
-            f'我是{persona_name}，{persona_role}，欢迎前来咨询。' if (persona_name and persona_role)
-            else f'我是{persona_name}，欢迎前来咨询。' if persona_name
-            else f'我是{persona_role}，欢迎前来咨询。' if persona_role
+            f'我是{persona_name}，{persona_role}。' if (persona_name and persona_role)
+            else f'我是{persona_name}。' if persona_name
+            else f'我是{persona_role}。' if persona_role
             else ''
         )
         show_outro = bool((kind == 'close' or layout == 'summary') and outro_text)
         # If this closing card IS the dedicated boss outro beat, render a clean centered gold-framed business outro card
         only_outro_beat = show_outro and (
             not step_entries
-            or (len(step_entries) == 1 and ('欢迎前来咨询' in step_entries[0][2] or (persona_name and f'我是{persona_name}' in step_entries[0][2])))
+            or (len(step_entries) == 1 and (
+                '欢迎前来咨询' in step_entries[0][2]
+                or (persona_name and f'我是{persona_name}' in step_entries[0][2])
+                or (persona_role and f'我是{persona_role}' in step_entries[0][2])
+            ))
         )
         if only_outro_beat:
             cx_card = (card[0] + card[2]) // 2
             cy_card = (card[1] + card[3]) // 2
-            ow, oh = int(1120 * s), int(380 * s)
+            ow, oh = int(1120 * s), int(340 * s)
             ox0, oy0, ox1, oy1 = cx_card - ow // 2, cy_card - oh // 2, cx_card + ow // 2, cy_card + oh // 2
             olay = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
             od = ImageDraw.Draw(olay)
@@ -515,16 +519,12 @@ def _render_frame(
                                  radius=int(16 * s), outline=(255, 240, 186, 175), width=1)
             canvas = Image.alpha_composite(canvas.convert('RGBA'), olay).convert('RGB')
             draw = ImageDraw.Draw(canvas)
-            head_txt = f'我是{persona_name}' if persona_name else '专业咨询'
-            draw.text((cx_card, oy0 + int(102 * s)), head_txt, font=fonts['h1'], fill=(255, 226, 132), anchor='mm')
-            if persona_role:
-                draw.text((cx_card, oy0 + int(196 * s)), persona_role, font=fonts['h2'], fill=(244, 248, 255), anchor='mm')
-            pill_w, pill_h = int(280 * s), int(62 * s)
-            draw.rounded_rectangle(
-                (cx_card - pill_w // 2, oy0 + int(266 * s), cx_card + pill_w // 2, oy0 + int(266 * s) + pill_h),
-                radius=int(14 * s), fill=(248, 200, 76), outline=(255, 244, 198), width=2,
-            )
-            draw.text((cx_card, oy0 + int(266 * s) + pill_h // 2), '欢迎前来咨询', font=fonts['meta'], fill=(26, 18, 10), anchor='mm')
+            head_txt = f'我是{persona_name}' if persona_name else f'我是{persona_role}'
+            if persona_name and persona_role:
+                draw.text((cx_card, oy0 + int(124 * s)), head_txt, font=fonts['h1'], fill=(255, 226, 132), anchor='mm')
+                draw.text((cx_card, oy0 + int(226 * s)), persona_role, font=fonts['h2'], fill=(244, 248, 255), anchor='mm')
+            else:
+                draw.text((cx_card, oy0 + oh // 2), head_txt, font=fonts['h1'], fill=(255, 226, 132), anchor='mm')
             bottom_reserve = 0
             step_entries = []
         else:

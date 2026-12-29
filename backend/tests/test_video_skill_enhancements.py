@@ -270,9 +270,11 @@ def test_pixel_media_pipeline_runs_script_orchestration_persona_and_matched_cove
     job_id = resp.json()['id']
     assert pixel_media.run_once(app)
 
-    # Verify Requirement 5 (script orchestrated BEFORE narration/generate) + fixed boss outro appended
+    # Verify Requirement 5 (script orchestrated BEFORE narration/generate) + fixed boss outro appended (identity only, no consultation CTA)
     assert seen_generate['body'].startswith(polished_text)
-    assert seen_generate['body'].endswith('我是张总，9年家庭保障独立顾问，欢迎前来咨询。')
+    assert seen_generate['body'].endswith('我是张总，9年家庭保障独立顾问。')
+    assert '欢迎前来咨询' not in seen_generate['body']
+    assert '欢迎咨询' not in seen_generate['body']
     assert '错乱句' in seen_generate['raw_body']
     assert seen_generate['orch_file_exists'] is True
     assert seen_generate['orch_data']['applied'] is True
@@ -605,7 +607,9 @@ def test_owner_outro_and_unified_step_paragraph_storyboard():
     from scripts import video_story
     persona = {'name': '张总', 'role': '9年家庭风险保障独立顾问', 'display': '张总 · 9年家庭风险保障独立顾问'}
     outro = video_director.build_owner_outro_line(persona)
-    assert outro == '我是张总，9年家庭风险保障独立顾问，欢迎前来咨询。'
+    assert outro == '我是张总，9年家庭风险保障独立顾问。'
+    assert '欢迎前来咨询' not in outro
+    assert video_director.build_owner_outro_line({'name': '张总'}) == '我是张总。'
 
     body = (
         '爸妈有糖尿病，就只能买防癌险吗？\n\n'
@@ -644,7 +648,8 @@ def test_owner_outro_and_unified_step_paragraph_storyboard():
     assert all(b['layout'] == 'steps' for b in five_beats)
     assert len({b['scene_bg'] for b in five_beats}) == 1
     assert sb['beats'][-1]['layout'] == 'summary'
-    assert '欢迎前来咨询' in sb['beats'][-1]['text']
+    assert '我是张总' in sb['beats'][-1]['text']
+    assert '欢迎前来咨询' not in sb['beats'][-1]['text']
 
 
 def test_console_no_scanline_mask_and_gold_namecard_outro_render(tmp_path):

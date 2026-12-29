@@ -740,11 +740,11 @@ def _build_outro_line(persona: dict | None) -> str:
     name = display_text(persona.get('name') or '')[:12]
     role = display_text(persona.get('role') or '')[:18]
     if name and role:
-        return f'我是{name}，{role}，欢迎前来咨询。'
+        return f'我是{name}，{role}。'
     if name:
-        return f'我是{name}，欢迎前来咨询。'
+        return f'我是{name}。'
     if role:
-        return f'我是{role}，欢迎前来咨询。'
+        return f'我是{role}。'
     return ''
 
 
@@ -1223,7 +1223,7 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                 else:  # summary
                     if effective_outro:
                         a, s = px.pop_k(t, start + 0.08)
-                        card_w, card_h = 1120, 390
+                        card_w, card_h = 1120, 340
                         cx0, cy0 = cx - card_w // 2, 468 - card_h // 2
                         cx1, cy1 = cx0 + card_w, cy0 + card_h
                         olay = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
@@ -1234,11 +1234,12 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                         od.rounded_rectangle((cx0 + 6, cy0 + 6, cx1 - 6, cy1 - 6), radius=16,
                                              outline=(255, 240, 186, int(170 * a)), width=1)
                         canvas.alpha_composite(olay)
-                        heading_txt = f'我是{persona_name}' if persona_name else '专业咨询'
-                        px.put(canvas, px.txt(heading_txt, 56, (255, 226, 132), stroke=2), cx, cy0 + 104, a, s)
-                        if persona_role:
-                            px.put(canvas, px.txt(persona_role, 36, (244, 248, 255), stroke=1), cx, cy0 + 196, a)
-                        _draw_pill_badge(px, canvas, cx, cy0 + 298, '欢迎前来咨询', (248, 200, 76), (26, 18, 10), font_size=32)
+                        heading_txt = f'我是{persona_name}' if persona_name else f'我是{persona_role}'
+                        if persona_name and persona_role:
+                            px.put(canvas, px.txt(heading_txt, 56, (255, 226, 132), stroke=2), cx, cy0 + 124, a, s)
+                            px.put(canvas, px.txt(persona_role, 36, (244, 248, 255), stroke=1), cx, cy0 + 226, a)
+                        else:
+                            px.put(canvas, px.txt(heading_txt, 56, (255, 226, 132), stroke=2), cx, cy0 + card_h // 2, a, s)
                     else:
                         trophy = px.ICONS.get('trophy') or icon_hi
                         px.card(canvas, t, start + 0.1, cx, 324, f'成就解锁 · {focus[:12]}', size=40, w=960, h=180,
@@ -1418,7 +1419,7 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                 else:  # summary
                     if effective_outro:
                         a, s = px.pop_k(t, start + 0.08)
-                        card_w, card_h = px.W - 80, 360
+                        card_w, card_h = px.W - 80, 310
                         cx0, cy0 = cx - card_w // 2, 466 - card_h // 2
                         cx1, cy1 = cx0 + card_w, cy0 + card_h
                         olay = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
@@ -1429,12 +1430,13 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                         od.rounded_rectangle((cx0 + 5, cy0 + 5, cx1 - 5, cy1 - 5), radius=14,
                                              outline=(255, 240, 186, int(170 * a)), width=1)
                         canvas.alpha_composite(olay)
-                        heading_txt = f'我是{persona_name}' if persona_name else '专业咨询'
-                        px.put(canvas, px.txt(heading_txt, 42, (255, 226, 132), stroke=2), cx, cy0 + 86, a, s)
-                        if persona_role:
-                            title_block(px, canvas, persona_role, cx, cy0 + 178, card_w - 72, 28,
+                        heading_txt = f'我是{persona_name}' if persona_name else f'我是{persona_role}'
+                        if persona_name and persona_role:
+                            px.put(canvas, px.txt(heading_txt, 42, (255, 226, 132), stroke=2), cx, cy0 + 106, a, s)
+                            title_block(px, canvas, persona_role, cx, cy0 + 206, card_w - 72, 28,
                                         color=(244, 248, 255), stroke=1, max_rows=2)
-                        _draw_pill_badge(px, canvas, cx, cy0 + 280, '欢迎前来咨询', (248, 200, 76), (26, 18, 10), font_size=26)
+                        else:
+                            px.put(canvas, px.txt(heading_txt, 42, (255, 226, 132), stroke=2), cx, cy0 + card_h // 2, a, s)
                     else:
                         trophy = px.ICONS.get('trophy') or icon_hi
                         px.card(canvas, t, start + 0.1, cx, 326, f'成就解锁 · {focus[:10]}', size=30, w=px.W - 92, h=154,

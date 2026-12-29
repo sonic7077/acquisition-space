@@ -615,11 +615,11 @@
         return { el: row, badge: badgeEl, at: stepAt };
       });
       const outroText = personaName && personaRole
-        ? `我是${personaName}，${personaRole}，欢迎前来咨询。`
+        ? `我是${personaName}，${personaRole}。`
         : personaName
-          ? `我是${personaName}，欢迎前来咨询。`
+          ? `我是${personaName}。`
           : personaRole
-            ? `我是${personaRole}，欢迎前来咨询。`
+            ? `我是${personaRole}。`
             : "";
       let footerEl = null;
       if (data.layout === "summary" && outroText) {

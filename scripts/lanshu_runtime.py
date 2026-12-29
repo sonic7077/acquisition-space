@@ -476,9 +476,9 @@ def make_story(title, captions, storyboard, duration, emphasis="", aligned_words
     persona_role = str(persona_dict.get("role") or "").strip() if persona_dict else ""
     persona_display = str(persona_dict.get("display") or "").strip() if persona_dict else ""
     outro_tagline = (
-        f"我是{persona_name}，{persona_role}，欢迎前来咨询。" if (persona_name and persona_role)
-        else f"我是{persona_name}，欢迎前来咨询。" if persona_name
-        else f"我是{persona_role}，欢迎前来咨询。" if persona_role
+        f"我是{persona_name}，{persona_role}。" if (persona_name and persona_role)
+        else f"我是{persona_name}。" if persona_name
+        else f"我是{persona_role}。" if persona_role
         else lines[-1]["text"][:28]
     )
     story = {

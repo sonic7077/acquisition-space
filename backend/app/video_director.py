@@ -111,17 +111,17 @@ def extract_owner_persona(title: str, text: str) -> dict[str, str] | None:
 
 
 def build_owner_outro_line(owner_persona: dict[str, str] | None) -> str:
-    """Build the standardized closing self-introduction line from 老板说明书."""
+    """Build the standardized closing self-introduction line from 老板说明书 (identity only, no sales CTA)."""
     if not isinstance(owner_persona, dict):
         return ''
     name = re.sub(r'\s+', '', str(owner_persona.get('name') or '')).strip('·•-—|｜/:："\'「」 ')
     role = re.sub(r'\s+', '', str(owner_persona.get('role') or '')).strip('·•-—|｜/:："\'「」 ')
     if name and role:
-        return f'我是{name}，{role}，欢迎前来咨询。'
+        return f'我是{name}，{role}。'
     if name:
-        return f'我是{name}，欢迎前来咨询。'
+        return f'我是{name}。'
     if role:
-        return f'我是{role}，欢迎前来咨询。'
+        return f'我是{role}。'
     return ''
 
 
@@ -133,9 +133,16 @@ def append_owner_outro(body: str, owner_persona: dict[str, str] | None) -> str:
         return clean_body
     if not clean_body:
         return outro
+    # Strip any legacy trailing "欢迎前来咨询" / "欢迎咨询" CTA if already present at the tail
+    clean_body = re.sub(r'[，,。\s]*欢迎(?:前来)?咨询[。！!？?]*\s*$', '。', clean_body).strip()
     tail = clean_body[-80:]
-    name = str((owner_persona or {}).get('name') or '').strip()
-    if '欢迎前来咨询' in tail and (not name or name in tail):
+    name = re.sub(r'\s+', '', str((owner_persona or {}).get('name') or '')).strip('·•-—|｜/:："\'「」 ')
+    role = re.sub(r'\s+', '', str((owner_persona or {}).get('role') or '')).strip('·•-—|｜/:："\'「」 ')
+    if (
+        outro.rstrip('。') in tail
+        or (name and f'我是{name}' in tail)
+        or (not name and role and f'我是{role}' in tail)
+    ):
         return clean_body
     if clean_body[-1] not in '。！？!?':
         clean_body = clean_body + '。'
@@ -502,7 +509,7 @@ def direct_storyboard(
         '5. `headline` 控制在 6–14 字，直击痛点/结论；`subline` 10–22 字；`stamp` 2–4 字短印章（如 避坑/核心/实测/对比/结论）。\n'
         '6. `scene_bg` 从 city/study/chalk/classroom/stage/street/live/hall/chasm/land/calendar 中选择最契合语境的场景。\n'
         '7. 严格遵循用户的导演/调整提示词（若用户要求某类图表、指定某段版式、重点词、节奏或配色倾向，必须逐条硬性落地）。\n'
-        '8. 若输入包含 `owner_persona`（来自《老板说明书》的名称与角色），左上角已由系统固定展示金色名片；结尾拍（summary）需自然承接片尾固定自我介绍（如“我是xxx，xxx，欢迎前来咨询”）。\n'
+        '8. 若输入包含 `owner_persona`（来自《老板说明书》的名称与角色），左上角已由系统固定展示金色名片；结尾拍（summary）需自然承接片尾固定自我介绍（如“我是xxx，xxx”，严禁添加“欢迎前来咨询”或“欢迎咨询”等推销引导语）。\n'
         f'{hard_directive_block}'
         '输出 JSON 结构：\n'
         '{"chapters":[{"title":"4-10字章名","start":0.0}],'
