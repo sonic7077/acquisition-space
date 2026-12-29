@@ -261,7 +261,7 @@ export default function AiCoverPanel({
       {!cfg && !error && <CartoonLoading compact text="正在读取封面生图配置，请稍等…" />}
       {cfg && !cfg.image_generation_enabled && (
         <p className="muted" role="status" style={{ margin: 0, fontSize: 12 }}>
-          暂未启用封面生图服务，请联系管理员在「系统设置 → 封面生图」配置并启用后使用。
+          暂未启用封面生图服务，请联系管理员在「系统设置 → AI模型 → 封面生图」配置并启用后使用。
         </p>
       )}
       {cfg?.image_generation_enabled && (

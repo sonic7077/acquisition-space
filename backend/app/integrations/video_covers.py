@@ -625,7 +625,7 @@ def generate_wechat_images(
         key = secrets.decrypt(config.get('api_key_encrypted'))
         model = (config.get('model') or '').strip()
         if not key or not model:
-            raise IntegrationError('请管理员先在「系统设置 → 封面生图」填写模型名称和 API Key')
+            raise IntegrationError('请管理员先在「系统设置 → AI模型 → 封面生图」填写模型名称和 API Key')
         timeout = httpx.Timeout(
             READ_TIMEOUT_SECONDS,
             connect=CONNECT_TIMEOUT_SECONDS,

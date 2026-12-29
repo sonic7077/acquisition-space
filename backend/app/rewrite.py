@@ -11,7 +11,7 @@ from .db import Record,as_record,live_record,now
 from .security import can_record, require_ip, require_record
 from .knowledge import writer_knowledge_documents
 from .writer_profiles import CONTENT_SKILLS, FORMAT_REFERENCE_HEADING, get_writer, revision
-from .writing import DRAFT_LIMITS, ORAL_SKILLS, PUBLISH_COPY_INSTRUCTION, attach_knowledge, build_context, is_generic_draft, length_instruction, reference_context, relative_length_ranges, video_publish_copy
+from .writing import DRAFT_LIMITS, ORAL_SKILLS, PUBLISH_COPY_INSTRUCTION, attach_knowledge, build_context, is_generic_draft, length_instruction, reference_context, relative_length_ranges, resolve_writer_model_config, video_publish_copy
 from .demand_analysis import attach_demand, labels
 from .career_growth import is_koubo_route_locked
 from .writer_learning import attach_learning
@@ -351,7 +351,7 @@ def register(app,get_db,current,audit):
                 require_record(db, user, job)
                 return _job_for_rewrite_dialog(job, user)
         ctx=assemble(db,user,row,data)
-        config=db.get(Record,'system-settings');model=config.payload.get('model',{}) if config else {}
+        config=db.get(Record,'system-settings');model=resolve_writer_model_config(config.payload if config else {}, skill=ctx.get('skill'))
         if not model.get('enabled') or not all(model.get(k) for k in ('base_url','model','api_key_encrypted')):raise HTTPException(409,'管理员尚未启用模型配置，可先预览或导出改编提示包')
         queued_at = now()
         job_payload = {

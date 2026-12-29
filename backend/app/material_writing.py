@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from .db import Record, as_record, live_record, now
 from .security import require_ip, require_record, can_record
-from .writing import ORAL_SKILLS, SKILLS, build_context, reference_context, relative_length_ranges, review_word_limit
+from .writing import ORAL_SKILLS, SKILLS, build_context, reference_context, relative_length_ranges, resolve_writer_model_config, review_word_limit
 from .writer_profiles import get_writer, CONTENT_SKILLS
 from .default_writers import PREFIX,builtin
 from .rewrite import writer_context
@@ -394,7 +394,7 @@ def register(app,get_db,current,audit):
             material = db.get(Record,key)
             if data.reference.strip() or video_identity(material.payload):
                 raise HTTPException(422, '请先填写并确认对标逐字稿，再提交口播改写')
-        settings=db.get(Record,'system-settings');model=settings.payload.get('model',{}) if settings else {}
+        settings=db.get(Record,'system-settings');model=resolve_writer_model_config(settings.payload if settings else {}, skill=ctx.get('skill'))
         if not model.get('enabled') or not all(model.get(k) for k in ('base_url','model','api_key_encrypted')):raise HTTPException(409,'管理员尚未启用模型，可先预览或导出提示包')
         job_payload={'status':'queued','context':ctx,'attempts':0,'request_id':data.request_id,'input_hash':digest}
         credits_svc = getattr(app.state, 'credits', None)

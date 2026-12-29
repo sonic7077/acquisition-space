@@ -496,7 +496,7 @@ def create_app(data_dir=None):
 
     def setting_data(db):
         row = db.get(Record, 'system-settings')
-        return row.payload if row else {'model': {}, 'vision': {}, 'feishu': {'url': default_feishu_url()}, 'collection': {}, 'transcription': {}, 'wechat': {}, 'executor': {}, 'rules': {'overlap_min': 8, 'overlap_max': .08}}
+        return row.payload if row else {'model': {}, 'copywriting': {}, 'vision': {}, 'image_generation': {}, 'feishu': {'url': default_feishu_url()}, 'collection': {}, 'transcription': {}, 'wechat': {}, 'executor': {}, 'rules': {'overlap_min': 8, 'overlap_max': .08}}
 
     def mask_settings(data):
         normalized = dict(data)
@@ -951,6 +951,7 @@ def create_app(data_dir=None):
         admin_only(user)
         fields = {
             'model': {'base_url', 'model', 'api_key', 'enabled'},
+            'copywriting': {'base_url', 'model', 'api_key', 'enabled'},
             'vision': {'base_url', 'model', 'api_key', 'enabled'},
             'feishu': {'url', 'app_id', 'app_secret', 'enabled', 'authors_table_id', 'works_table_id', 'comments_table_id', 'field_mapping', 'auth_mode'},
             'collection': {
@@ -1039,7 +1040,7 @@ def create_app(data_dir=None):
                     raise HTTPException(422, '禅境音色来源须为 0（公共音色）或 1（定制音色）')
                 if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled', 'path_style', 'direct_upload', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'account_active_probe_interval_minutes', 'draft_retry_max', 'draft_retry_interval_minutes', 'voice_source') and val is not None and (not isinstance(val, str) or len(val) > 10000):
                     raise HTTPException(422, '配置字段必须为文本且不超过10000字符')
-                if section in ('model', 'vision', 'transcription', 'framevideo', 'chanjing_agent', 'minimax_tts', 'wechat', 'oss') and isinstance(val, str):
+                if section in ('model', 'copywriting', 'vision', 'image_generation', 'transcription', 'framevideo', 'chanjing_agent', 'minimax_tts', 'wechat', 'oss') and isinstance(val, str):
                     val = val.strip()
                 if section == 'chanjing_agent' and key in ('app_id', 'secret_key'):
                     shared = dict(value.get('framevideo') or {})
@@ -1136,6 +1137,9 @@ def create_app(data_dir=None):
         model_url = (value.get('model', {}).get('base_url') or '').strip()
         if model_url:
             _validate_http_service_url(model_url, '模型服务地址')
+        copywriting_url = (value.get('copywriting', {}).get('base_url') or '').strip()
+        if copywriting_url:
+            _validate_http_service_url(copywriting_url, '文案转写模型服务地址')
         vision_url = (value.get('vision', {}).get('base_url') or '').strip()
         if vision_url:
             _validate_http_service_url(vision_url, '视觉识别 OCR 服务地址')
@@ -1146,7 +1150,7 @@ def create_app(data_dir=None):
         if 'transcription' in data and transcription_model and _is_non_asr_chat_model(transcription_model):
             raise HTTPException(
                 422,
-                '语音转写仅支持兼容 /audio/transcriptions 的语音模型（如 whisper-1），请勿填入纯对话或视觉模型；图片 OCR 请配置在「视觉识别 OCR」中',
+                '语音转写仅支持兼容 /audio/transcriptions 的语音模型（如 whisper-1），请勿填入纯对话或视觉模型；图片 OCR 请配置在「AI模型 → 视觉识别 OCR」中',
             )
         if value.get('collection', {}).get('base_url') not in (None, '', 'https://api.tikhub.dev', 'https://api.tikhub.io'):
             raise HTTPException(422, 'TikHub服务地址须为 https://api.tikhub.dev（国内加速）或 https://api.tikhub.io（国际线路）')
@@ -2111,8 +2115,9 @@ def create_app(data_dir=None):
 
     @app.post('/api/writing/generate')
     def generate(data: ContextInput, user=Depends(current), db=Depends(get_db)):
+        from .writing import resolve_writer_model_config
         ctx = context(db, user, data)
-        model = setting_data(db).get('model', {})
+        model = resolve_writer_model_config(setting_data(db), skill=ctx.get('skill'))
         if not model.get('base_url') or not model.get('model') or not model.get('api_key_encrypted') or not model.get('enabled'):
             raise HTTPException(409, '管理员尚未启用模型配置；可先导出写作上下文包')
         job_payload = {'status': 'queued', 'context': ctx, 'attempts': 0}

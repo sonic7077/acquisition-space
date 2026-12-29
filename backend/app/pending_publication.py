@@ -18,7 +18,7 @@ from .pixel_media import SHORT_SKILLS, package_assets, package_for
 from .rewrite import writer_context
 from .security import can_record, require_record
 from .writer_profiles import CONTENT_SKILLS
-from .writing import build_context
+from .writing import build_context, resolve_writer_model_config
 
 PublishSkill = Literal['original-video-writer', 'gzh-writer', 'tietu-writer', 'moments-writer']
 
@@ -367,7 +367,7 @@ def register(app, get_db, current, audit, review_image_fields):
         remaining = requested.keys() - existing.keys()
         if remaining:
             settings = db.get(Record, 'system-settings')
-            model = settings.payload.get('model', {}) if settings else {}
+            model = resolve_writer_model_config(settings.payload if settings else {}, skill=next(iter(remaining), None))
             if not model.get('enabled') or not all(model.get(field) for field in ('base_url', 'model', 'api_key_encrypted')):
                 raise HTTPException(409, '管理员尚未启用模型配置')
             writer = rendition_writer(db, user, draft)

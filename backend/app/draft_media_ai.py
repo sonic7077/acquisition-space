@@ -862,7 +862,7 @@ def register(app, get_db, current, audit):
             raise HTTPException(422, '请至少选择生成公众号封面或 1 张正文配图')
         cfg = _image_cfg(db)
         if not _image_gen_ready(cfg):
-            raise HTTPException(409, '请管理员先在「系统设置 → 封面生图」启用并配置生图服务')
+            raise HTTPException(409, '请管理员先在「系统设置 → AI模型 → 封面生图」启用并配置生图服务')
         existing = _latest_wechat_job(db, draft_id, data.version)
         if existing and existing.payload.get('status') in ('queued', 'running'):
             return {'job': _job_view(existing)}
@@ -937,7 +937,7 @@ def register(app, get_db, current, audit):
         media_type = _resolve_cover_media_type(draft.payload or {}, data.media_type)
         cfg = _image_cfg(db)
         if not _image_gen_ready(cfg):
-            raise HTTPException(409, '请管理员先在「系统设置 → 封面生图」启用并配置生图服务')
+            raise HTTPException(409, '请管理员先在「系统设置 → AI模型 → 封面生图」启用并配置生图服务')
         existing = _latest_cover_job(db, draft_id, data.version)
         if existing and existing.payload.get('status') in ('queued', 'running'):
             return {'job': _cover_job_view(existing)}

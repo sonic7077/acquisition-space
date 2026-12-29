@@ -128,25 +128,80 @@ function buildDiscoveryDraft(discoveryCfg: Row | null | undefined): Record<strin
   }
   return out;
 }
-const CONFIG: Record<
-  string,
-  { name: string; desc: string; fields: [string, string, string?][] }
-> = {
-  model: {
-    name: "AI模型",
-    desc: "兼容Chat Completions接口；密钥仅在服务端使用。",
+const AI_MODEL_SUBTABS: ReadonlyArray<{
+  key: "model" | "copywriting" | "vision" | "image_generation";
+  name: string;
+  shortLabel: string;
+  desc: string;
+  enableLabel: string;
+  modelPlaceholder: string;
+  fields: [string, string, string?][];
+}> = [
+  {
+    key: "model",
+    name: "通用与 CRM 模型（主模型）",
+    shortLabel: "通用与 CRM",
+    desc: "负责 CRM 逐日跟进与保单抽取、审稿一键改稿、搜词联想校准、评论需求分析、视频分镜与规则进化，同时作为未单独启用子分类的兜底模型。",
+    enableLabel: "启用通用与 CRM 主模型（全站其余 AI 能力调用此服务）",
+    modelPlaceholder: "例如 gpt-6.2-sol（推荐）或 deepseek-flash",
     fields: [
       ["base_url", "服务地址（包含 /v1）"],
       ["model", "模型名称"],
       ["api_key", "API Key", "password"],
     ],
   },
-  vision: {
+  {
+    key: "copywriting",
+    name: "文案转写模型",
+    shortLabel: "文案转写",
+    desc: "专用于爆款口播复写、去 AI 味两阶段写手成稿；留空或取消启用时自动复用「通用与 CRM 模型」。",
+    enableLabel: "启用独立文案转写模型（推荐 deepseek-flash；关闭时复用通用主模型）",
+    modelPlaceholder: "例如 deepseek-flash（推荐）或 gpt-6.2-sol",
+    fields: [
+      ["base_url", "服务地址（包含 /v1）"],
+      ["model", "文案模型名称"],
+      ["api_key", "API Key", "password"],
+    ],
+  },
+  {
+    key: "vision",
     name: "视觉识别 OCR",
-    desc: "专用于 CRM 体检报告、扫描 PDF 与保单图片文字识别；留空或未启用时自动复用「AI模型」（推荐 deepseek-flash 或 gpt-6.1-terra），与语音转写完全解耦。",
+    shortLabel: "视觉识别 OCR",
+    desc: "专用于 CRM 体检报告、扫描 PDF 与保单图片的高精度文字识别；留空或取消启用时自动复用「通用与 CRM 模型」，与语音转写完全解耦。",
+    enableLabel: "启用独立视觉识别模型（推荐 deepseek-flash 或 gpt-6.1-terra；关闭时复用通用主模型）",
+    modelPlaceholder: "例如 deepseek-flash、gpt-6.1-terra 或 gpt-6.3-astra",
     fields: [
       ["base_url", "服务地址（包含 /v1）"],
       ["model", "视觉模型名称"],
+      ["api_key", "API Key", "password"],
+    ],
+  },
+  {
+    key: "image_generation",
+    name: "封面生图",
+    shortLabel: "封面生图",
+    desc: "根据已审稿件生成高清竖版和横版宣传封面及图文配图。兼容 /images/generations，密钥仅由服务端使用。",
+    enableLabel: "启用封面生图（需兼容 /images/generations 的生图模型，如 gpt-image-2.6-sunburst）",
+    modelPlaceholder: "例如 gpt-image-2.6-sunburst 或 gpt-image-2.6-flare",
+    fields: [
+      ["base_url", "服务地址（包含 /v1）"],
+      ["model", "生图模型"],
+      ["api_key", "API Key", "password"],
+    ],
+  },
+];
+const AI_SUBTAB_KEY_SET = new Set<string>(AI_MODEL_SUBTABS.map((s) => s.key));
+
+const CONFIG: Record<
+  string,
+  { name: string; desc: string; fields: [string, string, string?][] }
+> = {
+  model: {
+    name: "AI模型",
+    desc: "统一分类管理通用与 CRM 模型、文案转写、视觉识别 OCR 及封面生图模型；密钥仅加密保存在服务端。",
+    fields: [
+      ["base_url", "服务地址（包含 /v1）"],
+      ["model", "模型名称"],
       ["api_key", "API Key", "password"],
     ],
   },
@@ -189,11 +244,6 @@ const CONFIG: Record<
     name: "像素视频",
     desc: "生成像素风短视频与双比例封面。视频配音支持使用「音频配置」，或使用已在「数字人」中通过 API 测试开通的禅境音频。",
     fields: [],
-  },
-  image_generation: {
-    name: "封面生图",
-    desc: "根据已审稿件生成高清竖版和横版宣传封面。兼容 /images/generations，密钥仅由服务端使用。",
-    fields: [["base_url", "服务地址（包含 /v1）"], ["model", "生图模型"], ["api_key", "API Key", "password"]],
   },
   framevideo: {
     name: "数字人",
@@ -283,12 +333,18 @@ const CONFIG: Record<
 };
 function resolveSettingsTab(initialTab?: string) {
   if (initialTab === "chanjing_agent") return "framevideo";
+  if (initialTab && AI_SUBTAB_KEY_SET.has(initialTab)) return "model";
   return initialTab && CONFIG[initialTab] ? initialTab : "model";
+}
+function resolveAiSubTab(initialTab?: string): "model" | "copywriting" | "vision" | "image_generation" {
+  if (initialTab === "copywriting" || initialTab === "vision" || initialTab === "image_generation") return initialTab;
+  return "model";
 }
 
 export default function SettingsPage(c: Ctx & { initialTab?: string }) {
   const [settings, setSettings] = useState<Row | null>(null),
     [tab, setTab] = useState(() => resolveSettingsTab(c.initialTab)),
+    [aiSubTab, setAiSubTab] = useState<"model" | "copywriting" | "vision" | "image_generation">(() => resolveAiSubTab(c.initialTab)),
     [busy, setBusy] = useState(false),
     [schema,setSchema] = useState<Row|null>(null),
     [syncPreview,setSyncPreview] = useState<Row|null>(null),
@@ -310,14 +366,19 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
     [ossBackupResult, setOssBackupResult] = useState<Row | null>(null),
     [ossActionBusy, setOssActionBusy] = useState(false);
   const isChanjing = tab === "framevideo";
+  const isAiModelTab = tab === "model";
+  const activeAiSpec = AI_MODEL_SUBTABS.find((s) => s.key === aiSubTab) || AI_MODEL_SUBTABS[0];
+  const effectiveSection = isAiModelTab ? activeAiSpec.key : tab;
+  const activeFields = isAiModelTab ? activeAiSpec.fields : CONFIG[tab].fields;
   useEffect(() => {
     if (settings?.discovery) {
       setDiscoveryDraft(buildDiscoveryDraft(settings.discovery));
     }
   }, [settings?.discovery]);
   useEffect(() => {
-    if (c.initialTab === "chanjing_agent" || (c.initialTab && CONFIG[c.initialTab])) {
+    if (c.initialTab === "chanjing_agent" || (c.initialTab && (CONFIG[c.initialTab] || AI_SUBTAB_KEY_SET.has(c.initialTab)))) {
       setTab(resolveSettingsTab(c.initialTab));
+      if (AI_SUBTAB_KEY_SET.has(c.initialTab)) setAiSubTab(resolveAiSubTab(c.initialTab));
     }
   }, [c.initialTab]);
   const loadNodes = () => api("/ops/nodes").then(setNodesInfo).catch(() => {});
@@ -505,12 +566,12 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
     try {
       await c.run(async () => {
         const clear: Row = {};
-        for (const [key, , type] of CONFIG[tab].fields) {
+        for (const [key, , type] of activeFields) {
           if (type === "password") clear[key] = null;
         }
         setSettings(await api("/settings", {
           method: "PUT",
-          body: JSON.stringify({ [tab]: clear }),
+          body: JSON.stringify({ [effectiveSection]: clear }),
         }));
         if (isChanjing) setConnectionCheck(previous => ({ ...previous, [tab]: null }));
       }, "该分组凭证已清除");
@@ -525,7 +586,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
     const f = new FormData(form),
       data: Row = {};
     if (tab !== "discovery") {
-      CONFIG[tab].fields.forEach(([key, , type]) => {
+      activeFields.forEach(([key, , type]) => {
         const v = f.get(key) as string;
         if (type === "password") {
           if (v) data[key] = v;
@@ -536,7 +597,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
         } else data[key] = key === "overlap_max" ? Number(v) / 100 : type === "number" ? Number(v) : v;
       });
     }
-    if (isChanjing || ["model","vision","collection","feishu","image_generation","minimax_tts","wechat","oss"].includes(tab)) data.enabled = f.get("enabled") === "on";
+    if (isChanjing || isAiModelTab || ["collection","feishu","minimax_tts","wechat","oss"].includes(tab)) data.enabled = f.get("enabled") === "on";
     if (tab === "collection") {
       data.backup_enabled = f.get("backup_enabled") === "on";
       const lowFanRules: Row = {};
@@ -606,7 +667,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
           framevideo: data,
           chanjing_agent: { enabled: Boolean(data.enabled) },
         }
-      : { [tab]: data };
+      : { [effectiveSection]: data };
     const result = await c.run(async () => {
       const s = await api("/settings", {
         method: "PUT",
@@ -614,7 +675,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
       });
       setSettings(s);
       return s;
-    }, isChanjing ? `${CONFIG[tab].name}设置已保存` : "配置已保存；保存不代表外部连接验证成功");
+    }, isChanjing ? `${CONFIG[tab].name}设置已保存` : isAiModelTab ? `${activeAiSpec.name}设置已保存` : "配置已保存；保存不代表外部连接验证成功");
     if (result) {
       form.reset();
       setSchema(null);
@@ -646,10 +707,84 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
         <Card title={CONFIG[tab].name} subtitle={CONFIG[tab].desc}>
           {settings ? (
             <form
-              key={tab === "discovery" ? "discovery-form" : tab + JSON.stringify(isChanjing ? [settings.framevideo, settings.chanjing_agent] : settings[tab])}
+              key={tab === "discovery" ? "discovery-form" : effectiveSection + JSON.stringify(isChanjing ? [settings.framevideo, settings.chanjing_agent] : settings[effectiveSection])}
               onSubmit={submit}
               className="settings-form"
             >
+              {isAiModelTab && (
+                <div
+                  data-testid="ai-model-category-tabs"
+                  style={{
+                    display: "grid",
+                    gap: 10,
+                    padding: "12px 14px",
+                    borderRadius: 10,
+                    background: "var(--surface-soft, #f8fafc)",
+                    border: "1px solid var(--line, #e2e8f0)",
+                  }}
+                >
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 8 }}>
+                    {AI_MODEL_SUBTABS.map((spec) => {
+                      const sec = settings[spec.key] || {};
+                      const active = aiSubTab === spec.key;
+                      const isReady = Boolean(sec.enabled && sec.model && sec.api_key_configured);
+                      const statusText = isReady
+                        ? String(sec.model)
+                        : spec.key === "model" || spec.key === "image_generation"
+                          ? (sec.model ? `${sec.model}（未启用）` : "未配置")
+                          : "复用通用主模型";
+                      return (
+                        <button
+                          key={spec.key}
+                          type="button"
+                          data-testid={`ai-subtab-${spec.key}`}
+                          onClick={() => setAiSubTab(spec.key)}
+                          style={{
+                            textAlign: "left",
+                            padding: "10px 12px",
+                            borderRadius: 8,
+                            border: active ? "1.5px solid #2563eb" : "1px solid #cbd5e1",
+                            background: active ? "#eff6ff" : "#ffffff",
+                            color: active ? "#1e3a8a" : "#334155",
+                            cursor: "pointer",
+                            display: "grid",
+                            gap: 4,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                            <strong style={{ fontSize: 13 }}>{spec.shortLabel}</strong>
+                            <span
+                              style={{
+                                width: 8,
+                                height: 8,
+                                borderRadius: "50%",
+                                background: isReady ? "#16a34a" : "#94a3b8",
+                                flexShrink: 0,
+                              }}
+                            />
+                          </div>
+                          <span
+                            style={{
+                              fontSize: 11.5,
+                              color: isReady ? "#15803d" : "#64748b",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                            title={statusText}
+                          >
+                            {statusText}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="muted" style={{ fontSize: 12, lineHeight: 1.55 }} data-testid="ai-subtab-desc">
+                    <strong>{activeAiSpec.name}：</strong>
+                    {activeAiSpec.desc}
+                  </div>
+                </div>
+              )}
               {tab === "discovery" && (
                 <div
                   data-testid="discovery-platform-tabs"
@@ -726,7 +861,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                   </div>
                 </div>
               )}
-              {CONFIG[tab].fields.map(([key, label, type]) => {
+              {activeFields.map(([key, label, type]) => {
                 if (tab === "discovery") {
                   const isIntField = DISCOVERY_INTEGER_KEYS.has(key);
                   const currentVal = discoveryDraft[discoveryPlat]?.[key] ?? String(DEFAULT_DISCOVERY_RULES_BY_PLATFORM[discoveryPlat]?.[key] ?? "");
@@ -758,7 +893,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                 const fullLabel =
                   label +
                   (type === "password"
-                    ? (settings[tab]?.[key + "_configured"] || (isChanjing && settings.chanjing_agent?.[key + "_configured"]))
+                    ? (settings[effectiveSection]?.[key + "_configured"] || (isChanjing && settings.chanjing_agent?.[key + "_configured"]))
                       ? " · 已配置"
                       : " · 未配置"
                     : "");
@@ -769,7 +904,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                       ? "AppSecret 寻找位置：登录微信公众平台（https://mp.weixin.qq.com）→ 左侧菜单「设置与开发 → 基本配置」→「公众号开发信息」→「开发者密码(AppSecret)」点击「启用 / 重置」并管理员扫码验证后复制保存（仅生成时明文展示一次）；同时记得在同一页「IP白名单」添加本系统服务器出口 IP。"
                       : "";
                 const control = type === "auth_mode" ? <select name={key} defaultValue={settings[tab]?.auth_mode||'app'}><option value="app">应用 App ID / App Secret</option><option value="cli">本机已授权飞书 CLI（无需复制密钥）</option></select> : type === "oss_provider" ? <select id={`sys-setting-${tab}-${key}`} name={key} defaultValue={settings.oss?.provider || "auto"}><option value="auto">自动识别（按 Endpoint 自动匹配阿里云 OSS / 腾讯云 COS / S3）</option><option value="aliyun_oss">阿里云 OSS（原生 V1 签名）</option><option value="tencent_cos">腾讯云 COS（AWS SigV4 兼容）</option><option value="s3_compatible">通用 S3 兼容（华为云 OBS / 火山 TOS / MinIO / R2）</option></select> : type === "tikhub_base_url" ? <select name={key} defaultValue={settings[tab]?.base_url || "https://api.tikhub.dev"}><option value="https://api.tikhub.dev">https://api.tikhub.dev（中国大陆加速线路，推荐）</option><option value="https://api.tikhub.io">https://api.tikhub.io（国际主线路）</option></select> : type === "backup_provider" ? <select name={key} defaultValue={settings[tab]?.backup_provider || "none"}><option value="none">不启用备源（仅使用 TikHub 双线路）</option><option value="justoneapi">JustOneAPI（极致数据 · 支持抖音/小红书）</option><option value="302ai">302.ai 工具 API（支持抖音/小红书）</option></select> : type === "minimax_model" ? <select name={key} defaultValue={settings[tab]?.model || "speech-2.8-hd"}><option value="speech-2.8-hd">高拟真标准版（推荐）</option><option value="speech-2.8-turbo">极速低延迟版</option><option value="speech-02-hd">经典高拟真版</option><option value="speech-02-turbo">经典极速版</option><option value="speech-2.6-hd">标准版 2.6</option><option value="speech-2.6-turbo">极速版 2.6</option></select> : type === "textarea" ? <textarea name={key} rows={5} defaultValue={settings[tab]?.[key] || ''} placeholder={'{"works":{"likes":"点赞数","author_id":"博主关联"}}'} /> : <input
-                    id={`sys-setting-${tab}-${key}`}
+                    id={`sys-setting-${effectiveSection}-${key}`}
                     name={key}
                     type={type === "int" || type === "float" ? "number" : (type || "text")}
                     step={tab === "discovery" || key === "overlap_max" || type === "float" ? "any" : type === "int" ? "1" : undefined}
@@ -780,26 +915,28 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                     defaultValue={
                       key === "overlap_max" ? Number(((settings.rules?.overlap_max ?? .08) * 100).toPrecision(15))
                       : key === "overlap_min" ? (settings.rules?.overlap_min ?? 8)
-                      : type === "password" ? "" : ((isChanjing && key === "app_id" ? (settings.framevideo?.app_id || settings.chanjing_agent?.app_id || "") : settings[tab]?.[key]) ?? (key === "base_url" && tab === "collection" ? "https://api.tikhub.dev" : key === "base_url" && tab === "minimax_tts" ? "https://api.minimaxi.com/v1" : key === "prefix" && tab === "oss" ? "acq" : key === "daily_budget" ? 100 : key === "prepublish_lead_minutes" ? 120 : key === "catchup_minutes" || key === "preflight_minutes" ? 30 : key === "draft_retry_max" ? 3 : key === "draft_retry_interval_minutes" ? 10 : key === "account_active_probe_interval_minutes" ? 60 : ""))
+                      : type === "password" ? "" : ((isChanjing && key === "app_id" ? (settings.framevideo?.app_id || settings.chanjing_agent?.app_id || "") : settings[effectiveSection]?.[key]) ?? (key === "base_url" && tab === "collection" ? "https://api.tikhub.dev" : key === "base_url" && tab === "minimax_tts" ? "https://api.minimaxi.com/v1" : key === "prefix" && tab === "oss" ? "acq" : key === "daily_budget" ? 100 : key === "prepublish_lead_minutes" ? 120 : key === "catchup_minutes" || key === "preflight_minutes" ? 30 : key === "draft_retry_max" ? 3 : key === "draft_retry_interval_minutes" ? 10 : key === "account_active_probe_interval_minutes" ? 60 : ""))
                     }
                     placeholder={
                       type === "password"
                         ? "留空保留原值，输入新值替换"
-                        : key === "backup_base_url"
-                          ? "例如 https://api.justoneapi.com 或 https://api.302.ai（留空自动填充）"
-                          : tab === "oss" && key === "bucket"
-                            ? "例如 acq-media-prod（腾讯云 COS 请带 APPID 后缀如 acq-1250000000）"
-                            : tab === "oss" && key === "endpoint"
-                              ? "例如 oss-cn-beijing.aliyuncs.com 或 cos.ap-shanghai.myqcloud.com"
-                              : tab === "oss" && key === "internal_endpoint"
-                                ? "同云同地域可填内网域名如 oss-cn-beijing-internal.aliyuncs.com，跨云请留空"
-                                : tab === "oss" && key === "public_domain"
-                                  ? "已绑定 CNAME/CDN 时填写（如 https://cdn.example.com），未绑定请留空"
-                                  : tab === "vision" && key === "model"
-                                    ? "例如 deepseek-flash、gpt-6.1-terra 或 gpt-6.3-astra（留空复用主 AI 模型）"
-                                    : tab === "transcription" && key === "model"
-                                      ? "仅填兼容 /audio/transcriptions 的模型如 whisper-1（无需云端兜底请留空）"
-                                      : undefined
+                        : isAiModelTab && key === "model"
+                          ? activeAiSpec.modelPlaceholder
+                          : isAiModelTab && key === "base_url"
+                            ? "例如 https://api.apikey.fan/v1"
+                            : key === "backup_base_url"
+                              ? "例如 https://api.justoneapi.com 或 https://api.302.ai（留空自动填充）"
+                              : tab === "oss" && key === "bucket"
+                                ? "例如 acq-media-prod（腾讯云 COS 请带 APPID 后缀如 acq-1250000000）"
+                                : tab === "oss" && key === "endpoint"
+                                  ? "例如 oss-cn-beijing.aliyuncs.com 或 cos.ap-shanghai.myqcloud.com"
+                                  : tab === "oss" && key === "internal_endpoint"
+                                    ? "同云同地域可填内网域名如 oss-cn-beijing-internal.aliyuncs.com，跨云请留空"
+                                    : tab === "oss" && key === "public_domain"
+                                      ? "已绑定 CNAME/CDN 时填写（如 https://cdn.example.com），未绑定请留空"
+                                      : tab === "transcription" && key === "model"
+                                        ? "仅填兼容 /audio/transcriptions 的模型如 whisper-1（无需云端兜底请留空）"
+                                        : undefined
                     }
                   />;
                 if (wechatTip) {
@@ -829,24 +966,14 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                   </Field>
                 );
               })}
-              {tab === "model" && (
+              {isAiModelTab && (
                 <label className="check-row">
                   <input
                     name="enabled"
                     type="checkbox"
-                    defaultChecked={settings.model?.enabled}
+                    defaultChecked={Boolean(settings[effectiveSection]?.enabled)}
                   />
-                  启用模型写作（提交任务后将调用此服务）
-                </label>
-              )}
-              {tab === "vision" && (
-                <label className="check-row">
-                  <input
-                    name="enabled"
-                    type="checkbox"
-                    defaultChecked={Boolean(settings.vision?.enabled)}
-                  />
-                  启用独立视觉识别模型（取消勾选或未配置时自动复用「AI模型」）
+                  {activeAiSpec.enableLabel}
                 </label>
               )}
               {['collection','feishu'].includes(tab) && <label className="check-row"><input name="enabled" type="checkbox" defaultChecked={settings[tab]?.enabled}/>{tab==='collection'?'启用采集服务（主源 TikHub）':'启用飞书同步（采集完成后自动同步三表）'}</label>}
@@ -989,9 +1116,6 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                   defaultChecked={settings.pixel_media?.enabled} />启用视频生成</label>
                 <p className="muted">音频合成支持使用「音频配置」，或在「数字人」通过连接测试开通禅境音频后直接选用。</p>
               </>}
-              {tab === "image_generation" && <label className="check-row">
-                <input name="enabled" type="checkbox" defaultChecked={settings.image_generation?.enabled} />启用封面生图
-              </label>}
               {tab === "minimax_tts" && <label className="check-row">
                 <input name="enabled" type="checkbox" defaultChecked={Boolean(settings.minimax_tts?.enabled)} />启用统一音频服务（用于全站视频配音与声音克隆）
               </label>}
@@ -1075,10 +1199,10 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                     {verifyingDiscovery ? "正在连通验证…" : "测试规则连通生效"}
                   </button>
                 )}
-                {CONFIG[tab].fields.some(
+                {activeFields.some(
                   (f) =>
                     f[2] === "password" &&
-                    (settings[tab]?.[f[0] + "_configured"] || (isChanjing && settings.chanjing_agent?.[f[0] + "_configured"])),
+                    (settings[effectiveSection]?.[f[0] + "_configured"] || (isChanjing && settings.chanjing_agent?.[f[0] + "_configured"])),
                 ) && (
                   <button
                     type="button"

@@ -286,16 +286,20 @@ def list_reusable_inputs(db, user: User) -> dict[str, Any]:
     }
 
 
-def _resolve_model_config(db) -> dict[str, Any] | None:
-    row = db.get(Record, "settings")
+def _resolve_model_config(db, *, prefer_vision: bool = False) -> dict[str, Any] | None:
+    row = db.get(Record, "system-settings") or db.get(Record, "settings")
     if not row or not isinstance(row.payload, dict):
         return None
-    m = row.payload.get("model")
-    if not isinstance(m, dict):
-        return None
-    if not (m.get("base_url") and m.get("model") and m.get("api_key_encrypted")):
-        return None
-    return m
+    sections = ("vision", "model") if prefer_vision else ("model",)
+    for sec in sections:
+        m = row.payload.get(sec)
+        if not isinstance(m, dict):
+            continue
+        if sec == "vision" and m.get("enabled") is False:
+            continue
+        if m.get("base_url") and m.get("model") and m.get("api_key_encrypted"):
+            return m
+    return None
 
 
 def _call_platform_llm(app, model_cfg: dict[str, Any], system_prompt: str, user_prompt: str) -> str | None:

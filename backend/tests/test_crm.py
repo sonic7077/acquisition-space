@@ -4586,6 +4586,119 @@ def test_dedicated_vision_setting_decoupled_from_transcription_and_cleans_non_as
         assert seen_reqs[0].get('thinking') == {'type': 'disabled'}
 
 
+def test_unified_ai_model_categories_routing(tmp_path):
+    """Verify all 4 unified AI model categories save, mask, and route cleanly:
+    - `copywriting` (`deepseek-flash`) serves copywriting skills (`viral-rewrite-writer`, `original-video-writer`, etc.)
+      and falls back to `model` (`gpt-6.2-sol`) when disabled;
+    - `model` (`gpt-6.2-sol`) serves CRM LLM (`get_llm_config`) and non-copywriting meta skills (`customer-needs-miner`);
+    - `vision` (`deepseek-flash`) serves CRM vision OCR (`get_vision_llm_configs`) and local workshop VLM;
+    - `image_generation` (`gpt-image-2.6-sunburst`) saves & masks independently under AI models.
+    """
+    import json
+    import httpx
+    from backend.app.crm.ai_pipeline import get_llm_config, get_vision_llm_configs
+    from backend.app.local_workshop.service import _resolve_model_config
+    from backend.app.worker import run_once
+    from backend.app.writing import resolve_writer_model_config
+
+    app = create_app(tmp_path / 'unified_ai_models_data')
+    with TestClient(app) as admin:
+        _login(admin)
+        res = admin.put(
+            '/api/settings',
+            json={
+                'model': {
+                    'base_url': 'https://api.apikey.fan/v1',
+                    'model': 'gpt-6.2-sol',
+                    'api_key': 'sk-gpt-primary',
+                    'enabled': True,
+                },
+                'copywriting': {
+                    'base_url': 'https://api.apikey.fan/v1',
+                    'model': 'deepseek-flash',
+                    'api_key': 'sk-ds-copywriting',
+                    'enabled': True,
+                },
+                'vision': {
+                    'base_url': 'https://api.apikey.fan/v1',
+                    'model': 'deepseek-flash',
+                    'api_key': 'sk-ds-vision',
+                    'enabled': True,
+                },
+                'image_generation': {
+                    'base_url': 'https://api.apikey.fan/v1',
+                    'model': 'gpt-image-2.6-sunburst',
+                    'api_key': 'sk-gpt-image',
+                    'enabled': True,
+                },
+            },
+        )
+        assert res.status_code == 200, res.text
+        masked = res.json()
+        assert masked['model']['model'] == 'gpt-6.2-sol'
+        assert masked['model']['api_key_configured'] is True
+        assert 'api_key_encrypted' not in masked['model']
+        assert masked['copywriting']['model'] == 'deepseek-flash'
+        assert masked['copywriting']['api_key_configured'] is True
+        assert masked['vision']['model'] == 'deepseek-flash'
+        assert masked['vision']['api_key_configured'] is True
+        assert masked['image_generation']['model'] == 'gpt-image-2.6-sunburst'
+        assert masked['image_generation']['api_key_configured'] is True
+
+        with app.state.Session() as db:
+            # 1) CRM general LLM stays on primary `model` (`gpt-6.2-sol`)
+            crm_llm = get_llm_config(app, db)
+            assert crm_llm is not None and crm_llm['model'] == 'gpt-6.2-sol'
+            # 2) CRM vision OCR prefers `vision` (`deepseek-flash`), then falls back to `model` (`gpt-6.2-sol`)
+            v_cands = get_vision_llm_configs(app, db)
+            assert [c['model'] for c in v_cands] == ['deepseek-flash', 'gpt-6.2-sol']
+            # 3) Local workshop VLM prefers `vision`, general uses `model`
+            ws_vlm = _resolve_model_config(db, prefer_vision=True)
+            ws_gen = _resolve_model_config(db, prefer_vision=False)
+            assert ws_vlm is not None and ws_vlm['model'] == 'deepseek-flash'
+            assert ws_gen is not None and ws_gen['model'] == 'gpt-6.2-sol'
+
+            # 4) Writer resolver routes copywriting skills -> `deepseek-flash`, meta skills -> `gpt-6.2-sol`
+            from backend.app.db import Record
+            sp = db.get(Record, 'system-settings').payload
+            assert resolve_writer_model_config(sp, 'viral-rewrite-writer')['model'] == 'deepseek-flash'
+            assert resolve_writer_model_config(sp, 'original-video-writer')['model'] == 'deepseek-flash'
+            assert resolve_writer_model_config(sp, 'gzh-writer')['model'] == 'deepseek-flash'
+            assert resolve_writer_model_config(sp, 'customer-needs-miner')['model'] == 'gpt-6.2-sol'
+            assert resolve_writer_model_config(sp, 'writer-self-evolve')['model'] == 'gpt-6.2-sol'
+
+        # 5) End-to-end writer job execution routes copywriting job to `deepseek-flash`
+        seen_models: list[str] = []
+
+        def _mock_writer(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode('utf-8'))
+            seen_models.append(body.get('model', ''))
+            return httpx.Response(
+                200,
+                json={'choices': [{'message': {'content': '标题：家庭重疾险配置要点\n\n正文：先看家庭收入支柱，再配重疾保额。'}}]},
+            )
+
+        app.state.integration_transport = httpx.MockTransport(_mock_writer)
+        gen = admin.post(
+            '/api/writing/generate',
+            json={'topic': '家庭重疾险怎么配', 'skill': 'original-video-writer'},
+        )
+        assert gen.status_code == 200, gen.text
+        assert run_once(app) is True
+        assert seen_models and seen_models[-1] == 'deepseek-flash'
+
+        # 6) Disabling `copywriting` cleanly falls back to primary `model` (`gpt-6.2-sol`)
+        dis = admin.put('/api/settings', json={'copywriting': {'enabled': False}})
+        assert dis.status_code == 200, dis.text
+        gen2 = admin.post(
+            '/api/writing/generate',
+            json={'topic': '百万医疗险续保避坑', 'skill': 'original-video-writer'},
+        )
+        assert gen2.status_code == 200, gen2.text
+        assert run_once(app) is True
+        assert seen_models[-1] == 'gpt-6.2-sol'
+
+
 
 
 

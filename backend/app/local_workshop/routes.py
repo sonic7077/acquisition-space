@@ -462,7 +462,7 @@ def register_local_workshop(app, get_db, current, audit):
         db=Depends(get_db),
     ):
         raw = await file.read()
-        model_cfg = _resolve_model_config(db) if str(use_vlm).lower() in ("1", "true", "yes") else None
+        model_cfg = _resolve_model_config(db, prefer_vision=True) if str(use_vlm).lower() in ("1", "true", "yes") else None
         profile = analyze_and_store_style_reference(
             app.state.data_dir,
             raw,

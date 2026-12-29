@@ -18,7 +18,7 @@ from .permissions import has_feature, writing_feature
 from .default_writers import inputs_current as default_inputs_current
 from .material_writing import material_inputs_current
 from .rewrite import rewrite_inputs_current, parse_output
-from .writing import PUBLISH_COPY_LIMIT
+from .writing import PUBLISH_COPY_LIMIT, resolve_writer_model_config
 from .integrations.kepu_caption import MAX_HASHTAGS, reconcile_hashtags
 from .writer_profiles import CONTENT_SKILLS
 from .writer_learning import inputs_current as learning_inputs_current
@@ -290,7 +290,8 @@ def _claim_next_writer_job(app):
                     credits_op_id = row.payload.get('credits_op_id')
                     owner = db.get(User, owner_id)
                     settings = db.get(Record, 'system-settings')
-                    config = dict(settings.payload.get('model', {})) if settings else {}
+                    sp_all = settings.payload if (settings and isinstance(settings.payload, dict)) else {}
+                    config = resolve_writer_model_config(sp_all, skill=ctx.get('skill'))
                     fail_reason = None
                     if (not owner or not owner.active or (ip_id and not active_ip(db.get(Record, ip_id)))
                             or not has_feature(db, owner, writing_feature(ctx))):
