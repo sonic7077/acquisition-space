@@ -1107,6 +1107,98 @@ def extract_xhs_cover(note: dict) -> str:
     return cleaned[0]
 
 
+def extract_xhs_images(note: dict, *, limit: int = 18) -> list[str]:
+    """Extract all carousel images for a Xiaohongshu note (upgraded to HTTPS, preferring webp/jpg over heif)."""
+    if not isinstance(note, dict):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _pick_url_from_item(item: Any) -> str:
+        if isinstance(item, str):
+            return upgrade_xhs_cover_url(item)
+        if not isinstance(item, dict):
+            return ''
+        cands: list[str] = []
+        info_list = item.get('info_list')
+        if isinstance(info_list, list):
+            for info in info_list:
+                if isinstance(info, dict) and info.get('url'):
+                    cands.append(str(info['url']))
+        for k in ('url_size_large', 'url_default', 'original', 'url_pre', 'url', 'thumb_url'):
+            if item.get(k):
+                cands.append(str(item[k]))
+        cleaned = [u for raw_u in cands if (u := upgrade_xhs_cover_url(raw_u))]
+        if not cleaned:
+            return ''
+        for u in cleaned:
+            if 'format/heif' not in u.lower() and not u.lower().endswith(('.heic', '.heif')):
+                return u
+        return cleaned[0]
+
+    for list_key in ('images_list', 'image_list'):
+        imgs = note.get(list_key)
+        if isinstance(imgs, list) and imgs:
+            for entry in imgs:
+                u = _pick_url_from_item(entry)
+                if u and u not in seen:
+                    seen.add(u)
+                    out.append(u)
+                    if len(out) >= limit:
+                        return out
+            if out:
+                return out
+    cov = extract_xhs_cover(note)
+    if cov:
+        out.append(cov)
+    return out
+
+
+def build_xhs_note_url(note_id: str, note: dict | None = None, raw: dict | None = None, fallback_url: str = '') -> tuple[str, str]:
+    """Build a Xiaohongshu note URL preserving `xsec_token` whenever present (bare /explore/{id} triggers web 404)."""
+    from urllib.parse import parse_qs, quote, urlsplit
+
+    nid = str(note_id or '').strip()
+    token = ''
+    xsec_source = ''
+    for obj in (raw, note):
+        if not isinstance(obj, dict):
+            continue
+        if not token:
+            t = str(obj.get('xsec_token') or '').strip()
+            if t:
+                token = t
+        if not xsec_source:
+            s = str(obj.get('xsec_source') or '').strip()
+            if s:
+                xsec_source = s
+    # Also inspect any raw share_url/note_url/fallback_url for an embedded xsec_token
+    for cand_url in (
+        (raw or {}).get('share_url') if isinstance(raw, dict) else '',
+        (note or {}).get('share_url') if isinstance(note, dict) else '',
+        (note or {}).get('note_url') if isinstance(note, dict) else '',
+        (raw or {}).get('url') if isinstance(raw, dict) else '',
+        fallback_url,
+    ):
+        s_url = str(cand_url or '').strip()
+        if not s_url or not s_url.startswith(('http://', 'https://')):
+            continue
+        try:
+            qs = parse_qs(urlsplit(s_url).query)
+        except ValueError:
+            qs = {}
+        if not token and qs.get('xsec_token'):
+            token = str(qs['xsec_token'][0] or '').strip()
+        if not xsec_source and qs.get('xsec_source'):
+            xsec_source = str(qs['xsec_source'][0] or '').strip()
+    if nid:
+        if token:
+            src_val = xsec_source or 'pc_search'
+            return f'https://www.xiaohongshu.com/explore/{nid}?xsec_token={quote(token, safe="-_")}&xsec_source={quote(src_val, safe="-_")}', token
+        return f'https://www.xiaohongshu.com/explore/{nid}', ''
+    return fallback_url, token
+
+
 def extract_xhs_duration(note: dict) -> int | None:
     if not isinstance(note, dict):
         return None
@@ -1201,6 +1293,8 @@ def normalize(request, platform, raw):
         title=text(note.get('display_title') or note.get('title') or note.get('desc'))
         duration=extract_xhs_duration(note)
         cover_url=extract_xhs_cover(note)
+        xhs_images=extract_xhs_images(note)
+        xhs_source_url, xhs_xsec_token = build_xhs_note_url(key, note=note, raw=raw)
         pub_ts = _xhs_published_at(note)
         share_val = stats.get('share_count') if stats.get('share_count') is not None else stats.get('shared_count')
         from .transcript_network import xhs_video_urls
@@ -1212,7 +1306,11 @@ def normalize(request, platform, raw):
         raw_type = str(note.get('type') or '').strip().lower()
         is_video_note = raw_type == 'video' or bool(xhs_urls) or (duration is not None and duration > 0)
         content_type = 'video' if is_video_note else (raw_type or 'normal')
-        m={'platform':'小红书','platform_id':key,'title':title or '无标题笔记','body':text(note.get('desc') or title),'author':a['title'],'source':f'https://www.xiaohongshu.com/explore/{key}','duration':duration,'cover':cover_url, 'published_at':pub_ts,'likes':num(stats.get('liked_count',stats.get('likes'))),'comments_count':num(stats.get('comment_count',stats.get('comments_count'))),'collects':num(stats.get('collected_count')),'shares':num(share_val),'plays':None,'source_type':'tikhub','content_type':content_type,'unavailable':False}
+        m={'platform':'小红书','platform_id':key,'title':title or '无标题笔记','body':text(note.get('desc') or title),'author':a['title'],'source':xhs_source_url,'duration':duration,'cover':cover_url or (xhs_images[0] if xhs_images else ''), 'published_at':pub_ts,'likes':num(stats.get('liked_count',stats.get('likes'))),'comments_count':num(stats.get('comment_count',stats.get('comments_count'))),'collects':num(stats.get('collected_count')),'shares':num(share_val),'plays':None,'source_type':'tikhub','content_type':content_type,'unavailable':False}
+        if xhs_xsec_token:
+            m['xsec_token'] = xhs_xsec_token
+        if xhs_images:
+            m['images'] = xhs_images
         if xhs_urls:
             m['media_urls'] = xhs_urls
         return m,a

@@ -4,7 +4,8 @@ import { api, post, type Row } from '../api';
 import { Badge, Field, Modal } from '../components/ui';
 import CartoonLoading from '../components/CartoonLoading';
 import type { Ctx } from '../context';
-import { sourcePlatform } from './materialHelpers';
+import MaterialSourceModal from './MaterialSourceModal';
+import { shouldPreviewSourceInModal, sourcePlatform } from './materialHelpers';
 
 export default function MaterialLeadsModal({
   c,
@@ -33,6 +34,7 @@ export default function MaterialLeadsModal({
   const [recollecting, setRecollecting] = useState(false);
   const [recollectHint, setRecollectHint] = useState('');
   const [filter, setFilter] = useState<'all' | 'effective' | 'high'>('all');
+  const [showSourcePreview, setShowSourcePreview] = useState(false);
   const [localBudgetState, setLocalBudgetState] = useState<{ exhausted: boolean; notice: string } | null>(null);
   const [quotaPopup, setQuotaPopup] = useState<string | null>(null);
 
@@ -229,10 +231,20 @@ export default function MaterialLeadsModal({
           <span className="badge">{sourcePlatform(material)}</span>
           <strong>{material.title}</strong>
         </div>
-        {material.source?.startsWith('https://') && (
-          <a href={material.source} target="_blank" rel="noreferrer" className="leads-modal-source-link">
+        {shouldPreviewSourceInModal(material) ? (
+          <button
+            type="button"
+            className="text-button leads-modal-source-link"
+            onClick={() => setShowSourcePreview(true)}
+          >
             看原内容 <ExternalLink size={12} />
-          </a>
+          </button>
+        ) : (
+          material.source?.startsWith('https://') && (
+            <a href={material.source} target="_blank" rel="noreferrer" className="leads-modal-source-link">
+              看原内容 <ExternalLink size={12} />
+            </a>
+          )
         )}
       </div>
 
@@ -518,7 +530,21 @@ export default function MaterialLeadsModal({
               我知道了
             </button>
           </div>
-        </Modal>
+          {showSourcePreview && (
+        <MaterialSourceModal
+          material={material}
+          onClose={() => setShowSourcePreview(false)}
+          notify={c.notify}
+        />
+      )}
+    </Modal>
+      )}
+      {showSourcePreview && (
+        <MaterialSourceModal
+          material={material}
+          onClose={() => setShowSourcePreview(false)}
+          notify={c.notify}
+        />
       )}
     </Modal>
   );

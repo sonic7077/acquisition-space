@@ -1,6 +1,7 @@
 import { Pagination, usePagination } from "../components/Pagination";
 import DiscoveryRules from './DiscoveryRules';
 import MaterialLeadsModal from './MaterialLeadsModal';
+import MaterialSourceModal from './MaterialSourceModal';
 import MaterialWriterDialog, { type WriterPreference } from './MaterialWriterDialog';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
@@ -28,6 +29,7 @@ import {
   platformBadgeClass,
   resolveMaterialCoverSrc,
   scrollMaterialRowIntoView,
+  shouldPreviewSourceInModal,
   sourcePlatform,
   transcriptLabel,
   transcriptSynced,
@@ -133,6 +135,7 @@ export default function Topics(
     [durationFilter, setDurationFilter] = useState<'all' | 'short' | 'medium' | 'long'>('medium'),
     [lowFanOnly, setLowFanOnly] = useState(true),
     [publishMenuOpen, setPublishMenuOpen] = useState(false),
+    [sourcePreviewMat, setSourcePreviewMat] = useState<Row | null>(null),
     [customDaysDraft, setCustomDaysDraft] = useState(''),
     [customDaysError, setCustomDaysError] = useState(''),
     [q, setQ] = useState(''),
@@ -1316,7 +1319,7 @@ export default function Topics(
             </>
           )}</small><small>
             来源词：{sourceKeyword ? <mark className="topic-source-keyword">{sourceKeyword}</mark> : (r.legacy_source ? '保险行业历史存档' : '手工录入')}
-          </small><div className="button-row">{r.source?.startsWith('https://') && <a href={r.source} target="_blank" rel="noreferrer">看原内容 <ExternalLink size={12} /></a>}<Badge value={r.status} /></div></div></div></td>
+          </small><div className="button-row">{shouldPreviewSourceInModal(r) ? <button type="button" className="text-button" onClick={() => setSourcePreviewMat(r)}>看原内容 <ExternalLink size={12} /></button> : (r.source?.startsWith('https://') && <a href={r.source} target="_blank" rel="noreferrer">看原内容 <ExternalLink size={12} /></a>)}<Badge value={r.status} /></div></div></div></td>
           {isAdmin && <td className="topic-collector"><strong>{r.collector_name || '—'}</strong></td>}
           <td className="topic-time-cell">
             <div className="topic-collected-time">
@@ -1577,7 +1580,11 @@ export default function Topics(
                               {sourceKeyword ? <> · 来源词：<mark className="topic-source-keyword">{sourceKeyword}</mark></> : null}
                             </small>
                             <div className="button-row">
-                              {r.source?.startsWith('https://') && <a href={r.source} target="_blank" rel="noreferrer">看原内容 <ExternalLink size={12} /></a>}
+                              {shouldPreviewSourceInModal(r) ? (
+                                <button type="button" className="text-button" onClick={() => setSourcePreviewMat(r)}>看原内容 <ExternalLink size={12} /></button>
+                              ) : (
+                                r.source?.startsWith('https://') && <a href={r.source} target="_blank" rel="noreferrer">看原内容 <ExternalLink size={12} /></a>
+                              )}
                               <Badge value="excluded" />
                             </div>
                           </div>
@@ -1866,6 +1873,13 @@ export default function Topics(
       </Modal>
     )}
 
+    {sourcePreviewMat && (
+      <MaterialSourceModal
+        material={sourcePreviewMat}
+        onClose={() => setSourcePreviewMat(null)}
+        notify={c.notify}
+      />
+    )}
     <ImageLightbox image={zoomCover} onClose={() => setZoomCover(null)} />
   </>;
 }

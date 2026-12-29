@@ -7,6 +7,7 @@ import ImageLightbox, { type LightboxImage } from '../components/ImageLightbox';
 import { Pagination, usePagination } from '../components/Pagination';
 import { type Ctx, useRows, useRowsState } from '../context';
 import MaterialLeadsModal from './MaterialLeadsModal';
+import MaterialSourceModal from './MaterialSourceModal';
 import MaterialWriterDialog, { type WriterPreference } from './MaterialWriterDialog';
 import {
   authorMissingFollowers,
@@ -25,6 +26,7 @@ import {
   resolveDraftMaterialId,
   resolveMaterialCoverSrc,
   scrollMaterialRowIntoView,
+  shouldPreviewSourceInModal,
   sourcePlatform,
   transcriptLabel,
   transcriptSynced,
@@ -78,6 +80,7 @@ export default function PendingMaterials(
   const [genSort, setGenSort] = useState('latest_draft');
   const [expandedDraftMatIds, setExpandedDraftMatIds] = useState<Record<string, boolean>>({});
   const [zoomCover, setZoomCover] = useState<LightboxImage | null>(null);
+  const [sourcePreviewMat, setSourcePreviewMat] = useState<Row | null>(null);
   const [writing, setWriting] = useState<{ material: Row; topicLead?: Row | null; topicTitle?: string } | null>(null);
   const [leadsMaterial, setLeadsMaterial] = useState<Row | null>(null);
   const [rowActionBusy, setRowActionBusy] = useState<{ id: string; action: string; label: string } | null>(null);
@@ -893,10 +896,16 @@ export default function PendingMaterials(
                 )}
               </small>
               <div className="button-row">
-                {r.source?.startsWith('https://') && (
-                  <a href={r.source} target="_blank" rel="noreferrer">
+                {shouldPreviewSourceInModal(r) ? (
+                  <button type="button" className="text-button" onClick={() => setSourcePreviewMat(r)}>
                     看原内容 <ExternalLink size={12} />
-                  </a>
+                  </button>
+                ) : (
+                  r.source?.startsWith('https://') && (
+                    <a href={r.source} target="_blank" rel="noreferrer">
+                      看原内容 <ExternalLink size={12} />
+                    </a>
+                  )
                 )}
                 <Badge value={r.status} />
                 {section === 'pending' && matDrafts.length > 0 && (
@@ -1506,6 +1515,13 @@ export default function PendingMaterials(
         </Modal>
       )}
 
+      {sourcePreviewMat && (
+        <MaterialSourceModal
+          material={sourcePreviewMat}
+          onClose={() => setSourcePreviewMat(null)}
+          notify={c.notify}
+        />
+      )}
       <ImageLightbox image={zoomCover} onClose={() => setZoomCover(null)} />
     </>
   );

@@ -447,6 +447,8 @@ def _parse_xhs_note(data: dict[str, Any], fallback_url: str) -> tuple[dict[str, 
             'collected_at': now(),
         }
     cover_url = platforms.extract_xhs_cover(note)
+    xhs_images = platforms.extract_xhs_images(note)
+    xhs_source_url, xhs_xsec_token = platforms.build_xhs_note_url(key, note=note, raw=data, fallback_url=fallback_url)
     title = platforms.text(note.get('display_title') or note.get('title') or note.get('desc'))
     body = platforms.text(note.get('desc') or title)
     video_obj = note.get('video') if isinstance(note.get('video'), dict) else {}
@@ -458,9 +460,9 @@ def _parse_xhs_note(data: dict[str, Any], fallback_url: str) -> tuple[dict[str, 
         'title': title or '无标题笔记',
         'body': body,
         'author': author_nick,
-        'source': f'https://www.xiaohongshu.com/explore/{key}' if key else fallback_url,
+        'source': xhs_source_url or fallback_url,
         'duration': duration,
-        'cover': cover_url,
+        'cover': cover_url or (xhs_images[0] if xhs_images else ''),
         'published_at': platforms.timestamp(note.get('time') or note.get('create_time')),
         'likes': platforms.num(stats.get('liked_count', stats.get('likes'))),
         'comments_count': platforms.num(stats.get('comment_count', stats.get('comments_count'))),
@@ -471,6 +473,10 @@ def _parse_xhs_note(data: dict[str, Any], fallback_url: str) -> tuple[dict[str, 
         'content_type': content_type,
         'unavailable': False,
     }
+    if xhs_xsec_token:
+        mat['xsec_token'] = xhs_xsec_token
+    if xhs_images:
+        mat['images'] = xhs_images
     return mat, author
 
 

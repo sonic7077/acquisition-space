@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
-from ..db import Record, User, as_record, business_today
+from ..db import Record, User, as_record, business_today, now
 from ..discovery import rules_for
 from ..permissions import has_feature
 from ..security import require_ip, admin_only, can_record, require_record, can_ip
@@ -518,7 +518,7 @@ def register(app, get_db, current, audit):
         return result
 
     @app.get('/api/materials/{key}/cover')
-    def material_cover_proxy(key: str, user=Depends(current), db=Depends(get_db)):
+    def material_cover_proxy(key: str, idx: int | None = None, user=Depends(current), db=Depends(get_db)):
         import shutil
         import subprocess
         import tempfile
@@ -536,7 +536,11 @@ def register(app, get_db, current, audit):
         p = row.payload or {}
         platform = str(p.get('platform') or '')
         title = str(p.get('title') or p.get('body') or '精选笔记')
-        raw_cover = upgrade_xhs_cover_url(p.get('cover') or '')
+        images = p.get('images') if isinstance(p.get('images'), list) else []
+        if idx is not None and 0 <= idx < len(images):
+            raw_cover = upgrade_xhs_cover_url(images[idx])
+        else:
+            raw_cover = upgrade_xhs_cover_url(p.get('cover') or (images[0] if images else ''))
 
         def svg_fallback() -> Response:
             svg = build_svg_cover_placeholder(platform, title)
@@ -631,6 +635,113 @@ def register(app, get_db, current, audit):
             media_type=ctype if ctype.startswith('image/') else 'image/jpeg',
             headers={'Cache-Control': 'public, max-age=86400'},
         )
+
+    @app.get('/api/materials/{key}/source-preview')
+    def material_source_preview(key: str, refresh: bool = False, user=Depends(current), db=Depends(get_db)):
+        from urllib.parse import quote
+        from .common import IntegrationError
+        from .link_import import XHS_IMAGE_DETAIL, _TikHubLinkClient, _parse_xhs_note
+        from .transcript import XHS_DETAIL
+
+        row = db.get(Record, key)
+        if not row or row.kind != 'materials' or (row.payload or {}).get('deleted_at'):
+            raise HTTPException(404, '素材不存在')
+        require_record(db, user, row)
+        p = dict(row.payload or {})
+        platform = str(p.get('platform') or '')
+        pid = str(p.get('platform_id') or '').strip()
+        is_xhs = '小红书' in platform or 'xiaohongshu' in str(p.get('source') or '').lower()
+        existing_images = p.get('images') if isinstance(p.get('images'), list) else []
+        refreshed = False
+        refresh_note = ''
+
+        should_fetch_xhs = (
+            is_xhs
+            and bool(pid)
+            and (refresh or (not existing_images and not p.get('_xhs_detail_fetched')))
+        )
+        if should_fetch_xhs:
+            th = _TikHubLinkClient(app, db, user.id, '小红书原文预览', str(p.get('title') or pid))
+            try:
+                if th.enabled:
+                    fetched_mat = None
+                    for ep in (XHS_IMAGE_DETAIL, XHS_DETAIL):
+                        try:
+                            data = th.request(ep, note_id=pid)
+                        except (IntegrationError, Exception):
+                            continue
+                        if isinstance(data, dict):
+                            cand_mat, _ = _parse_xhs_note(data, str(p.get('source') or ''))
+                            if cand_mat and (cand_mat.get('images') or cand_mat.get('body') or cand_mat.get('xsec_token')):
+                                fetched_mat = cand_mat
+                                break
+                    if fetched_mat:
+                        if fetched_mat.get('images'):
+                            p['images'] = fetched_mat['images']
+                            if not p.get('cover'):
+                                p['cover'] = fetched_mat['images'][0]
+                        if fetched_mat.get('body') and len(str(fetched_mat['body'])) > len(str(p.get('body') or '')):
+                            p['body'] = fetched_mat['body']
+                        if fetched_mat.get('xsec_token'):
+                            p['xsec_token'] = fetched_mat['xsec_token']
+                            p['source'] = fetched_mat['source']
+                        p['_xhs_detail_fetched'] = True
+                        row.payload = p
+                        row.updated_at = now()
+                        db.commit()
+                        refreshed = True
+                        existing_images = p.get('images') if isinstance(p.get('images'), list) else []
+                    else:
+                        refresh_note = '小红书详情接口暂未返回额外多图，已展示采集时保存的原文与封面。'
+                        if not p.get('_xhs_detail_fetched'):
+                            p['_xhs_detail_fetched'] = True
+                            row.payload = p
+                            db.commit()
+            except Exception:
+                refresh_note = '当前网络拉取小红书详情超时，已展示系统已保存的原文与封面。'
+            finally:
+                try:
+                    th.http.close()
+                except Exception:
+                    pass
+
+        title = str(p.get('title') or '无标题笔记')
+        body = str(p.get('body') or '')
+        source_url = str(p.get('source') or '')
+        has_xsec = 'xsec_token=' in source_url or bool(p.get('xsec_token'))
+        search_kw = (title or body[:30]).strip()[:40]
+        xhs_search_url = (
+            f'https://www.xiaohongshu.com/search_result?keyword={quote(search_kw)}&source=web_search_result_notes'
+            if (is_xhs and search_kw) else ''
+        )
+        encoded_id = quote(str(row.id), safe='')
+        if existing_images:
+            proxy_images = [f'/api/materials/{encoded_id}/cover?idx={i}' for i in range(len(existing_images))]
+        elif p.get('cover'):
+            proxy_images = [f'/api/materials/{encoded_id}/cover']
+        else:
+            proxy_images = []
+
+        return {
+            'id': row.id,
+            'platform': platform,
+            'platform_id': pid,
+            'content_type': str(p.get('content_type') or 'normal'),
+            'title': title,
+            'body': body,
+            'author': str(p.get('author') or ''),
+            'likes': p.get('likes'),
+            'comments_count': p.get('comments_count'),
+            'collects': p.get('collects'),
+            'shares': p.get('shares'),
+            'published_at': p.get('published_at'),
+            'source': source_url,
+            'has_xsec_token': has_xsec,
+            'xhs_search_url': xhs_search_url,
+            'images': proxy_images,
+            'refreshed': refreshed,
+            'refresh_note': refresh_note,
+        }
 
     @app.post('/api/materials/import-link')
     def import_material_link(data: MaterialLinkImportInput, user=Depends(current), db=Depends(get_db)):
