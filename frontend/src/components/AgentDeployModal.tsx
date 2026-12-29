@@ -16,6 +16,7 @@ import {
   type Row,
 } from "../api";
 import { Modal, Notice } from "./ui";
+import MacInstallSecurityGuide from "./MacInstallSecurityGuide";
 import VcatOnboardingCard from "./VcatOnboardingCard";
 import { type Ctx } from "../context";
 
@@ -551,42 +552,28 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
             </div>
 
             {/* Step 2: OS-specific bypass security gate instructions */}
-            <div
-              style={{
-                border: "1px solid #f59e0b",
-                background: "#fffbeb",
-                borderRadius: 10,
-                padding: "10px 12px",
-                color: "#78350f",
-                display: "grid",
-                gap: 6,
-                fontSize: 13,
-              }}
-            >
-              <strong style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <ShieldAlert size={15} />
-                第 2 步：首次安装跳过系统安全拦截操作细节（{isMac ? "macOS" : "Windows"}）
-              </strong>
-              {isMac ? (
-                <ol style={{ margin: 0, paddingLeft: 20, display: "grid", gap: 4 }}>
-                  <li>
-                    双击下载的 <code>{installerMeta?.filename || "AcquisitionAgent-macOS.pkg"}</code>，若提示
-                    <strong>「无法打开…，因为 Apple 无法检查其是否包含恶意软件 / 无法验证开发者」</strong>，请点击
-                    <strong>「完成 / 好」</strong>（<strong>不要点“移到废纸篓”</strong>）。
-                  </li>
-                  <li>
-                    点击屏幕左上角 <strong>🍎 苹果菜单 → 系统设置（System Settings）→ 隐私与安全性（Privacy &amp; Security）</strong>。
-                  </li>
-                  <li>
-                    向下滚动到 <strong>「安全性」</strong> 区域，找到提示
-                    <code>已阻止使用“{installerMeta?.filename || "AcquisitionAgent-macOS.pkg"}”</code>，点击右侧的
-                    <strong>「仍要打开（Open Anyway）」</strong>。
-                  </li>
-                  <li>
-                    输入开机密码（或验证触控 ID），在二次弹窗中点 <strong>「打开」</strong>，按向导点「继续 → 安装」完成即可（安装后自动常驻顶部菜单栏）。
-                  </li>
-                </ol>
-              ) : (
+            {isMac ? (
+              <MacInstallSecurityGuide
+                filename={installerMeta?.filename}
+                title="第 2 步：首次安装跳过系统安全拦截操作细节（macOS）"
+              />
+            ) : (
+              <div
+                style={{
+                  border: "1px solid #f59e0b",
+                  background: "#fffbeb",
+                  borderRadius: 10,
+                  padding: "10px 12px",
+                  color: "#78350f",
+                  display: "grid",
+                  gap: 6,
+                  fontSize: 13,
+                }}
+              >
+                <strong style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <ShieldAlert size={15} />
+                  第 2 步：首次安装跳过系统安全拦截操作细节（Windows）
+                </strong>
                 <ol style={{ margin: 0, paddingLeft: 20, display: "grid", gap: 4 }}>
                   <li>
                     <strong>浏览器下载拦截</strong>：若 Edge / Chrome 下载栏提示「通常不会下载… / 已阻止」，点击右侧 <code>···</code> → 选择
@@ -601,13 +588,8 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
                     <strong>安全软件提示</strong>：若 360 / 火绒 / 电脑管家弹窗提醒，选择 <strong>「信任此程序 / 允许运行」</strong>（安装到当前用户目录，<strong>无需管理员权限</strong>）。
                   </li>
                 </ol>
-              )}
-              {isMac && (
-                <small style={{ color: "#92400e" }}>
-                  提示：macOS 13/14 也可在访达（Finder）中右键安装包 →「打开」快速放行；若弹出「已添加后台登录项」通知，保持允许即可实现开机自启。
-                </small>
-              )}
-            </div>
+              </div>
+            )}
 
             {/* Step 3: Single-path auto-detect & pair */}
             <div style={{ display: "grid", gap: 8 }}>

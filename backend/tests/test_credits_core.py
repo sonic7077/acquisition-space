@@ -280,6 +280,7 @@ def test_admin_reset_adjust_batch_init_and_http_routes(tmp_path):
             user_role='member',
             action_key='non_billable_admin_op',
         )
+        app.state.credits.recorder.flush(timeout=5.0)
         r_ops = client.get('/api/credits/admin/operations')
         assert r_ops.status_code == 200
         assert r_ops.json()['total'] >= 1

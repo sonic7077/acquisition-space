@@ -163,7 +163,7 @@ class CreditsRecorder:
         if not self._async_writer:
             return
         deadline = datetime.now(timezone.utc) + timedelta(seconds=timeout)
-        while not self._queue.empty() and datetime.now(timezone.utc) < deadline:
+        while (not self._queue.empty() or self._queue.unfinished_tasks > 0) and datetime.now(timezone.utc) < deadline:
             threading.Event().wait(0.01)
 
     def _writer_loop(self) -> None:

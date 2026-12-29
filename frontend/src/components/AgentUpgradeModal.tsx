@@ -1,0 +1,731 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  RefreshCw,
+  ShieldAlert,
+  Sparkles,
+} from "lucide-react";
+import {
+  api,
+  getCandidateLocalPorts,
+  notifyExecutorNodesUpdated,
+  post,
+  probeLocalAgentHealth,
+  rememberLocalAgentPort,
+  type Row,
+} from "../api";
+import { Field, Modal, Notice } from "./ui";
+import MacInstallSecurityGuide from "./MacInstallSecurityGuide";
+import VcatOnboardingCard, { resolveVcatStatus } from "./VcatOnboardingCard";
+
+const UPGRADE_OS_OPTIONS = [
+  { key: "macos_arm64", label: "macOS (Apple Silicon / M系列)" },
+  { key: "macos_x64", label: "macOS (Intel x64)" },
+  { key: "windows_x64", label: "Windows 10/11 (x64)" },
+];
+
+function formatBytes(size?: number | null): string {
+  if (!size || size <= 0) return "";
+  const mb = size / (1024 * 1024);
+  return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
+}
+
+function normalizeServerOrigin(raw?: string | null): string {
+  const s = String(raw || "").trim().replace(/\/+$/, "");
+  if (!s) return "";
+  try {
+    return new URL(s).origin.toLowerCase();
+  } catch {
+    return s.toLowerCase();
+  }
+}
+
+function parseVersionParts(raw?: string | null): number[] {
+  const cleaned = String(raw || "").trim().replace(/^v/i, "");
+  if (!cleaned) return [];
+  return cleaned
+    .split(/[^0-9]+/)
+    .filter(Boolean)
+    .map((n) => Number.parseInt(n, 10))
+    .filter((n) => Number.isFinite(n));
+}
+
+function isVersionAtLeast(current?: string | null, target?: string | null): boolean {
+  const cur = parseVersionParts(current);
+  const tgt = parseVersionParts(target);
+  if (cur.length === 0 || tgt.length === 0) return false;
+  const len = Math.max(cur.length, tgt.length);
+  for (let i = 0; i < len; i += 1) {
+    const a = cur[i] ?? 0;
+    const b = tgt[i] ?? 0;
+    if (a > b) return true;
+    if (a < b) return false;
+  }
+  return true;
+}
+
+type Props = {
+  node: Row;
+  plan: Row;
+  latestVersion?: string;
+  switchingOs?: boolean;
+  onChangeOs: (nextOsKey: string) => void;
+  onClose: () => void;
+  onNotify?: (msg: string) => void;
+  onUpgraded?: (nodesInfo?: Row) => void;
+};
+
+export default function AgentUpgradeModal({
+  node,
+  plan,
+  latestVersion = "",
+  switchingOs = false,
+  onChangeOs,
+  onClose,
+  onNotify,
+  onUpgraded,
+}: Props) {
+  const currentOs = UPGRADE_OS_OPTIONS.some((o) => o.key === plan.os_key)
+    ? String(plan.os_key)
+    : "macos_arm64";
+  const isMac = currentOs === "macos_arm64" || currentOs === "macos_x64";
+  const installerMeta: Row | null =
+    plan.installer || plan.installers?.[currentOs] || null;
+  const targetVersion = String(
+    installerMeta?.version || plan.target_version || latestVersion || "",
+  ).trim();
+
+  const [vcatDownloadUrl, setVcatDownloadUrl] = useState<string>("https://baoteyun.com/vcat");
+  const [localHealth, setLocalHealth] = useState<Row | null>(null);
+  const [localOnline, setLocalOnline] = useState<boolean>(false);
+  const [activeLocalPort, setActiveLocalPort] = useState<number>(
+    () => Number(node.local_port || getCandidateLocalPorts()[0] || 18899),
+  );
+  const [serverNode, setServerNode] = useState<Row | null>(null);
+  const [checking, setChecking] = useState<boolean>(false);
+  const [checkedAt, setCheckedAt] = useState<string>("");
+
+  const [pairingBusy, setPairingBusy] = useState<boolean>(false);
+  const [pairMessage, setPairMessage] = useState<string>("");
+  const [pairSucceeded, setPairSucceeded] = useState<boolean>(false);
+  const [mcpTokenInput, setMcpTokenInput] = useState<string>("");
+  const [tokenSaving, setTokenSaving] = useState<boolean>(false);
+  const [vcatLaunching, setVcatLaunching] = useState<boolean>(false);
+  const [vcatFeedback, setVcatFeedback] = useState<string>("");
+
+  const mountedRef = useRef(true);
+  const inflightRef = useRef<Promise<void> | null>(null);
+  const notifiedUpgradeRef = useRef(false);
+  const activePortRef = useRef(activeLocalPort);
+  activePortRef.current = activeLocalPort;
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+  const onUpgradedRef = useRef(onUpgraded);
+  onUpgradedRef.current = onUpgraded;
+
+  useEffect(() => {
+    api<Row>("/ops/agent/deploy-config")
+      .then((res) => {
+        if (mountedRef.current && res?.vcat_download_url) {
+          setVcatDownloadUrl(String(res.vcat_download_url));
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const checkStatus = useCallback(
+    async (includeServer: boolean) => {
+      if (inflightRef.current) return inflightRef.current;
+      const run = (async () => {
+        if (mountedRef.current) setChecking(true);
+        const curOrigin =
+          typeof window !== "undefined" ? normalizeServerOrigin(window.location.origin) : "";
+        const preferredPort = Number(activePortRef.current || node.local_port || 18899);
+        const candidates = getCandidateLocalPorts(undefined, undefined, preferredPort);
+        let matchedData: Row | null = null;
+        let matchedPort = preferredPort;
+        let foreignFallback: { data: Row; port: number } | null = null;
+
+        for (const p of candidates) {
+          const ctrl = new AbortController();
+          const timer = window.setTimeout(() => ctrl.abort(), 2200);
+          try {
+            const resp = await fetch(`http://127.0.0.1:${p}/health`, { signal: ctrl.signal });
+            if (!resp.ok) continue;
+            const data = (await resp.json()) as Row;
+            if (!data || data.agent_online !== true) continue;
+            const resolvedPort = Number(data.local_port || p);
+            const srvOrigin = normalizeServerOrigin(data.server_url);
+            const isForeign = Boolean(data.paired && srvOrigin && curOrigin && srvOrigin !== curOrigin);
+            if (!isForeign) {
+              matchedData = data;
+              matchedPort = resolvedPort;
+              rememberLocalAgentPort(resolvedPort, {
+                node_id: data.node_id || null,
+                node_name: data.node_name || null,
+                server_url: data.server_url || null,
+              });
+              break;
+            }
+            if (!foreignFallback) {
+              foreignFallback = { data, port: resolvedPort };
+            }
+          } catch {
+            // try next candidate port
+          } finally {
+            window.clearTimeout(timer);
+          }
+        }
+
+        const effectiveLocal = matchedData || foreignFallback?.data || null;
+        const effectivePort = matchedData ? matchedPort : foreignFallback?.port || preferredPort;
+
+        let latestServerNode: Row | null = null;
+        let latestNodesPayload: Row | null = null;
+        const matchedAppliesToTarget = Boolean(
+          matchedData &&
+            (!matchedData.paired ||
+              !matchedData.node_id ||
+              String(matchedData.node_id) === String(node.id)),
+        );
+        const localReached = Boolean(
+          matchedAppliesToTarget &&
+            targetVersion &&
+            isVersionAtLeast(matchedData?.agent_version, targetVersion),
+        );
+
+        if (includeServer || (localReached && !notifiedUpgradeRef.current)) {
+          try {
+            const nodesRes = await api<Row>("/ops/nodes");
+            latestNodesPayload = nodesRes;
+            const list: Row[] = Array.isArray(nodesRes?.nodes) ? nodesRes.nodes : [];
+            latestServerNode = list.find((item) => String(item.id) === String(node.id)) || null;
+          } catch {
+            // ignore transient server error
+          }
+        }
+
+        if (!mountedRef.current) return;
+        setActiveLocalPort(effectivePort);
+        setLocalHealth(effectiveLocal);
+        setLocalOnline(Boolean(effectiveLocal));
+        if (latestServerNode) setServerNode(latestServerNode);
+        setCheckedAt(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+
+        const serverReached = Boolean(
+          latestServerNode &&
+            latestServerNode.status !== "revoked" &&
+            (latestServerNode.agent_online === true ||
+              latestServerNode.status === "online" ||
+              latestServerNode.status === "mcp_error") &&
+            targetVersion &&
+            isVersionAtLeast(latestServerNode.agent_version, targetVersion),
+        );
+
+        if ((localReached || serverReached) && !notifiedUpgradeRef.current) {
+          notifiedUpgradeRef.current = true;
+          void probeLocalAgentHealth(true, effectivePort);
+          if (latestNodesPayload) {
+            notifyExecutorNodesUpdated(latestNodesPayload);
+            onUpgradedRef.current?.(latestNodesPayload);
+          } else {
+            api<Row>("/ops/nodes")
+              .then((fresh) => {
+                notifyExecutorNodesUpdated(fresh);
+                onUpgradedRef.current?.(fresh);
+              })
+              .catch(() => {
+                onUpgradedRef.current?.();
+              });
+          }
+          const finalVer = String(
+            matchedData?.agent_version || latestServerNode?.agent_version || targetVersion,
+          );
+          onNotifyRef.current?.(`已检测到本机执行端升级至 v${finalVer}`);
+        }
+      })().finally(() => {
+        inflightRef.current = null;
+        if (mountedRef.current) setChecking(false);
+      });
+      inflightRef.current = run;
+      return run;
+    },
+    [node.id, node.local_port, targetVersion],
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    let tick = 0;
+    void checkStatus(true);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        tick += 1;
+        void checkStatus(tick % 2 === 0);
+      }
+    }, 2500);
+    return () => {
+      mountedRef.current = false;
+      window.clearInterval(timer);
+    };
+  }, [checkStatus]);
+
+  const pairedServerOrigin = normalizeServerOrigin(localHealth?.server_url);
+  const currentPageOrigin =
+    typeof window !== "undefined" ? normalizeServerOrigin(window.location.origin) : "";
+  const pairedToDifferentServer = Boolean(
+    localHealth?.paired &&
+      pairedServerOrigin &&
+      currentPageOrigin &&
+      pairedServerOrigin !== currentPageOrigin,
+  );
+  const pairedToCurrentServer = Boolean(localHealth?.paired && !pairedToDifferentServer);
+  const localIsOtherNode = Boolean(
+    localOnline &&
+      pairedToCurrentServer &&
+      localHealth?.node_id &&
+      String(localHealth.node_id) !== String(node.id),
+  );
+  const localMatchesTargetNode = Boolean(
+    localOnline &&
+      pairedToCurrentServer &&
+      (!localHealth?.node_id || String(localHealth.node_id) === String(node.id)),
+  );
+  const localAppliesToUpgrade = Boolean(
+    localOnline && !pairedToDifferentServer && !localIsOtherNode,
+  );
+
+  const localVersion = String(localHealth?.agent_version || "").trim();
+  const serverVersion = String(serverNode?.agent_version || "").trim();
+  const localVersionReached = Boolean(
+    localAppliesToUpgrade && targetVersion && isVersionAtLeast(localVersion, targetVersion),
+  );
+  const serverVersionReached = Boolean(
+    serverNode &&
+      serverNode.status !== "revoked" &&
+      (serverNode.agent_online === true ||
+        serverNode.status === "online" ||
+        serverNode.status === "mcp_error") &&
+      targetVersion &&
+      isVersionAtLeast(serverVersion, targetVersion),
+  );
+  const isUpgraded = localVersionReached || serverVersionReached;
+  const detectedVersion =
+    (localVersionReached ? localVersion : "") ||
+    (serverVersionReached ? serverVersion : "") ||
+    (localAppliesToUpgrade ? localVersion : "") ||
+    serverVersion ||
+    String(plan.previous_version || node.agent_version || "").trim();
+
+  const fetchOptionalLocalTicket = async (): Promise<string> => {
+    try {
+      const targetNodeId = localHealth?.node_id || node.id;
+      const tRes = (await post(
+        "/ops/my-agent/local-ticket",
+        targetNodeId ? { node_id: targetNodeId } : {},
+      )) as Row;
+      return String(tRes?.ticket || "");
+    } catch {
+      return "";
+    }
+  };
+
+  const triggerWebDirectPair = async () => {
+    setPairingBusy(true);
+    setPairMessage("");
+    const effectiveLabel =
+      (typeof localHealth?.hostname === "string" && localHealth.hostname.trim()) ||
+      String(node.name || "").trim();
+    const replaceNodeId =
+      typeof localHealth?.node_id === "string" &&
+      localHealth.node_id.trim() &&
+      !pairedToDifferentServer
+        ? localHealth.node_id.trim()
+        : undefined;
+    try {
+      const pair = (await post("/ops/nodes/pair-code", {
+        label: effectiveLabel,
+      })) as Row;
+      const ticket = await fetchOptionalLocalTicket();
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (ticket) headers["X-Local-Ticket"] = ticket;
+      const targetPort = Number(localHealth?.local_port || activeLocalPort || 18899);
+      const resp = await fetch(`http://127.0.0.1:${targetPort}/local/pair`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          server_url: window.location.origin,
+          pair_code: pair.pair_code,
+          node_name: effectiveLabel,
+          mcp_token: mcpTokenInput.trim() || undefined,
+          replace_node_id: replaceNodeId,
+          force_rebind: true,
+        }),
+      });
+      const body = (await resp.json().catch(() => ({}))) as Row;
+      if (!resp.ok) {
+        throw new Error(String(body.detail || `自动下发配对失败 (HTTP ${resp.status})`));
+      }
+      setPairSucceeded(true);
+      if (body.health) setLocalHealth(body.health);
+      void probeLocalAgentHealth(true, targetPort);
+      await checkStatus(true);
+      const displayName = body.node_name || effectiveLabel || "当前电脑";
+      setPairMessage(
+        body.health?.mcp_ready
+          ? `配对成功！执行端「${displayName}」与渠道推广器已全部就绪。`
+          : `配对成功！执行端「${displayName}」已在线，请按下方引导完成渠道推广器连接。`,
+      );
+      onNotify?.("本机执行端配对成功");
+    } catch (err: any) {
+      setPairMessage(`自动配对未完成：${String(err?.message || err)}`);
+    } finally {
+      setPairingBusy(false);
+    }
+  };
+
+  const triggerLaunchVcat = async () => {
+    setVcatLaunching(true);
+    setVcatFeedback("");
+    try {
+      const ticket = await fetchOptionalLocalTicket();
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (ticket) headers["X-Local-Ticket"] = ticket;
+      const targetPort = Number(localHealth?.local_port || activeLocalPort || 18899);
+      const resp = await fetch(`http://127.0.0.1:${targetPort}/local/repair`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          action: "launch_vcat",
+          server_url: window.location.origin,
+        }),
+      });
+      const body = (await resp.json().catch(() => ({}))) as Row;
+      if (!resp.ok) {
+        throw new Error(String(body.detail || `启动渠道推广器失败 (HTTP ${resp.status})`));
+      }
+      if (body.diagnose) setLocalHealth(body.diagnose);
+      setVcatFeedback(
+        body.ok
+          ? (Array.isArray(body.actions_done) ? body.actions_done.join("；") : "已启动本机渠道推广器，正在等待就绪…")
+          : String(body.error || "启动客户端未成功，请手动打开本机渠道推广器"),
+      );
+      window.setTimeout(() => {
+        void checkStatus(true);
+      }, 2000);
+    } catch (err: any) {
+      setVcatFeedback(`启动渠道推广器失败：${String(err?.message || err)}`);
+    } finally {
+      setVcatLaunching(false);
+    }
+  };
+
+  const submitQuickMcpToken = async () => {
+    if (!mcpTokenInput.trim()) return;
+    setTokenSaving(true);
+    setVcatFeedback("");
+    try {
+      const ticket = await fetchOptionalLocalTicket();
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (ticket) headers["X-Local-Ticket"] = ticket;
+      const targetPort = Number(localHealth?.local_port || activeLocalPort || 18899);
+      const resp = await fetch(`http://127.0.0.1:${targetPort}/local/repair`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          action: "update_mcp_token",
+          mcp_token: mcpTokenInput.trim(),
+          server_url: window.location.origin,
+        }),
+      });
+      const body = (await resp.json().catch(() => ({}))) as Row;
+      if (!resp.ok) {
+        throw new Error(String(body.detail || `令牌写入失败 (HTTP ${resp.status})`));
+      }
+      setMcpTokenInput("");
+      if (body.diagnose) setLocalHealth(body.diagnose);
+      await checkStatus(true);
+      void probeLocalAgentHealth(true, targetPort);
+      setVcatFeedback(
+        body.diagnose?.mcp_ready
+          ? "访问令牌已写入并验证通过，本机执行端与渠道推广器已全部就绪！"
+          : `令牌已写入，但检测提示：${body.diagnose?.mcp_error || "请确认本机渠道推广器已登录会员账号并开启「MCP 接入」"}`,
+      );
+      onNotify?.("渠道推广器访问令牌已写入并立即生效");
+    } catch (err: any) {
+      setVcatFeedback(`写入令牌失败：${String(err?.message || err)}`);
+    } finally {
+      setTokenSaving(false);
+    }
+  };
+
+  const localVcatStatus =
+    localAppliesToUpgrade && (pairedToCurrentServer || pairSucceeded)
+      ? resolveVcatStatus(localHealth)
+      : null;
+  const showVcatCard = Boolean(
+    localAppliesToUpgrade &&
+      (pairedToCurrentServer || pairSucceeded) &&
+      (isUpgraded || localVcatStatus !== "ready"),
+  );
+  const allReady = Boolean(
+    isUpgraded &&
+      ((localAppliesToUpgrade && (pairedToCurrentServer || pairSucceeded) && localVcatStatus === "ready") ||
+        (!localAppliesToUpgrade && serverVersionReached && serverNode?.mcp_online !== false)),
+  );
+
+  return (
+    <Modal title={`升级本机执行端 · ${node.name}`} onClose={onClose}>
+      <div style={{ display: "grid", gap: 12 }}>
+        {!isUpgraded && (
+          <>
+            <Notice>{plan.message}</Notice>
+
+            <Field label="目标操作系统">
+              <select
+                value={currentOs}
+                disabled={switchingOs}
+                onChange={(e) => onChangeOs(e.target.value)}
+              >
+                {UPGRADE_OS_OPTIONS.map((opt) => (
+                  <option key={opt.key} value={opt.key}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </Field>
+
+            <div style={{ display: "grid", gap: 8 }}>
+              {installerMeta?.available ? (
+                <>
+                  <div className="button-row" style={{ flexWrap: "wrap" }}>
+                    <a
+                      className="button-link primary"
+                      href={installerMeta.download_url}
+                      download={installerMeta.filename || undefined}
+                    >
+                      <Download size={14} />
+                      下载最新版安装包（{installerMeta.filename}
+                      {installerMeta.size_bytes ? ` · ${formatBytes(installerMeta.size_bytes)}` : ""}）
+                    </a>
+                  </div>
+                  <small className="muted">
+                    目标版本 v{targetVersion} · 双击覆盖安装即可，自动保留原配对凭据与访问令牌，无需重新配对。
+                  </small>
+                </>
+              ) : (
+                <span className="badge warn">
+                  当前服务端尚未同步 {installerMeta?.filename || "该系统新版图形安装包"}，请联系管理员完成部署同步后再下载安装
+                </span>
+              )}
+            </div>
+          </>
+        )}
+
+        {/* Live installation & post-install check panel */}
+        <div
+          data-testid="upgrade-live-check-panel"
+          style={{
+            border: isUpgraded ? "1px solid #86efac" : "1px solid #cbd5e1",
+            background: isUpgraded ? "#f0fdf4" : "#f8fafc",
+            borderRadius: 10,
+            padding: "12px 14px",
+            display: "grid",
+            gap: 10,
+            fontSize: 13,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            <strong style={{ display: "flex", alignItems: "center", gap: 6, color: isUpgraded ? "#166534" : "#0f172a" }}>
+              {isUpgraded ? (
+                <CheckCircle2 size={16} color="#16a34a" />
+              ) : (
+                <RefreshCw size={15} color="#2563eb" />
+              )}
+              <span>
+                {isUpgraded
+                  ? `安装完成！执行端已升级至 v${detectedVersion}`
+                  : "安装进度自动检测（每 2.5 秒刷新）"}
+              </span>
+            </strong>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {checkedAt && <small className="muted">检测于 {checkedAt}</small>}
+              <button
+                type="button"
+                className="text-button"
+                disabled={checking}
+                onClick={() => void checkStatus(true)}
+                style={{ fontSize: 12, padding: "2px 6px" }}
+              >
+                <RefreshCw size={12} /> {checking ? "检测中…" : "立即检测"}
+              </button>
+            </div>
+          </div>
+
+          {!isUpgraded && (
+            <div style={{ display: "grid", gap: 4, color: "#334155", lineHeight: 1.5 }}>
+              {localAppliesToUpgrade ? (
+                <span>
+                  当前检测到本机执行端版本为 <strong>v{localVersion || "旧版"}</strong>，目标版本为{" "}
+                  <strong>v{targetVersion}</strong>。完成上方安装后，此处将自动识别新版上线并检查渠道推广器状态。
+                </span>
+              ) : localIsOtherNode ? (
+                <span>
+                  正在等待「{node.name}」在目标电脑完成安装并上报新版心跳（目标版本{" "}
+                  <strong>v{targetVersion}</strong>，当前服务端记录为{" "}
+                  <strong>{serverVersion ? `v${serverVersion}` : "旧版"}</strong>）。
+                </span>
+              ) : pairedToDifferentServer ? (
+                <span style={{ color: "#92400e", display: "flex", alignItems: "center", gap: 6 }}>
+                  <ShieldAlert size={14} color="#d97706" style={{ flexShrink: 0 }} />
+                  检测到本机当前运行的执行端配对的是另一套服务（{localHealth?.server_url}），若在当前电脑安装请确认目标环境。
+                </span>
+              ) : (
+                <span>
+                  暂未检测到新版执行端运行（目标版本 <strong>v{targetVersion}</strong>）。完成下载并安装后无需刷新页面，此处将自动更新状态并检查渠道推广器连接。
+                </span>
+              )}
+            </div>
+          )}
+
+          {isUpgraded && !localAppliesToUpgrade && serverVersionReached && (
+            <div style={{ display: "grid", gap: 6, color: "#166534" }}>
+              <span>
+                服务端已收到「{node.name}」新版（v{serverVersion}）心跳并确认在线。
+              </span>
+              {serverNode?.mcp_online === false && (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: 6,
+                    padding: "8px 10px",
+                    borderRadius: 8,
+                    border: "1px solid #fcd34d",
+                    background: "#fffbeb",
+                    color: "#92400e",
+                    fontSize: 12.5,
+                  }}
+                >
+                  <AlertTriangle size={15} color="#d97706" style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>
+                    但该设备上的渠道推广器尚未就绪：{serverNode.mcp_error || "请确认已安装并启动渠道推广器，且已开启「MCP 接入」"}。
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {localOnline && !localHealth?.paired && (
+            <div
+              style={{
+                display: "grid",
+                gap: 8,
+                padding: "10px 12px",
+                borderRadius: 8,
+                border: "1px solid #fcd34d",
+                background: "#fffbeb",
+                color: "#78350f",
+              }}
+            >
+              <span>
+                已检测到本机执行端运行中（v{localVersion || "?"}），但当前电脑尚未配对到您的账号（如为新安装设备，请点击下方一键配对）：
+              </span>
+              <div className="button-row" style={{ flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={pairingBusy}
+                  onClick={triggerWebDirectPair}
+                >
+                  <Sparkles size={13} />
+                  {pairingBusy ? "正在配对…" : "一键配对本机"}
+                </button>
+              </div>
+              {pairMessage && <Notice>{pairMessage}</Notice>}
+            </div>
+          )}
+
+          {showVcatCard && (
+            <VcatOnboardingCard
+              localHealth={localHealth}
+              vcatDownloadUrl={vcatDownloadUrl}
+              stepTitle={
+                localMatchesTargetNode || pairSucceeded
+                  ? "本机渠道推广器与 MCP 接入检查"
+                  : "当前电脑渠道推广器与 MCP 接入检查"
+              }
+              launching={vcatLaunching}
+              onLaunchVcat={triggerLaunchVcat}
+              tokenInput={mcpTokenInput}
+              onTokenInputChange={setMcpTokenInput}
+              tokenSaving={tokenSaving}
+              onSaveToken={submitQuickMcpToken}
+              feedback={vcatFeedback}
+            />
+          )}
+        </div>
+
+        {!isUpgraded && isMac && (
+          <MacInstallSecurityGuide
+            filename={installerMeta?.filename}
+            title="macOS 安装提示：下载后需在「隐私与安全性」中确认放行才能正常安装"
+          />
+        )}
+
+        {isUpgraded && (
+          <details style={{ fontSize: 12.5, color: "#475569" }}>
+            <summary style={{ cursor: "pointer", userSelect: "none" }}>
+              如需重新下载安装包{isMac ? "或查看 macOS 隐私与安全性放行说明" : ""}，点击展开
+            </summary>
+            <div style={{ display: "grid", gap: 10, marginTop: 10 }}>
+              <Field label="目标操作系统">
+                <select
+                  value={currentOs}
+                  disabled={switchingOs}
+                  onChange={(e) => onChangeOs(e.target.value)}
+                >
+                  {UPGRADE_OS_OPTIONS.map((opt) => (
+                    <option key={opt.key} value={opt.key}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              {installerMeta?.available && (
+                <div className="button-row" style={{ flexWrap: "wrap" }}>
+                  <a
+                    className="button-link"
+                    href={installerMeta.download_url}
+                    download={installerMeta.filename || undefined}
+                  >
+                    <Download size={14} />
+                    重新下载安装包（{installerMeta.filename}
+                    {installerMeta.size_bytes ? ` · ${formatBytes(installerMeta.size_bytes)}` : ""}）
+                  </a>
+                </div>
+              )}
+              {isMac && (
+                <MacInstallSecurityGuide
+                  filename={installerMeta?.filename}
+                  title="macOS 安装提示：下载后需在「隐私与安全性」中确认放行才能正常安装"
+                />
+              )}
+            </div>
+          </details>
+        )}
+
+        <div className="modal-actions">
+          <button
+            type="button"
+            className={allReady ? "primary" : undefined}
+            onClick={onClose}
+          >
+            {allReady ? "完成并关闭" : "关闭"}
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}

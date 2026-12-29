@@ -31,11 +31,10 @@ import {
   Sparkles,
   ClipboardPen,
   ArrowUpCircle,
-  Download,
 } from "lucide-react";
 import { api, post, type Row } from "./api";
 
-import { Empty, Card, Badge, Field, Modal, Notice } from "./components/ui";
+import { Empty, Card, Badge, Modal, Notice } from "./components/ui";
 import CartoonLoading from "./components/CartoonLoading";
 import NotificationBell, { type TranscriptQueue } from "./components/NotificationBell";
 import {
@@ -45,12 +44,11 @@ import {
 } from "./components/AccountHealthContext";
 import ExpiredAccountsHeaderPill from "./components/ExpiredAccountsHeaderPill";
 import {
-  OS_OPTIONS,
   channelLabel,
   formatHeartbeatAge,
-  formatInstallerBytes,
 } from "./components/ExecutorNodesPanel";
 import AgentDeployModal from "./components/AgentDeployModal";
+import AgentUpgradeModal from "./components/AgentUpgradeModal";
 import NodeCommandsModal from "./components/NodeCommandsModal";
 import { useLocalNodeStatus } from "./components/LocalNodeDeployBanner";
 import OnboardingTour, { isTourCompleted } from "./components/OnboardingTour";
@@ -1632,73 +1630,24 @@ export default function App() {
           }}
         />
       )}
-      {execUpgradeModal && (() => {
-        const currentOs = OS_OPTIONS.some((o) => o.key === execUpgradeModal.plan.os_key)
-          ? String(execUpgradeModal.plan.os_key)
-          : "macos_arm64";
-        const installerMeta: Row | null =
-          execUpgradeModal.plan.installer ||
-          execUpgradeModal.plan.installers?.[currentOs] ||
-          null;
-        const latestVer = String(
-          installerMeta?.version ||
-            execUpgradeModal.plan.target_version ||
-            execInfo?.latest_agent_version ||
-            "",
-        );
-        return (
-          <Modal
-            title={`升级本机执行端 · ${execUpgradeModal.node.name}`}
-            onClose={() => setExecUpgradeModal(null)}
-          >
-            <div style={{ display: "grid", gap: 12 }}>
-              <Notice>{execUpgradeModal.plan.message}</Notice>
-              <Field label="目标操作系统">
-                <select
-                  value={currentOs}
-                  disabled={upgradingNodeId === String(execUpgradeModal.node.id)}
-                  onChange={(e) => void triggerExecNodeUpgrade(execUpgradeModal.node, e.target.value)}
-                >
-                  {OS_OPTIONS.map((opt) => (
-                    <option key={opt.key} value={opt.key}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-              <div style={{ display: "grid", gap: 8 }}>
-                {installerMeta?.available ? (
-                  <>
-                    <div className="button-row" style={{ flexWrap: "wrap" }}>
-                      <a
-                        className="button-link primary"
-                        href={installerMeta.download_url}
-                        download={installerMeta.filename || undefined}
-                      >
-                        <Download size={14} />
-                        下载最新版安装包（{installerMeta.filename}
-                        {installerMeta.size_bytes ? ` · ${formatInstallerBytes(installerMeta.size_bytes)}` : ""}）
-                      </a>
-                    </div>
-                    <small className="muted">
-                      目标版本 v{latestVer} · 双击覆盖安装即可，自动保留原配对凭据与访问令牌，无需重新配对。
-                    </small>
-                  </>
-                ) : (
-                  <span className="badge warn">
-                    当前服务端尚未同步 {installerMeta?.filename || "该系统新版图形安装包"}，请联系管理员完成部署同步后再下载安装
-                  </span>
-                )}
-              </div>
-              <div className="modal-actions">
-                <button type="button" onClick={() => setExecUpgradeModal(null)}>
-                  关闭
-                </button>
-              </div>
-            </div>
-          </Modal>
-        );
-      })()}
+      {execUpgradeModal && (
+        <AgentUpgradeModal
+          node={execUpgradeModal.node}
+          plan={execUpgradeModal.plan}
+          latestVersion={String(execInfo?.latest_agent_version || "")}
+          switchingOs={upgradingNodeId === String(execUpgradeModal.node.id)}
+          onChangeOs={(nextOs) => void triggerExecNodeUpgrade(execUpgradeModal.node, nextOs)}
+          onClose={() => setExecUpgradeModal(null)}
+          onNotify={notify}
+          onUpgraded={(next) => {
+            if (next) {
+              setExecInfo(next);
+            } else {
+              api<Row>("/ops/nodes").then(setExecInfo).catch(() => {});
+            }
+          }}
+        />
+      )}
       {creditAlert && (
         <Modal title="积分不足，操作已拦截" onClose={() => setCreditAlert(null)}>
           <div style={{ display: "grid", gap: 12 }}>
