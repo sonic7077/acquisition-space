@@ -134,3 +134,98 @@ def test_markmap_enqueue_and_config_endpoints(env, monkeypatch):
     assert job['scheme'] == 'markmap'
     assert job['variant'] == 'mindmap'
     assert job['aspect_ratio'] == '16:9'
+
+
+def test_markmap_storyboard_aligns_unequal_audio_chapters_and_uses_rich_primitives():
+    # Chapter 1 is short (6s), Chapter 2 is very long with 2 sub-groups (32s), Chapter 3 is short (10s) -> total 48s
+    layout = {
+        'bounds': {'x': 0, 'y': 0, 'w': 1200, 'h': 700},
+        'nodes': [
+            {'i': 0, 'text': '爸妈医疗险为什么要分开报', 'depth': 0, 'parent': -1, 'children': [1, 4, 13]},
+            {'i': 1, 'text': '一、核心结论先看', 'depth': 1, 'parent': 0, 'children': [2, 3]},
+            {'i': 2, 'text': '免赔额分开独立计算', 'depth': 2, 'parent': 1, 'children': []},
+            {'i': 3, 'text': '别盲目合并报销踩坑', 'depth': 2, 'parent': 1, 'children': []},
+            {'i': 4, 'text': '二、分开报销三大原因', 'depth': 1, 'parent': 0, 'children': [5, 9]},
+            {'i': 5, 'text': '免赔额门槛差异', 'depth': 2, 'parent': 4, 'children': [6, 7, 8]},
+            {'i': 6, 'text': '百万医疗1万免赔额', 'depth': 3, 'parent': 5, 'children': []},
+            {'i': 7, 'text': '小额住院0免赔补缺口', 'depth': 3, 'parent': 5, 'children': []},
+            {'i': 8, 'text': '顺序搞错白花钱', 'depth': 3, 'parent': 5, 'children': []},
+            {'i': 9, 'text': '理赔材料与续保影响', 'depth': 2, 'parent': 4, 'children': [10, 11, 12]},
+            {'i': 10, 'text': '发票原件先报社保', 'depth': 3, 'parent': 9, 'children': []},
+            {'i': 11, 'text': '再走商保结算单分割', 'depth': 3, 'parent': 9, 'children': []},
+            {'i': 12, 'text': '不影响明年保证续保', 'depth': 3, 'parent': 9, 'children': []},
+            {'i': 13, 'text': '三、落地操作建议', 'depth': 1, 'parent': 0, 'children': [14, 15]},
+            {'i': 14, 'text': '优先保留住院清单发票', 'depth': 2, 'parent': 13, 'children': []},
+            {'i': 15, 'text': '按顺序提交省心省钱', 'depth': 2, 'parent': 13, 'children': []},
+        ],
+    }
+    clauses_raw = [
+        # Intro + Chapter 1 (~0.0 to 7.0s)
+        (0.0, 2.2, '爸妈医疗险为什么要分开报？'),
+        (2.2, 4.6, '核心结论是免赔额分开独立计算，'),
+        (4.6, 7.0, '千万别盲目合并报销踩坑！'),
+        # Chapter 2 sub-group 1 (~7.0 to 23.0s)
+        (7.0, 10.2, '先看分开报销的三大原因里的免赔额门槛差异，'),
+        (10.2, 13.4, '百万医疗有1万免赔额门槛，'),
+        (13.4, 16.6, '小额住院0免赔专门补缺口，'),
+        (16.6, 19.8, '如果报销顺序搞错就会白花钱，'),
+        (19.8, 23.0, '所以先算清免赔额非常关键。'),
+        # Chapter 2 sub-group 2 (~23.0 to 39.0s)
+        (23.0, 26.2, '再看理赔材料与续保影响，'),
+        (26.2, 29.4, '医院发票原件一定要先报社保，'),
+        (29.4, 32.6, '再拿结算单走商保分割报销，'),
+        (32.6, 35.8, '这样处理完全不影响明年保证续保，'),
+        (35.8, 39.0, '因此分开走流程才最稳妥。'),
+        # Chapter 3 (~39.0 to 48.0s)
+        (39.0, 42.0, '最后给你两条落地操作建议，'),
+        (42.0, 45.0, '出院优先保留住院清单发票原件，'),
+        (45.0, 48.0, '按顺序提交报销省心又省钱。'),
+    ]
+    timing = {
+        'sr': 48000,
+        'total': 48.0,
+        'sentences': [
+            {
+                'i': idx,
+                'text': txt,
+                'start': st,
+                'end': ed,
+                'clauses': [{'text': txt, 'start': st, 'end': ed, 'dur': round(ed - st, 3)}],
+            }
+            for idx, (st, ed, txt) in enumerate(clauses_raw)
+        ],
+    }
+
+    sb = build_storyboard_from_layout(layout, timing, owner_persona={'name': '张伟', 'role': '家庭保障顾问'})
+    shots = sb['shots']
+    strokes = sb['strokes']
+
+    # 1. Camera MUST align to unequal chapter timing (Chapter 2 starts near ~6.8s, NOT 16s; Chapter 3 near ~38.8s!)
+    ch2_shots = [sh for sh in shots if isinstance(sh['fit'], list) and 4 in sh['fit']]
+    ch3_shots = [sh for sh in shots if isinstance(sh['fit'], list) and 13 in sh['fit']]
+    assert ch2_shots and 5.0 <= ch2_shots[0]['at']['t'] <= 10.5, f'ch2 start misaligned: {shots}'
+    assert ch3_shots and 35.0 <= ch3_shots[0]['at']['t'] <= 41.5, f'ch3 start misaligned: {shots}'
+    # Long Chapter 2 with 2 sub-groups gets dynamic sub-branch close-up shots!
+    assert len(ch2_shots) >= 3, f'expected sub-branch close-ups inside long chapter 2: {ch2_shots}'
+
+    # 2. Dense audio-paced strokes (~15+ strokes on a 48s script) using rich variety (not just 3 fixed actions!)
+    assert len(strokes) >= 13, f'expected dense strokes synced to speech, got {len(strokes)}'
+    distinct_actions = {
+        (f"mark_{s.get('shape')}" if s['kind'] == 'mark' else s['kind'])
+        for s in strokes
+    }
+    assert len(distinct_actions) >= 6, f'expected >=6 distinct hand-drawn action kinds, got {distinct_actions}'
+    # No generic placeholder labels like "关键点" or "核心要点"
+    for s in strokes:
+        assert s.get('text') not in ('核心要点', '关键点'), f'found generic hardcoded label in {s}'
+
+    # 3. Zero overlaps and zero cross-shot collisions
+    ordered = sorted(strokes, key=lambda x: x['at']['t'])
+    for i, st in enumerate(ordered):
+        t0 = st['at']['t']
+        t1 = t0 + st['dur']
+        shot_idx = max(si for si, sh in enumerate(shots) if sh['at']['t'] <= t0)
+        next_shot_t = shots[shot_idx + 1]['at']['t'] if shot_idx + 1 < len(shots) else 999.0
+        assert t1 < next_shot_t, f'stroke {i} crossed next shot: {t1} >= {next_shot_t}'
+        if i + 1 < len(ordered):
+            assert ordered[i + 1]['at']['t'] >= t1, f'stroke {i} overlapped next stroke'

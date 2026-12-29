@@ -720,6 +720,181 @@ def _sanitize_and_solve_storyboard(
     }
 
 
+def _flatten_timing_clauses(timing: dict) -> list[dict]:
+    """Flatten timing.json sentences into ordered spoken clauses with exact start/end/dur seconds."""
+    clauses: list[dict] = []
+    for s_idx, sent in enumerate(timing.get("sentences") or []):
+        raw_cls = sent.get("clauses") or []
+        if not raw_cls and sent.get("text"):
+            raw_cls = [{
+                "text": sent.get("text") or "",
+                "start": float(sent.get("start") or 0.0),
+                "end": float(sent.get("end") or 0.5),
+            }]
+        for c_idx, cl in enumerate(raw_cls):
+            txt = str(cl.get("text") or "").strip()
+            st = float(cl.get("start") or 0.0)
+            ed = float(cl.get("end") or (st + 0.4))
+            if ed <= st:
+                ed = st + 0.25
+            clauses.append({
+                "s": s_idx,
+                "c": c_idx,
+                "start": st,
+                "end": ed,
+                "dur": ed - st,
+                "text": txt,
+            })
+    clauses.sort(key=lambda x: (x["start"], x["end"]))
+    return clauses
+
+
+def _cjk_ngrams(text: str) -> tuple[set[str], set[str], set[str]]:
+    clean = re.sub(r"[\s，,。！？!?;；：:、/（）()\"“”'‘’\-—·•\[\]【】《》]+", "", str(text or "")).lower()
+    nums = set(re.findall(r"\d+(?:\.\d+)?", clean))
+    chars = set(clean)
+    bigrams = {clean[i : i + 2] for i in range(len(clean) - 1)} if len(clean) >= 2 else set()
+    return chars, bigrams, nums
+
+
+def _text_overlap_score(clause_text: str, target_text: str) -> float:
+    """Compute speech-to-node alignment score (weighted by exact digits, 2-grams, and characters)."""
+    if not clause_text or not target_text:
+        return 0.0
+    c_ch, c_bi, c_num = _cjk_ngrams(clause_text)
+    t_ch, t_bi, t_num = _cjk_ngrams(target_text)
+    if not c_ch or not t_ch:
+        return 0.0
+    score = 0.0
+    if c_num and t_num:
+        score += 4.0 * len(c_num & t_num)
+    if c_bi and t_bi:
+        bi_hits = len(c_bi & t_bi)
+        score += 2.6 * bi_hits
+    ch_hits = len(c_ch & t_ch)
+    score += 0.35 * ch_hits
+    # Normalize mildly against very long chapter corpora so short accurate nodes still stand out
+    denom = max(1.0, math.sqrt(len(t_ch) / 8.0))
+    return score / denom
+
+
+def _align_groups_to_clauses(
+    group_texts: list[str],
+    group_weights: list[float],
+    clauses: list[dict],
+    window_start: float,
+    window_end: float,
+) -> list[tuple[float, float, list[dict]]]:
+    """Monotonically align K ordered outline groups (chapters or sub-branches) to real spoken clauses."""
+    k = len(group_texts)
+    if k == 0:
+        return []
+    win_span = max(0.8, window_end - window_start)
+    win_clauses = [cl for cl in clauses if cl["end"] > window_start + 0.05 and cl["start"] < window_end - 0.05]
+    m = len(win_clauses)
+
+    # Fallback weighted allocation when clauses are fewer than groups
+    if m < k:
+        w_sum = sum(max(1.0, w) for w in group_weights) or float(k)
+        out: list[tuple[float, float, list[dict]]] = []
+        cur = window_start
+        for i in range(k):
+            seg = win_span * (max(1.0, group_weights[i]) / w_sum)
+            nxt = window_end if i == k - 1 else min(window_end, cur + seg)
+            seg_cls = [cl for cl in win_clauses if cl["start"] >= cur - 0.05 and cl["start"] < nxt]
+            out.append((cur, nxt, seg_cls))
+            cur = nxt
+        return out
+
+    # Score matrix S[g][j] = semantic affinity between group g and clause j + mild monotonic position prior
+    w_sum = sum(max(1.0, w) for w in group_weights) or float(k)
+    expected_centers: list[float] = []
+    acc = 0.0
+    for w in group_weights:
+        ww = max(1.0, w)
+        expected_centers.append((acc + ww * 0.5) / w_sum)
+        acc += ww
+
+    scores: list[list[float]] = []
+    for g in range(k):
+        row = []
+        for j, cl in enumerate(win_clauses):
+            pos_frac = (j + 0.5) / m
+            prior = max(0.0, 1.0 - abs(pos_frac - expected_centers[g]) * 1.4) * 0.9
+            row.append(_text_overlap_score(cl["text"], group_texts[g]) + prior)
+        scores.append(row)
+
+    # Monotonic DP partitioning clauses[0..m-1] into k contiguous non-empty spans
+    neg_inf = -1e18
+    dp = [[neg_inf] * (m + 1) for _ in range(k + 1)]
+    parent = [[0] * (m + 1) for _ in range(k + 1)]
+    dp[0][0] = 0.0
+    prefix = [[0.0] * (m + 1) for _ in range(k)]
+    for g in range(k):
+        for j in range(m):
+            prefix[g][j + 1] = prefix[g][j] + scores[g][j]
+
+    for g in range(1, k + 1):
+        for end_j in range(g, m - (k - g) + 1):
+            best_val = neg_inf
+            best_prev = g - 1
+            for start_j in range(g - 1, end_j):
+                val = dp[g - 1][start_j] + (prefix[g - 1][end_j] - prefix[g - 1][start_j])
+                if val > best_val:
+                    best_val = val
+                    best_prev = start_j
+            dp[g][end_j] = best_val
+            parent[g][end_j] = best_prev
+
+    bounds: list[tuple[int, int]] = []
+    cur_end = m
+    for g in range(k, 0, -1):
+        st_j = parent[g][cur_end]
+        bounds.append((st_j, cur_end))
+        cur_end = st_j
+    bounds.reverse()
+
+    aligned: list[tuple[float, float, list[dict]]] = []
+    for g, (a, b) in enumerate(bounds):
+        seg_cls = win_clauses[a:b]
+        t_start = window_start if g == 0 else max(window_start, seg_cls[0]["start"] - 0.18)
+        t_end = window_end if g == k - 1 else min(window_end, win_clauses[b]["start"] - 0.18 if b < m else window_end)
+        if t_end <= t_start + 0.6:
+            t_end = min(window_end, t_start + 0.6)
+        aligned.append((t_start, t_end, seg_cls))
+    return aligned
+
+
+def _short_semantic_tag(text: str, *, fallback: str = "重点", max_len: int = 6) -> str:
+    """Extract a crisp 2-6 char contextual label/sticky phrase from real node or clause text."""
+    s = _strip_inline_markdown(text)
+    s = re.sub(r"^[一二三四五六七八九十\d]+[、.．:：\s]+", "", s).strip()
+    if not s:
+        return fallback
+    for sep in ("：", ":", "，", ",", "；", ";", "、", "—", " "):
+        if sep in s:
+            parts = [p.strip() for p in s.split(sep) if 2 <= len(p.strip()) <= max_len]
+            if parts:
+                return parts[0][:max_len]
+    if 2 <= len(s) <= max_len:
+        return s
+    return s[:max_len]
+
+
+def _pick_contextual_sticky(node_text: str, clause_text: str, is_last_chapter: bool) -> str:
+    """Produce a concrete, content-grounded sticky note instead of generic '关键点'."""
+    for src in (node_text, clause_text):
+        m_num = re.search(r"\d+(?:\.\d+)?\s*(?:万|亿|元|块|天|年|岁|倍|%|成|层|步|项|种)", str(src or ""))
+        if m_num:
+            phrase = _short_semantic_tag(str(src), fallback=m_num.group(0), max_len=6)
+            if len(phrase) >= 2:
+                return phrase
+    tag = _short_semantic_tag(node_text, fallback="", max_len=6)
+    if len(tag) >= 2:
+        return tag
+    return _short_semantic_tag(clause_text, fallback="核心结论" if is_last_chapter else "记住这句", max_len=6)
+
+
 def build_storyboard_from_layout(
     layout: dict,
     timing: dict,
@@ -728,7 +903,7 @@ def build_storyboard_from_layout(
     owner_persona: dict | None = None,
     prompt: str = "",
 ) -> dict:
-    """Build a rich, non-overlapping storyboard from real DOM layout.json + timing.json (using AI plan if provided)."""
+    """Build a speech-synced, 10-primitive hand-drawn storyboard aligned directly to timing.json."""
     nodes = layout.get("nodes") or []
     total = float(timing.get("total") or 6.0)
     if ai_plan and isinstance(ai_plan.get("shots"), list) and ai_plan["shots"]:
@@ -738,99 +913,342 @@ def build_storyboard_from_layout(
     if not chapters and len(nodes) > 1:
         chapters = [1]
 
-    # Allocate camera shots evenly across chapters
     shots: list[dict] = [{"at": {"t": 0.0}, "fit": "all", "dur": 0.0}]
     strokes: list[dict] = []
     if not chapters:
         return _sanitize_and_solve_storyboard({"shots": shots, "strokes": strokes}, layout, timing, owner_persona=owner_persona, prompt=prompt)
 
-    intro_hold = min(1.3, max(0.65, total * 0.12))
-    outro_hold = min(1.5, max(0.95, total * 0.16))
-    usable = max(1.8, total - intro_hold - outro_hold)
-    per_ch = usable / len(chapters)
+    clauses = _flatten_timing_clauses(timing)
+    # Determine natural intro/outro panorama windows grounded in actual spoken sentences
+    if clauses and total >= 8.0:
+        first_end = clauses[0]["end"]
+        intro_hold = min(2.4, max(0.85, min(first_end, total * 0.10)))
+        outro_hold = min(2.0, max(1.15, total * 0.06))
+    else:
+        intro_hold = min(1.3, max(0.65, total * 0.12))
+        outro_hold = min(1.5, max(0.95, total * 0.14))
+    body_start = intro_hold
+    body_end = max(body_start + 1.5, total - outro_hold)
 
-    # Opening highlight on root node during intro panorama
+    # Opening highlight on root title right as narration begins
     if nodes:
         root_kw = _pick_kw(nodes[0].get("text", ""))
         strokes.append({
             "kind": "highlight",
             "targets": [0],
             **({"kw": root_kw} if root_kw else {}),
-            "at": {"t": round(min(0.25, intro_hold * 0.3), 3)},
+            "at": {"t": round(min(0.22, intro_hold * 0.25), 3)},
+            "dur": round(min(0.72, max(0.4, intro_hold - 0.35)), 2),
         })
 
-    neg_re = re.compile(r"不赔|拒保|免责|坑|误区|错|别|不要|警惕|风险|无效|套路")
-    pos_re = re.compile(r"正确|建议|推荐|达标|必看|核心|关键|首选|稳|提升|翻倍|省钱|保障")
+    # Align each chapter monotonically to its TRUE spoken clauses in timing.json!
+    ch_subtrees = [_subtree_indices(nodes, cid) for cid in chapters]
+    ch_texts = [" ".join(str(nodes[i].get("text") or "") for i in sub) for sub in ch_subtrees]
+    ch_weights = [float(max(1, len([i for i in sub if not (nodes[i].get("children") or [])]))) for sub in ch_subtrees]
+    aligned_chapters = _align_groups_to_clauses(ch_texts, ch_weights, clauses, body_start, body_end)
 
-    circle_budget = max(1, len(chapters) // 2 + 1)
+    neg_re = re.compile(r"不赔|拒保|免责|坑|误区|错|别|不要|警惕|风险|无效|套路|亏|踩雷|白花|盲目")
+    strike_re = re.compile(r"误区|以为|错|别|不要|盲目|随便|白花|以为能|全赔|合并买")
+    pos_re = re.compile(r"正确|建议|推荐|达标|必看|首选|稳|提升|翻倍|省钱|保障|保证续保|分开|独立|划算")
+    star_re = re.compile(r"核心|关键|重点|结论|总结|原则|前提|第一|底线|本质|最重要")
+    cause_re = re.compile(r"所以|因此|导致|结果|决定|对应|从而|意味着|换句话说|等于")
+
+    # Estimate narrator speech pace (chars/sec) to keep stroke speed tightly matched to audio speed
+    total_spoken_chars = sum(len(cl["text"]) for cl in clauses) or 1
+    avg_cps = total_spoken_chars / max(1.0, total)
+    # Fast narrator (>5.5 chars/s) -> snappier strokes; slower narrator (<3.8 chars/s) -> gentler strokes
+    pace_scale = max(0.72, min(1.15, 4.6 / max(2.5, avg_cps)))
+
+    circle_budget = max(2, int(round(total / 10.5)))
     circles_used = 0
+    sticky_budget = max(2, min(5, len(chapters)))
+    stickies_used = 0
+    brace_budget = max(1, min(4, len(chapters)))
+    braces_used = 0
+    arrow_budget = max(1, min(4, len(chapters)))
+    arrows_used = 0
+    label_budget = max(2, min(5, len(chapters)))
+    labels_used = 0
+    last_kind = "highlight"
+    # Insert one mid-video panoramic overview shot for longer multi-chapter explainers
+    mid_pan_after = (len(chapters) // 2 - 1) if (total >= 24.0 and len(chapters) >= 4) else -1
+
+    def _schedule_strokes_for_segment(
+        seg_fit: list[int],
+        seg_start: float,
+        seg_end: float,
+        seg_clauses: list[dict],
+        *,
+        ch_idx: int,
+        c_pos: int,
+        is_last_ch: bool,
+    ) -> None:
+        nonlocal circles_used, stickies_used, braces_used, arrows_used, labels_used, last_kind
+        seg_dur = seg_end - seg_start
+        if seg_dur < 1.1:
+            return
+        candidates = [i for i in seg_fit if i != 0]
+        leaves = [i for i in candidates if i != ch_idx and not (nodes[i].get("children") or [])]
+        mid_nodes = [i for i in candidates if i != ch_idx and (nodes[i].get("children") or [])]
+        pool = leaves or mid_nodes or [ch_idx]
+
+        # Build anchor slots directly from real spoken clauses in this camera window!
+        # Target ~1 lively stroke every 1.9-2.8s (matching SKILL.md 64.5s -> ~26-32 strokes)
+        min_gap = max(1.45, min(2.35, 1.95 * pace_scale))
+        anchor_slots: list[tuple[float, float, str]] = []
+        cursor_t = seg_start + 0.55
+        if seg_clauses:
+            for cl in seg_clauses:
+                st_t = max(cursor_t, cl["start"] + 0.06)
+                if st_t > seg_end - 0.55:
+                    break
+                if anchor_slots and st_t - anchor_slots[-1][0] < min_gap:
+                    continue
+                cl_span = max(0.55, min(cl["dur"], seg_end - st_t - 0.15))
+                anchor_slots.append((st_t, cl_span, cl["text"]))
+                cursor_t = st_t + min_gap
+        # If clauses were sparse (e.g. long unbroken caption), fill evenly inside the segment
+        if not anchor_slots and seg_dur >= 1.4:
+            est_n = max(1, min(len(pool) + 1, int(seg_dur // max(2.2, min_gap + 0.4))))
+            step = (seg_dur - 0.75) / max(1, est_n)
+            for k_i in range(est_n):
+                at_t = seg_start + 0.52 + k_i * step
+                if at_t < seg_end - 0.5:
+                    anchor_slots.append((at_t, min(1.4, step * 0.7), ""))
+
+        visited_nodes: list[int] = []
+        num_counter_by_parent: dict[int, int] = {}
+        # Detect sibling groups of >= 3 leaves under the same parent for `num` (① ② ③) sequencing
+        siblings_by_parent: dict[int, list[int]] = {}
+        for nid in pool:
+            par = int(nodes[nid].get("parent", -1))
+            siblings_by_parent.setdefault(par, []).append(nid)
+
+        for slot_i, (at_t, cl_span, cl_txt) in enumerate(anchor_slots):
+            # Pick the node inside this shot that best matches the spoken clause, preferring unvisited nodes in reading order
+            best_nid = pool[slot_i % len(pool)]
+            best_sc = -1.0
+            for idx_in_pool, cand_nid in enumerate(pool):
+                ntxt = str(nodes[cand_nid].get("text") or "")
+                sc = _text_overlap_score(cl_txt, ntxt) if cl_txt else 0.0
+                if cand_nid not in visited_nodes:
+                    sc += 1.2
+                # Slight forward reading-order bias
+                expected_idx = (slot_i / max(1, len(anchor_slots))) * max(1, len(pool) - 1)
+                sc += max(0.0, 0.45 - 0.12 * abs(idx_in_pool - expected_idx))
+                if sc > best_sc:
+                    best_sc = sc
+                    best_nid = cand_nid
+
+            prev_nid = visited_nodes[-1] if visited_nodes else None
+            visited_nodes.append(best_nid)
+            ntxt = str(nodes[best_nid].get("text") or "")
+            combined_txt = f"{ntxt} {cl_txt}"
+            kw = _pick_kw(ntxt)
+            par_id = int(nodes[best_nid].get("parent", -1))
+            sibs = siblings_by_parent.get(par_id, [])
+
+            # Choose semantically fitting stroke from ALL 10 primitives, never repeating last_kind consecutively
+            stroke: dict | None = None
+
+            # 1) Numbered sequence ① ② ③ for 3+ sibling points under one group
+            if (
+                len(sibs) >= 3
+                and best_nid in sibs[:3]
+                and num_counter_by_parent.get(par_id, 0) < 3
+                and (slot_i > 0 or c_pos % 2 == 1)
+                and last_kind != "num"
+            ):
+                digit = num_counter_by_parent.get(par_id, 0) + 1
+                num_counter_by_parent[par_id] = digit
+                stroke = {"kind": "num", "targets": [best_nid], "digit": str(digit), "at": {"t": round(at_t, 3)}}
+            # 2) Strike-through for explicit misconceptions
+            elif strike_re.search(combined_txt) and last_kind != "strike":
+                stroke = {"kind": "strike", "targets": [best_nid], **({"kw": kw} if kw else {}), "at": {"t": round(at_t, 3)}}
+            # 3) Red cross ✗ for exclusions / risks / rejections
+            elif neg_re.search(combined_txt) and last_kind != "mark_cross":
+                stroke = {"kind": "mark", "shape": "cross", "targets": [best_nid], "at": {"t": round(at_t, 3)}}
+            # 4) Causal curved arrow between two cards inside the same shot
+            elif (
+                arrows_used < arrow_budget
+                and prev_nid is not None
+                and prev_nid != best_nid
+                and prev_nid > 0
+                and best_nid > 0
+                and last_kind != "arrow"
+                and (cause_re.search(cl_txt) or (slot_i == len(anchor_slots) - 1 and len(pool) >= 2))
+            ):
+                arrows_used += 1
+                stroke = {"kind": "arrow", "from": prev_nid, "to": best_nid, "at": {"t": round(at_t, 3)}}
+            # 5) Brace grouping 2-3 sibling cards with REAL parent-derived summary text
+            elif (
+                braces_used < brace_budget
+                and len(sibs) >= 2
+                and slot_i >= 1
+                and slot_i == len(anchor_slots) - 1
+                and last_kind != "brace"
+            ):
+                braces_used += 1
+                par_txt = str(nodes[par_id].get("text") or "") if 0 <= par_id < len(nodes) else ""
+                brace_lbl = _short_semantic_tag(par_txt, fallback=_short_semantic_tag(ntxt, fallback="同组要点", max_len=5), max_len=5)
+                stroke = {
+                    "kind": "brace",
+                    "targets": sorted(sibs[:min(3, len(sibs))]),
+                    "side": "right",
+                    "text": brace_lbl,
+                    "size": 19,
+                    "at": {"t": round(at_t, 3)},
+                }
+            # 6) Red keyword circle for concrete digits / core concepts (kept disciplined per SKILL.md)
+            elif circles_used < circle_budget and re.search(r"\d", ntxt) and last_kind != "circle":
+                circles_used += 1
+                stroke = {"kind": "circle", "targets": [best_nid], **({"kw": kw} if kw else {}), "at": {"t": round(at_t, 3)}}
+            # 7) Gold star ★ for core conclusions / key principles
+            elif star_re.search(combined_txt) and last_kind != "mark_star":
+                stroke = {"kind": "mark", "shape": "star", "targets": [best_nid], "at": {"t": round(at_t, 3)}}
+            # 8) Green check ✓ for positive recommendations
+            elif pos_re.search(combined_txt) and last_kind != "mark_check":
+                stroke = {"kind": "mark", "shape": "check", "targets": [best_nid], "at": {"t": round(at_t, 3)}}
+            # 9) Contextual sticky note on chapter climax / final takeaway
+            elif stickies_used < sticky_budget and (slot_i == len(anchor_slots) - 1 or is_last_ch) and last_kind != "sticky":
+                stickies_used += 1
+                sticky_txt = _pick_contextual_sticky(ntxt, cl_txt, is_last_ch)
+                stroke = {
+                    "kind": "sticky",
+                    "targets": [best_nid],
+                    "text": sticky_txt,
+                    "place": "right",
+                    "size": 20,
+                    "at": {"t": round(at_t, 3)},
+                }
+            # 10) Handwritten red label annotation for concise emphasis
+            elif labels_used < label_budget and slot_i % 3 == 2 and last_kind != "label":
+                labels_used += 1
+                lbl_txt = _short_semantic_tag(cl_txt or ntxt, fallback="关键点", max_len=5)
+                stroke = {
+                    "kind": "label",
+                    "targets": [best_nid],
+                    "text": lbl_txt,
+                    "place": "right",
+                    "size": 19,
+                    "at": {"t": round(at_t, 3)},
+                }
+            else:
+                # Cycle cleanly across underline / highlight / circle / star / check so actions never stagnate
+                palette_cycle = [
+                    "underline",
+                    "highlight",
+                    "circle" if circles_used < circle_budget else "mark_star",
+                    "mark_check",
+                    "label" if labels_used < label_budget else "underline",
+                ]
+                chosen = next((k for k in palette_cycle if k != last_kind), "underline")
+                if chosen == "circle":
+                    circles_used += 1
+                    stroke = {"kind": "circle", "targets": [best_nid], **({"kw": kw} if kw else {}), "at": {"t": round(at_t, 3)}}
+                elif chosen == "highlight":
+                    stroke = {"kind": "highlight", "targets": [best_nid], **({"kw": kw} if kw else {}), "at": {"t": round(at_t, 3)}}
+                elif chosen == "mark_star":
+                    stroke = {"kind": "mark", "shape": "star", "targets": [best_nid], "at": {"t": round(at_t, 3)}}
+                elif chosen == "mark_check":
+                    stroke = {"kind": "mark", "shape": "check", "targets": [best_nid], "at": {"t": round(at_t, 3)}}
+                elif chosen == "label":
+                    labels_used += 1
+                    stroke = {
+                        "kind": "label",
+                        "targets": [best_nid],
+                        "text": _short_semantic_tag(ntxt, fallback="划重点", max_len=5),
+                        "place": "right",
+                        "size": 19,
+                        "at": {"t": round(at_t, 3)},
+                    }
+                else:
+                    stroke = {"kind": "underline", "targets": [best_nid], **({"kw": kw} if kw else {}), "at": {"t": round(at_t, 3)}}
+
+            if stroke:
+                # Match stroke draw speed directly to spoken clause duration & narrator pace
+                est = _estimate_stroke_dur(stroke) * pace_scale
+                clause_cap = max(0.38, min(1.35, cl_span * 0.78))
+                stroke["dur"] = round(max(0.34, min(est, clause_cap)), 2)
+                strokes.append(stroke)
+                last_kind = f"mark_{stroke['shape']}" if stroke["kind"] == "mark" else stroke["kind"]
 
     for c_pos, ch_idx in enumerate(chapters):
-        sub_ids = _subtree_indices(nodes, ch_idx)
-        ch_start = intro_hold + c_pos * per_ch
-        ch_end = ch_start + per_ch
-        shots.append({
-            "at": {"t": round(ch_start, 3)},
-            "fit": sub_ids,
-            "dur": 0.85 if total < 12 else 0.95,
-        })
+        sub_ids = ch_subtrees[c_pos]
+        ch_start, ch_end, ch_clauses = aligned_chapters[c_pos]
+        ch_dur = ch_end - ch_start
+        is_last_ch = c_pos == len(chapters) - 1
 
-        # Select 1-3 representative nodes inside this chapter to annotate with varied hand-drawn primitives
-        leaves = [i for i in sub_ids if i != ch_idx and not (nodes[i].get("children") or [])]
-        mid_nodes = [i for i in sub_ids if i != ch_idx and (nodes[i].get("children") or [])]
-        targets_pool = leaves or mid_nodes or [ch_idx]
+        # For longer chapters with 2+ sub-branches, add dynamic sub-branch close-up shots!
+        sub_groups = [
+            int(gid)
+            for gid in (nodes[ch_idx].get("children") or [])
+            if 0 <= int(gid) < len(nodes) and len(_subtree_indices(nodes, int(gid))) >= 2
+        ]
+        if ch_dur >= 9.5 and len(sub_groups) >= 2:
+            # Brief chapter overview shot -> focused sub-branch shots aligned to speech
+            ov_dur = min(2.6, max(1.6, ch_dur * 0.20))
+            ov_end = ch_start + ov_dur
+            shots.append({
+                "at": {"t": round(ch_start, 3)},
+                "fit": sub_ids,
+                "dur": round(0.82 * pace_scale, 2),
+            })
+            # Highlight chapter title card during chapter overview
+            ch_kw = _pick_kw(str(nodes[ch_idx].get("text") or ""))
+            strokes.append({
+                "kind": "underline",
+                "targets": [ch_idx],
+                **({"kw": ch_kw} if ch_kw else {}),
+                "at": {"t": round(ch_start + 0.45, 3)},
+                "dur": round(min(0.75, max(0.4, ov_dur - 0.65)), 2),
+            })
+            last_kind = "underline"
 
-        slot_count = 1 if per_ch < 2.2 else (2 if per_ch < 5.0 else 3)
-        step_t = max(0.75, (per_ch - 0.85) / max(1, slot_count))
-        base_t = ch_start + 0.55
+            sg_subtrees = [_subtree_indices(nodes, gid) for gid in sub_groups]
+            sg_texts = [" ".join(str(nodes[i].get("text") or "") for i in sg) for sg in sg_subtrees]
+            sg_weights = [float(max(1, len(sg))) for sg in sg_subtrees]
+            aligned_sg = _align_groups_to_clauses(sg_texts, sg_weights, ch_clauses, ov_end, ch_end)
+            for sg_idx, (sg_start, sg_end, sg_cls) in enumerate(aligned_sg):
+                fit_ids = sorted({ch_idx, *sg_subtrees[sg_idx]})
+                shots.append({
+                    "at": {"t": round(sg_start, 3)},
+                    "fit": fit_ids,
+                    "dur": round(0.78 * pace_scale, 2),
+                })
+                _schedule_strokes_for_segment(
+                    fit_ids,
+                    sg_start,
+                    sg_end,
+                    sg_cls,
+                    ch_idx=ch_idx,
+                    c_pos=c_pos,
+                    is_last_ch=is_last_ch and sg_idx == len(aligned_sg) - 1,
+                )
+        else:
+            shots.append({
+                "at": {"t": round(ch_start, 3)},
+                "fit": sub_ids,
+                "dur": round((0.78 if total < 12 else 0.88) * pace_scale, 2),
+            })
+            _schedule_strokes_for_segment(
+                sub_ids,
+                ch_start,
+                ch_end,
+                ch_clauses,
+                ch_idx=ch_idx,
+                c_pos=c_pos,
+                is_last_ch=is_last_ch,
+            )
 
-        for s_k in range(min(slot_count, len(targets_pool))):
-            nid = targets_pool[(s_k * max(1, len(targets_pool) // slot_count)) % len(targets_pool)]
-            ntxt = str(nodes[nid].get("text") or "")
-            kw = _pick_kw(ntxt)
-            at_t = round(min(ch_end - 0.45, base_t + s_k * step_t), 3)
-            if at_t <= ch_start + 0.15:
-                continue
+        # Mid-video panoramic recap between chapter halves (per SKILL.md v4 rhythm)
+        if c_pos == mid_pan_after and c_pos + 1 < len(chapters):
+            next_ch_start = aligned_chapters[c_pos + 1][0]
+            recap_t = max(ch_end - 1.5, ch_start + 1.5)
+            if next_ch_start - recap_t >= 1.25:
+                shots.append({"at": {"t": round(recap_t, 3)}, "fit": "all", "dur": 0.88})
 
-            if s_k == 0:
-                if neg_re.search(ntxt):
-                    strokes.append({"kind": "strike", "targets": [nid], **({"kw": kw} if kw else {}), "at": {"t": at_t}})
-                elif circles_used < circle_budget and (c_pos % 2 == 0 or re.search(r"\d", ntxt)):
-                    circles_used += 1
-                    strokes.append({"kind": "circle", "targets": [nid], **({"kw": kw} if kw else {}), "at": {"t": at_t}})
-                else:
-                    strokes.append({"kind": "underline", "targets": [nid], **({"kw": kw} if kw else {}), "at": {"t": at_t}})
-            elif s_k == 1:
-                if neg_re.search(ntxt):
-                    strokes.append({"kind": "mark", "shape": "cross", "targets": [nid], "at": {"t": at_t}})
-                elif pos_re.search(ntxt):
-                    strokes.append({"kind": "mark", "shape": "check", "targets": [nid], "at": {"t": at_t}})
-                elif len(targets_pool) >= 2 and c_pos % 2 == 1:
-                    pair = sorted(targets_pool[:min(3, len(targets_pool))])
-                    strokes.append({
-                        "kind": "brace",
-                        "targets": pair,
-                        "side": "right",
-                        "text": "核心要点",
-                        "size": 19,
-                        "at": {"t": at_t},
-                    })
-                else:
-                    strokes.append({"kind": "highlight", "targets": [nid], **({"kw": kw} if kw else {}), "at": {"t": at_t}})
-            else:
-                if c_pos % 2 == 0 and len(targets_pool) >= 2 and targets_pool[0] != nid:
-                    strokes.append({"kind": "arrow", "from": targets_pool[0], "to": nid, "at": {"t": at_t}})
-                else:
-                    strokes.append({
-                        "kind": "sticky",
-                        "targets": [nid],
-                        "text": "重点记住" if c_pos == len(chapters) - 1 else "关键点",
-                        "place": "right",
-                        "size": 20,
-                        "at": {"t": at_t},
-                    })
-
-    shots.append({"at": {"t": round(max(0.5, total - outro_hold), 3)}, "fit": "all", "dur": 1.05})
+    shots.append({"at": {"t": round(max(0.5, total - outro_hold), 3)}, "fit": "all", "dur": 1.0})
     return _sanitize_and_solve_storyboard(
         {"shots": shots, "strokes": strokes},
         layout,

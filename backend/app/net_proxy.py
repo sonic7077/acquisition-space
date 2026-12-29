@@ -71,6 +71,7 @@ _CN_DIRECT_DOMAINS = (
     'hf-mirror.com',
     'api.minimax.chat',
     'api.minimaxi.com',
+    'open-api.chanjing.cc',
     'openapi.chanjing.cc',
     'dashscope.aliyuncs.com',
     'ark.cn-beijing.volces.com',

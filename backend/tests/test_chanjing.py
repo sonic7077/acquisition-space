@@ -515,3 +515,44 @@ def test_shared_token_cache_reuses_and_prevents_stale_wipe(tmp_path, monkeypatch
     cj._invalidate_shared_token(key, 'tok-2')
     assert cj._read_shared_token(key, 1_800_000_000.0) is None
 
+
+def test_create_audio_task_retries_pre_connect_timeout_but_not_post_connect_protocol_error():
+    clock = Clock()
+    calls: list[str] = []
+
+    def handle_connect_timeout(request):
+        path = request.url.path.removeprefix('/open/v1')
+        calls.append(path)
+        if path == '/access_token':
+            return httpx.Response(200, json={'code': 0, 'data': {'access_token': 'tok-1', 'expire_in': clock.now() + 3600}})
+        if path == '/create_audio_task':
+            if calls.count('/create_audio_task') == 1:
+                raise httpx.ConnectTimeout('handshake timed out', request=request)
+            return httpx.Response(200, json={'code': 0, 'data': {'task_id': 'audio-retry-ok'}})
+        raise AssertionError(path)
+
+    with ChanjingClient('test-id', 'test-secret', clock=clock.now, wall_clock=clock.now,
+                        sleep=clock.sleep, transport=httpx.MockTransport(handle_connect_timeout)) as service:
+        data, _ = service._call('POST', '/create_audio_task', json={'audio_man': 'v1'})
+    assert data['task_id'] == 'audio-retry-ok'
+    assert calls.count('/create_audio_task') == 2
+
+    # Post-connection RemoteProtocolError on /create_audio_task MUST NOT double-submit!
+    calls_proto: list[str] = []
+
+    def handle_proto_err(request):
+        path = request.url.path.removeprefix('/open/v1')
+        calls_proto.append(path)
+        if path == '/access_token':
+            return httpx.Response(200, json={'code': 0, 'data': {'access_token': 'tok-1', 'expire_in': clock.now() + 3600}})
+        if path == '/create_audio_task':
+            raise httpx.RemoteProtocolError('peer closed after send', request=request)
+        raise AssertionError(path)
+
+    with ChanjingClient('test-id', 'test-secret', clock=clock.now, wall_clock=clock.now,
+                        sleep=clock.sleep, transport=httpx.MockTransport(handle_proto_err)) as service:
+        with pytest.raises(ChanjingError):
+            service._call('POST', '/create_audio_task', json={'audio_man': 'v1'})
+    assert calls_proto.count('/create_audio_task') == 1
+
+

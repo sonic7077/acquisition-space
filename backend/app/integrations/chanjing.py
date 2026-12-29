@@ -37,6 +37,30 @@ _TOKEN_CACHE: dict[str, tuple[str, float]] = {}
 _TOKEN_REFRESH_LOCKS: dict[str, Lock] = {}
 
 
+def _chanjing_fallback_proxy() -> str | None:
+    """Discover a local loopback proxy for retry fallback when direct route hits ConnectTimeout on macOS."""
+    from ..net_proxy import _validate_loopback_proxy
+    import sys as _sys
+    import urllib.request as _ur
+
+    if os.environ.get('PYTEST_CURRENT_TEST') or os.environ.get('ACQUISITION_DISABLE_SYSTEM_PROXY', '').strip() == '1':
+        return None
+    for env_name in ('ACQUISITION_HTTP_PROXY', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy'):
+        cand = _validate_loopback_proxy(os.environ.get(env_name))
+        if cand:
+            return cand
+    if _sys.platform == 'darwin':
+        try:
+            proxies = _ur.getproxies()
+        except Exception:
+            proxies = {}
+        for key in ('https', 'http'):
+            cand = _validate_loopback_proxy(proxies.get(key))
+            if cand:
+                return cand
+    return None
+
+
 def _is_access_token_invalid(code, msg, http_status: int = 200) -> bool:
     if http_status == 401 or (type(code) is int and code in TOKEN_EXPIRED_CODES):
         return True
@@ -695,15 +719,34 @@ class ChanjingClient:
                 raise PollDeadline
             if submitting and self._before_submit:
                 self._before_submit(path)
+            attempt_no = send_state['n']
+            send_state['n'] += 1
             try:
+                if self._transport is None and attempt_no > 0:
+                    # On live network retries after a connect/transport drop, alternate direct & local loopback
+                    # proxy using a fresh client socket so stale/blackholed TLS routes recover cleanly.
+                    alt_proxy = _chanjing_fallback_proxy() if attempt_no % 2 == 1 else None
+                    with httpx.Client(
+                        proxy=alt_proxy,
+                        http2=False,
+                        timeout=httpx.Timeout(timeout, connect=min(20.0, float(timeout))),
+                        follow_redirects=False,
+                        trust_env=False,
+                    ) as retry_http:
+                        return retry_http.request(method, BASE_URL + path, timeout=timeout, headers=headers, **options)
                 return self._http.request(method, BASE_URL + path, timeout=timeout, headers=headers, **options)
             except httpx.HTTPError as exc:
+                # Pre-connection errors (ConnectTimeout/ConnectError/ProxyError) never reach Chanjing servers,
+                # so retrying is safe & idempotent even for POST /create_audio_task and /create_video.
+                pre_connect = isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError, httpx.ProxyError))
+                can_retry = (transient_transport(exc) or pre_connect) and (retry_safe or pre_connect)
                 raise ChanjingError('数字人服务 HTTPS 请求失败', **base, reason=type(exc).__name__,
-                                    retryable=transient_transport(exc)) from None
+                                    retryable=can_retry) from None
 
-        # Signed URLs can allocate a file ID. Retry the actual object PUT only.
+        send_state = {'n': 0}
+        # Signed URLs can allocate a file ID; mutating POSTs only retry pre-connection failures (zero bytes sent).
         retry_safe = (method == 'GET' and path != '/common/create_upload_url') or path in ('/access_token', AUDIO_POLL.path)
-        response = self._retry(send, deadline=deadline) if retry_safe else send()
+        response = self._retry(send, deadline=deadline)
         base.update(http_status=response.status_code, elapsed_seconds=round(self._clock() - start, 3))
         try:
             envelope = object_data(response.json(), path)
