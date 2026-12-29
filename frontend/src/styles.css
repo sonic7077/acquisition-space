@@ -3499,7 +3499,7 @@ footer {
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  max-width: 196px;
+  max-width: none;
 }
 .pending-media-action-btns {
   display: inline-flex;
@@ -3510,8 +3510,9 @@ footer {
 }
 button.pending-media-progress {
   display: block;
-  width: 184px;
-  max-width: 184px;
+  width: 100%;
+  min-width: 184px;
+  max-width: 240px;
   box-sizing: border-box;
   padding: 6px 9px;
   border-radius: 8px;
@@ -3694,9 +3695,10 @@ button.pending-media-progress.is-ready:hover:not(:disabled) {
 }
 .pending-time-status-cell {
   display: inline-flex;
+  flex-direction: column;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 8px;
+  justify-content: center;
+  gap: 4px;
 }
 .pending-unfinished-pill {
   display: inline-flex;
