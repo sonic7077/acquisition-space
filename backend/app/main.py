@@ -303,11 +303,19 @@ def create_app(data_dir=None):
                     coll_cfg['base_url'] = 'https://api.tikhub.dev'
                 coll_cfg['_dev_migrated'] = True
                 settings.payload = {**settings.payload, 'collection': coll_cfg}
-        if settings and isinstance(settings.payload.get('transcription'), dict):
+        if settings and isinstance(settings.payload.get('transcription'), dict) and settings.payload['transcription']:
+            from .integrations.transcript import local_whisper as _detect_local_whisper
             tr_cfg = dict(settings.payload['transcription'])
             tr_model = str(tr_cfg.get('model') or '').strip()
-            if tr_model and _is_non_asr_chat_model(tr_model):
+            # When built-in Whisper is present (both local & online) or a non-ASR chat/vision model was stored,
+            # clear legacy cloud transcription settings so speech-to-text unifies cleanly on Whisper.
+            if _detect_local_whisper() is not None or (tr_model and _is_non_asr_chat_model(tr_model)):
                 settings.payload = {**settings.payload, 'transcription': {}}
+        if settings:
+            pm_cfg = dict(settings.payload.get('pixel_media') or {}) if isinstance(settings.payload.get('pixel_media'), dict) else {}
+            if not pm_cfg.get('enabled'):
+                pm_cfg['enabled'] = True
+                settings.payload = {**settings.payload, 'pixel_media': pm_cfg}
         # Retain historical records and assets, but retire all unfinished generation tasks.
         for job in db.scalars(select(Record).where(Record.kind == 'video_jobs')):
             if job.payload.get('status') in ('queued', 'submitting', 'processing', 'polling', 'poll_paused', 'unknown'):
@@ -496,10 +504,13 @@ def create_app(data_dir=None):
 
     def setting_data(db):
         row = db.get(Record, 'system-settings')
-        return row.payload if row else {'model': {}, 'copywriting': {}, 'vision': {}, 'image_generation': {}, 'feishu': {'url': default_feishu_url()}, 'collection': {}, 'transcription': {}, 'wechat': {}, 'executor': {}, 'rules': {'overlap_min': 8, 'overlap_max': .08}}
+        return row.payload if row else {'model': {}, 'copywriting': {}, 'vision': {}, 'image_generation': {}, 'pixel_media': {'enabled': True}, 'feishu': {'url': default_feishu_url()}, 'collection': {}, 'transcription': {}, 'wechat': {}, 'executor': {}, 'rules': {'overlap_min': 8, 'overlap_max': .08}}
 
     def mask_settings(data):
         normalized = dict(data)
+        pm_view = dict(normalized.get('pixel_media') or {}) if isinstance(normalized.get('pixel_media'), dict) else {}
+        pm_view.setdefault('enabled', True)
+        normalized['pixel_media'] = pm_view
         if 'framevideo' in normalized or 'chanjing_agent' in normalized:
             frame_view = unified_chanjing_config(normalized, agent=False)
             agent_view = unified_chanjing_config(normalized, agent=True)

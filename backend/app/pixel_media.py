@@ -364,7 +364,9 @@ def clone_runtime(engine):
 
 def settings(db):
     row = db.get(Record, 'system-settings')
-    return row.payload.get('pixel_media', {}) if row else {}
+    saved = dict(row.payload.get('pixel_media') or {}) if (row and isinstance(row.payload, dict)) else {}
+    saved.setdefault('enabled', True)
+    return saved
 
 
 def cover_settings(db):
@@ -645,7 +647,7 @@ def register(app, get_db, current, audit):
         if not any_audio_enabled:
             unavailable_reasons.append('系统级「音频配置」未启用，且「数字人」尚未通过 API 测试开通禅境音频')
         if not saved.get('enabled') and not frame_on:
-            unavailable_reasons.append('系统设置中「像素视频」和「数字人」开关均未开启')
+            unavailable_reasons.append('系统视频生成未启用且数字人开关未开启')
         elif not enabled:
             if saved.get('enabled') and not pixel_env_ok and not lanshu_env_ok:
                 if not audio_ok:

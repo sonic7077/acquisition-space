@@ -1182,7 +1182,7 @@ def checked_settings(db, whisper, *, require_collection: bool = True):
     remote = transcription if (parsed and parsed.scheme in ('https', 'http') and not parsed.query
                                and transcription.get('api_key_encrypted') and transcription.get('model')) else None
     if not whisper and not remote:
-        raise HTTPException(409, '请管理员配置音频转写服务、模型和 API Key，或安装本机 Whisper')
+        raise HTTPException(409, '当前环境尚未就绪本机 Whisper 语音转写引擎，请联系管理员检查 Whisper 运行环境')
     return collection, remote
 
 

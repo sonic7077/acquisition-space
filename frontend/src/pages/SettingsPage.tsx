@@ -167,7 +167,7 @@ const AI_MODEL_SUBTABS: ReadonlyArray<{
     key: "vision",
     name: "视觉识别 OCR",
     shortLabel: "视觉识别 OCR",
-    desc: "专用于 CRM 体检报告、扫描 PDF 与保单图片的高精度文字识别；留空或取消启用时自动复用「通用与 CRM 模型」，与语音转写完全解耦。",
+    desc: "专用于 CRM 体检报告、扫描 PDF 与保单图片的高精度文字识别；留空或取消启用时自动复用「通用与 CRM 模型」。",
     enableLabel: "启用独立视觉识别模型（推荐 deepseek-flash 或 gpt-6.1-terra；关闭时复用通用主模型）",
     modelPlaceholder: "例如 deepseek-flash、gpt-6.1-terra 或 gpt-6.3-astra",
     fields: [
@@ -230,20 +230,6 @@ const CONFIG: Record<
       ["backup_base_url", "备用源服务地址（留空使用官方默认）"],
       ["backup_api_key", "备用源 API Key", "password"],
     ],
-  },
-  transcription: {
-    name: "语音转写",
-    desc: "选题库优先使用本机 Whisper 转写视频语音；仅在未安装本机 Whisper 时才降级调用兼容 /audio/transcriptions 的云端 Whisper 服务（如 whisper-1），请勿填入对话/视觉模型，无需云端兜底可留空。",
-    fields: [
-      ["base_url", "服务地址"],
-      ["model", "转写模型名称"],
-      ["api_key", "API Key", "password"],
-    ],
-  },
-  pixel_media: {
-    name: "像素视频",
-    desc: "生成像素风短视频与双比例封面。视频配音支持使用「音频配置」，或使用已在「数字人」中通过 API 测试开通的禅境音频。",
-    fields: [],
   },
   framevideo: {
     name: "数字人",
@@ -653,9 +639,6 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
       data.direct_upload = f.get("direct_upload") === "on";
       data.path_style = f.get("path_style") === "on";
     }
-    if (tab === "pixel_media") {
-      data.enabled = f.get("enabled") === "on";
-    }
     if (tab === "executor") {
       data.allow_client_local = f.get("allow_client_local") === "on";
       data.allow_interaction_write = f.get("allow_interaction_write") === "on";
@@ -934,9 +917,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                                     ? "同云同地域可填内网域名如 oss-cn-beijing-internal.aliyuncs.com，跨云请留空"
                                     : tab === "oss" && key === "public_domain"
                                       ? "已绑定 CNAME/CDN 时填写（如 https://cdn.example.com），未绑定请留空"
-                                      : tab === "transcription" && key === "model"
-                                        ? "仅填兼容 /audio/transcriptions 的模型如 whisper-1（无需云端兜底请留空）"
-                                        : undefined
+                                      : undefined
                     }
                   />;
                 if (wechatTip) {
@@ -1111,11 +1092,6 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                   </div>
                 </>
               )}
-              {tab === "pixel_media" && <>
-                <label className="check-row"><input name="enabled" type="checkbox"
-                  defaultChecked={settings.pixel_media?.enabled} />启用视频生成</label>
-                <p className="muted">音频合成支持使用「音频配置」，或在「数字人」通过连接测试开通禅境音频后直接选用。</p>
-              </>}
               {tab === "minimax_tts" && <label className="check-row">
                 <input name="enabled" type="checkbox" defaultChecked={Boolean(settings.minimax_tts?.enabled)} />启用统一音频服务（用于全站视频配音与声音克隆）
               </label>}
