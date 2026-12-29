@@ -98,10 +98,10 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   return false;
 }
 
-const CRM_SKILL_VERSION = "2.1.1";
-const DECRYPT_SKILL_VERSION = "1.2.6";
+const CRM_SKILL_VERSION = "2.1.2";
+const DECRYPT_SKILL_VERSION = "1.2.7";
 const SKILL_TRIGGER_PROMPT =
-  "请使用 crm-wechat-sync 技能执行今天的 CRM 客户微信导出任务（自动同步 CRM 最新保存的标签关键字、时间范围与导出目录，完整处理语音转写、图片解密、压缩包自动解压与十类文件分类归档，并自动同步导入 CRM 客户档案；若自动同步失败请明确报错提示）。";
+  "请使用 crm-wechat-sync 技能执行今天的 CRM 客户微信导出任务（自动同步 CRM 最新保存的标签关键字、时间范围与导出目录，完整处理语音转写、图片解密，并将聊天中及历史遗留的保单/体检/方案等 .zip 压缩包自动解压后按内含文件真实类别分别存入保单与核保理赔/体检与医疗/方案与计划书等十类目录，再自动同步导入 CRM 客户档案；若自动同步失败请明确报错提示）。";
 
 function splitFileMapByJsonBytes(filesMap: Record<string, string>, maxJsonBytes = 140_000): Record<string, string>[] {
   const entries = Object.entries(filesMap || {});
@@ -220,7 +220,7 @@ function buildWorkbuddyExportPrompt(opts: {
     `3. 【三大媒体完整处理：语音转写 + 图片解密 + 其他往来文件十类分类提取】对每位命中的个人联系人（不得传 --flat 或 --no-files），依次执行：\n` +
     `   - 语音转文字：若含语音消息，运行 \`prepare_voices.py\` 并调用 \`AudioTranscribe\` 按天转写回填；\n` +
     `   - 图片解密配对：运行 \`prepare_images.py --decrypted-dir decrypted --session <该联系人wxid> --out-dir "${outDir}/<export_folder_name>"\` 解密 .dat(V2) 图片到 \`"${outDir}/<export_folder_name>/images/"\`（供 CRM 自动 OCR 识别）；\n` +
-    `   - 往来文件分类下载整理：运行 \`prepare_files.py --decrypted-dir decrypted --session <该联系人wxid> ${sinceArg} --out-dir "${outDir}/<export_folder_name>"\`，自动提取微信已缓存的 PDF/Word/Excel/PPT/ZIP/音视频/分享链接，并按十类归类存至 \`"${outDir}/<export_folder_name>/files/<分类目录>/"\` 及生成 \`文件分类归档清单.md\`；\n` +
+    `   - 往来文件分类下载与压缩包自动解压归类：运行 \`prepare_files.py --decrypted-dir decrypted --session <该联系人wxid> ${sinceArg} --out-dir "${outDir}/<export_folder_name>"\`（严禁传 --flat 或 --no-unzip），自动提取微信已缓存的 PDF/Word/Excel/PPT/ZIP/音视频/分享链接；针对聊天中及目录内历史遗留的保单/体检/方案等 \`.zip\` 压缩包，自动安全解压并把包内每份文件按真实业务类别分别存至 \`"${outDir}/<export_folder_name>/files/保单与核保理赔/"\`、\`"files/体检与医疗/"\`、\`"files/方案与计划书/"\` 等十类子目录（清理已解压原压缩包），并生成 \`文件分类归档清单.md\`；\n` +
     `4. 每位命中的个人客户单独存放在目录 "${outDir}" 下的子文件夹中（调用 export_chat.py 时传 \`--decrypted-dir decrypted --session <该联系人wxid> ${sinceArg} --out-dir "${outDir}/<export_folder_name>" --name "<客户显示名>" --tags "<该客户微信标签>" --remark "<该客户微信备注>"\`）；\n` +
     `5. 【增量保存，不覆盖历史】export_chat.py / prepare_files.py 默认把本次导出的新消息与该客户目录里以前导出的聊天记录和往来文件去重合并（只追加新增内容），严禁删除或清空客户目录、严禁传 --overwrite；\n` +
     `6. 导出完成后简要汇报本次按微信「标签 + 备注」模糊匹配命中的个人客户名称、重名联系人提示（如有）、微信标签与备注、消息条数及各类文件归档数量。`

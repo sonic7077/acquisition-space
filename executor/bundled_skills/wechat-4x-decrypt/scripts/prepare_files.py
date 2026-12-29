@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""聊天往来文件提取与智能分类归档（prepare_files.py · v1.2.6）：
+"""聊天往来文件提取与智能分类归档（prepare_files.py · v1.2.7）：
 定位会话中互发的文件消息、视频消息与分享链接 -> 按「业务语义 + 文件类型」双层规则自动分类 ->
 从 xwechat_files/<账号>/msg/{file,video}/ 提取本地已缓存原件 ->
-针对聊天中的客户资料 .zip 压缩包自动安全解压（兼容 Windows GBK 中文文件名与一层嵌套压缩包），将压缩包内每份文件单独识别并按真实类别归入 <out-dir>/files/<分类目录>/ ->
+针对聊天中的客户资料 .zip 压缩包（含历史遗留未解压压缩包）自动安全解压（兼容 Windows GBK 中文文件名与一层嵌套压缩包），将压缩包内每份文件单独识别并按真实类别归入 <out-dir>/files/<分类目录>/，并清理只读原压缩包 ->
 产出 <out-dir>/files/manifest.json 与 <out-dir>/files/文件分类归档清单.md。
 
 原理（微信 4.x Windows / macOS 通用）：
@@ -40,10 +40,11 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import zipfile
 
-SKILL_VERSION = "1.2.6"
+SKILL_VERSION = "1.2.7"
 
 ZIP_MAX_FILES = 60
 ZIP_MAX_SINGLE_BYTES = 30 * 1024 * 1024
@@ -693,6 +694,21 @@ def _load_previous_manifest(out_files_dir: str) -> dict:
         return {}
 
 
+def _safe_remove_file(path: str) -> bool:
+    """Delete a file reliably even when copied from WeChat's read-only (`0444`) cache on macOS/Windows."""
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+    try:
+        os.remove(path)
+        return True
+    except OSError:
+        return False
+
+
 def _cleanup_previous_manifest_files(
     out_files_dir: str,
     t_from: int | None = None,
@@ -721,11 +737,7 @@ def _cleanup_previous_manifest_files(
                     rels_to_remove.append(str(u_it["rel_path"]))
             for rel in rels_to_remove:
                 p = os.path.join(out_files_dir, rel)
-                if os.path.isfile(p):
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass
+                _safe_remove_file(p)
         # Remove any empty category directories left behind
         for entry in os.listdir(out_files_dir):
             sub_p = os.path.join(out_files_dir, entry)
@@ -736,6 +748,157 @@ def _cleanup_previous_manifest_files(
                     pass
     except Exception:
         pass
+
+
+def _parse_existing_zip_filename(fname: str) -> tuple[str, str, str]:
+    """Parse `<YYYYMMDD_HHMMSS>_<我|对方>_<title>.zip` into `(ts_prefix, who, orig_title)`."""
+    m = re.match(r"^(20\d{6}_\d{6})_(我|对方)_(.+)$", fname)
+    if m:
+        return m.group(1), m.group(2), m.group(3)
+    return "legacy", "对方", fname
+
+
+def _unpack_existing_zips_in_files_dir(
+    out_files_dir: str,
+    *,
+    manifest_files: dict[str, dict],
+    flat: bool = False,
+) -> tuple[int, int]:
+    """Upgrade/unpack ALL raw customer `.zip` files currently sitting under `<out-dir>/files/` (both manifest-tracked
+    legacy entries AND any orphaned `.zip` files on disk), placing every inner file into its matched category subfolder
+    and safely removing the unpacked read-only `.zip` archive.
+    """
+    unpacked_archives = 0
+    unpacked_total_files = 0
+    handled_abs: set[str] = set()
+
+    # Pass 1: manifest-tracked un-unpacked `.zip` entries
+    for ent in manifest_files.values():
+        if not isinstance(ent, dict) or ent.get("unpacked") or not ent.get("cached"):
+            continue
+        rel_old = str(ent.get("rel_path") or ent.get("file") or "")
+        if not rel_old.lower().endswith(".zip"):
+            continue
+        old_zip_abs = os.path.join(out_files_dir, rel_old)
+        if not os.path.isfile(old_zip_abs):
+            continue
+        real_abs = os.path.realpath(old_zip_abs)
+        handled_abs.add(real_abs)
+        old_title = str(ent.get("orig_name") or os.path.basename(old_zip_abs))
+        old_ts_p = re.sub(r"[^0-9]", "", str(ent.get("time") or ""))[:14]
+        old_ts_prefix = f"{old_ts_p[:8]}_{old_ts_p[8:14]}" if len(old_ts_p) >= 14 else _parse_existing_zip_filename(os.path.basename(old_zip_abs))[0]
+        old_who = str(ent.get("sender") or _parse_existing_zip_filename(os.path.basename(old_zip_abs))[1])
+        old_ck = str(ent.get("category_key") or "archive_other")
+        old_cl = str(ent.get("category_label") or "压缩包与附件")
+        up_items, up_reason = _unpack_zip_into_categories(
+            old_zip_abs,
+            out_files_dir=out_files_dir,
+            flat=flat,
+            ts_prefix=old_ts_prefix,
+            who=old_who,
+            zip_title=old_title,
+            zip_cat_key=old_ck,
+            zip_cat_label=old_cl,
+            context=str(ent.get("context") or ""),
+        )
+        if up_items:
+            sub_cc: dict[str, int] = {}
+            for u_it in up_items:
+                sub_cc[u_it["category_label"]] = sub_cc.get(u_it["category_label"], 0) + 1
+            p_lbl = max(sub_cc.items(), key=lambda kv: kv[1])[0]
+            p_key = next((ck for ck, cl in CATEGORY_ORDER if cl == p_lbl), old_ck)
+            ent.update({
+                "file": up_items[0]["file"],
+                "rel_path": up_items[0]["rel_path"],
+                "category_key": p_key,
+                "category_label": p_lbl,
+                "unpacked": True,
+                "unpacked_count": len(up_items),
+                "unpacked_by_category": sub_cc,
+                "unpacked_files": up_items,
+            })
+            ent.pop("zip_unpack_skipped", None)
+            _safe_remove_file(old_zip_abs)
+            parent_d = os.path.dirname(old_zip_abs)
+            if os.path.isdir(parent_d) and os.path.realpath(parent_d) != os.path.realpath(out_files_dir) and not os.listdir(parent_d):
+                try:
+                    os.rmdir(parent_d)
+                except OSError:
+                    pass
+            unpacked_archives += 1
+            unpacked_total_files += len(up_items)
+        elif up_reason:
+            ent["zip_unpack_skipped"] = up_reason
+
+    # Pass 2: any orphaned/untracked `.zip` files directly on disk inside `out_files_dir`
+    label_to_key = {lbl: k for k, lbl in CATEGORY_ORDER}
+    for root_d, _, fnames in os.walk(out_files_dir):
+        for fn in sorted(fnames):
+            if fn.startswith(".") or not fn.lower().endswith(".zip"):
+                continue
+            zip_abs = os.path.join(root_d, fn)
+            real_abs = os.path.realpath(zip_abs)
+            if real_abs in handled_abs:
+                continue
+            handled_abs.add(real_abs)
+            ts_prefix, who, orig_title = _parse_existing_zip_filename(fn)
+            parent_lbl = os.path.basename(root_d) if os.path.realpath(root_d) != os.path.realpath(out_files_dir) else ""
+            if parent_lbl in label_to_key:
+                ck, cl = label_to_key[parent_lbl], parent_lbl
+            else:
+                ck, cl = classify_wechat_file(orig_title, msg_kind="file")
+            up_items, _ = _unpack_zip_into_categories(
+                zip_abs,
+                out_files_dir=out_files_dir,
+                flat=flat,
+                ts_prefix=ts_prefix,
+                who=who,
+                zip_title=orig_title,
+                zip_cat_key=ck,
+                zip_cat_label=cl,
+            )
+            if up_items:
+                zip_bytes = os.path.getsize(zip_abs) if os.path.isfile(zip_abs) else 0
+                sub_cc = {}
+                for u_it in up_items:
+                    sub_cc[u_it["category_label"]] = sub_cc.get(u_it["category_label"], 0) + 1
+                p_lbl = max(sub_cc.items(), key=lambda kv: kv[1])[0]
+                p_key = next((k for k, l in CATEGORY_ORDER if l == p_lbl), ck)
+                ts_fmt = (
+                    f"{ts_prefix[:4]}-{ts_prefix[4:6]}-{ts_prefix[6:8]} {ts_prefix[9:11]}:{ts_prefix[11:13]}:{ts_prefix[13:15]}"
+                    if re.fullmatch(r"20\d{6}_\d{6}", ts_prefix)
+                    else dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                )
+                man_k = f"diskzip:{hashlib.md5(real_abs.encode('utf-8', 'ignore')).hexdigest()[:12]}"
+                manifest_files[man_k] = {
+                    "file": up_items[0]["file"],
+                    "rel_path": up_items[0]["rel_path"],
+                    "orig_name": orig_title,
+                    "ext": ".zip",
+                    "category_key": p_key,
+                    "category_label": p_lbl,
+                    "msg_kind": "file",
+                    "cached": True,
+                    "unpacked": True,
+                    "unpacked_count": len(up_items),
+                    "unpacked_by_category": sub_cc,
+                    "unpacked_files": up_items,
+                    "sender": who,
+                    "time": ts_fmt,
+                    "bytes": zip_bytes,
+                    "md5": "",
+                    "context": "",
+                }
+                _safe_remove_file(zip_abs)
+                if os.path.isdir(root_d) and os.path.realpath(root_d) != os.path.realpath(out_files_dir) and not os.listdir(root_d):
+                    try:
+                        os.rmdir(root_d)
+                    except OSError:
+                        pass
+                unpacked_archives += 1
+                unpacked_total_files += len(up_items)
+
+    return unpacked_archives, unpacked_total_files
 
 
 def _write_categorized_index_md(
@@ -833,12 +996,99 @@ def _write_categorized_index_md(
     return idx_path
 
 
+def _finalize_and_write_manifest(
+    out_files_dir: str,
+    *,
+    session: str,
+    manifest_files: dict[str, dict],
+    manifest_links: dict[str, dict],
+) -> tuple[dict, str]:
+    """Recompute canonical category counts, write `manifest.json` & `文件分类归档清单.md`, and print summary."""
+    by_category: dict[str, dict[str, int]] = {}
+    total_file_msgs = total_video_msgs = exported_count = uncached_count = 0
+    zip_unpacked_archives = zip_unpacked_files = 0
+    for ent in manifest_files.values():
+        if ent.get("msg_kind") == "video":
+            total_video_msgs += 1
+        else:
+            total_file_msgs += 1
+        if ent.get("unpacked") and isinstance(ent.get("unpacked_files"), list) and ent["unpacked_files"]:
+            zip_unpacked_archives += 1
+            for u_it in ent["unpacked_files"]:
+                u_lbl = u_it.get("category_label") or "文档与资料"
+                c_stat = by_category.setdefault(u_lbl, {"total": 0, "exported": 0, "uncached": 0})
+                c_stat["total"] += 1
+                c_stat["exported"] += 1
+                exported_count += 1
+                zip_unpacked_files += 1
+        else:
+            c_lbl = ent.get("category_label") or "压缩包与附件"
+            c_stat = by_category.setdefault(c_lbl, {"total": 0, "exported": 0, "uncached": 0})
+            c_stat["total"] += 1
+            if ent.get("cached"):
+                c_stat["exported"] += 1
+                exported_count += 1
+            else:
+                c_stat["uncached"] += 1
+                uncached_count += 1
+    total_link_msgs = len(manifest_links)
+
+    stats = {
+        "file_msgs": total_file_msgs,
+        "video_msgs": total_video_msgs,
+        "link_msgs": total_link_msgs,
+        "exported": exported_count,
+        "no_local_cache": uncached_count,
+        "zip_unpacked_archives": zip_unpacked_archives,
+        "zip_unpacked_files": zip_unpacked_files,
+    }
+
+    manifest = {
+        "skill_version": SKILL_VERSION,
+        "session": session,
+        "generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "files": manifest_files,
+        "links": manifest_links,
+        "by_category": by_category,
+        "stats": stats,
+    }
+    man_path = os.path.join(out_files_dir, "manifest.json")
+    with open(man_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+    idx_md_path = ""
+    if manifest_files or manifest_links:
+        idx_md_path = _write_categorized_index_md(
+            out_files_dir,
+            session=session,
+            manifest_files=manifest_files,
+            manifest_links=manifest_links,
+            by_category=by_category,
+            stats=stats,
+        )
+
+    cat_summary = "、".join(
+        f"{lbl} {by_category[lbl]['exported']}/{by_category[lbl]['total']}"
+        for _, lbl in CATEGORY_ORDER
+        if lbl in by_category
+    )
+    print(
+        f"文件消息: {total_file_msgs} | 缓存视频: {total_video_msgs} | 分享链接/转发: {total_link_msgs} | "
+        f"已分类提取原件: {exported_count} | 本地未下载缓存: {stats['no_local_cache']}"
+        + (f" | 压缩包自动解压归类: {zip_unpacked_archives} 个压缩包 -> {zip_unpacked_files} 份文件" if zip_unpacked_files else "")
+        + (f"\n分类归档明细: {cat_summary}" if cat_summary else "")
+    )
+    if idx_md_path:
+        print(f"[OK] 分类归档目录: {out_files_dir}（清单: {idx_md_path}）")
+    return manifest, idx_md_path
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="提取并按业务与类型自动分类归档微信 4.x 会话中的往来文件、视频与分享链接（v1.2.0）"
+        description="提取并按业务与类型自动分类归档微信 4.x 会话中的往来文件、视频与分享链接（v1.2.7，支持自动解压客户 .zip 压缩包并按类存放）"
     )
-    ap.add_argument("--decrypted-dir", required=True)
-    ap.add_argument("--session", required=True, help="会话 username（wxid 或 xxx@chatroom）")
+    ap.add_argument("--decrypted-dir", default="", help="解密目录路径（--unpack-existing-only 时可省略）")
+    ap.add_argument("--session", default="", help="会话 username（wxid 或 xxx@chatroom；--unpack-existing-only 时可省略）")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--self-wxid", default="", help="我的 wxid（可选，自动识别）")
     ap.add_argument("--wechat-root", default="", help="含 xwechat_files 的根目录（可选）")
@@ -848,11 +1098,36 @@ def main() -> int:
     ap.add_argument("--flat", action="store_true", help="禁用子目录分类，平铺到 files/ 根目录")
     ap.add_argument("--no-unzip", action="store_true", help="禁用聊天 .zip 压缩包自动解压与内含文件逐个分类存放")
     ap.add_argument(
+        "--unpack-existing-only",
+        action="store_true",
+        help="仅补解压并分类整理 <out-dir>/files/ 下已存在的旧 .zip 压缩包（不依赖微信解密库）",
+    )
+    ap.add_argument(
         "--overwrite",
         action="store_true",
         help="覆盖模式：丢弃以前导出的文件清单（默认增量合并，保留时间窗口之外已归档的文件）",
     )
     args = ap.parse_args()
+
+    out_files_dir = os.path.join(args.out_dir, "files")
+    if args.unpack_existing_only:
+        if not os.path.isdir(out_files_dir):
+            print(f"[SKIP] 未找到文件归档目录: {out_files_dir}")
+            return 0
+        prev_man = _load_previous_manifest(out_files_dir)
+        m_files = {k: dict(v) for k, v in (prev_man.get("files") or {}).items() if isinstance(v, dict)}
+        m_links = {k: dict(v) for k, v in (prev_man.get("links") or {}).items() if isinstance(v, dict)}
+        arch_n, file_n = _unpack_existing_zips_in_files_dir(out_files_dir, manifest_files=m_files, flat=bool(args.flat))
+        if arch_n > 0 or prev_man:
+            m_files = dict(sorted(m_files.items(), key=lambda kv: str(kv[1].get("time") or "")))
+            sess_name = str(args.session or prev_man.get("session") or os.path.basename(os.path.abspath(args.out_dir)))
+            _finalize_and_write_manifest(out_files_dir, session=sess_name, manifest_files=m_files, manifest_links=m_links)
+        else:
+            print(f"[OK] {out_files_dir} 无待补解压的客户压缩包")
+        return 0
+
+    if not args.decrypted_dir or not args.session:
+        ap.error("--decrypted-dir 与 --session 在非 --unpack-existing-only 模式下为必填参数")
 
     from msg_shards import find_session_shards, load_session_messages
     if not find_session_shards(args.decrypted_dir, args.session):
@@ -1222,66 +1497,13 @@ def main() -> int:
                 "context": ctx,
             }
 
-    # v1.2.6 incremental merge: keep earlier archived entries outside this run's time window,
-    # AND automatically upgrade/unpack any legacy raw customer `.zip` files exported before v1.2.6!
+    # v1.2.7 incremental merge: keep earlier archived entries outside this run's time window,
+    # AND automatically upgrade/unpack ALL legacy/orphaned raw customer `.zip` files sitting in `files/`!
     if prev_manifest:
         kept_files = {
             k: dict(v) for k, v in (prev_manifest.get("files") or {}).items()
             if isinstance(v, dict) and k not in manifest_files and not _in_window(v, t_from, t_to)
         }
-        if not args.no_unzip:
-            for k_old, ent_old in kept_files.items():
-                if ent_old.get("unpacked") or not ent_old.get("cached"):
-                    continue
-                rel_old = str(ent_old.get("rel_path") or ent_old.get("file") or "")
-                if not rel_old.lower().endswith(".zip"):
-                    continue
-                old_zip_abs = os.path.join(out_files_dir, rel_old)
-                if not os.path.isfile(old_zip_abs):
-                    continue
-                old_title = str(ent_old.get("orig_name") or os.path.basename(old_zip_abs))
-                old_ts_p = re.sub(r"[^0-9]", "", str(ent_old.get("time") or ""))[:14]
-                old_ts_prefix = f"{old_ts_p[:8]}_{old_ts_p[8:14]}" if len(old_ts_p) >= 14 else "legacy"
-                old_who = str(ent_old.get("sender") or "对方")
-                old_ck = str(ent_old.get("category_key") or "archive_other")
-                old_cl = str(ent_old.get("category_label") or "压缩包与附件")
-                up_items, up_reason = _unpack_zip_into_categories(
-                    old_zip_abs,
-                    out_files_dir=out_files_dir,
-                    flat=bool(args.flat),
-                    ts_prefix=old_ts_prefix,
-                    who=old_who,
-                    zip_title=old_title,
-                    zip_cat_key=old_ck,
-                    zip_cat_label=old_cl,
-                    context=str(ent_old.get("context") or ""),
-                )
-                if up_items:
-                    sub_cc: dict[str, int] = {}
-                    for u_it in up_items:
-                        sub_cc[u_it["category_label"]] = sub_cc.get(u_it["category_label"], 0) + 1
-                    p_lbl = max(sub_cc.items(), key=lambda kv: kv[1])[0]
-                    p_key = next((ck for ck, cl in CATEGORY_ORDER if cl == p_lbl), old_ck)
-                    ent_old.update({
-                        "file": up_items[0]["file"],
-                        "rel_path": up_items[0]["rel_path"],
-                        "category_key": p_key,
-                        "category_label": p_lbl,
-                        "unpacked": True,
-                        "unpacked_count": len(up_items),
-                        "unpacked_by_category": sub_cc,
-                        "unpacked_files": up_items,
-                    })
-                    try:
-                        os.remove(old_zip_abs)
-                        parent_d = os.path.dirname(old_zip_abs)
-                        if os.path.isdir(parent_d) and parent_d != out_files_dir and not os.listdir(parent_d):
-                            os.rmdir(parent_d)
-                    except OSError:
-                        pass
-                elif up_reason:
-                    ent_old["zip_unpack_skipped"] = up_reason
-
         kept_links = {
             k: v for k, v in (prev_manifest.get("links") or {}).items()
             if isinstance(v, dict) and k not in manifest_links and not _in_window(v, t_from, t_to)
@@ -1289,86 +1511,18 @@ def main() -> int:
         if kept_files or kept_links:
             manifest_files = {**kept_files, **manifest_files}
             manifest_links = {**kept_links, **manifest_links}
-        manifest_files = dict(sorted(manifest_files.items(), key=lambda kv: str(kv[1].get("time") or "")))
         manifest_links = dict(sorted(manifest_links.items(), key=lambda kv: str(kv[1].get("time") or "")))
 
-    # Recompute canonical stats & per-category counters (counting unpacked inner files under their actual categories)
-    by_category = {}
-    total_file_msgs = total_video_msgs = exported_count = uncached_count = 0
-    zip_unpacked_archives = zip_unpacked_files = 0
-    for ent in manifest_files.values():
-        if ent.get("msg_kind") == "video":
-            total_video_msgs += 1
-        else:
-            total_file_msgs += 1
-        if ent.get("unpacked") and isinstance(ent.get("unpacked_files"), list) and ent["unpacked_files"]:
-            zip_unpacked_archives += 1
-            for u_it in ent["unpacked_files"]:
-                u_lbl = u_it.get("category_label") or "文档与资料"
-                c_stat = by_category.setdefault(u_lbl, {"total": 0, "exported": 0, "uncached": 0})
-                c_stat["total"] += 1
-                c_stat["exported"] += 1
-                exported_count += 1
-                zip_unpacked_files += 1
-        else:
-            c_lbl = ent.get("category_label") or "压缩包与附件"
-            c_stat = by_category.setdefault(c_lbl, {"total": 0, "exported": 0, "uncached": 0})
-            c_stat["total"] += 1
-            if ent.get("cached"):
-                c_stat["exported"] += 1
-                exported_count += 1
-            else:
-                c_stat["uncached"] += 1
-                uncached_count += 1
-    total_link_msgs = len(manifest_links)
+    if not args.no_unzip:
+        _unpack_existing_zips_in_files_dir(out_files_dir, manifest_files=manifest_files, flat=bool(args.flat))
+    manifest_files = dict(sorted(manifest_files.items(), key=lambda kv: str(kv[1].get("time") or "")))
 
-    stats = {
-        "file_msgs": total_file_msgs,
-        "video_msgs": total_video_msgs,
-        "link_msgs": total_link_msgs,
-        "exported": exported_count,
-        "no_local_cache": uncached_count,
-        "zip_unpacked_archives": zip_unpacked_archives,
-        "zip_unpacked_files": zip_unpacked_files,
-    }
-
-    manifest = {
-        "skill_version": SKILL_VERSION,
-        "session": args.session,
-        "generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "files": manifest_files,
-        "links": manifest_links,
-        "by_category": by_category,
-        "stats": stats,
-    }
-    man_path = os.path.join(out_files_dir, "manifest.json")
-    with open(man_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=2)
-
-    idx_md_path = ""
-    if manifest_files or manifest_links:
-        idx_md_path = _write_categorized_index_md(
-            out_files_dir,
-            session=args.session,
-            manifest_files=manifest_files,
-            manifest_links=manifest_links,
-            by_category=by_category,
-            stats=stats,
-        )
-
-    cat_summary = "、".join(
-        f"{lbl} {by_category[lbl]['exported']}/{by_category[lbl]['total']}"
-        for _, lbl in CATEGORY_ORDER
-        if lbl in by_category
+    _finalize_and_write_manifest(
+        out_files_dir,
+        session=args.session,
+        manifest_files=manifest_files,
+        manifest_links=manifest_links,
     )
-    print(
-        f"文件消息: {total_file_msgs} | 缓存视频: {total_video_msgs} | 分享链接/转发: {total_link_msgs} | "
-        f"已分类提取原件: {exported_count} | 本地未下载缓存: {stats['no_local_cache']}"
-        + (f" | 压缩包自动解压归类: {zip_unpacked_archives} 个压缩包 -> {zip_unpacked_files} 份文件" if zip_unpacked_files else "")
-        + (f"\n分类归档明细: {cat_summary}" if cat_summary else "")
-    )
-    if idx_md_path:
-        print(f"[OK] 分类归档目录: {out_files_dir}（清单: {idx_md_path}）")
     return 0
 
 

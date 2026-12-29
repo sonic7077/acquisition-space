@@ -1293,7 +1293,7 @@ def test_wechat_decrypt_skill_v12_categorized_file_archiving_and_crm_classificat
     with TestClient(app) as admin:
         _login(admin)
         b_info = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
-        assert b_info['decrypt_skill_version'] == '1.2.6'
+        assert b_info['decrypt_skill_version'] == '1.2.7'
 
         sync_res = admin.post('/api/crm/wechat-sync/sync-daily', json={'files': bridged['files'], 'required_tags': ['抖音']})
         assert sync_res.status_code == 200, sync_res.text
@@ -2104,7 +2104,7 @@ def test_incremental_sync_watermark_merge_and_skill_incremental_export(tmp_path)
     spec2 = importlib.util.spec_from_file_location('prepare_files_mod', scripts_dir / 'prepare_files.py')
     pf = importlib.util.module_from_spec(spec2)
     spec2.loader.exec_module(pf)
-    assert pf.SKILL_VERSION == '1.2.6'
+    assert pf.SKILL_VERSION == '1.2.7'
     from datetime import datetime as _dt
     t_from = int(_dt(2026, 12, 21).timestamp())
     assert pf._in_window({'time': '2026-12-21 09:00:00'}, t_from, None) is True
@@ -3096,8 +3096,8 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
 
         bundle = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
         token = bundle['sync_token']
-        assert bundle['crm_skill_version'] == '2.1.1'
-        assert bundle['decrypt_skill_version'] == '1.2.6'
+        assert bundle['crm_skill_version'] == '2.1.2'
+        assert bundle['decrypt_skill_version'] == '1.2.7'
         assert 'scripts/run_crm_export.py' in bundle['files']
         assert 'crm-wechat-sync' in bundle['skill_trigger_prompt']
         assert token not in bundle['skill_trigger_prompt']
@@ -3119,7 +3119,7 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
             assert cfg_json['tags'] == ['抖音', '保险顾问']
             assert cfg_json['lookback_days'] == 3
             assert cfg_json['auto_push_after_export'] is True
-            assert cfg_json['crm_skill_version'] == '2.1.1'
+            assert cfg_json['crm_skill_version'] == '2.1.2'
 
             dual_r = bot.get('/api/crm/wechat-sync/crm-skill-bundle', headers={'X-CRM-Sync-Token': token})
             assert dual_r.status_code == 200, dual_r.text
@@ -3195,7 +3195,7 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
     assert inst['mcp_verified'] is True
     assert 'crm_get_export_config' in inst['mcp_tool_names']
     st = workbuddy_bridge.get_workbuddy_local_status()
-    assert st['crm_skill_version'] == '2.1.1'
+    assert st['crm_skill_version'] == '2.1.2'
     assert st['crm_orchestrator_ready'] is True
     assert st['crm_skill_needs_update'] is False
 
@@ -3219,7 +3219,7 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
         encoding='utf-8',
     )
     (dec_scripts / 'prepare_files.py').write_text(
-        'SKILL_VERSION = "1.2.6"\n'
+        'SKILL_VERSION = "1.2.7"\n'
         f'import json, sys\nopen({str(inv_log)!r}, "a").write(json.dumps(["files", sys.argv[1:]]) + "\\n")\nprint("[OK] files=2")\n',
         encoding='utf-8',
     )
@@ -4117,7 +4117,7 @@ def test_prepare_files_v126_unpacks_and_classifies_chat_zip_archives(tmp_path):
 
     # 3. Verify manifest & index markdown
     man = json.loads((files_dir / 'manifest.json').read_text(encoding='utf-8'))
-    assert man['skill_version'] == '1.2.6'
+    assert man['skill_version'] == '1.2.7'
     assert man['stats']['zip_unpacked_archives'] == 1
     assert man['stats']['zip_unpacked_files'] == 5
     idx_md = (files_dir / '文件分类归档清单.md').read_text(encoding='utf-8')
@@ -4178,6 +4178,40 @@ def test_prepare_files_v126_unpacks_and_classifies_chat_zip_archives(tmp_path):
     )
     assert not legacy_zip.exists(), 'legacy raw zip should be removed after automatic unpacking'
     assert any('信泰重疾保单.pdf' in p.name for p in (files_dir / '保单与核保理赔').glob('*'))
+
+    # 6. Verify `--unpack-existing-only` unpacks even read-only (0444) orphaned `.zip` files on disk without needing decrypted DB
+    import os as _os
+    import stat as _stat
+    from executor import workbuddy_bridge as _wb
+
+    orphan_zip = files_dir / '保单与核保理赔' / '20261221_120323_对方_补录保单包.zip'
+    with zipfile.ZipFile(orphan_zip, 'w') as zf:
+        zf.writestr('本人/弘康大白-自己的.pdf', b'%PDF-1.4 orphan policy')
+        zf.writestr('本人/2025病理复查.jpg', b'\xff\xd8\xff\xe0orphan medical')
+    _os.chmod(orphan_zip, _stat.S_IREAD)
+    r_up = subprocess.run(
+        [sys.executable, str(prep_script), '--unpack-existing-only', '--out-dir', str(out_dir)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert '压缩包自动解压归类' in r_up.stdout, r_up.stdout
+    assert not orphan_zip.exists(), 'read-only orphaned zip should be cleanly unpacked and removed'
+    assert any('弘康大白-自己的.pdf' in p.name for p in (files_dir / '保单与核保理赔').glob('*'))
+    assert any('2025病理复查.jpg' in p.name for p in (files_dir / '体检与医疗').glob('*'))
+
+    # 7. Verify WorkBuddy prompts & skill markdown explicitly document ZIP unpacking & per-category classification
+    cmd_prompt = _wb.build_workbuddy_command_prompt(
+        target_mode='tags',
+        tags=['保险咨询'],
+        contact_name='',
+        since_date='2026-12-20',
+        include_groups=False,
+        save_dir='~/wx_archive',
+    )
+    assert '.zip' in cmd_prompt and '保单与核保理赔' in cmd_prompt and '体检与医疗' in cmd_prompt and '--no-unzip' in cmd_prompt
+    skill_md = _wb.build_skill_markdown('http://127.0.0.1:8787', '~/wx_archive')
+    assert '保单与核保理赔' in skill_md and '--unpack-existing-only' in skill_md and '--no-unzip' in skill_md
 
 
 def test_confirm_export_rules_reloads_workbuddy_skill_config(tmp_path, monkeypatch):

@@ -3622,8 +3622,8 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             'include_groups': False,
             # Manual Step-3 import was removed: Step-2 automatic CRM push is now always enabled by default.
             'auto_push_after_export': True,
-            'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.1.1'),
-            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.6'),
+            'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.1.2'),
+            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.7'),
             'skill_trigger_prompt': workbuddy_bridge.build_skill_trigger_prompt(),
         }
 
@@ -3781,8 +3781,8 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             'archive_dir': archive_dir,
             'bootstrap_url': f"{base_url}/api/crm/wechat-sync/bootstrap.py?token={tok['sync_token']}",
             'remote_mcp_url': f"{base_url}/api/crm/mcp?token={tok['sync_token']}",
-            'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.1.1'),
-            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.6'),
+            'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.1.2'),
+            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.7'),
             'skill_trigger_prompt': workbuddy_bridge.build_skill_trigger_prompt(),
             'files': files,
             'decrypt_files': decrypt_files,
@@ -3790,7 +3790,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
 
     @app.get('/api/crm/wechat-sync/crm-skill-bundle')
     def get_crm_and_decrypt_skill_bundle(request: Request, db=Depends(get_db)):
-        """Transmit BOTH `crm-wechat-sync` (v2.1.1) and `wechat-4x-decrypt` (v1.2.6) skill files via token/cookie."""
+        """Transmit BOTH `crm-wechat-sync` (v2.1.2) and `wechat-4x-decrypt` (v1.2.7) skill files via token/cookie."""
         user, _ = _auth_cookie_or_sync_token(request, db)
         cfg_row = get_sync_config_row(db, user)
         export_defaults = _build_export_config_payload(cfg_row.payload or {})
@@ -3803,8 +3803,8 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         decrypt_files = workbuddy_bridge.load_bundled_decrypt_skill_files()
         return {
             'ok': True,
-            'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.1.1'),
-            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.6'),
+            'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.1.2'),
+            'decrypt_skill_version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.7'),
             'crm_files': crm_files,
             'decrypt_files': decrypt_files,
             'files': decrypt_files,
@@ -3818,7 +3818,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         return {
             'ok': True,
             'skill_name': 'wechat-4x-decrypt',
-            'version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.6'),
+            'version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.7'),
             'target_dir': '~/.workbuddy/skills/wechat-4x-decrypt',
             'pip_packages': ['zstandard', 'pycryptodome', 'pysilk'],
             'file_count': len(decrypt_files),
@@ -4546,7 +4546,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
         },
         {
             'name': 'crm_install_wechat_decrypt_skill',
-            'description': '当客户本机 WorkBuddy 尚未安装或需要升级 crm-wechat-sync（v2.1.1 编排技能）或 wechat-4x-decrypt（v1.2.6：含聊天 .zip 压缩包自动解压与逐个分类归档、增量合并导出不覆盖历史、微信标签+备注模糊匹配筛选、语音转写、图片解密导出）时，通过 MCP 传输完整技能包与一键自装命令，自动落盘安装到 ~/.workbuddy/skills/。',
+            'description': '当客户本机 WorkBuddy 尚未安装或需要升级 crm-wechat-sync（v2.1.2 编排技能）或 wechat-4x-decrypt（v1.2.7：含聊天与历史 .zip 压缩包自动解压并按内含文件真实类别分别存入保单/体检/方案等十类目录、增量合并导出不覆盖历史、微信标签+备注模糊匹配筛选、语音转写、图片解密导出）时，通过 MCP 传输完整技能包与一键自装命令，自动落盘安装到 ~/.workbuddy/skills/。',
             'inputSchema': {
                 'type': 'object',
                 'properties': {
@@ -4633,7 +4633,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 'result': {
                     'protocolVersion': client_ver,
                     'capabilities': {'tools': {'listChanged': False}},
-                    'serverInfo': {'name': 'crm-wechat-remote-mcp', 'version': '2.1.1'},
+                    'serverInfo': {'name': 'crm-wechat-remote-mcp', 'version': '2.1.2'},
                 },
             }
 
@@ -4666,9 +4666,9 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                     payload = {
                         'ok': True,
                         'skill_name': 'wechat-4x-decrypt',
-                        'version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.6'),
+                        'version': getattr(workbuddy_bridge, 'WECHAT_DECRYPT_SKILL_VERSION', '1.2.7'),
                         'crm_skill_name': 'crm-wechat-sync',
-                        'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.1.1'),
+                        'crm_skill_version': getattr(workbuddy_bridge, 'WORKBUDDY_SKILL_VERSION', '2.1.2'),
                         'target_dir': '~/.workbuddy/skills/wechat-4x-decrypt',
                         'crm_target_dir': '~/.workbuddy/skills/crm-wechat-sync',
                         'configured_export_dir': export_defaults['archive_dir'] or '~/wx_archive',
@@ -4678,7 +4678,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                             'windows': f'curl.exe -fsSL "{b_url}" -o "%USERPROFILE%\\.workbuddy\\crm_bootstrap.py" && python "%USERPROFILE%\\.workbuddy\\crm_bootstrap.py"',
                         },
                         'agent_instruction': (
-                            '请优先在本机执行 recommended_one_line_install 中的一条命令（3秒内自动将 crm-wechat-sync v2.1.1、wechat-4x-decrypt v1.2.6 与本地 MCP 完整落盘并安装依赖），'
+                            '请优先在本机执行 recommended_one_line_install 中的一条命令（3秒内自动将 crm-wechat-sync v2.1.2、wechat-4x-decrypt v1.2.7 与本地 MCP 完整落盘并安装依赖），'
                             '完成后即可通过一句话触发 crm-wechat-sync 技能执行全流程导出与同步。'
                         ),
                         'file_count': len(decrypt_files),
