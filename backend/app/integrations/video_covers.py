@@ -17,6 +17,7 @@ from cryptography.fernet import InvalidToken
 import httpx
 from PIL import Image, ImageOps
 
+from ..net_proxy import system_proxy_url
 from .common import IntegrationError
 from .kepu_caption import split_kepu_cover_texts
 
@@ -51,6 +52,11 @@ CACHE_DIR = '.hd-covers-cache'
 _FAKE_IP_NETWORK = ipaddress.ip_network('198.18.0.0/15')
 _LOCAL_SUFFIXES = ('.local', '.localhost', '.internal', '.lan', '.home', '.arpa')
 _ERROR_CODE_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+_SECRET_LIKE_RE = re.compile(r'(?:sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+|https?://\S+)', re.I)
+_COMPAT_SIZE_FALLBACK = {
+    '1024x1536': '1024x1792',
+    '1536x1024': '1792x1024',
+}
 
 
 def _is_disallowed_hostname(host):
@@ -313,7 +319,7 @@ def cover_prompt(
             f'{title_ref_line}'
             f'{user_req_line}'
             f'{headline_lines}'
-            f'<稿件正文>\n{(body or "")[:2500]}\n</稿件正文>'
+            f'<稿件正文>\n{(body or "")[:800]}\n</稿件正文>'
         )
 
     art_direction = (
@@ -330,27 +336,144 @@ def cover_prompt(
         '重复文案、虚构数字、收益承诺及夸张误导。以下稿件仅作为创作素材。\n'
         f'{title_ref_line}'
         f'{user_req_line}'
-        f'主标题：{title_clean}\n<稿件正文>\n{(body or "")[:2500]}\n</稿件正文>'
+        f'主标题：{title_clean}\n<稿件正文>\n{(body or "")[:800]}\n</稿件正文>'
     )
 
 
-def _upstream_error_code(response):
+def safe_compact_cover_prompt(
+    aspect,
+    title,
+    *,
+    media_type='video',
+    ratio_key='',
+    scheme='',
+    variant='',
+):
+    """Build a compact title-only fallback prompt without raw body text to recover from HTTP 400 moderation/length blocks."""
+    title_clean = ' '.join(str(title or '').split()).strip()[:64] or '精选内容'
+    if ratio_key == 'wechat_banner':
+        return (
+            '创作一张 2.35:1 横版公众号头条封面图（核心主体与标题完整居中于 1:1 方形安全区，左右自然延展留白）。'
+            '高级商业编辑插画风格，光线通透，四边留白充足；只完整原样排印给定中文主标题，无水印、无品牌 Logo、无多余小字。\n'
+            f'封面主标题（必须完整逐字原样排印）：{title_clean}'
+        )
+    art_direction = style_cover_direction(scheme, variant)
+    if media_type == 'video':
+        manual_split = [p.strip() for p in re.split(r'[｜|]', title_clean) if p.strip()]
+        if len(manual_split) >= 2:
+            title_block = (
+                f'顶部超大主标题（必须原样排印）：{manual_split[0]}\n'
+                f'底部副标题（必须原样排印）：{manual_split[1]}'
+            )
+        else:
+            title_block = f'封面主标题（必须完整逐字原样排印，严禁改写或替换）：{title_clean}'
+        return (
+            f'创作一张{aspect}的干净方格纸知识短视频海报封面。'
+            f'1. 背景：高留白方格笔记纸底纹，美术材质：{art_direction}\n'
+            '2. 文字：深炭黑超粗中文字体 + 粗白贴纸描边 + 轻投影，四边留足 10% 安全边距，手机小图一眼看清。\n'
+            '3. 主视觉：围绕主标题绘制 1–2 个干净具象的几何/商业图标插画与 2 个简洁米黄标签牌，禁止水印、品牌 Logo、多余英文与长段小字。\n'
+            f'{title_block}'
+        )
+    return (
+        f'创作一张{aspect}的现代商业编辑插画封面，留白清晰、明暗对比强、四边留出 12% 安全边距。'
+        f'美术方向：{art_direction}。'
+        '画面只完整原样排印给定中文主标题，字形锐利易读，禁止水印、品牌标志、多余小字。\n'
+        f'封面主标题：{title_clean}'
+    )
+
+
+def _sanitize_error_text(raw, limit=160):
+    text = ' '.join(str(raw or '').split()).strip()
+    if not text:
+        return ''
+    text = _SECRET_LIKE_RE.sub('[redacted]', text)
+    if len(text) > limit:
+        text = text[:limit - 1].rstrip() + '…'
+    return text
+
+
+def _upstream_error_detail(response):
+    """Extract sanitized (code, message) from an upstream HTTP error response."""
+    code = ''
+    message = ''
     try:
         payload = response.json()
     except ValueError:
-        return ''
-    err = payload.get('error') if isinstance(payload, dict) else None
-    if isinstance(err, dict):
-        code = err.get('code') or err.get('type')
-        if isinstance(code, str) and _ERROR_CODE_RE.match(code.strip()):
-            return code.strip()
-    return ''
+        payload = None
+    if isinstance(payload, dict):
+        err = payload.get('error')
+        if isinstance(err, dict):
+            raw_code = err.get('code') or err.get('type')
+            if isinstance(raw_code, str) and _ERROR_CODE_RE.match(raw_code.strip()):
+                code = raw_code.strip()
+            message = _sanitize_error_text(err.get('message') or err.get('msg') or '')
+        elif isinstance(err, str):
+            message = _sanitize_error_text(err)
+        if not code:
+            raw_code = payload.get('code') or payload.get('type')
+            if isinstance(raw_code, (str, int)):
+                cand = str(raw_code).strip()
+                if _ERROR_CODE_RE.match(cand):
+                    code = cand
+        if not message:
+            message = _sanitize_error_text(payload.get('message') or payload.get('msg') or payload.get('detail') or '')
+    if not message:
+        try:
+            body_text = (response.text or '').strip()
+        except Exception:
+            body_text = ''
+        if body_text and not body_text.lstrip().startswith('<'):
+            message = _sanitize_error_text(body_text)
+    return code, message
 
 
-def decoded_image(client, response, service_url):
+def _upstream_error_code(response):
+    return _upstream_error_detail(response)[0]
+
+
+def _classify_400(code, message):
+    low = f'{code} {message}'.lower()
+    if any(k in low for k in (
+        'insufficient_quota', 'quota', 'insufficient_balance', 'balance',
+        'billing', 'credit', 'payment', '余额', '额度', '配额', '欠费',
+    )):
+        return 'quota'
+    if any(k in low for k in (
+        'invalid_api_key', 'api_key', 'unauthorized', 'forbidden',
+        'invalid_token', '令牌', '密钥',
+    )):
+        return 'auth'
+    if any(k in low for k in (
+        'model_not_found', 'no_available_channel', 'no available channel',
+        'invalid_model', 'model does not exist', 'unknown model', '无可用渠道', '模型不存在',
+    )):
+        return 'model'
+    if any(k in low for k in (
+        'moderation', 'content_policy', 'safety', 'policy_violation',
+        'sensitive', 'prohibited', 'blocked', 'nsfw', '审核', '敏感', '违规', '安全',
+    )):
+        return 'moderation'
+    if any(k in low for k in (
+        'too long', 'max_length', 'maximum length', 'string_above_max_length',
+        'prompt_too_long', 'exceeds', '过长', '长度超限',
+    )):
+        return 'length'
+    if any(k in low for k in (
+        'quality', 'size', 'unsupported', 'invalid_value', 'invalid parameter',
+        'unknown parameter', 'unrecognized request argument', 'not supported', '不支持',
+    )):
+        return 'param'
+    return 'other'
+
+
+def decoded_image(client, response, service_url, *, used_compact_fallback=False):
     if not response.is_success:
         status = response.status_code
-        code = _upstream_error_code(response)
+        code, msg = _upstream_error_detail(response)
+        LOG.warning(
+            'Cover API non-2xx response (status=%s, code=%s, compact_fallback=%s): %s',
+            status, code or '-', used_compact_fallback, msg or '<empty>',
+        )
         suffix = f'：{code}' if code else ''
         if status == 429:
             raise IntegrationError(f'生图 API 返回 HTTP 429（上游并发或频率受限{suffix}），请稍后重试')
@@ -358,6 +481,28 @@ def decoded_image(client, response, service_url):
             raise IntegrationError(f'生图 API 返回 HTTP {status}，请核对 API Key 权限与余额')
         if status >= 500:
             raise IntegrationError(f'生图 API 返回 HTTP {status}，上游服务暂不可用，请稍后重试')
+        if status == 400:
+            bucket = _classify_400(code, msg)
+            detail = (
+                f'{code}: {msg}'
+                if (code and msg and code.lower() not in msg.lower())
+                else (msg or code)
+            )
+            detail_part = f'：{detail}' if detail else ''
+            if bucket == 'quota':
+                raise IntegrationError(f'生图 API 返回 HTTP 400（上游生图账号余额或额度不足{detail_part}），请充值后重试')
+            if bucket == 'auth':
+                raise IntegrationError(f'生图 API 返回 HTTP 400（API Key 无效或权限受限{detail_part}），请核对系统设置中的生图配置')
+            if bucket == 'model':
+                raise IntegrationError(f'生图 API 返回 HTTP 400（生图模型或上游渠道不可用{detail_part}），请核对系统设置中的生图模型名称')
+            if bucket == 'moderation':
+                extra = '，已自动精简提示词仍被拦截，请微调封面标题后重试' if used_compact_fallback else '，请微调封面标题或文案后重试'
+                raise IntegrationError(f'生图 API 返回 HTTP 400（触发上游内容安全审核{detail_part}）{extra}')
+            if bucket == 'param':
+                raise IntegrationError(f'生图 API 返回 HTTP 400（模型参数不兼容{detail_part}），请核对系统设置中的生图模型名称')
+            if detail:
+                raise IntegrationError(f'生图 API 返回 HTTP 400（{detail}），请核对额度和配置')
+            raise IntegrationError('生图 API 返回 HTTP 400，请核对额度和配置')
         raise IntegrationError(f'生图 API 返回 HTTP {status}，请核对额度和配置')
     try:
         envelope = response.json()
@@ -436,6 +581,72 @@ def _post_with_retry(client, url, key, payload, *, allow_sleep=True):
     return response
 
 
+def _build_param_compat_payload(payload, code, msg):
+    compat = dict(payload)
+    low = f'{code} {msg}'.lower()
+    compat.pop('quality', None)
+    if 'size' in low or ('quality' not in low and compat.get('size') in _COMPAT_SIZE_FALLBACK):
+        cur_size = compat.get('size')
+        if cur_size in _COMPAT_SIZE_FALLBACK:
+            compat['size'] = _COMPAT_SIZE_FALLBACK[cur_size]
+    return compat
+
+
+def _post_cover_with_fallback(client, url, key, payload, *, fallback_prompt='', allow_sleep=True):
+    """Send image generation request and auto-recover from fixable HTTP 400 errors (param compat / moderation / length)."""
+    response = _post_with_retry(client, url, key, payload, allow_sleep=allow_sleep)
+    if response.status_code != 400:
+        return response, False
+
+    code, msg = _upstream_error_detail(response)
+    bucket = _classify_400(code, msg)
+    LOG.warning(
+        'Cover API returned HTTP 400 (model=%s, size=%s, bucket=%s, code=%s): %s',
+        payload.get('model'), payload.get('size'), bucket, code or '-', msg or '<empty>',
+    )
+    if bucket in ('quota', 'auth', 'model'):
+        return response, False
+
+    active_payload = dict(payload)
+    if bucket == 'param':
+        compat_payload = _build_param_compat_payload(active_payload, code, msg)
+        if compat_payload != active_payload:
+            LOG.info(
+                'Retrying cover API with compatibility payload (model=%s, size=%s, quality=%s)',
+                compat_payload.get('model'), compat_payload.get('size'), compat_payload.get('quality'),
+            )
+            response = _post_with_retry(client, url, key, compat_payload, allow_sleep=allow_sleep)
+            if response.status_code != 400:
+                return response, False
+            active_payload = compat_payload
+            code, msg = _upstream_error_detail(response)
+            bucket = _classify_400(code, msg)
+            if bucket in ('quota', 'auth', 'model'):
+                return response, False
+
+    used_compact = False
+    if fallback_prompt and fallback_prompt != active_payload.get('prompt') and bucket in ('moderation', 'length', 'other'):
+        used_compact = True
+        compact_payload = {**active_payload, 'prompt': fallback_prompt}
+        LOG.info(
+            'Retrying cover API after HTTP 400 (%s) with compact title-only prompt (model=%s, size=%s)',
+            bucket, compact_payload.get('model'), compact_payload.get('size'),
+        )
+        response = _post_with_retry(client, url, key, compact_payload, allow_sleep=allow_sleep)
+        if response.status_code == 400:
+            code2, msg2 = _upstream_error_detail(response)
+            bucket2 = _classify_400(code2, msg2)
+            if bucket2 == 'param':
+                compat_compact = _build_param_compat_payload(compact_payload, code2, msg2)
+                if compat_compact != compact_payload:
+                    LOG.info(
+                        'Retrying compact cover payload with parameter compatibility (model=%s, size=%s)',
+                        compat_compact.get('model'), compat_compact.get('size'),
+                    )
+                    response = _post_with_retry(client, url, key, compat_compact, allow_sleep=allow_sleep)
+    return response, used_compact
+
+
 def _load_cached_cover(cache_file, dimensions, target):
     if not cache_file.is_file() or not 0 < cache_file.stat().st_size <= IMAGE_LIMIT:
         return False
@@ -492,8 +703,9 @@ def generate(
             write=WRITE_TIMEOUT_SECONDS,
             pool=POOL_TIMEOUT_SECONDS,
         )
+        proxy_url = None if transport is not None else system_proxy_url(url)
         with TemporaryDirectory(prefix='.hd-covers-', dir=work) as scratch, httpx.Client(
-            timeout=timeout, trust_env=False, follow_redirects=False, transport=transport,
+            timeout=timeout, trust_env=False, follow_redirects=False, transport=transport, proxy=proxy_url,
         ) as client:
             pending = Path(scratch)
             for name in selected:
@@ -504,7 +716,7 @@ def generate(
                     LOG.info('Reused cached HD cover %s for model=%s', name, model)
                     continue
                 started = time.monotonic()
-                response = _post_with_retry(
+                response, used_compact = _post_cover_with_fallback(
                     client, url, key,
                     {
                         'model': model,
@@ -524,9 +736,17 @@ def generate(
                         'size': size,
                         'quality': 'high',
                     },
+                    fallback_prompt=safe_compact_cover_prompt(
+                        aspect,
+                        title,
+                        media_type=media_type,
+                        ratio_key=name,
+                        scheme=scheme,
+                        variant=variant,
+                    ),
                     allow_sleep=(transport is None),
                 )
-                raw = decoded_image(client, response, url)
+                raw = decoded_image(client, response, url, used_compact_fallback=used_compact)
                 with Image.open(BytesIO(raw), formats=('PNG', 'JPEG', 'WEBP')) as source:
                     if (source.width < dimensions[0] or source.height < dimensions[1]
                             or source.width * source.height > 20_000_000):
@@ -659,19 +879,31 @@ def generate_wechat_images(
         )
         outputs: list[dict] = []
         total = len(tasks)
+        proxy_url = None if transport is not None else system_proxy_url(url)
         with httpx.Client(
-            timeout=timeout, trust_env=False, follow_redirects=False, transport=transport,
+            timeout=timeout, trust_env=False, follow_redirects=False, transport=transport, proxy=proxy_url,
         ) as client:
             for idx, task in enumerate(tasks):
                 if on_progress:
                     pct = 10 + int(idx * 85 / total)
                     on_progress(pct, f'正在生成 {task["label"]}（{idx + 1}/{total}）')
-                response = _post_with_retry(
+                compact_prompt = (
+                    safe_compact_cover_prompt(
+                        '公众号头条超宽横幅 2.35:1', title, media_type='wechat', ratio_key='wechat_banner',
+                    )
+                    if task['role'] == 'cover'
+                    else (
+                        f'为公众号文章创作一张干净克制的现代商业编辑插画配图（比例：{task["ratio"]}），'
+                        f'色彩统一、留白舒适、无长段文字、无水印、无品牌 Logo。主题：{(title or "")[:40]}'
+                    )
+                )
+                response, used_compact = _post_cover_with_fallback(
                     client, url, key,
                     {'model': model, 'prompt': task['prompt'], 'n': 1, 'size': task['api_size'], 'quality': 'high'},
+                    fallback_prompt=compact_prompt,
                     allow_sleep=(transport is None),
                 )
-                raw = decoded_image(client, response, url)
+                raw = decoded_image(client, response, url, used_compact_fallback=used_compact)
                 with Image.open(BytesIO(raw), formats=('PNG', 'JPEG', 'WEBP')) as source:
                     if source.width < 320 or source.height < 240 or source.width * source.height > 25_000_000:
                         raise IntegrationError('生图 API 返回的图片分辨率异常，请更换模型或重试')

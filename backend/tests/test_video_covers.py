@@ -260,3 +260,149 @@ def test_partial_cover_cache_reuses_succeeded_ratio_after_timeout_and_retries_42
     work_dir = app.state.data_dir / 'pixel-media' / job['id']
     assert not (work_dir / video_covers.CACHE_DIR).exists()
     assert (work_dir / 'cover-portrait.png').is_file() and (work_dir / 'cover-landscape.png').is_file()
+
+
+class _PlainSecrets:
+    def decrypt(self, value):
+        return value
+
+
+def _png_response(size_str: str) -> httpx.Response:
+    raw = BytesIO()
+    dims = tuple(map(int, size_str.split('x')))
+    Image.new('RGB', dims, '#184b73').save(raw, format='PNG')
+    return httpx.Response(200, json={'data': [{'b64_json': base64.b64encode(raw.getvalue()).decode()}]})
+
+
+def test_cover_http_400_moderation_auto_recovers_with_compact_title_prompt(tmp_path):
+    cfg = {'base_url': 'https://images.example/v1', 'model': 'gpt-image-2.6-sunburst', 'api_key_encrypted': 'k-secret'}
+    title = '保险视频没人咨询?缺的是理由'
+    body = '不泄露客户姓名、地址等识别细节，按照保险监管要求说明方案边界，不夸大不承诺收益。' * 12
+    seen_payloads = []
+
+    def handle(request):
+        payload = json.loads(request.content)
+        seen_payloads.append(payload)
+        if len(seen_payloads) == 1:
+            return httpx.Response(
+                400,
+                json={'error': {'code': 'moderation_blocked', 'message': 'Your request was rejected by the safety system.'}},
+            )
+        return _png_response(payload['size'])
+
+    video_covers.generate(
+        tmp_path,
+        cfg,
+        _PlainSecrets(),
+        title,
+        body,
+        formats=('portrait',),
+        scheme='lanshu',
+        variant='mindmap',
+        transport=httpx.MockTransport(handle),
+    )
+
+    assert len(seen_payloads) == 2
+    assert '<稿件正文>' in seen_payloads[0]['prompt']
+    assert '<稿件正文>' not in seen_payloads[1]['prompt']
+    assert '不泄露客户姓名' not in seen_payloads[1]['prompt']
+    assert title in seen_payloads[1]['prompt']
+    with Image.open(tmp_path / 'cover-portrait.png') as im:
+        assert im.size == (900, 1200)
+
+
+def test_cover_http_400_unsupported_quality_or_size_auto_recovers(tmp_path):
+    cfg = {'base_url': 'https://images.example/v1', 'model': 'dall-e-3', 'api_key_encrypted': 'k-secret'}
+    quality_payloads = []
+
+    def handle_quality(request):
+        payload = json.loads(request.content)
+        quality_payloads.append(payload)
+        if 'quality' in payload:
+            return httpx.Response(
+                400,
+                json={'error': {'code': 'invalid_value', 'message': "Invalid value: 'high' for quality"}},
+            )
+        return _png_response(payload['size'])
+
+    d1 = tmp_path / 'q'
+    d1.mkdir()
+    video_covers.generate(
+        d1, cfg, _PlainSecrets(), '爸妈医疗险怎么选', '正文示例', formats=('portrait',),
+        transport=httpx.MockTransport(handle_quality),
+    )
+    assert len(quality_payloads) == 2
+    assert quality_payloads[0].get('quality') == 'high'
+    assert 'quality' not in quality_payloads[1]
+    assert (d1 / 'cover-portrait.png').is_file()
+
+    size_payloads = []
+
+    def handle_size(request):
+        payload = json.loads(request.content)
+        size_payloads.append(payload)
+        if payload.get('size') == '1024x1536':
+            return httpx.Response(
+                400,
+                json={'error': {'code': 'invalid_value', 'message': 'Unsupported size 1024x1536'}},
+            )
+        return _png_response(payload['size'])
+
+    d2 = tmp_path / 's'
+    d2.mkdir()
+    video_covers.generate(
+        d2, cfg, _PlainSecrets(), '爸妈医疗险怎么选', '正文示例', formats=('portrait',),
+        transport=httpx.MockTransport(handle_size),
+    )
+    assert len(size_payloads) == 2
+    assert size_payloads[1]['size'] == '1024x1792'
+    assert 'quality' not in size_payloads[1]
+    with Image.open(d2 / 'cover-portrait.png') as im:
+        assert im.size == (900, 1200)
+
+
+def test_cover_http_400_quota_fails_fast_with_clear_reason(tmp_path):
+    cfg = {'base_url': 'https://images.example/v1', 'model': 'gpt-image-2.6-sunburst', 'api_key_encrypted': 'k-secret'}
+    calls = []
+
+    def handle(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(
+            400,
+            json={'error': {'code': 'insufficient_quota', 'message': 'You exceeded your current quota for sk-supersecret123456'}},
+        )
+
+    with pytest.raises(video_covers.IntegrationError) as exc_info:
+        video_covers.generate(
+            tmp_path, cfg, _PlainSecrets(), '测试标题', '测试正文', formats=('portrait',),
+            transport=httpx.MockTransport(handle),
+        )
+
+    assert len(calls) == 1
+    err = str(exc_info.value)
+    assert '余额或额度不足' in err
+    assert 'insufficient_quota' in err
+    assert 'sk-supersecret123456' not in err
+
+
+def test_cover_http_400_persistent_moderation_surfaces_specific_diagnostic(tmp_path):
+    cfg = {'base_url': 'https://images.example/v1', 'model': 'gpt-image-2.6-sunburst', 'api_key_encrypted': 'k-secret'}
+    calls = []
+
+    def handle(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(
+            400,
+            json={'error': {'code': 'content_policy_violation', 'message': 'blocked by policy'}},
+        )
+
+    with pytest.raises(video_covers.IntegrationError) as exc_info:
+        video_covers.generate(
+            tmp_path, cfg, _PlainSecrets(), '敏感测试标题', '原始长正文内容', formats=('portrait',),
+            transport=httpx.MockTransport(handle),
+        )
+
+    assert len(calls) == 2
+    err = str(exc_info.value)
+    assert '触发上游内容安全审核' in err
+    assert '已自动精简提示词仍被拦截' in err

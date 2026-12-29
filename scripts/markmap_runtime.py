@@ -970,6 +970,8 @@ def build_storyboard_from_layout(
     label_budget = max(2, min(5, len(chapters)))
     labels_used = 0
     last_kind = "highlight"
+    numbered_nodes: set[int] = set()
+    numbered_digits_by_parent: dict[int, set[int]] = {}
     # Insert one mid-video panoramic overview shot for longer multi-chapter explainers
     mid_pan_after = (len(chapters) // 2 - 1) if (total >= 24.0 and len(chapters) >= 4) else -1
 
@@ -1017,12 +1019,22 @@ def build_storyboard_from_layout(
                     anchor_slots.append((at_t, min(1.4, step * 0.7), ""))
 
         visited_nodes: list[int] = []
-        num_counter_by_parent: dict[int, int] = {}
         # Detect sibling groups of >= 3 leaves under the same parent for `num` (① ② ③) sequencing
         siblings_by_parent: dict[int, list[int]] = {}
         for nid in pool:
             par = int(nodes[nid].get("parent", -1))
-            siblings_by_parent.setdefault(par, []).append(nid)
+            if par not in siblings_by_parent:
+                if 0 <= par < len(nodes):
+                    raw_children = [
+                        int(cid) for cid in (nodes[par].get("children") or [])
+                        if 0 <= int(cid) < len(nodes) and not (nodes[int(cid)].get("children") or [])
+                    ]
+                    if raw_children:
+                        siblings_by_parent[par] = raw_children
+                        continue
+                siblings_by_parent[par] = []
+            if nid not in siblings_by_parent[par]:
+                siblings_by_parent[par].append(nid)
 
         for slot_i, (at_t, cl_span, cl_txt) in enumerate(anchor_slots):
             # Pick the node inside this shot that best matches the spoken clause, preferring unvisited nodes in reading order
@@ -1051,16 +1063,19 @@ def build_storyboard_from_layout(
             # Choose semantically fitting stroke from ALL 10 primitives, never repeating last_kind consecutively
             stroke: dict | None = None
 
-            # 1) Numbered sequence ① ② ③ for 3+ sibling points under one group
+            # 1) Numbered sequence ① ② ③ for 3+ sibling points under one group (exact child index, never duplicated)
+            used_digits = numbered_digits_by_parent.get(par_id, set())
             if (
                 len(sibs) >= 3
                 and best_nid in sibs[:3]
-                and num_counter_by_parent.get(par_id, 0) < 3
+                and best_nid not in numbered_nodes
+                and (sibs.index(best_nid) + 1) not in used_digits
                 and (slot_i > 0 or c_pos % 2 == 1)
                 and last_kind != "num"
             ):
-                digit = num_counter_by_parent.get(par_id, 0) + 1
-                num_counter_by_parent[par_id] = digit
+                digit = sibs.index(best_nid) + 1
+                numbered_nodes.add(best_nid)
+                numbered_digits_by_parent.setdefault(par_id, set()).add(digit)
                 stroke = {"kind": "num", "targets": [best_nid], "digit": str(digit), "at": {"t": round(at_t, 3)}}
             # 2) Strike-through for explicit misconceptions
             elif strike_re.search(combined_txt) and last_kind != "strike":

@@ -219,6 +219,21 @@ def test_markmap_storyboard_aligns_unequal_audio_chapters_and_uses_rich_primitiv
     for s in strokes:
         assert s.get('text') not in ('核心要点', '关键点'), f'found generic hardcoded label in {s}'
 
+    # No duplicate circled numbers on the same node or same parent branch
+    seen_num_nodes: set[int] = set()
+    seen_num_parent_digits: set[tuple[int, str]] = set()
+    for s in strokes:
+        if s['kind'] == 'num':
+            nid = int(s['targets'][0])
+            par = int(layout['nodes'][nid].get('parent', -1))
+            digit = str(s.get('digit') or '')
+            assert nid not in seen_num_nodes, f'duplicate num stroke on node {nid}: {strokes}'
+            assert (par, digit) not in seen_num_parent_digits, (
+                f'duplicate num digit {digit} under parent {par}: {strokes}'
+            )
+            seen_num_nodes.add(nid)
+            seen_num_parent_digits.add((par, digit))
+
     # 3. Zero overlaps and zero cross-shot collisions
     ordered = sorted(strokes, key=lambda x: x['at']['t'])
     for i, st in enumerate(ordered):
