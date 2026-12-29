@@ -32,6 +32,7 @@ from .ai_pipeline import (
     normalize_conversation_item,
     parse_virtual_export_files,
     parse_wechat_upload_files,
+    sanitize_followup_summary_pii,
     scan_local_wechat_export_dir,
     summarize_medical_report,
     synthesize_clean_followup_summary,
@@ -116,6 +117,7 @@ from .service import (
     smart_sync_local_files_to_customer_kb,
     trigger_wb_schedule_now,
     update_customer,
+    upgrade_existing_customers_followups,
     upsert_customer_kb_doc,
     upsert_wb_schedule,
     visible_crm,
@@ -1046,7 +1048,10 @@ def register_crm(app, get_db, current, audit, authenticated_user):
 
         fu_counts: dict[str, int] = {}
         for r in followups:
-            cid = (r.payload or {}).get('customer_id')
+            fp_cnt = r.payload or {}
+            if fp_cnt.get('chitchat_filtered'):
+                continue
+            cid = fp_cnt.get('customer_id')
             if cid:
                 fu_counts[cid] = fu_counts.get(cid, 0) + 1
         pol_counts: dict[str, int] = {}
@@ -1206,6 +1211,21 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             audit_fn=audit,
         )
 
+    @app.post('/api/crm/customers/upgrade-followups')
+    def post_upgrade_customers_followups(data: dict | None = None, user=Depends(current), db=Depends(get_db)):
+        body = data if isinstance(data, dict) else {}
+        force = bool(body.get('force', False))
+        limit = max(1, min(500, int(body.get('limit') or 200)))
+        return upgrade_existing_customers_followups(
+            app,
+            db,
+            user,
+            force=force,
+            limit=limit,
+            commit_each=True,
+            audit_fn=audit,
+        )
+
     @app.post('/api/crm/customers')
     def post_customer(data: dict, user=Depends(current), db=Depends(get_db)):
         req_name = str(data.get('name') or data.get('wechat_name') or '').strip()
@@ -1228,9 +1248,14 @@ def register_crm(app, get_db, current, audit, authenticated_user):
     @app.get('/api/crm/customers/{customer_id}')
     def get_customer_detail(customer_id: str, user=Depends(current), db=Depends(get_db)):
         cust = require_crm_row(db, user, customer_id, 'crm_customer')
-        followups = [
-            as_record(r) for r in visible_crm(db, user, 'crm_followup')
+        all_cust_followups = [
+            r for r in visible_crm(db, user, 'crm_followup')
             if (r.payload or {}).get('customer_id') == customer_id
+        ]
+        filtered_chitchat_count = sum(1 for r in all_cust_followups if bool((r.payload or {}).get('chitchat_filtered')))
+        followups = [
+            as_record(r) for r in all_cust_followups
+            if not bool((r.payload or {}).get('chitchat_filtered'))
         ]
         followups.sort(key=lambda x: (x.get('contact_date') or '', x.get('created_at') or ''), reverse=True)
         cust_writable = can_record(db, user, cust, write=True)
@@ -1239,11 +1264,18 @@ def register_crm(app, get_db, current, audit, authenticated_user):
             fu_item['can_edit'] = bool(idx == 0 and cust_writable)
             cur_sum = str(fu_item.get('summary') or '').strip()
             if cur_sum and is_raw_chat_markdown_summary(cur_sum):
-                fu_item['summary'] = synthesize_clean_followup_summary(
-                    str(fu_item.get('raw_content') or cur_sum),
-                    wechat_name=cust_disp_nm,
-                    message_count=int(fu_item.get('message_count') or 0),
+                fu_item['summary'] = sanitize_followup_summary_pii(
+                    synthesize_clean_followup_summary(
+                        str(fu_item.get('raw_content') or cur_sum),
+                        wechat_name=cust_disp_nm,
+                        message_count=int(fu_item.get('message_count') or 0),
+                    )
                 )
+            elif fu_item.get('record_type') in ('wechat_daily', 'wechat_ai'):
+                if cur_sum:
+                    fu_item['summary'] = sanitize_followup_summary_pii(cur_sum) or cur_sum
+                if fu_item.get('next_action'):
+                    fu_item['next_action'] = sanitize_followup_summary_pii(str(fu_item.get('next_action') or ''))
         raw_report_rows = [
             r for r in visible_crm(db, user, 'crm_medical_report')
             if (r.payload or {}).get('customer_id') == customer_id
@@ -1683,6 +1715,7 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 'owner_name': (owner_u.name or owner_u.username) if owner_u else '',
             },
             'followups': followups,
+            'filtered_chitchat_count': filtered_chitchat_count,
             'medical_reports': reports,
             'policies': policies,
             'proposals': proposals,

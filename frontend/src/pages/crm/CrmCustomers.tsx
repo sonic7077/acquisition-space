@@ -1099,6 +1099,7 @@ export default function CrmCustomers(
 
   const customer: Row | null = detail?.customer || null;
   const followups: Row[] = detail?.followups || [];
+  const filteredChitchatCount = Number(detail?.filtered_chitchat_count || 0);
   const reports: Row[] = detail?.medical_reports || [];
   const hasBgReanalyzingMed = reports.some((r) => Boolean(r.deep_reanalyzing));
 
@@ -2559,6 +2560,14 @@ export default function CrmCustomers(
                 title={`客户跟进与沟通纪要（${followups.length}）`}
                 action={
                   <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    {filteredChitchatCount > 0 && (
+                      <span
+                        className="crm-chip"
+                        title="仅含早安、收到、谢谢等无实质进展的纯寒暄日期已自动降噪隐藏，原始聊天记录仍保留"
+                      >
+                        已过滤 {filteredChitchatCount} 天纯寒暄
+                      </span>
+                    )}
                     {!customer.read_only && !followupsExpanded && (
                       <button
                         type="button"
@@ -2683,6 +2692,36 @@ export default function CrmCustomers(
                             </div>
                           </div>
                           <p className="crm-timeline-summary">{formatFollowupSummary(fu.summary)}</p>
+                          {(fu.next_action || fu.conflict_note) && (
+                            <div
+                              style={{
+                                display: "flex",
+                                flexWrap: "wrap",
+                                gap: 6,
+                                marginBottom: 6,
+                                fontSize: 12,
+                              }}
+                            >
+                              {fu.next_action && (
+                                <span
+                                  className="crm-chip teal"
+                                  style={{ whiteSpace: "normal", textAlign: "left" }}
+                                  title="聊天中明确约定的下一步跟进安排"
+                                >
+                                  约定下一步：{fu.next_action}
+                                </span>
+                              )}
+                              {fu.conflict_note && (
+                                <span
+                                  className="crm-chip warn"
+                                  style={{ whiteSpace: "normal", textAlign: "left" }}
+                                  title="与人工手写备注存在待核对冲突，未自动覆盖历史手工记录"
+                                >
+                                  待核对：{fu.conflict_note}
+                                </span>
+                              )}
+                            </div>
+                          )}
                           {(fu.thought_analysis || fu.intent_analysis) && (
                             <div
                               style={{

@@ -400,4 +400,31 @@ def start_crm_auto_import_loop(app) -> None:
                 LOG.exception('CRM WorkBuddy schedule dispatch loop error')
             time.sleep(60)
 
+    def _upgrade_once() -> None:
+        time.sleep(8)
+        try:
+            from .service import upgrade_existing_customers_followups
+
+            with app.state.Session() as db:
+                res = upgrade_existing_customers_followups(
+                    app,
+                    db,
+                    user=None,
+                    force=False,
+                    commit_each=True,
+                )
+                db.commit()
+                if res.get('upgraded_customers') or res.get('failed_customers'):
+                    LOG.info(
+                        'CRM follow-up skill auto-upgrade done: version=%s upgraded_customers=%s upgraded_followups=%s filtered_chitchat=%s failed=%s',
+                        res.get('skill_version'),
+                        res.get('upgraded_customers'),
+                        res.get('upgraded_followups'),
+                        res.get('filtered_chitchat_days'),
+                        res.get('failed_customers'),
+                    )
+        except Exception:
+            LOG.exception('CRM follow-up skill startup auto-upgrade failed')
+
     threading.Thread(target=_loop, name='crm-auto-import-scheduler', daemon=True).start()
+    threading.Thread(target=_upgrade_once, name='crm-followup-skill-upgrade', daemon=True).start()

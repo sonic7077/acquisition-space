@@ -1655,7 +1655,7 @@ def test_extracted_files_and_ocr_feed_into_customer_intent_and_cache(tmp_path):
                 json={'choices': [{'message': {'content': '保单续保通知截图：保单号 H302315587，保费 908.0 元，重投宽限期截止 2026-12-23。'}}]},
             )
         text_prompt = str(user_content)
-        if '客户心理与沟通意图分析师' in text_prompt:
+        if '按天整理的微信聊天记录' in text_prompt or '客户心理与沟通意图分析师' in text_prompt:
             intent_prompts.append(text_prompt)
             return httpx.Response(
                 200,
@@ -4232,6 +4232,259 @@ def test_confirm_export_rules_reloads_workbuddy_skill_config(tmp_path, monkeypat
         assert disk_cfg['lookback_days'] == 7
         assert disk_cfg['time_mode'] == 'recent_days'
         assert disk_cfg['archive_dir'] == str(tmp_path / 'wx_out_new')
+
+
+def test_insurance_crm_followup_skill_filtering_pii_and_existing_upgrade(tmp_path):
+    """Verify the 4 integrated `insurance-crm-followup` rules + idempotent upgrade of existing customers:
+    1) Pure chitchat days are skipped on sync (with `skipped_chitchat_hashes` incremental memory) while real days & material confirmations are kept;
+    2) Summaries use frontline-agent remarks with PII (ID card, mobile, policy number, date prefix) strictly sanitized;
+    3) `next_action` only records explicit agreed actions (`""` when none), `conflict_note` flags conflicts with manual remarks without altering manual rows;
+    4) `POST /api/crm/customers/upgrade-followups` upgrades legacy raw-markdown & chitchat rows idempotently.
+    """
+    import json
+    import httpx
+    from backend.app.crm.ai_pipeline import (
+        FOLLOWUP_SKILL_VERSION,
+        is_substantive_day_chat,
+        sanitize_followup_summary_pii,
+    )
+    from backend.app.db import Record
+
+    # Unit checks for PII sanitizer & chitchat filter
+    cleaned = sanitize_followup_summary_pii(
+        '2026.12.21｜孩子重疾已出单，身份证号：11010119900101123X，手机号：13812345678，保单号：H302315587，约明天跟进回执'
+    )
+    assert '11010119900101123X' not in cleaned
+    assert '13812345678' not in cleaned
+    assert 'H302315587' not in cleaned
+    assert not cleaned.startswith('2026.12.21')
+    assert '孩子重疾已出单' in cleaned and '约明天跟进回执' in cleaned
+
+    assert is_substantive_day_chat('**客户** `08:10:00` 早安\n**我** `08:11:00` 收到，谢谢') is False
+    assert is_substantive_day_chat('**我** `09:00:00` 今日跟进') is False
+    assert is_substantive_day_chat('**客户** `10:00:00` 保单和体检报告都收到了') is True
+    assert is_substantive_day_chat('**客户** `20:00:00` 孩子暂定50万重疾，约明晚操作') is True
+
+    llm_calls: list[str] = []
+
+    def _mock_llm(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode('utf-8'))
+        msgs = body.get('messages') or []
+        user_prompt = str(msgs[-1].get('content') if msgs else '')
+        llm_calls.append(user_prompt)
+        # Return different payloads depending on which customer is being analyzed
+        if '赵女士' in user_prompt:
+            daily_notes = {
+                '2026-12-20': {
+                    'is_substantive': False,
+                    'summary': '',
+                    'thought_analysis': '',
+                    'intent_analysis': '',
+                    'next_action': '',
+                    'conflict_note': '',
+                },
+                '2026-12-21': {
+                    'is_substantive': True,
+                    'summary': '2026.12.21｜聊了孩子和配偶的重疾，孩子暂定50万，联系电话13900001111，约明晚操作',
+                    'thought_analysis': '优先给孩子落实50万重疾，配偶同步比较',
+                    'intent_analysis': '意向明确，已约定明晚办理',
+                    'next_action': '约明晚操作孩子重疾投保',
+                    'conflict_note': '',
+                },
+                '2026-12-22': {
+                    'is_substantive': True,
+                    'summary': '客户确认保单及体检资料均已收到，暂未约下一步',
+                    'thought_analysis': '资料交接顺畅',
+                    'intent_analysis': '配合度高',
+                    'next_action': '',
+                    'conflict_note': '',
+                },
+            }
+        else:
+            daily_notes = {
+                '2026-12-18': {
+                    'is_substantive': False,
+                    'summary': '',
+                    'thought_analysis': '',
+                    'intent_analysis': '',
+                    'next_action': '',
+                    'conflict_note': '',
+                },
+                '2026-12-19': {
+                    'is_substantive': True,
+                    'summary': '配偶百万医疗方案已发等回复，身份证11010119900101123X核保待确认',
+                    'thought_analysis': '关注配偶体况能否标体承保',
+                    'intent_analysis': '已进入方案审阅阶段',
+                    'next_action': '',
+                    'conflict_note': '人工备注记录已签字，聊天显示仍在等回复，待核对',
+                },
+            }
+        return httpx.Response(
+            200,
+            json={
+                'choices': [
+                    {
+                        'message': {
+                            'content': json.dumps(
+                                {
+                                    'thought_process': '客户决策路径清晰，先落地核心保障再逐步完善家庭配置。',
+                                    'intent_level': '高意向·临近成交',
+                                    'intent_signals': '主动约定办理时间并核对保额。',
+                                    'key_concerns': ['保额与预算平衡'],
+                                    'recommended_strategy': '明晚投保前先发健康告知清单给客户预审。',
+                                    'customer_needs': '孩子及配偶重疾与医疗配置',
+                                    'health_mentions': '',
+                                    'family_mentions': '本人、配偶、孩子',
+                                    'suggested_follow_level': 'A-高意向',
+                                    'suggested_next_follow_up': '2026-12-23',
+                                    'daily_notes': daily_notes,
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    app = create_app(tmp_path / 'crm_followup_skill_data')
+    app.state.integration_transport = httpx.MockTransport(_mock_llm)
+    with app.state.Session.begin() as db:
+        row = db.get(Record, 'system-settings')
+        model_cfg = {'base_url': 'https://mock.llm.local/v1', 'model': 'deepseek-flash', 'api_key': 'sk-test'}
+        if row is None:
+            db.add(Record(id='system-settings', kind='settings', ip_id=None, owner_id='admin', payload={'model': model_cfg}))
+        else:
+            row.payload = {**(row.payload or {}), 'model': model_cfg}
+
+    export_root = tmp_path / 'wx_archive_followup_skill'
+    cdir = export_root / '赵女士'
+    cdir.mkdir(parents=True)
+    (cdir / '与赵女士聊天记录.md').write_text(
+        '# 与 赵女士 的聊天记录\n\n'
+        '> 会话：赵女士（wxid_zhao_skill）\n'
+        '> 微信标签：小红书, 保险咨询\n\n'
+        '## 2026-12-20\n'
+        '**赵女士** `08:30:00`  早安\n'
+        '**我** `08:31:00`  早上好\n\n'
+        '## 2026-12-21\n'
+        '**赵女士** `19:20:00`  想给孩子和配偶看重疾险，孩子暂定50万，约明晚操作\n'
+        '**我** `19:22:00`  好的，明晚8点我发方案和投保链接给你\n\n'
+        '## 2026-12-22\n'
+        '**赵女士** `11:00:00`  保单和体检报告都收到了\n',
+        encoding='utf-8',
+    )
+
+    with TestClient(app) as admin:
+        _login(admin)
+
+        # 1. Sync new customer -> pure chitchat day (12-20) skipped, substantive days (12-21, 12-22) kept & sanitized
+        sr = admin.post('/api/crm/wechat-sync/sync-daily', json={'dir_path': str(export_root), 'strict_tag_only': True})
+        assert sr.status_code == 200, sr.text
+        sdata = sr.json()
+        assert sdata['days_created'] == 2
+        assert sdata['days_skipped_chitchat'] == 1
+        zhao_id = sdata['customers'][0]['customer_id']
+
+        zhao_detail = admin.get(f'/api/crm/customers/{zhao_id}').json()
+        fus = zhao_detail['followups']
+        assert len(fus) == 2
+        by_dt = {f['contact_date']: f for f in fus}
+        assert '2026-12-20' not in by_dt
+        assert '13900001111' not in by_dt['2026-12-21']['summary']
+        assert not by_dt['2026-12-21']['summary'].startswith('2026.12.21')
+        assert by_dt['2026-12-21']['next_action'] == '约明晚操作孩子重疾投保'
+        assert by_dt['2026-12-21']['followup_skill_version'] == FOLLOWUP_SKILL_VERSION
+        # No agreed next step on 12-22 -> MUST remain empty string, not fabricated!
+        assert by_dt['2026-12-22']['next_action'] == ''
+
+        # Incremental re-sync remembers skipped chitchat day (zero new LLM calls!)
+        calls_before = len(llm_calls)
+        sr2 = admin.post('/api/crm/wechat-sync/sync-daily', json={'dir_path': str(export_root), 'strict_tag_only': True})
+        assert sr2.status_code == 200
+        assert sr2.json()['customers_unchanged'] == 1
+        assert len(llm_calls) == calls_before
+
+        # 2. Seed a legacy existing customer with raw-markdown summary, old chitchat row & manual remark
+        legacy_cust = admin.post('/api/crm/customers', json={'name': '老客户孙先生', 'wechat_name': '老客户孙先生'}).json()
+        legacy_id = legacy_cust['id']
+        # Manual remark (MUST NEVER be modified by AI upgrade!)
+        manual_fu = admin.post(
+            f'/api/crm/customers/{legacy_id}/followups',
+            json={'record_type': 'manual', 'contact_date': '2026-12-17', 'summary': '手写老备注：已签字待核对'},
+        ).json()
+        # Legacy raw-markdown & old chitchat rows injected directly like pre-upgrade DB rows
+        with app.state.Session.begin() as db:
+            legacy_owner_id = db.get(Record, legacy_id).owner_id
+            db.add(Record(
+                kind='crm_followup',
+                ip_id=None,
+                owner_id=legacy_owner_id,
+                payload={
+                    'customer_id': legacy_id,
+                    'record_type': 'wechat_daily',
+                    'contact_date': '2026-12-18',
+                    'summary': '当日与老客户孙先生进行了早安问候。',
+                    'raw_content': '**老客户孙先生** `08:00:00` 早安\n**我** `08:01:00` 早上好',
+                    'message_count': 2,
+                    'next_action': 'AI编造的虚假下一步',
+                    'thought_analysis': '旧分析',
+                },
+            ))
+            db.add(Record(
+                kind='crm_followup',
+                ip_id=None,
+                owner_id=legacy_owner_id,
+                payload={
+                    'customer_id': legacy_id,
+                    'record_type': 'wechat_daily',
+                    'contact_date': '2026-12-19',
+                    'summary': '**我** `10:00:00` 方案发您了；；**老客户孙先生** `10:05:00` 好的我看下',
+                    'raw_content': '**我** `10:00:00` 配偶百万医疗方案发您了\n**老客户孙先生** `10:05:00` 好的我看看再回复',
+                    'message_count': 2,
+                    'next_action': '旧虚假约定',
+                    'thought_analysis': '旧分析',
+                },
+            ))
+
+        # Run batch upgrade on existing customers -> ONLY upgrades legacy customer (skips already-upgraded 赵女士!)
+        up1 = admin.post('/api/crm/customers/upgrade-followups', json={'force': False})
+        assert up1.status_code == 200, up1.text
+        u1 = up1.json()
+        assert u1['upgraded_customers'] == 1
+        assert u1['skipped_already_upgraded'] == 1
+        assert u1['upgraded_followups'] == 1
+        assert u1['filtered_chitchat_days'] == 1
+
+        # Verify manual followups were passed to LLM prompt for conflict detection
+        assert '手写老备注：已签字待核对' in llm_calls[-1]
+
+        # Inspect upgraded legacy customer detail
+        leg_detail = admin.get(f'/api/crm/customers/{legacy_id}').json()
+        assert leg_detail['filtered_chitchat_count'] == 1
+        leg_fus = leg_detail['followups']
+        assert len(leg_fus) == 2  # manual (12-17) + substantive wechat_daily (12-19); chitchat (12-18) hidden!
+        leg_by_dt = {f['contact_date']: f for f in leg_fus}
+        assert leg_by_dt['2026-12-17']['summary'] == '手写老备注：已签字待核对'
+        assert leg_by_dt['2026-12-17']['id'] == manual_fu['id']
+        assert '**我**' not in leg_by_dt['2026-12-19']['summary']
+        assert '11010119900101123X' not in leg_by_dt['2026-12-19']['summary']
+        assert '配偶百万医疗方案已发等回复' in leg_by_dt['2026-12-19']['summary']
+        assert leg_by_dt['2026-12-19']['next_action'] == ''  # legacy fabricated next_action wiped!
+        assert '待核对' in leg_by_dt['2026-12-19']['conflict_note']
+
+        # Customer list followup_count excludes hidden chitchat day!
+        cust_list = admin.get('/api/crm/customers').json()
+        leg_list_row = next(c for c in cust_list if c['id'] == legacy_id)
+        assert leg_list_row['followup_count'] == 2
+
+        # Second call to upgrade-followups is 100% idempotent (zero extra LLM calls!)
+        calls_after_up1 = len(llm_calls)
+        up2 = admin.post('/api/crm/customers/upgrade-followups', json={'force': False}).json()
+        assert up2['upgraded_customers'] == 0
+        assert up2['skipped_already_upgraded'] == 2
+        assert len(llm_calls) == calls_after_up1
+
 
 
 
