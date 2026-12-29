@@ -251,6 +251,8 @@ class _TikHubLinkClient:
         if not self.enabled or not self.key:
             raise IntegrationError('管理员尚未配置或启用采集服务')
         db = self.db
+        if db.in_transaction():
+            db.commit()
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         sys_row = db.get(Record, 'system-settings')
         setting = (sys_row.payload or {}).get('collection', {}) if sys_row else {}
@@ -375,6 +377,8 @@ def _unwrap_dict_candidate(data: Any, keys: tuple[str, ...]) -> dict[str, Any]:
                 return val[0]
         if isinstance(cur.get('data'), dict):
             cur = cur['data']
+        elif isinstance(cur.get('data'), list) and cur['data'] and isinstance(cur['data'][0], dict):
+            cur = cur['data'][0]
         else:
             break
     return cur if isinstance(cur, dict) else {}

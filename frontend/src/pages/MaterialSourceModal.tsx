@@ -1,16 +1,24 @@
 import { useEffect, useState } from 'react';
-import { Copy, ExternalLink, RefreshCw, Search } from 'lucide-react';
-import { api, type Row } from '../api';
+import { Copy, ExternalLink, RefreshCw, ScanText, Search } from 'lucide-react';
+import { api, post, type Row } from '../api';
 import { Modal, Notice, getError } from '../components/ui';
 import CartoonLoading from '../components/CartoonLoading';
 import ImageLightbox, { type LightboxImage } from '../components/ImageLightbox';
 import { count, platformBadgeClass, resolveMaterialCoverSrc, sourcePlatform } from './materialHelpers';
+
+type OcrPageItem = {
+  index: number;
+  status: 'ok' | 'empty' | 'failed' | string;
+  text: string;
+  error?: string;
+};
 
 type PreviewData = {
   id: string;
   platform: string;
   platform_id: string;
   content_type: string;
+  is_image_note?: boolean;
   title: string;
   body: string;
   author: string;
@@ -25,6 +33,16 @@ type PreviewData = {
   images: string[];
   refreshed?: boolean;
   refresh_note?: string;
+  vision_ready?: boolean;
+  ocr_status?: string;
+  ocr_text?: string;
+  ocr_pages?: OcrPageItem[];
+  ocr_image_count?: number;
+  ocr_success_count?: number;
+  ocr_model?: string;
+  ocr_at?: string | null;
+  ocr_error?: string | null;
+  combined_text?: string;
 };
 
 export default function MaterialSourceModal({
@@ -48,6 +66,7 @@ export default function MaterialSourceModal({
       platform: plat,
       platform_id: String(material.platform_id || ''),
       content_type: String(material.content_type || 'normal'),
+      is_image_note: String(material.content_type || 'normal').toLowerCase() !== 'video',
       title,
       body,
       author: String(material.author || ''),
@@ -64,10 +83,20 @@ export default function MaterialSourceModal({
           : '',
       images: cov ? [cov] : [],
       refresh_note: '',
+      ocr_status: String(material.ocr_status || 'idle'),
+      ocr_text: String(material.ocr_text || ''),
+      ocr_pages: Array.isArray(material.ocr_pages) ? material.ocr_pages : [],
+      ocr_image_count: Number(material.ocr_image_count || 0),
+      ocr_success_count: Number(material.ocr_success_count || 0),
+      ocr_model: String(material.ocr_model || ''),
+      ocr_at: material.ocr_at || null,
+      ocr_error: material.ocr_error || null,
     };
   });
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [ocrBusy, setOcrBusy] = useState(false);
+  const [ocrViewMode, setOcrViewMode] = useState<'merged' | 'pages'>('merged');
   const [err, setErr] = useState('');
   const [zoom, setZoom] = useState<LightboxImage | null>(null);
 
@@ -99,22 +128,68 @@ export default function MaterialSourceModal({
     }
   }
 
+  async function runImageOcr(force: boolean) {
+    const matId = String(material.id || '');
+    if (!matId || ocrBusy) return;
+    setOcrBusy(true);
+    setErr('');
+    try {
+      const res = await post(`/materials/${encodeURIComponent(matId)}/ocr-images`, { force });
+      if (res) {
+        setData(res as PreviewData);
+        if (res.ocr_status === 'completed') {
+          notify(
+            res.cached
+              ? `已加载缓存的多图 OCR 文案（${res.ocr_success_count || 0}/${res.ocr_image_count || 0} 张含文字）`
+              : `已完成多图 OCR 识别：共 ${res.ocr_image_count || 0} 张配图，提取 ${res.ocr_success_count || 0} 张含文字内容`,
+          );
+        } else if (res.ocr_status === 'empty') {
+          notify(`已扫描全部 ${res.ocr_image_count || 0} 张配图，均未检测到正文文字`);
+        } else if (res.ocr_error) {
+          setErr(String(res.ocr_error));
+        }
+      }
+    } catch (e) {
+      setErr(getError(e));
+    } finally {
+      setOcrBusy(false);
+    }
+  }
+
   useEffect(() => {
     void loadPreview(false);
   }, [material.id]);
 
   async function copyFullText() {
-    const text = [data.title, data.body].filter((s) => s && s.trim()).join('\n\n');
+    const parts = [data.title, data.body];
+    if (data.ocr_text?.trim()) {
+      parts.push(`【多图 OCR 识别文案】\n${data.ocr_text.trim()}`);
+    }
+    const text = parts.filter((s) => s && s.trim()).join('\n\n');
     try {
       await navigator.clipboard.writeText(text);
-      notify('已复制原笔记标题与全文');
+      notify(data.ocr_text?.trim() ? '已复制原笔记标题、正文与多图 OCR 文案' : '已复制原笔记标题与全文');
     } catch {
       notify('复制失败，请手动选中正文复制');
     }
   }
 
+  async function copyOcrOnly() {
+    if (!data.ocr_text?.trim()) return;
+    try {
+      await navigator.clipboard.writeText(data.ocr_text.trim());
+      notify('已复制多图 OCR 识别文案');
+    } catch {
+      notify('复制失败，请手动选中复制');
+    }
+  }
+
   const isXhs = data.platform.includes('小红书') || data.source.toLowerCase().includes('xiaohongshu');
   const noteTypeLabel = data.content_type === 'video' ? '视频笔记' : '图文笔记';
+  const canOcrImages = Boolean((data.is_image_note ?? data.content_type !== 'video') && (data.images.length > 0 || isXhs));
+  const hasOcrText = Boolean(data.ocr_text && data.ocr_text.trim());
+  const ocrPages = Array.isArray(data.ocr_pages) ? data.ocr_pages : [];
+  const hasOcrResult = hasOcrText || data.ocr_status === 'empty' || ocrPages.length > 0;
 
   return (
     <>
@@ -139,7 +214,7 @@ export default function MaterialSourceModal({
 
           {data.images.length > 0 && (
             <div style={{ display: 'grid', gap: 6 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                 <small className="muted">原笔记配图（共 {data.images.length} 张，点击任意图片可放大）</small>
                 {refreshing && <small className="muted">正在补拉全量原图…</small>}
               </div>
@@ -155,6 +230,7 @@ export default function MaterialSourceModal({
                     key={`${src}-${idx}`}
                     type="button"
                     style={{
+                      position: 'relative',
                       padding: 0,
                       border: '1px solid #e2e8f0',
                       borderRadius: 8,
@@ -174,6 +250,22 @@ export default function MaterialSourceModal({
                       loading="lazy"
                       style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
                     />
+                    <span
+                      style={{
+                        position: 'absolute',
+                        left: 6,
+                        bottom: 6,
+                        padding: '1px 6px',
+                        borderRadius: 999,
+                        fontSize: 11,
+                        fontWeight: 600,
+                        color: '#fff',
+                        background: 'rgba(15, 23, 42, 0.68)',
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      {idx === 0 ? '图 1 封面' : `图 ${idx + 1}`}
+                    </span>
                   </button>
                 ))}
               </div>
@@ -186,7 +278,7 @@ export default function MaterialSourceModal({
               border: '1px solid #e2e8f0',
               borderRadius: 10,
               padding: '12px 14px',
-              maxHeight: 280,
+              maxHeight: 220,
               overflowY: 'auto',
               whiteSpace: 'pre-wrap',
               lineHeight: 1.7,
@@ -196,6 +288,188 @@ export default function MaterialSourceModal({
           >
             {data.body?.trim() ? data.body : '（该笔记无额外正文文字，核心信息位于上方配图中）'}
           </div>
+
+          {canOcrImages && (
+            <div
+              style={{
+                border: '1px solid #dbeafe',
+                background: '#f8fbff',
+                borderRadius: 10,
+                padding: '12px 14px',
+                display: 'grid',
+                gap: 10,
+              }}
+            >
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                  <strong style={{ fontSize: 13.5, color: '#0f172a', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <ScanText size={15} /> 多图 OCR 图片文案识别
+                  </strong>
+                  {data.ocr_status === 'completed' && (
+                    <span className="badge good">
+                      已识别 {data.ocr_success_count || 0}/{data.ocr_image_count || data.images.length} 张含字配图
+                    </span>
+                  )}
+                  {data.ocr_status === 'empty' && (
+                    <span className="badge">已扫描 {data.ocr_image_count || data.images.length} 张（均为无字配图）</span>
+                  )}
+                  {data.ocr_status === 'failed' && <span className="badge danger">识别未成功</span>}
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                  {hasOcrResult && ocrPages.length > 0 && (
+                    <div style={{ display: 'inline-flex', border: '1px solid #cbd5e1', borderRadius: 7, overflow: 'hidden' }}>
+                      <button
+                        type="button"
+                        onClick={() => setOcrViewMode('merged')}
+                        style={{
+                          padding: '3px 9px',
+                          fontSize: 12,
+                          border: 'none',
+                          borderRadius: 0,
+                          background: ocrViewMode === 'merged' ? '#2563eb' : '#fff',
+                          color: ocrViewMode === 'merged' ? '#fff' : '#334155',
+                        }}
+                      >
+                        合并全文
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOcrViewMode('pages')}
+                        style={{
+                          padding: '3px 9px',
+                          fontSize: 12,
+                          border: 'none',
+                          borderLeft: '1px solid #cbd5e1',
+                          borderRadius: 0,
+                          background: ocrViewMode === 'pages' ? '#2563eb' : '#fff',
+                          color: ocrViewMode === 'pages' ? '#fff' : '#334155',
+                        }}
+                      >
+                        按图分节（{ocrPages.length} 张）
+                      </button>
+                    </div>
+                  )}
+                  {hasOcrText && (
+                    <button type="button" onClick={() => void copyOcrOnly()}>
+                      <Copy size={12} /> 复制 OCR 文案
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={hasOcrText ? '' : 'primary'}
+                    disabled={ocrBusy || loading || refreshing || data.vision_ready === false}
+                    onClick={() => void runImageOcr(hasOcrResult)}
+                  >
+                    <ScanText size={13} />{' '}
+                    {ocrBusy ? '识别中…' : hasOcrResult ? '重新识别多图' : 'OCR 识别全部图片文案'}
+                  </button>
+                </div>
+              </div>
+
+              {ocrBusy && (
+                <CartoonLoading
+                  compact
+                  text={`正在逐页识别全部配图文案（共 ${Math.max(1, data.images.length)} 张，按页序合并，请稍候）…`}
+                />
+              )}
+
+              {!ocrBusy && data.vision_ready === false && (
+                <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+                  管理员尚未在系统设置中配置并启用视觉识别（OCR）模型，暂时无法识别图片文字。
+                </p>
+              )}
+
+              {!ocrBusy && data.ocr_error && (
+                <p className={hasOcrText ? 'muted' : 'error-text'} style={{ margin: 0, fontSize: 12 }}>
+                  {data.ocr_error}
+                </p>
+              )}
+
+              {!ocrBusy && !hasOcrResult && data.vision_ready !== false && (
+                <p className="muted" style={{ margin: 0, fontSize: 12, lineHeight: 1.55 }}>
+                  小红书图文笔记的核心观点、清单与表格常写在多张配图中。点击右上角按钮可自动补拉全部轮播图并按图 1～图 N 顺序识别提取文案；调用写手时也会自动完成识别并缓存复用。
+                </p>
+              )}
+
+              {!ocrBusy && hasOcrResult && ocrViewMode === 'merged' && (
+                <div
+                  style={{
+                    background: '#fff',
+                    border: '1px solid #e2e8f0',
+                    borderRadius: 8,
+                    padding: '10px 12px',
+                    maxHeight: 280,
+                    overflowY: 'auto',
+                    whiteSpace: 'pre-wrap',
+                    lineHeight: 1.7,
+                    fontSize: 13,
+                    color: '#0f172a',
+                  }}
+                >
+                  {hasOcrText ? data.ocr_text : '（已扫描全部配图，未检测到可提取的正文文案）'}
+                </div>
+              )}
+
+              {!ocrBusy && hasOcrResult && ocrViewMode === 'pages' && (
+                <div style={{ display: 'grid', gap: 8, maxHeight: 300, overflowY: 'auto', paddingRight: 2 }}>
+                  {ocrPages.map((pg) => {
+                    const thumbSrc = data.images[pg.index - 1];
+                    const statusLabel =
+                      pg.status === 'ok' ? '已识别' : pg.status === 'empty' ? '纯配图/无字' : '识别失败';
+                    const badgeCls =
+                      pg.status === 'ok' ? 'badge good' : pg.status === 'failed' ? 'badge danger' : 'badge';
+                    return (
+                      <div
+                        key={pg.index}
+                        style={{
+                          background: '#fff',
+                          border: '1px solid #e2e8f0',
+                          borderRadius: 8,
+                          padding: '9px 11px',
+                          display: 'grid',
+                          gap: 6,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <strong style={{ fontSize: 12.5, color: '#0f172a' }}>
+                              {pg.index === 1 ? '图 1（封面）' : `图 ${pg.index}`}
+                            </strong>
+                            <span className={badgeCls}>{statusLabel}</span>
+                          </div>
+                          {thumbSrc && (
+                            <button
+                              type="button"
+                              style={{ padding: '2px 8px', fontSize: 11.5 }}
+                              onClick={() =>
+                                setZoom({ src: thumbSrc, alt: `${data.title}（图 ${pg.index}/${data.images.length}）` })
+                              }
+                            >
+                              查看原图
+                            </button>
+                          )}
+                        </div>
+                        <div
+                          style={{
+                            whiteSpace: 'pre-wrap',
+                            fontSize: 12.5,
+                            lineHeight: 1.65,
+                            color: pg.status === 'ok' ? '#1e293b' : '#64748b',
+                          }}
+                        >
+                          {pg.status === 'ok'
+                            ? pg.text
+                            : pg.status === 'empty'
+                              ? '（该图无正文文字）'
+                              : pg.error || '该图下载或识别失败，已跳过'}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {err && <Notice>{err}</Notice>}
           {!err && data.refresh_note && <p className="muted" style={{ margin: 0, fontSize: 12 }}>{data.refresh_note}</p>}
@@ -209,10 +483,10 @@ export default function MaterialSourceModal({
           <div className="modal-actions" style={{ flexWrap: 'wrap', justifyContent: 'space-between' }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
               <button type="button" onClick={() => void copyFullText()}>
-                <Copy size={13} /> 复制原文
+                <Copy size={13} /> {hasOcrText ? '复制原文+OCR' : '复制原文'}
               </button>
               {isXhs && (
-                <button type="button" disabled={refreshing || loading} onClick={() => void loadPreview(true)}>
+                <button type="button" disabled={refreshing || loading || ocrBusy} onClick={() => void loadPreview(true)}>
                   <RefreshCw size={13} className={refreshing ? 'inline-spin' : ''} /> {refreshing ? '拉取中…' : '补拉完整多图'}
                 </button>
               )}

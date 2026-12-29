@@ -14,6 +14,7 @@ from .rewrite import writer_context
 from .demand_analysis import labels,attach_demand
 from .career_growth import is_koubo_route_locked
 from .integrations.transcript import manual_transcript_key, progress_view, supported_identity, transcript_key, video_identity
+from .integrations.image_ocr import combined_material_reference, is_xhs_image_note
 from .integrations.kepu_caption import MAX_HASHTAGS, extract_source_hashtags, reconcile_hashtags
 from .integrations.writing_skills import apply_writing_skill_strategy
 
@@ -107,19 +108,35 @@ def register(app,get_db,current,audit):
             if skill in CONTENT_SKILLS:raise HTTPException(422,'此入口只作辅助分析，内容改编请使用适配改写')
         material_id=key if source_kind=='materials' else mat.payload.get('material_id')
         effective_reference = data.reference
-        if source_kind == 'materials' and not effective_reference.strip():
-            identity = supported_identity(mat.payload or {})
-            t_row = db.get(Record, transcript_key(mat.id, identity)) if (identity and allow_auto_transcript) else None
-            if t_row is None and allow_auto_transcript:
-                t_row = db.get(Record, manual_transcript_key(mat.id))
-            if (
-                live_record(t_row, 'material_transcript')
-                and progress_view(t_row.payload)['status'] == 'completed'
-                and t_row.payload.get('text')
-            ):
-                effective_reference = str(t_row.payload['text'])
-            elif not identity and (mat.payload or {}).get('body'):
-                effective_reference = str((mat.payload or {}).get('body') or '')
+        xhs_image_ocr_pending = False
+        mat_payload = mat.payload or {}
+        mat_body_trimmed = str(mat_payload.get('body') or '').strip()
+        ref_is_just_caption = (not effective_reference.strip()) or (
+            bool(mat_body_trimmed) and effective_reference.strip() == mat_body_trimmed
+        )
+        if source_kind == 'materials' and ref_is_just_caption:
+            identity = supported_identity(mat_payload)
+            if not effective_reference.strip():
+                t_row = db.get(Record, transcript_key(mat.id, identity)) if (identity and allow_auto_transcript) else None
+                if t_row is None and allow_auto_transcript:
+                    t_row = db.get(Record, manual_transcript_key(mat.id))
+                if (
+                    live_record(t_row, 'material_transcript')
+                    and progress_view(t_row.payload)['status'] == 'completed'
+                    and t_row.payload.get('text')
+                ):
+                    effective_reference = str(t_row.payload['text'])
+            if not identity and is_xhs_image_note(mat_payload):
+                combined_ref = combined_material_reference(mat_payload)
+                if combined_ref:
+                    effective_reference = combined_ref
+                ocr_st = str(mat_payload.get('ocr_status') or '')
+                ocr_already_done = (
+                    (ocr_st == 'completed' and bool(str(mat_payload.get('ocr_text') or '').strip()))
+                    or ocr_st == 'empty'
+                )
+                if not ocr_already_done:
+                    xhs_image_ocr_pending = True
         if skill=='viral-rewrite-writer' and not generic and (not effective_reference.strip() or not data.transcript_confirmed):raise HTTPException(422,'复刻口播须补充并确认逐字稿，作品描述不能代替全文')
         if generic and (data.comment_ids or data.evidence_ids):
             raise HTTPException(422, '素材改写仅接受当前作品所选需求')
@@ -159,6 +176,8 @@ def register(app,get_db,current,audit):
             )
         ctx.update(material_id=material_id,author_id=mat.payload.get('author_id'),comments=comments,
                    reference=effective_reference,transcript_confirmed=bool(effective_reference.strip() and data.transcript_confirmed))
+        if xhs_image_ocr_pending:
+            ctx['xhs_image_ocr_pending'] = True
         if source_hashtags:
             ctx['source_hashtags'] = source_hashtags
         if source_kind=='materials':

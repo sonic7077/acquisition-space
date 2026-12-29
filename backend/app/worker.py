@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 import httpx
 from sqlalchemy import func, select
-from .db import Record, User, now
+from .db import Record, User, live_record, now
 from .knowledge import verified_document
 from .demand_analysis import demand_current
 from .security import active_ip, can_record
@@ -496,6 +496,63 @@ def _execute_writer_job(app, claimed):
         endpoint = config['base_url'].rstrip('/') + '/chat/completions'
         model_name = str(config.get('model') or '')
         structured = bool(ctx.get('structured_output'))
+        if ctx.get('xhs_image_ocr_pending') and ctx.get('material_id'):
+            try:
+                from .integrations.image_ocr import ocr_xhs_material_images
+
+                with Session() as db:
+                    j = db.get(Record, job_id)
+                    if j and j.payload.get('status') == 'running' and j.payload.get('lease_until') == lease_until:
+                        j.payload = {**j.payload, 'progress': 22, 'stage': '正在识别小红书多图笔记配图文案（OCR）'}
+                        j.updated_at = now()
+                        db.commit()
+                    mat_for_ocr = db.get(Record, str(ctx['material_id']))
+                    owner_for_ocr = db.get(User, owner_id)
+                    if mat_for_ocr and live_record(mat_for_ocr, 'materials') and owner_for_ocr:
+                        def _ocr_prog(done_i: int, total_i: int) -> None:
+                            pct = 22 + min(5, int((done_i / max(1, total_i)) * 5))
+                            with Session() as p_db:
+                                pj = p_db.get(Record, job_id)
+                                if pj and pj.payload.get('status') == 'running' and pj.payload.get('lease_until') == lease_until:
+                                    pj.payload = {
+                                        **pj.payload,
+                                        'progress': pct,
+                                        'stage': f'正在识别小红书配图文案（OCR {done_i}/{total_i} 张）',
+                                    }
+                                    pj.updated_at = now()
+                                    p_db.commit()
+
+                        ocr_res = ocr_xhs_material_images(
+                            app,
+                            db,
+                            owner_for_ocr,
+                            mat_for_ocr,
+                            force=False,
+                            action_key='biz_ai_copywriting',
+                            progress_cb=_ocr_prog,
+                        )
+                        ocr_txt = str(ocr_res.get('ocr_text') or '').strip()
+                        if ocr_txt:
+                            combined_ref = str(ocr_res.get('combined_text') or ocr_txt).strip()
+                            ctx['reference'] = combined_ref
+                            ctx['xhs_ocr_image_count'] = int(ocr_res.get('ocr_image_count') or 0)
+                            ctx['prompt'] = (
+                                str(ctx.get('prompt') or '')
+                                + f'\n\n【小红书多图笔记 OCR 识别全文（共 {ctx["xhs_ocr_image_count"]} 张配图，按页序提取，事实另行核验）】\n'
+                                + ocr_txt[:14000]
+                                + '\n'
+                            )
+                            j_after = db.get(Record, job_id)
+                            if j_after and j_after.payload.get('status') == 'running' and j_after.payload.get('lease_until') == lease_until:
+                                saved_ctx = dict(j_after.payload.get('context') or {})
+                                saved_ctx['reference'] = combined_ref[:18500]
+                                j_after.payload = {**j_after.payload, 'context': saved_ctx}
+                                j_after.updated_at = now()
+                                db.commit()
+                ctx['xhs_image_ocr_pending'] = False
+            except Exception as exc:
+                logging.getLogger(__name__).warning('Writer job %s XHS multi-image OCR skipped: %s', job_id, exc)
+                ctx['xhs_image_ocr_pending'] = False
         if ctx.get('strategy_routing_pending'):
             with Session() as db:
                 j = db.get(Record, job_id)

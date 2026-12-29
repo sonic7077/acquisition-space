@@ -239,10 +239,10 @@ export default function PendingMaterials(
     timersRef.current.set(matId, timer);
   }
 
-  async function submitInlineWriterJob(r: Row, referenceText: string) {
+  async function submitInlineWriterJob(r: Row, referenceText: string, allowEmptyForImageOcr = false) {
     const matId = String(r.id);
     const refBody = referenceText.trim() || String(r.body || '').trim();
-    if (!refBody) {
+    if (!refBody && !allowEmptyForImageOcr) {
       setInlineTasks((prev) => {
         const next = { ...prev };
         delete next[matId];
@@ -254,13 +254,13 @@ export default function PendingMaterials(
     setInlineTask(matId, {
       phase: 'submitting',
       percent: 12,
-      stage: '正在提交写手任务…',
+      stage: allowEmptyForImageOcr ? '正在提交任务（后台将自动 OCR 识别多图笔记）…' : '正在提交写手任务…',
     });
     try {
       const created = await post(`/materials/${matId}/writing`, {
         writer_id: String(initWriter.id || 'default:ip-writer-skill-builder'),
         writer_version: Number(initWriter.version || 1),
-        reference: refBody,
+        reference: allowEmptyForImageOcr ? '' : refBody,
         need_id: null,
         allow_any_lead: false,
         topic_title: '',
@@ -306,8 +306,14 @@ export default function PendingMaterials(
     }
 
     const needsTranscript = r.transcript_supported === true;
+    const isImageNote =
+      !needsTranscript &&
+      String(r.content_type || '').toLowerCase() !== 'video' &&
+      (String(r.platform || '').includes('小红书') ||
+        String(r.source || '').toLowerCase().includes('xiaohongshu') ||
+        (Array.isArray(r.images) && r.images.length > 0));
     const hasBody = Boolean(String(r.body || '').trim());
-    if (!needsTranscript && !hasBody && r.transcript_status !== 'completed') {
+    if (!needsTranscript && !hasBody && !isImageNote && r.transcript_status !== 'completed') {
       // No auto-transcript and no body text yet: open dialog so user can paste text
       setWriting({ material: r });
       return;
@@ -456,8 +462,8 @@ export default function PendingMaterials(
         return;
       }
 
-      // 3. Non-video / manual material with body text -> submit writer job directly inline
-      await submitInlineWriterJob(r, String(r.body || ''));
+      // 3. Non-video / manual material or XHS multi-image note -> submit writer job directly inline
+      await submitInlineWriterJob(r, isImageNote ? '' : String(r.body || ''), isImageNote);
     } catch (err) {
       if (!mountedRef.current || ctrl.signal.aborted) return;
       clearInlineWatch(matId);

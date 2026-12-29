@@ -636,75 +636,16 @@ def register(app, get_db, current, audit):
             headers={'Cache-Control': 'public, max-age=86400'},
         )
 
-    @app.get('/api/materials/{key}/source-preview')
-    def material_source_preview(key: str, refresh: bool = False, user=Depends(current), db=Depends(get_db)):
+    def _build_source_preview_response(app, db, row: Record, *, refreshed: bool = False, refresh_note: str = '') -> dict:
         from urllib.parse import quote
-        from .common import IntegrationError
-        from .link_import import XHS_IMAGE_DETAIL, _TikHubLinkClient, _parse_xhs_note
-        from .transcript import XHS_DETAIL
+        from ..crm.ai_pipeline import get_vision_llm_configs
+        from .image_ocr import combined_material_reference, is_xhs_image_note, is_xhs_material
 
-        row = db.get(Record, key)
-        if not row or row.kind != 'materials' or (row.payload or {}).get('deleted_at'):
-            raise HTTPException(404, '素材不存在')
-        require_record(db, user, row)
         p = dict(row.payload or {})
         platform = str(p.get('platform') or '')
         pid = str(p.get('platform_id') or '').strip()
-        is_xhs = '小红书' in platform or 'xiaohongshu' in str(p.get('source') or '').lower()
+        is_xhs = is_xhs_material(p)
         existing_images = p.get('images') if isinstance(p.get('images'), list) else []
-        refreshed = False
-        refresh_note = ''
-
-        should_fetch_xhs = (
-            is_xhs
-            and bool(pid)
-            and (refresh or (not existing_images and not p.get('_xhs_detail_fetched')))
-        )
-        if should_fetch_xhs:
-            th = _TikHubLinkClient(app, db, user.id, '小红书原文预览', str(p.get('title') or pid))
-            try:
-                if th.enabled:
-                    fetched_mat = None
-                    for ep in (XHS_IMAGE_DETAIL, XHS_DETAIL):
-                        try:
-                            data = th.request(ep, note_id=pid)
-                        except (IntegrationError, Exception):
-                            continue
-                        if isinstance(data, dict):
-                            cand_mat, _ = _parse_xhs_note(data, str(p.get('source') or ''))
-                            if cand_mat and (cand_mat.get('images') or cand_mat.get('body') or cand_mat.get('xsec_token')):
-                                fetched_mat = cand_mat
-                                break
-                    if fetched_mat:
-                        if fetched_mat.get('images'):
-                            p['images'] = fetched_mat['images']
-                            if not p.get('cover'):
-                                p['cover'] = fetched_mat['images'][0]
-                        if fetched_mat.get('body') and len(str(fetched_mat['body'])) > len(str(p.get('body') or '')):
-                            p['body'] = fetched_mat['body']
-                        if fetched_mat.get('xsec_token'):
-                            p['xsec_token'] = fetched_mat['xsec_token']
-                            p['source'] = fetched_mat['source']
-                        p['_xhs_detail_fetched'] = True
-                        row.payload = p
-                        row.updated_at = now()
-                        db.commit()
-                        refreshed = True
-                        existing_images = p.get('images') if isinstance(p.get('images'), list) else []
-                    else:
-                        refresh_note = '小红书详情接口暂未返回额外多图，已展示采集时保存的原文与封面。'
-                        if not p.get('_xhs_detail_fetched'):
-                            p['_xhs_detail_fetched'] = True
-                            row.payload = p
-                            db.commit()
-            except Exception:
-                refresh_note = '当前网络拉取小红书详情超时，已展示系统已保存的原文与封面。'
-            finally:
-                try:
-                    th.http.close()
-                except Exception:
-                    pass
-
         title = str(p.get('title') or '无标题笔记')
         body = str(p.get('body') or '')
         source_url = str(p.get('source') or '')
@@ -721,12 +662,13 @@ def register(app, get_db, current, audit):
             proxy_images = [f'/api/materials/{encoded_id}/cover']
         else:
             proxy_images = []
-
+        ocr_pages = p.get('ocr_pages') if isinstance(p.get('ocr_pages'), list) else []
         return {
             'id': row.id,
             'platform': platform,
             'platform_id': pid,
             'content_type': str(p.get('content_type') or 'normal'),
+            'is_image_note': is_xhs_image_note(p),
             'title': title,
             'body': body,
             'author': str(p.get('author') or ''),
@@ -741,7 +683,46 @@ def register(app, get_db, current, audit):
             'images': proxy_images,
             'refreshed': refreshed,
             'refresh_note': refresh_note,
+            'vision_ready': bool(get_vision_llm_configs(app, db)),
+            'ocr_status': str(p.get('ocr_status') or 'idle'),
+            'ocr_text': str(p.get('ocr_text') or ''),
+            'ocr_pages': ocr_pages,
+            'ocr_image_count': int(p.get('ocr_image_count') or len(ocr_pages) or 0),
+            'ocr_success_count': int(p.get('ocr_success_count') or 0),
+            'ocr_model': str(p.get('ocr_model') or ''),
+            'ocr_at': p.get('ocr_at'),
+            'ocr_error': p.get('ocr_error'),
+            'combined_text': combined_material_reference(p),
         }
+
+    @app.get('/api/materials/{key}/source-preview')
+    def material_source_preview(key: str, refresh: bool = False, user=Depends(current), db=Depends(get_db)):
+        from .image_ocr import ensure_xhs_note_images
+
+        row = db.get(Record, key)
+        if not row or row.kind != 'materials' or (row.payload or {}).get('deleted_at'):
+            raise HTTPException(404, '素材不存在')
+        require_record(db, user, row)
+        _, refreshed, refresh_note = ensure_xhs_note_images(app, db, user.id, row, force_refresh=bool(refresh))
+        row = db.get(Record, key) or row
+        return _build_source_preview_response(app, db, row, refreshed=refreshed, refresh_note=refresh_note)
+
+    @app.post('/api/materials/{key}/ocr-images')
+    def material_ocr_images(key: str, data: dict | None = None, user=Depends(current), db=Depends(get_db)):
+        from .image_ocr import ocr_xhs_material_images
+
+        row = db.get(Record, key)
+        if not row or row.kind != 'materials' or (row.payload or {}).get('deleted_at'):
+            raise HTTPException(404, '素材不存在')
+        require_record(db, user, row)
+        body_in = data if isinstance(data, dict) else {}
+        force = bool(body_in.get('force', False))
+        res = ocr_xhs_material_images(app, db, user, row, force=force)
+        fresh_row = db.get(Record, key) or row
+        if res.get('ocr_status') == 'completed':
+            audit(db, user, f'小红书多图OCR识别（{res.get("ocr_success_count", 0)}/{res.get("ocr_image_count", 0)}张）', key)
+        preview_out = _build_source_preview_response(app, db, fresh_row)
+        return {**preview_out, 'ok': bool(res.get('ok')), 'cached': bool(res.get('cached'))}
 
     @app.post('/api/materials/import-link')
     def import_material_link(data: MaterialLinkImportInput, user=Depends(current), db=Depends(get_db)):
