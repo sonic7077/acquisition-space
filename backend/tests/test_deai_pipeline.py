@@ -149,3 +149,94 @@ def test_deai_oral_prompt_avoids_conflicting_he_char_and_budgets_thinking_models
     assert deai_pipeline.needs_large_output_budget('gemini-3.5-flash') is True
     assert deai_pipeline.is_reasoning_model_name('gemini-3.1-pro') is False
     assert deai_pipeline.needs_large_output_budget('claude-sonnet-5-6') is False
+
+
+def test_parse_output_coerces_non_string_auxiliary_fields():
+    from backend.app.rewrite import parse_output
+
+    raw = (
+        '以下是生成结果：\n```json\n'
+        '{\n'
+        '  "title": "重疾险交了几十年没用上算白交吗",\n'
+        '  "cover": ["重疾险没出险", "钱都白交了吗？"],\n'
+        '  "body": ["很多人一算保费就心疼。", "其实要先区分消费型和返还型。"],\n'
+        '  "publish_copy": null,\n'
+        '  "tags": "#重疾险 #保险科普",\n'
+        '  "comment_insights": ["大家最怕交几十年没理赔", {"type": "痛点", "text": "担心保费打水漂"}],\n'
+        '  "fact_check": {"pending": ["具体现金价值以条款为准"], "verified": "无"},\n'
+        '  "extras": {}\n'
+        '}\n```'
+    )
+    parsed = parse_output(raw, 'viral-rewrite-writer')
+    assert parsed['title'] == '重疾险交了几十年没用上算白交吗'
+    assert '很多人一算保费就心疼。' in parsed['body']
+    assert '其实要先区分消费型和返还型。' in parsed['body']
+    assert parsed['cover'] == '重疾险没出险\n钱都白交了吗？'
+    assert parsed['publish_copy'] == ''
+    assert parsed['tags'] == ['#重疾险', '#保险科普']
+    assert '大家最怕交几十年没理赔' in parsed['comment_insights']
+    assert '具体现金价值以条款为准' in parsed['fact_check']
+    assert parsed['extras'] == ''
+
+
+def test_active_material_writing_jobs_and_pending_rewrite_reconciliation(tmp_path):
+    from fastapi.testclient import TestClient
+    from backend.app.db import Record
+    from backend.app.main import create_app
+
+    data_dir = tmp_path / 'pending_mat_reconcile'
+    app1 = create_app(data_dir)
+    with app1.state.Session.begin() as db:
+        ip = Record(id='ip-test-1', kind='ips', owner_id='admin', payload={'name': '测试IP', 'status': 'active'})
+        mat_done = Record(
+            id='mat-has-draft',
+            kind='materials',
+            ip_id='ip-test-1',
+            owner_id='admin',
+            payload={'title': '已有稿件的素材', 'status': 'pending_rewrite', 'body': '原始文案'},
+        )
+        mat_wait = Record(
+            id='mat-still-pending',
+            kind='materials',
+            ip_id='ip-test-1',
+            owner_id='admin',
+            payload={'title': '真正待处理素材', 'status': 'pending_rewrite', 'body': '原始文案2'},
+        )
+        draft = Record(
+            id='draft-from-mat',
+            kind='drafts',
+            ip_id='ip-test-1',
+            owner_id='admin',
+            payload={'title': '成稿1', 'body': '成稿正文', 'skill': 'viral-rewrite-writer', 'material_id': 'mat-has-draft', 'version': 1, 'status': 'pending'},
+        )
+        job_running = Record(
+            id='job-running-1',
+            kind='jobs',
+            ip_id='ip-test-1',
+            owner_id='admin',
+            payload={
+                'status': 'running',
+                'progress': 56,
+                'stage': '正在按逻辑骨架脱稿创作',
+                'context': {'material_id': 'mat-still-pending', 'skill': 'viral-rewrite-writer', 'topic': '真正待处理素材'},
+            },
+        )
+        db.add_all([ip, mat_done, mat_wait, draft, job_running])
+
+    # Startup automatically migrates `mat-has-draft` from `pending_rewrite` -> `adopted`
+    app2 = create_app(data_dir)
+    with TestClient(app2) as client:
+        assert client.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'}).is_success
+        mats = {m['id']: m for m in client.get('/api/records/materials').json()}
+        assert mats['mat-has-draft']['status'] == 'adopted'
+        assert mats['mat-still-pending']['status'] == 'pending_rewrite'
+
+        notif = client.get('/api/notifications?limit=10').json()
+        assert notif['pending_materials']['count'] == 1
+
+        active_res = client.get('/api/materials/writing/active-jobs')
+        assert active_res.status_code == 200, active_res.text
+        jobs_map = active_res.json()['jobs_by_material']
+        assert 'mat-still-pending' in jobs_map
+        assert jobs_map['mat-still-pending']['active_job']['id'] == 'job-running-1'
+        assert jobs_map['mat-still-pending']['active_job']['progress'] == 56

@@ -1400,22 +1400,32 @@ export default function Topics(
                 <small>共享 · 只读</small>
               ) : (
                 <>
-                  <button
-                    type="button"
-                    className="text-button topic-action-pending"
-                    disabled={Boolean(rowActionBusy)}
-                    onClick={() =>
-                      void runRowAction(
-                        r.id,
-                        'pending',
-                        '正在将素材选为对标素材并移入左侧「待处理素材」，请稍等…',
-                        () => patch(`/records/materials/${r.id}`, { status: 'pending_rewrite' }),
-                        '已选为对标素材，移入左侧「待处理素材」',
-                      )
-                    }
-                  >
-                    {isRowBusy && rowActionBusy?.action === 'pending' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '选为对标素材'}
-                  </button>
+                  {r.status === 'adopted' ? (
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => c.go('pending-materials', r.id)}
+                    >
+                      查看已生成文案
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="text-button topic-action-pending"
+                      disabled={Boolean(rowActionBusy)}
+                      onClick={() =>
+                        void runRowAction(
+                          r.id,
+                          'pending',
+                          '正在将素材选为对标素材并移入左侧「待处理素材」，请稍等…',
+                          () => patch(`/records/materials/${r.id}`, { status: 'pending_rewrite' }),
+                          '已选为对标素材，移入左侧「待处理素材」',
+                        )
+                      }
+                    >
+                      {isRowBusy && rowActionBusy?.action === 'pending' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '选为对标素材'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="text-button"

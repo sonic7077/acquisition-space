@@ -113,32 +113,54 @@ def extract_deai_logic_outline(
     }
     if is_reasoning_model_name(model_name) and _is_apikey_fan(base_url):
         payload['thinking'] = {'type': 'disabled'}
-    try:
-        resp = post_chat_completions(
-            app,
-            base_url=base_url,
-            api_key=api_key,
-            model=model_name,
-            payload=payload,
-            timeout=60,
-            user_id=user_id,
-            user_role=user_role,
-            action_key='non_billable_rule_extract',
-            ref_kind='deai_outline_extract',
-            ref_id=skill,
-        )
-        if not resp.is_success:
-            LOGGER.warning('Stage-1 deai outline extract returned HTTP %s; falling back to single-pass', resp.status_code)
+    import httpx
+    from .net_proxy import system_proxy_url
+
+    transport = getattr(getattr(app, 'state', None), 'integration_transport', None) if app is not None else None
+    detected_proxy = None if transport is not None else system_proxy_url(base_url)
+    for attempt in range(1, 3):
+        try:
+            proxy = detected_proxy if (detected_proxy and attempt % 2 == 1) else None
+            with httpx.Client(
+                transport=transport,
+                proxy=proxy,
+                http2=False,
+                timeout=httpx.Timeout(60.0, connect=18.0),
+                follow_redirects=False,
+                trust_env=False,
+            ) as cli:
+                resp = post_chat_completions(
+                    app,
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model_name,
+                    payload=payload,
+                    client=cli,
+                    user_id=user_id,
+                    user_role=user_role,
+                    action_key='non_billable_rule_extract',
+                    ref_kind='deai_outline_extract',
+                    ref_id=skill,
+                )
+            if not resp.is_success:
+                LOGGER.warning('Stage-1 deai outline extract returned HTTP %s; falling back to single-pass', resp.status_code)
+                return None
+            data = resp.json()
+            content = str(((data.get('choices') or [{}])[0].get('message') or {}).get('content') or '').strip()
+            if len(content) < 120:
+                LOGGER.warning('Stage-1 deai outline too short (%d chars); falling back to single-pass', len(content))
+                return None
+            return content[:4500]
+        except (httpx.ConnectTimeout, httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
+            if attempt < 2:
+                LOGGER.warning('Stage-1 deai outline extract transient error (%s); retrying once', type(exc).__name__)
+                continue
+            LOGGER.warning('Stage-1 deai outline extract failed (%s); falling back to single-pass', type(exc).__name__)
             return None
-        data = resp.json()
-        content = str(((data.get('choices') or [{}])[0].get('message') or {}).get('content') or '').strip()
-        if len(content) < 120:
-            LOGGER.warning('Stage-1 deai outline too short (%d chars); falling back to single-pass', len(content))
+        except Exception as exc:
+            LOGGER.warning('Stage-1 deai outline extract failed (%s); falling back to single-pass', type(exc).__name__)
             return None
-        return content[:4500]
-    except Exception as exc:
-        LOGGER.warning('Stage-1 deai outline extract failed (%s); falling back to single-pass', type(exc).__name__)
-        return None
+    return None
 
 
 def _extract_owner_manual_brief(ctx: dict[str, Any]) -> str:

@@ -808,6 +808,17 @@ def register(app, get_db, current):
             result.append({**clean_item, 'read': is_read})
         pending_mat_count = 0
         if has_feature(db, user, 'materials'):
+            draft_mat_ids = {
+                str(mid)
+                for (mid,) in db.execute(
+                    select(func.json_extract(Record.payload, '$.material_id')).where(
+                        Record.kind == 'drafts',
+                        func.json_extract(Record.payload, '$.deleted_at').is_(None),
+                        func.json_extract(Record.payload, '$.material_id').is_not(None),
+                    )
+                ).all()
+                if mid
+            }
             for _mid, m_ip, m_owner in db.execute(
                 select(Record.id, Record.ip_id, Record.owner_id).where(
                     Record.kind == 'materials',
@@ -815,6 +826,8 @@ def register(app, get_db, current):
                     func.json_extract(Record.payload, '$.status') == 'pending_rewrite',
                 )
             ).all():
+                if str(_mid) in draft_mat_ids:
+                    continue
                 if _can_live_row_meta(db, user, 'materials', m_ip, m_owner):
                     pending_mat_count += 1
         account_health = {

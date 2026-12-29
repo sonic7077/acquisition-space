@@ -93,6 +93,7 @@ export default function PendingMaterials(
   const mountedRef = useRef(true);
   const timersRef = useRef<Map<string, number>>(new Map());
   const controllersRef = useRef<Map<string, AbortController>>(new Map());
+  const pollingJobIdsRef = useRef<Map<string, string>>(new Map());
 
   useEffect(() => {
     mountedRef.current = true;
@@ -106,6 +107,7 @@ export default function PendingMaterials(
         ctrl.abort();
       }
       controllersRef.current.clear();
+      pollingJobIdsRef.current.clear();
     };
   }, []);
 
@@ -154,6 +156,7 @@ export default function PendingMaterials(
       existingCtrl.abort();
       controllersRef.current.delete(matId);
     }
+    pollingJobIdsRef.current.delete(matId);
   }
 
   function setInlineTask(matId: string, next: InlineWriterTask) {
@@ -163,6 +166,7 @@ export default function PendingMaterials(
 
   function pollInlineWriterJob(matId: string, jobId: string, startedFallbackMs: number) {
     clearInlineWatch(matId);
+    pollingJobIdsRef.current.set(matId, jobId);
     const ctrl = new AbortController();
     controllersRef.current.set(matId, ctrl);
     let pollFailures = 0;
@@ -538,8 +542,11 @@ export default function PendingMaterials(
   }, [drafts]);
 
   const pendingRows = useMemo(
-    () => materials.filter((r) => r.status === 'pending_rewrite'),
-    [materials],
+    () =>
+      materials.filter(
+        (r) => r.status === 'pending_rewrite' && (draftsByMaterial.get(r.id)?.length || 0) === 0,
+      ),
+    [materials, draftsByMaterial],
   );
   const generatedRows = useMemo(
     () =>
@@ -548,6 +555,70 @@ export default function PendingMaterials(
       ),
     [materials, draftsByMaterial],
   );
+
+  // Hydrate active & recently failed writer jobs on mount/refresh so navigating away and back keeps progress bars live.
+  useEffect(() => {
+    if (!c.can('materials')) return;
+    let cancelled = false;
+    const ctrl = new AbortController();
+    api<{ jobs_by_material?: Record<string, { active_job?: Row | null; recent_job?: Row | null }> }>(
+      '/materials/writing/active-jobs',
+      { cache: 'no-store', signal: ctrl.signal },
+    )
+      .then((res) => {
+        if (cancelled || !mountedRef.current) return;
+        const map = res?.jobs_by_material || {};
+        for (const [matId, entry] of Object.entries(map)) {
+          const active = entry?.active_job;
+          if (active && active.id) {
+            const jobId = String(active.id);
+            const startedMs = active.started_at
+              ? Date.parse(String(active.started_at))
+              : (active.created_at ? Date.parse(String(active.created_at)) : Date.now());
+            const safeStart = Number.isFinite(startedMs) ? startedMs : Date.now();
+            const disp = estimateJobProgress(active, safeStart);
+            setInlineTask(matId, {
+              phase: 'writing',
+              percent: disp.percent,
+              stage: disp.stage,
+              jobId,
+              startedAt: safeStart,
+            });
+            if (pollingJobIdsRef.current.get(matId) !== jobId) {
+              pollInlineWriterJob(matId, jobId, safeStart);
+            }
+            continue;
+          }
+          const recent = entry?.recent_job;
+          if (recent && recent.status === 'failed' && !pollingJobIdsRef.current.has(matId)) {
+            const jobId = String(recent.id || '');
+            setInlineTasks((prev) => {
+              const cur = prev[matId];
+              if (cur && ['starting', 'transcribing', 'submitting', 'writing'].includes(cur.phase)) {
+                return prev;
+              }
+              return {
+                ...prev,
+                [matId]: {
+                  phase: 'failed',
+                  percent: Math.max(0, Math.min(100, Math.round(Number(recent.progress ?? 0)))),
+                  stage: '写手生成失败',
+                  jobId,
+                  error: String(recent.error || '写手生成失败，请重试'),
+                },
+              };
+            });
+          }
+        }
+      })
+      .catch(() => {
+        // Non-blocking hydration
+      });
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+    };
+  }, [version]);
 
   const transcriptPending = (r: Row) =>
     ['queued', 'running'].includes(r.transcript_status) || r.transcript_feishu_status === 'pending';

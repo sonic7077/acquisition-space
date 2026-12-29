@@ -962,19 +962,21 @@ export default function App() {
               const isInstalledStopped = localNodeState.status === "local_installed_stopped";
               const isPortConflict = localNodeState.status === "local_port_conflict";
               const isNoLocal = localNodeState.status === "no_local_node";
-              const pillName = localMatched
-                ? localMatched.name
-                : isPortConflict
-                  ? `端口 ${localNodeState.localProbe?.local_port || 18899} 被占用`
-                  : isInstalledStopped
-                    ? "本机服务未启动"
-                    : isNoLocal
-                      ? "本机未部署节点"
-                      : isLocalUnpaired
-                        ? "本机待配对"
-                        : "本机执行端";
-              const pillSub = isLocalReady
+              const pillName = isLocalReady
                 ? "本机在线"
+                : localMatched
+                  ? "本机执行端"
+                  : isPortConflict
+                    ? `端口 ${localNodeState.localProbe?.local_port || 18899} 被占用`
+                    : isInstalledStopped
+                      ? "本机服务未启动"
+                      : isNoLocal
+                        ? "本机未部署节点"
+                        : isLocalUnpaired
+                          ? "本机待配对"
+                          : "本机执行端";
+              const pillSub = isLocalReady
+                ? ""
                 : isPortConflict
                   ? "点击启动 / 改端口"
                   : isInstalledStopped
@@ -1018,7 +1020,7 @@ export default function App() {
                       >
                         <span className={`exec-dot ${dotTone}`} />
                         <span>{pillName}</span>
-                        <small>{pillSub}</small>
+                        {pillSub && <small>{pillSub}</small>}
                         {runningCount > 0 && <small className="exec-busy-tag">执行中 {runningCount}</small>}
                       </button>
                       <button
@@ -1049,7 +1051,7 @@ export default function App() {
                     >
                       <span className={`exec-dot ${dotTone}`} />
                       <span>{pillName}</span>
-                      <small>{pillSub}</small>
+                      {pillSub && <small>{pillSub}</small>}
                       {runningCount > 0 && <small className="exec-busy-tag">执行中 {runningCount}</small>}
                     </button>
                   )}
@@ -1509,7 +1511,7 @@ export default function App() {
         );
         return (
           <Modal
-            title={`升级本机执行端 · ${execUpgradeModal.node.name}`}
+            title="升级本机执行端"
             onClose={() => setExecUpgradeModal(null)}
           >
             <div style={{ display: "grid", gap: 12 }}>

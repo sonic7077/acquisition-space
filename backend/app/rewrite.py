@@ -157,20 +157,108 @@ def _sanitize_demand_highlights(raw_val) -> list[str]:
     return dedup
 
 
+def _extract_json_dict(raw: str):
+    text = (raw or '').strip()
+    if text.startswith('```'):
+        text = re.sub(r'^```(?:json)?\s*|\s*```$', '', text, flags=re.I).strip()
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
+        pass
+    # Fallback: extract outer JSON object if model wrapped JSON with brief commentary or fenced block
+    fenced = re.search(r'```(?:json)?\s*(\{[\s\S]*\})\s*```', raw or '', flags=re.I)
+    if fenced:
+        try:
+            return json.loads(fenced.group(1))
+        except (ValueError, TypeError):
+            pass
+    start = text.find('{')
+    end = text.rfind('}')
+    if start != -1 and end > start:
+        try:
+            return json.loads(text[start:end + 1])
+        except (ValueError, TypeError):
+            pass
+    raise ValueError('模型未按JSON格式返回，原始结果已保留，请人工整理后导入')
+
+
+def _coerce_optional_text(val) -> str:
+    if val is None:
+        return ''
+    if isinstance(val, str):
+        return val
+    if isinstance(val, bool):
+        return '是' if val else '否'
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, list):
+        parts: list[str] = []
+        for item in val:
+            piece = _coerce_optional_text(item).strip()
+            if piece:
+                parts.append(piece)
+        return '\n'.join(parts)
+    if isinstance(val, dict):
+        if not val:
+            return ''
+        parts = []
+        for k, v in val.items():
+            sub = _coerce_optional_text(v).strip()
+            if sub:
+                parts.append(f'{k}：{sub}')
+        return '\n'.join(parts) if parts else json.dumps(val, ensure_ascii=False)
+    return str(val)
+
+
+def _coerce_tags(raw_tags) -> list[str]:
+    if raw_tags is None:
+        return []
+    items: list[str] = []
+    if isinstance(raw_tags, str):
+        chunks = re.split(r'[\n,，、;；]+', raw_tags)
+        for chunk in chunks:
+            for sub in chunk.strip().split():
+                clean = sub.strip()
+                if clean:
+                    items.append(clean[:100])
+    elif isinstance(raw_tags, list):
+        for entry in raw_tags:
+            if entry is None:
+                continue
+            clean = _coerce_optional_text(entry).strip()
+            if clean:
+                items.append(clean[:100])
+    elif isinstance(raw_tags, dict):
+        for v in raw_tags.values():
+            clean = _coerce_optional_text(v).strip()
+            if clean:
+                items.append(clean[:100])
+    dedup: list[str] = []
+    for t in items:
+        if t not in dedup:
+            dedup.append(t)
+        if len(dedup) >= 30:
+            break
+    return dedup
+
+
 def parse_output(raw,skill):
-    text=raw.strip()
-    if text.startswith('```'):text=re.sub(r'^```(?:json)?\s*|\s*```$','',text,flags=re.I)
-    try:out=json.loads(text)
-    except (ValueError,TypeError):raise ValueError('模型未按JSON格式返回，原始结果已保留，请人工整理后导入')
+    out = _extract_json_dict(raw)
     if not isinstance(out,dict):raise ValueError('模型输出不是对象，原始结果已保留')
     for name in ('title','body'):
+        val = out.get(name)
+        if isinstance(val, list) and all(isinstance(x, str) for x in val):
+            val = ('\n\n' if name == 'body' else ' ').join(x.strip() for x in val if x.strip())
+            out[name] = val
         if not isinstance(out.get(name),str) or not out[name].strip():raise ValueError('模型结果缺少标题或正文，原始结果已保留')
     for name in ('cover','publish_copy','comment_insights','fact_check','extras'):
-        if name in out and not isinstance(out[name],str):raise ValueError('模型输出字段格式不正确，原始结果已保留')
+        if name in out and not isinstance(out[name],str):
+            out[name] = _coerce_optional_text(out[name])
     if len(out['body'])>20000 or len(out['title'])>200:raise ValueError('模型标题或正文过长，原始结果已保留')
     if 'publish_copy' in out:
         out['publish_copy'] = video_publish_copy(out)
-    if 'tags' in out and (not isinstance(out['tags'],list) or len(out['tags'])>30 or any(not isinstance(t,str) or len(t)>100 for t in out['tags'])):raise ValueError('模型标签格式不正确，原始结果已保留')
+    if 'tags' in out:
+        out['tags'] = _coerce_tags(out['tags'])
     result = {k:v for k,v in out.items() if k in ('title','body','cover','publish_copy','tags','comment_insights','fact_check','extras')}
     if 'demand_highlights' in out:
         cleaned_hl = _sanitize_demand_highlights(out.get('demand_highlights'))

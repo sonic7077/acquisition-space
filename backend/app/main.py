@@ -320,6 +320,21 @@ def create_app(data_dir=None):
         for job in db.scalars(select(Record).where(Record.kind == 'video_jobs')):
             if job.payload.get('status') in ('queued', 'submitting', 'processing', 'polling', 'poll_paused', 'unknown'):
                 job.payload = {**job.payload, 'status': 'cancelled', 'error': '视频生成功能已撤下，本地任务停止；平台任务需在供应商控制台核对'}
+        # Reconcile materials that already produced live drafts so they move cleanly out of `pending_rewrite` into `adopted`.
+        draft_mat_ids = {
+            str((d.payload or {}).get('material_id') or '').strip()
+            for d in db.scalars(select(Record).where(Record.kind == 'drafts'))
+            if live_record(d, 'drafts') and (d.payload or {}).get('material_id')
+        }
+        if draft_mat_ids:
+            for mat_row in db.scalars(select(Record).where(Record.kind == 'materials')):
+                if (
+                    live_record(mat_row, 'materials')
+                    and mat_row.id in draft_mat_ids
+                    and (mat_row.payload or {}).get('status') == 'pending_rewrite'
+                ):
+                    mat_row.payload = {**mat_row.payload, 'status': 'adopted'}
+                    mat_row.updated_at = now()
         migrate_knowledge(db, Record)
         detach_writer_templates(db)
         backfill_owner_manual_knowledge(db)

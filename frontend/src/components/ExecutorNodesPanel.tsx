@@ -963,7 +963,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
           null;
         return (
           <Modal
-            title={`升级本机执行端 · ${upgradeModal.node.name}`}
+            title="升级本机执行端"
             onClose={() => setUpgradeModal(null)}
           >
             <div style={{ display: "grid", gap: 12 }}>

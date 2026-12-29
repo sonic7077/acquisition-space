@@ -360,7 +360,7 @@ def run_primary(app):
 
 
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
-_TRANSIENT_RETRY_DELAYS = (2.0, 4.0)
+_TRANSIENT_RETRY_DELAYS = (1.5, 3.0, 5.0, 8.0)
 
 
 def _post_writer_completion(
@@ -377,23 +377,27 @@ def _post_writer_completion(
     progress_on_retry: int = 44,
 ) -> httpx.Response:
     """Call LLM chat completion over SSE streaming with automatic retry on mid-response disconnects / 5xx."""
+    import random
     from .credits import post_chat_completions
 
     log = logging.getLogger(__name__)
     delays = (0.0, 0.0) if os.environ.get('PYTEST_CURRENT_TEST') else _TRANSIENT_RETRY_DELAYS
     max_attempts = len(delays) + 1
     last_resp: httpx.Response | None = None
+    transport = getattr(app.state, 'integration_transport', None)
+    from .net_proxy import system_proxy_url
+    detected_proxy = None if transport is not None else system_proxy_url(base_url)
 
     for attempt in range(1, max_attempts + 1):
         try:
             # Fresh httpx.Client per attempt avoids reusing a half-closed keep-alive socket after disconnects.
-            from .net_proxy import system_proxy_url
-            transport = getattr(app.state, 'integration_transport', None)
-            proxy = None if transport is not None else system_proxy_url(base_url)
+            # When a local proxy is active, alternate proxy/direct across retries to survive transient proxy TLS drops.
+            proxy = detected_proxy if (detected_proxy and attempt % 2 == 1) else None
             with httpx.Client(
                 transport=transport,
                 proxy=proxy,
-                timeout=httpx.Timeout(180, connect=15),
+                http2=False,
+                timeout=httpx.Timeout(180, connect=20),
                 follow_redirects=False,
                 trust_env=False,
             ) as client:
@@ -424,17 +428,18 @@ def _post_writer_completion(
                         j.payload = {
                             **j.payload,
                             'progress': max(int(j.payload.get('progress') or 0), progress_on_retry),
-                            'stage': f'模型网关繁忙（HTTP {resp.status_code}），正在自动重试（第 {attempt + 1} 次）',
+                            'stage': f'模型网关繁忙（HTTP {resp.status_code}），正在自动重试（第 {attempt + 1}/{max_attempts} 次）',
                         }
                         j.updated_at = now()
                         db.commit()
                 if delay > 0:
-                    time.sleep(delay)
+                    time.sleep(delay + random.uniform(0.0, 0.8))
                 continue
             return resp
         except (
             httpx.RemoteProtocolError,
             httpx.ReadError,
+            httpx.ReadTimeout,
             httpx.ConnectError,
             httpx.ConnectTimeout,
             httpx.PoolTimeout,
@@ -458,12 +463,12 @@ def _post_writer_completion(
                     j.payload = {
                         **j.payload,
                         'progress': max(int(j.payload.get('progress') or 0), progress_on_retry),
-                        'stage': f'模型连接临时波动，正在自动重连重试（第 {attempt + 1} 次）',
+                        'stage': f'模型连接临时波动，正在自动重连（第 {attempt + 1}/{max_attempts} 次）',
                     }
                     j.updated_at = now()
                     db.commit()
             if delay > 0:
-                time.sleep(delay)
+                time.sleep(delay + random.uniform(0.0, 0.8))
     assert last_resp is not None
     return last_resp
 
@@ -689,16 +694,16 @@ def _execute_writer_job(app, claimed):
         error = f'模型服务返回 HTTP {exc.response.status_code}，请管理员核对配置。'
     except httpx.ConnectTimeout as exc:
         logging.getLogger(__name__).warning('Writer job %s failed (ConnectTimeout): %s', job_id, str(exc)[:160])
-        error = '连接模型服务超时，请检查网络后重试。未自动重试。'
+        error = '连接模型服务超时（已自动重试多次），请检查当前网络/代理节点或模型网关后重试。'
     except httpx.ReadTimeout as exc:
         logging.getLogger(__name__).warning('Writer job %s failed (ReadTimeout): %s', job_id, str(exc)[:160])
-        error = '等待模型响应超时，请稍后重试。未自动重试。'
+        error = '等待模型响应超时（已自动重试多次），请稍后重试。'
     except httpx.RequestError as exc:
         logging.getLogger(__name__).warning('Writer job %s failed (%s): %s', job_id, type(exc).__name__, str(exc)[:160])
         if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)):
             error = '模型服务多次中断连接，自动重试后仍未恢复，请稍后点击重新生成。'
         else:
-            error = '无法连接模型服务或连接已中断，请检查网络后重试。未自动重试。'
+            error = '无法连接模型服务或连接已中断（已自动重试多次），请检查当前网络/代理节点后重试。'
     except Exception as exc:
         logging.getLogger(__name__).warning('Writer job %s failed (%s)', job_id, type(exc).__name__)
         error = '模型请求处理失败，请管理员检查模型配置和服务日志。未自动重试。'
@@ -788,7 +793,7 @@ def _execute_writer_job(app, claimed):
             db.flush()
             if result_kind == 'drafts' and ctx.get('material_id') and not ctx.get('publish_derivative'):
                 material = db.get(Record, ctx['material_id'])
-                if (material and material.kind == 'materials' and can_record(db, owner, material, write=True)
+                if (material and material.kind == 'materials' and can_record(db, owner, material)
                         and material.payload.get('status') != 'excluded'):
                     material.payload = {**material.payload, 'status': 'adopted'}
                     material.updated_at = now()

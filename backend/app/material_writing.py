@@ -268,6 +268,45 @@ def register(app,get_db,current,audit):
     def draft_submit(key:str,data:MaterialInput,user=Depends(current),db=Depends(get_db)):
         return queue_job(db,user,key,data,'drafts')
 
+    @app.get('/api/materials/writing/active-jobs')
+    def active_material_writing_jobs(user=Depends(current), db=Depends(get_db)):
+        rows = list(
+            db.scalars(
+                select(Record)
+                .where(Record.kind == 'jobs')
+                .order_by(Record.created_at.desc())
+                .limit(250)
+            )
+        )
+        by_mat: dict[str, list[Record]] = {}
+        for j in rows:
+            if not live_record(j, 'jobs'):
+                continue
+            if j.owner_id != user.id and not (user.role == 'admin' and can_record(db, user, j)):
+                continue
+            ctx = j.payload.get('context') or {}
+            mat_id = ctx.get('material_id')
+            if not mat_id or ctx.get('parent_draft_id'):
+                continue
+            by_mat.setdefault(str(mat_id), []).append(j)
+        result: dict[str, dict] = {}
+        for mat_id, matched in by_mat.items():
+            own = [j for j in matched if j.owner_id == user.id]
+            pool = own or matched
+            active = next((j for j in pool if j.payload.get('status') in ('queued', 'running')), None)
+            recent = None
+            if active is None:
+                for j in pool:
+                    if j.payload.get('status') in ('completed', 'failed') and _is_recent_iso(j.updated_at or j.created_at, minutes=20):
+                        recent = j
+                        break
+            if active is not None or recent is not None:
+                result[mat_id] = {
+                    'active_job': _job_for_dialog(active, user) if active else None,
+                    'recent_job': _job_for_dialog(recent, user) if recent else None,
+                }
+        return {'jobs_by_material': result}
+
     @app.get('/api/materials/{key}/writing/latest-job')
     def material_latest_job(key: str, user=Depends(current), db=Depends(get_db)):
         return latest_job_for_source(db, user, key, 'materials')
@@ -325,7 +364,7 @@ def register(app,get_db,current,audit):
         row = Record(kind='drafts', ip_id=mat.ip_id, owner_id=user.id, payload=payload)
         db.add(row)
         db.flush()
-        if can_record(db, user, mat, write=True):
+        if can_record(db, user, mat):
             mat.payload = {**mat.payload, 'status': 'adopted'}
             mat.updated_at = now()
         audit(db, user, '手工素材直接转为稿件', row.id)
