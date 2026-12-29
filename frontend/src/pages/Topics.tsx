@@ -256,9 +256,20 @@ export default function Topics(
   const authors = useRows(c.can('authors') ? '/records/authors' : '', version);
 
   const rows = materials;
-  const activeRows = rows.filter((r) => r.status !== 'excluded' && r.status !== 'pending_rewrite');
+  const activeRows = rows.filter(
+    (r) =>
+      r.status !== 'excluded'
+      && r.status !== 'pending_rewrite'
+      && r.status !== 'adopted'
+      && !Number(r.draft_count || 0),
+  );
   const excludedRows = rows.filter((r) => r.status === 'excluded');
-  const pendingCount = rows.filter((r) => r.status === 'pending_rewrite').length;
+  const pendingCount = rows.filter(
+    (r) => r.status === 'pending_rewrite' && !Number(r.draft_count || 0),
+  ).length;
+  const generatedCount = rows.filter(
+    (r) => r.status !== 'excluded' && (r.status === 'adopted' || Number(r.draft_count || 0) > 0),
+  ).length;
   const runs = allRuns;
 
   useEffect(() => {
@@ -471,12 +482,15 @@ export default function Topics(
         if (byFilter > 0) parts.push(`互动门槛淘汰 ${byFilter} 条`);
         if (byTime > 0) parts.push(`时间范围淘汰 ${byTime} 条`);
         if (byRel > 0) parts.push(`弱相关过滤 ${byRel} 条`);
+        const floorHit = kwStats.some((st) => Boolean(st?.low_fan_floor_exhausted));
         const kwDetail = kwStats.length > 1 ? `｜逐词明细：${formatKwSummary()}` : '';
         return {
           id: latestSearchRun.id,
           tone: 'info' as const,
           dismissible: true,
-          text: `「${kw}」共拉回 ${rawFetched} 条候选，但均未通过当前条件（${parts.join(' · ') || '已全部过滤'}）${kwDetail}。可适当调整关键词/排除词、调低点赞/评论门槛或放宽发布时间后再搜。`,
+          text: floorHit
+            ? `「${kw}」共拉回 ${rawFetched} 条候选，已按 20% 阶梯放宽至质量底线仍无达标内容（${parts.join(' · ') || '已全部过滤'}）${kwDetail}；低互动内容已拦截，避免污染选题库。可更换更聚焦的关键词、调长发布时间或切换搜索模式后再试。`
+            : `「${kw}」共拉回 ${rawFetched} 条候选，但均未通过当前条件（${parts.join(' · ') || '已全部过滤'}）${kwDetail}。可适当调整关键词/排除词、调低点赞/评论门槛或放宽发布时间后再搜。`,
         };
       }
       return {
@@ -495,7 +509,6 @@ export default function Topics(
       || (tab === 'rising' && r.discovery?.rising)
       || (tab === 'low_fan' && r.discovery?.low_fan_hit)
       || (tab === 'unknown_time' && ['unknown', 'future'].includes(r.discovery?.freshness))
-      || (tab === 'adopted' && r.status === 'adopted')
       || (tab === 'available' && r.discovery?.available))
     && (source === 'all' || sourcePlatform(r) === source)
     && `${r.title} ${r.body || ''} ${authors.find((a) => a.id === r.author_id)?.title || r.manual_author_label || r.author || ''} ${isAdmin ? (r.collector_name || '') : ''} ${(r.keywords || [r.keyword]).join(' ')}`
@@ -595,6 +608,20 @@ export default function Topics(
       c.onConsumeInitialMaterial?.();
       setHighlightedRow({ id: targetId, section: 'excluded' });
       scrollMaterialRowIntoView('excluded', targetId);
+      return;
+    }
+
+    const inPendingPage = rows.some(
+      (r) =>
+        r.id === pendingJumpId
+        && r.status !== 'excluded'
+        && (r.status === 'pending_rewrite' || r.status === 'adopted' || Number(r.draft_count || 0) > 0),
+    );
+    if (inPendingPage) {
+      const targetId = pendingJumpId;
+      setPendingJumpId(null);
+      c.onConsumeInitialMaterial?.();
+      c.go('pending-materials', targetId);
       return;
     }
 
@@ -1199,12 +1226,12 @@ export default function Topics(
 
     <Card
       title="爆款素材"
-      subtitle={`当前池内 ${activeRows.length} 条内容 · 筛选后 ${shown.length} 条${pendingCount > 0 ? ` · 另有 ${pendingCount} 条在「待处理素材」` : ''}${excludedRows.length > 0 ? ` · ${excludedRows.length} 条已移至底部不要池` : ''}`}
+      subtitle={`当前池内 ${activeRows.length} 条待挑选题 · 筛选后 ${shown.length} 条${pendingCount > 0 ? ` · ${pendingCount} 条在「待处理素材」` : ''}${generatedCount > 0 ? ` · ${generatedCount} 条在「已生成文案素材」` : ''}${excludedRows.length > 0 ? ` · ${excludedRows.length} 条已移至底部不要池` : ''}`}
       action={
         <div className="button-row">
-          {pendingCount > 0 && (
+          {(pendingCount > 0 || generatedCount > 0) && (
             <button type="button" onClick={() => c.go('pending-materials')}>
-              前往待处理素材（{pendingCount}）
+              {pendingCount > 0 ? `前往待处理素材（${pendingCount}）` : `查看已生成文案素材（${generatedCount}）`}
             </button>
           )}
           <button type="button" disabled={syncingFeishu || !feishuReady} title={feishuReady ? '将当前权限范围内的博主、作品、评论及已提取逐字稿同步到外部多维表' : '请管理员先在系统设置配置并启用同步服务'} onClick={async () => { setSyncingFeishu(true); try { const payload = c.me.role === 'admin' ? { all_scopes: true } : { writable_scopes: true }; await c.run(() => post('/integrations/feishu/sync', payload), isAdmin ? '已提交数据同步任务，可在下方采集与同步记录查看进度' : '已提交数据同步任务，完成后将在右上角消息通知展示结果'); setPulse((value) => value + 1); } finally { setSyncingFeishu(false); } }}>
@@ -1216,7 +1243,7 @@ export default function Topics(
     >
       <div className="toolbar topic-toolbar">
         <div className="tabs">
-          {[['all', '全部'], ['recommended', '推荐'], ['candidate', '候选池'], ['rising', '起量'], ['low_fan', '低粉高赞'], ['unknown_time', '时间待核实'], ['available', '可用素材'], ['adopted', '已写稿']].map(([k, t]) => (
+          {[['all', '全部'], ['recommended', '推荐'], ['candidate', '候选池'], ['rising', '起量'], ['low_fan', '低粉高赞'], ['unknown_time', '时间待核实'], ['available', '可用素材']].map(([k, t]) => (
             <button key={k} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}>{t}</button>
           ))}
         </div>
@@ -1259,16 +1286,16 @@ export default function Topics(
           ? r.transcript_feishu_status === 'synced'
           : (!transcriptIncomplete && !!r.feishu_synced_at);
         const syncStateLabel = synced
-          ? '已同步'
+          ? '飞书已同步'
           : r.transcript_feishu_status === 'pending'
-            ? '同步中'
+            ? '飞书同步中'
             : r.transcript_feishu_status === 'failed'
-              ? '同步失败'
+              ? '飞书同步失败'
               : r.transcript_feishu_status === 'conflict'
-                ? '同步冲突'
+                ? '飞书同步冲突'
                 : transcriptIncomplete && r.feishu_synced_at
                   ? '作品信息已同步'
-                  : '未同步';
+                  : '飞书未同步';
         const syncStateError = r.transcript_feishu_status === 'failed' || r.transcript_feishu_status === 'conflict';
         const canRetryTranscriptFeishu = !r.read_only && feishuReady && r.transcript_status === 'completed'
           && r.transcript_feishu_status && !['synced', 'pending'].includes(r.transcript_feishu_status);
@@ -1403,32 +1430,22 @@ export default function Topics(
                 <small>共享 · 只读</small>
               ) : (
                 <>
-                  {r.status === 'adopted' ? (
-                    <button
-                      type="button"
-                      className="text-button"
-                      onClick={() => c.go('pending-materials', r.id)}
-                    >
-                      查看已生成文案
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="text-button topic-action-pending"
-                      disabled={Boolean(rowActionBusy)}
-                      onClick={() =>
-                        void runRowAction(
-                          r.id,
-                          'pending',
-                          '正在将素材选为对标素材并移入左侧「待处理素材」，请稍等…',
-                          () => patch(`/records/materials/${r.id}`, { status: 'pending_rewrite' }),
-                          '已选为对标素材，移入左侧「待处理素材」',
-                        )
-                      }
-                    >
-                      {isRowBusy && rowActionBusy?.action === 'pending' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '选为对标素材'}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="text-button topic-action-pending"
+                    disabled={Boolean(rowActionBusy)}
+                    onClick={() =>
+                      void runRowAction(
+                        r.id,
+                        'pending',
+                        '正在将素材选为对标素材并移入左侧「待处理素材」，请稍等…',
+                        () => patch(`/records/materials/${r.id}`, { status: 'pending_rewrite' }),
+                        '已选为对标素材，移入左侧「待处理素材」',
+                      )
+                    }
+                  >
+                    {isRowBusy && rowActionBusy?.action === 'pending' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '选为对标素材'}
+                  </button>
                   <button
                     type="button"
                     className="text-button"
@@ -1480,7 +1497,9 @@ export default function Topics(
                   {isRowBusy && rowActionBusy?.action === 'retry_transcript' ? <><Loader2 size={12} className="inline-spin" /> 提交中…</> : '重试提取'}
                 </button>
               )}
-              <small className={syncStateError ? 'error-text' : (transcriptIncomplete && r.feishu_synced_at ? 'muted' : undefined)} title={r.transcript_feishu_message || ''}>{syncStateLabel}</small>
+              {feishuReady && (
+                <small className={syncStateError ? 'error-text' : (transcriptIncomplete && r.feishu_synced_at ? 'muted' : undefined)} title={r.transcript_feishu_message || '飞书多维表同步状态'}>{syncStateLabel}</small>
+              )}
               {canRetryTranscriptFeishu && (
                 <button
                   type="button"
@@ -1619,17 +1638,22 @@ export default function Topics(
                                 type="button"
                                 className="text-button"
                                 disabled={Boolean(rowActionBusy)}
-                                onClick={() =>
+                                onClick={() => {
+                                  const hasDrafts = Number(r.draft_count || 0) > 0;
                                   void runRowAction(
                                     r.id,
                                     'restore',
-                                    '正在恢复素材到爆款素材列表，请稍等…',
-                                    () => patch(`/records/materials/${r.id}`, { status: 'new' }),
-                                    '已恢复到爆款素材列表',
-                                  )
-                                }
+                                    hasDrafts
+                                      ? '正在恢复素材到「已生成文案素材」，请稍等…'
+                                      : '正在恢复素材到爆款素材列表，请稍等…',
+                                    () => patch(`/records/materials/${r.id}`, { status: hasDrafts ? 'adopted' : 'new' }),
+                                    hasDrafts ? '已恢复到「待处理素材 → 已生成文案素材」' : '已恢复到爆款素材列表',
+                                  );
+                                }}
                               >
-                                {rowActionBusy?.id === r.id && rowActionBusy?.action === 'restore' ? <><Loader2 size={12} className="inline-spin" /> 恢复中…</> : <><RotateCcw size={12} /> 恢复到爆款素材</>}
+                                {rowActionBusy?.id === r.id && rowActionBusy?.action === 'restore'
+                                  ? <><Loader2 size={12} className="inline-spin" /> 恢复中…</>
+                                  : <><RotateCcw size={12} /> {Number(r.draft_count || 0) > 0 ? '恢复到已生成文案' : '恢复到爆款素材'}</>}
                               </button>
                               <button
                                 type="button"

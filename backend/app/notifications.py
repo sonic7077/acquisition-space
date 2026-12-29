@@ -8,7 +8,7 @@ from fastapi import Depends
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, or_, select
 
-from .db import PublishTarget, PublishedPost, Record, live_record, now
+from .db import PublishTarget, PublishedPost, Record, live_record, now, resolve_live_material_draft_counts
 from .pending_publication import approved, draft_media_state
 from .permissions import has_feature
 from .security import can_access_owner, can_ip, can_record
@@ -232,7 +232,7 @@ def transcript_queue_summary(db, user) -> dict:
             'retries': int(state.get('retries') or 0),
             'max_retries': int(state.get('max_retries') or 3),
             'queue_position': None,
-            'page': 'pending-materials' if mp.get('status') == 'pending_rewrite' else 'materials',
+            'page': 'pending-materials' if mp.get('status') in ('pending_rewrite', 'adopted') else 'materials',
             'updated_at': row.updated_at or row.created_at,
         }
         if item_status == 'running':
@@ -808,17 +808,7 @@ def register(app, get_db, current):
             result.append({**clean_item, 'read': is_read})
         pending_mat_count = 0
         if has_feature(db, user, 'materials'):
-            draft_mat_ids = {
-                str(mid)
-                for (mid,) in db.execute(
-                    select(func.json_extract(Record.payload, '$.material_id')).where(
-                        Record.kind == 'drafts',
-                        func.json_extract(Record.payload, '$.deleted_at').is_(None),
-                        func.json_extract(Record.payload, '$.material_id').is_not(None),
-                    )
-                ).all()
-                if mid
-            }
+            draft_mat_ids = set(resolve_live_material_draft_counts(db).keys())
             for _mid, m_ip, m_owner in db.execute(
                 select(Record.id, Record.ip_id, Record.owner_id).where(
                     Record.kind == 'materials',

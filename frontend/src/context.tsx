@@ -7,6 +7,7 @@ export type Ctx = {
   go: (p: string, selectedId?: string) => void;
   notify: (s: string) => void;
   can: (feature: string) => boolean;
+  refresh?: () => void;
 };
 export function canUseFeature(user: Row | null, feature: string) {
   if (!user) return false;
@@ -60,7 +61,7 @@ export function useRowsState(path: string, version: number) {
       controller?.abort();
       controller = new AbortController();
       try {
-        const rows = await api<Row[]>(path, { signal: controller.signal, retries: 0 });
+        const rows = await api<Row[]>(path, { cache: "no-store", signal: controller.signal, retries: 0 });
         if (!active) return;
         const list = Array.isArray(rows) ? rows : [];
         rowsCache.set(path, list);

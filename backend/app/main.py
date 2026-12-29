@@ -23,6 +23,7 @@ from sqlalchemy import delete, select, func
 from .db import (
     User, LoginSession, Record, PublishTarget, PublishAttempt, PlatformAccount, ExecutorNode,
     database, now, uid, as_record, business_today, live_record, mark_deleted,
+    resolve_live_material_draft_counts,
 )
 from .security import password_hash, password_ok, public_user, admin_only, approver, active_ip, can_ip, require_ip, SecretStore, ROLES, can_access_owner, can_record, require_record, sharing_key
 from .knowledge import expand_uploads, MAX_BATCH, MAX_FILE, MAX_FILES, shared_documents, template_text, verified_document, writer_knowledge_documents
@@ -320,18 +321,14 @@ def create_app(data_dir=None):
         for job in db.scalars(select(Record).where(Record.kind == 'video_jobs')):
             if job.payload.get('status') in ('queued', 'submitting', 'processing', 'polling', 'poll_paused', 'unknown'):
                 job.payload = {**job.payload, 'status': 'cancelled', 'error': '视频生成功能已撤下，本地任务停止；平台任务需在供应商控制台核对'}
-        # Reconcile materials that already produced live drafts so they move cleanly out of `pending_rewrite` into `adopted`.
-        draft_mat_ids = {
-            str((d.payload or {}).get('material_id') or '').strip()
-            for d in db.scalars(select(Record).where(Record.kind == 'drafts'))
-            if live_record(d, 'drafts') and (d.payload or {}).get('material_id')
-        }
-        if draft_mat_ids:
+        # Reconcile materials that already produced live drafts so they move cleanly out of `new`/`pending_rewrite` into `adopted`.
+        draft_counts_init = resolve_live_material_draft_counts(db)
+        if draft_counts_init:
             for mat_row in db.scalars(select(Record).where(Record.kind == 'materials')):
                 if (
                     live_record(mat_row, 'materials')
-                    and mat_row.id in draft_mat_ids
-                    and (mat_row.payload or {}).get('status') == 'pending_rewrite'
+                    and mat_row.id in draft_counts_init
+                    and (mat_row.payload or {}).get('status') in ('new', 'pending_rewrite')
                 ):
                     mat_row.payload = {**mat_row.payload, 'status': 'adopted'}
                     mat_row.updated_at = now()
@@ -2241,9 +2238,16 @@ def create_app(data_dir=None):
                         ):
                             for mid in matched_mids:
                                 lead_counts[mid] = lead_counts.get(mid, 0) + 1
+            draft_counts = resolve_live_material_draft_counts(db) if visible_mat_ids else {}
             for material in materials:
                 material['read_only'] = material['id'] not in writable
                 material['lead_count'] = lead_counts.get(material['id'], 0)
+                mat_draft_count = draft_counts.get(material['id'], 0)
+                material['draft_count'] = mat_draft_count
+                if mat_draft_count > 0 and material.get('status') in ('new', 'pending_rewrite'):
+                    material['status'] = 'adopted'
+                    if isinstance(material.get('discovery'), dict):
+                        material['discovery'] = {**material['discovery'], 'available': False, 'candidate': False}
                 owner_id = material_owners.get(material['id']) or material.get('owner_id')
                 manual = is_manual_material(material)
                 material['is_manual'] = manual
@@ -2340,10 +2344,24 @@ def create_app(data_dir=None):
             patch.update(author_patch(data))
         if kind == 'leads':
             patch = patch_labels(row.payload, patch, rubric=get_user_eval_rubric(db, user))
+        mat_draft_count = 0
+        if kind == 'materials':
+            mat_draft_count = resolve_live_material_draft_counts(db).get(key, 0)
+            if 'status' in patch:
+                target_status = str(patch.get('status') or '').strip()
+                if target_status not in ('new', 'pending_rewrite', 'adopted', 'excluded'):
+                    raise HTTPException(422, '不支持的素材状态')
+                # Materials with live generated drafts belong in "已生成文案素材" (adopted) unless excluded;
+                # never allow regressing them back into "选题库" (new) or "待处理" (pending_rewrite).
+                if mat_draft_count > 0 and target_status in ('new', 'pending_rewrite'):
+                    patch['status'] = 'adopted'
         row.payload = {**row.payload, **patch}
         row.updated_at = now()
         audit(db, user, '更新' + kind, key)
-        return public_record(db, user, row)
+        res = public_record(db, user, row)
+        if kind == 'materials':
+            res['draft_count'] = mat_draft_count
+        return res
 
     @app.delete('/api/records/materials/{key}')
     def delete_material_record(key: str, user=Depends(current), db=Depends(get_db)):

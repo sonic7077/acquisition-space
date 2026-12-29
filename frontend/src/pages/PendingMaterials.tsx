@@ -192,6 +192,7 @@ export default function PendingMaterials(
           });
           c.notify('写手已生成新文案，可前往「审稿」或下方「已生成文案素材」查看');
           setPulse((v) => v + 1);
+          c.refresh?.();
           return;
         }
         if (latest.status === 'failed') {
@@ -518,6 +519,7 @@ export default function PendingMaterials(
       setManualText('');
       setManualFile(null);
       setPulse((v) => v + 1);
+      c.refresh?.();
     } catch (err) {
       setManualError(getError(err));
     } finally {
@@ -547,14 +549,23 @@ export default function PendingMaterials(
   const pendingRows = useMemo(
     () =>
       materials.filter(
-        (r) => r.status === 'pending_rewrite' && (draftsByMaterial.get(r.id)?.length || 0) === 0,
+        (r) =>
+          r.status === 'pending_rewrite'
+          && (draftsByMaterial.get(r.id)?.length || 0) === 0
+          && !Number(r.draft_count || 0),
       ),
     [materials, draftsByMaterial],
   );
   const generatedRows = useMemo(
     () =>
       materials.filter(
-        (r) => r.status !== 'excluded' && (r.status === 'adopted' || (draftsByMaterial.get(r.id)?.length || 0) > 0),
+        (r) =>
+          r.status !== 'excluded'
+          && (
+            r.status === 'adopted'
+            || (draftsByMaterial.get(r.id)?.length || 0) > 0
+            || Number(r.draft_count || 0) > 0
+          ),
       ),
     [materials, draftsByMaterial],
   );
@@ -1158,24 +1169,6 @@ export default function PendingMaterials(
                     {isRowBusy && rowActionBusy?.action === 'restore' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '移回选题库'}
                   </button>
                 )}
-                {section === 'generated' && !r.read_only && r.status !== 'pending_rewrite' && (
-                  <button
-                    type="button"
-                    className="text-button"
-                    disabled={Boolean(rowActionBusy) || inlineRunning}
-                    onClick={() =>
-                      void runRowAction(
-                        r.id,
-                        'requeue',
-                        '正在将素材移回「待处理素材」，请稍等…',
-                        () => patch(`/records/materials/${r.id}`, { status: 'pending_rewrite' }),
-                        '已移回「待处理素材」',
-                      )
-                    }
-                  >
-                    {isRowBusy && rowActionBusy?.action === 'requeue' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '移回待处理'}
-                  </button>
-                )}
                 {r.read_only && <small>共享 · 只读</small>}
                 {transcript && !inlineRunning && !serverTranscriptRunning && (
                   <small
@@ -1240,7 +1233,7 @@ export default function PendingMaterials(
             <button type="button" onClick={() => c.go('materials')}>
               返回选题库挑选素材
             </button>
-            <button type="button" className="icon-button" aria-label="刷新待处理素材" onClick={() => setPulse((v) => v + 1)}>
+            <button type="button" className="icon-button" aria-label="刷新待处理素材" onClick={() => { setPulse((v) => v + 1); c.refresh?.(); }}>
               <RefreshCw size={16} />
             </button>
           </div>
@@ -1414,6 +1407,7 @@ export default function PendingMaterials(
           onClose={() => {
             setWriting(null);
             setPulse((v) => v + 1);
+            c.refresh?.();
           }}
         />
       )}

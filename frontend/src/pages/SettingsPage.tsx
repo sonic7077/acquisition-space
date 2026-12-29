@@ -979,7 +979,7 @@ export default function SettingsPage(c: Ctx & { initialTab?: string }) {
                       <div>
                         <strong style={{ fontSize: 13 }}>低粉爆款筛选配置（按平台体量差异化生效）</strong>
                         <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                          选题库勾选「仅保留低粉高赞爆款」后按抖音、小红书、视频号各自阈值在入库前拦截（填 0 不限）；默认开启 20% 阶梯轮循降级：首轮未搜到素材时每轮自动降低 20% 指标要求（粉丝上限同步放宽 20%），直至搜到素材为止。
+                          选题库勾选「优先筛选小号高赞爆款」后按抖音、小红书、视频号各自阈值在入库前拦截（填 0 不限）；默认开启 20% 阶梯轮循降级（首轮未命中时每轮降低 20% 指标、粉丝上限同步放宽 20%，最多放宽至 20% 质量底线：抖音最低 100 赞/3 评、小红书最低 30 赞/2 评、视频号最低 20 赞/1 评），低互动内容不再零门槛放行。
                         </div>
                       </div>
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>

@@ -921,8 +921,9 @@ class Collector:
                         errors.append(platforms.PLATFORMS[platform] + '搜索：' + (str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'))
                         break
 
-                # Auto step-down relaxation loop (20% per round -> 80% / 60% / 40% / 20% / fallback)
+                # Auto step-down relaxation loop (20% per round -> 80% / 60% / 40% / 20% quality floor)
                 # when `low_fan_only` yielded 0 admitted materials on Round 1 while relevant candidates exist.
+                # Never relaxes to 0 thresholds so weak low-interaction videos cannot pollute the pool.
                 if (
                     can_relax_low_fan
                     and kw_plat_admitted == 0
@@ -938,16 +939,15 @@ class Collector:
 
                     deferred_low_fan.sort(key=_deferred_sort_key, reverse=True)
                     per_word_cap = opts.get('per_word_limit', 20)
+                    last_relaxed_rule: dict[str, int | float] | None = None
                     for step in range(1, platforms.LOW_FAN_MAX_RELAX_ROUNDS + 1):
                         round_num = step + 1
-                        is_fallback = step >= platforms.LOW_FAN_MAX_RELAX_ROUNDS
-                        relax_pct = 100 if is_fallback else step * platforms.LOW_FAN_RELAX_STEP_PCT
+                        is_fallback = False
+                        relax_pct = step * platforms.LOW_FAN_RELAX_STEP_PCT
                         round_opts, relaxed_rule = platforms.relaxed_opts_for_round(platform, opts, step)
-                        round_desc = (
-                            f"第 {round_num} 轮（放开低粉指标兜底）"
-                            if is_fallback
-                            else f"第 {round_num} 轮（指标降低 {relax_pct}%）"
-                        )
+                        last_relaxed_rule = relaxed_rule
+                        floor_suffix = ' · 质量底线' if step == platforms.LOW_FAN_MAX_RELAX_ROUNDS else ''
+                        round_desc = f"第 {round_num} 轮（指标降低 {relax_pct}%{floor_suffix}）"
                         self.progress(
                             progress=f"{platforms.PLATFORMS[platform]} · {keyword}：第 {round_num - 1} 轮未找到素材，自动进入{round_desc}筛选…"
                         )
@@ -1038,6 +1038,9 @@ class Collector:
                             kw_stat['low_fan_relax_pct'] = relax_pct
                             kw_stat['low_fan_effective_rule'] = relaxed_rule
                             break
+                    if kw_plat_admitted == 0 and last_relaxed_rule is not None:
+                        kw_stat['low_fan_floor_exhausted'] = True
+                        kw_stat['low_fan_effective_rule'] = last_relaxed_rule
 
                 if attempts >= opts['max_videos'] and len(platform_materials) >= opts['max_videos']:
                     break

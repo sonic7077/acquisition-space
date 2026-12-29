@@ -970,19 +970,23 @@ def test_low_fan_relax_rule_20_percent_progression():
     from backend.app.integrations.platforms import relax_low_fan_rule
 
     base = {'min_likes': 500, 'min_comments': 15, 'max_followers': 30000, 'min_like_fan_ratio': 0.1}
-    assert relax_low_fan_rule(base, 0) == {'min_likes': 500, 'min_comments': 15, 'max_followers': 30000, 'min_like_fan_ratio': 0.1}
-    assert relax_low_fan_rule(base, 1) == {'min_likes': 400, 'min_comments': 12, 'max_followers': 36000, 'min_like_fan_ratio': 0.08}
-    assert relax_low_fan_rule(base, 2) == {'min_likes': 300, 'min_comments': 9, 'max_followers': 42000, 'min_like_fan_ratio': 0.06}
-    assert relax_low_fan_rule(base, 3) == {'min_likes': 200, 'min_comments': 6, 'max_followers': 48000, 'min_like_fan_ratio': 0.04}
-    assert relax_low_fan_rule(base, 4) == {'min_likes': 100, 'min_comments': 3, 'max_followers': 54000, 'min_like_fan_ratio': 0.02}
-    assert relax_low_fan_rule(base, 5) == {'min_likes': 0, 'min_comments': 0, 'max_followers': 0, 'min_like_fan_ratio': 0.0}
+    assert relax_low_fan_rule(base, 0, 'douyin') == {'min_likes': 500, 'min_comments': 15, 'max_followers': 30000, 'min_like_fan_ratio': 0.1}
+    assert relax_low_fan_rule(base, 1, 'douyin') == {'min_likes': 400, 'min_comments': 12, 'max_followers': 36000, 'min_like_fan_ratio': 0.08}
+    assert relax_low_fan_rule(base, 2, 'douyin') == {'min_likes': 300, 'min_comments': 9, 'max_followers': 42000, 'min_like_fan_ratio': 0.06}
+    assert relax_low_fan_rule(base, 3, 'douyin') == {'min_likes': 200, 'min_comments': 6, 'max_followers': 48000, 'min_like_fan_ratio': 0.04}
+    # Round 5 (step=4) stops at the 20% quality floor; step>=4 NEVER drops to 0.
+    assert relax_low_fan_rule(base, 4, 'douyin') == {'min_likes': 100, 'min_comments': 3, 'max_followers': 54000, 'min_like_fan_ratio': 0.02}
+    assert relax_low_fan_rule(base, 5, 'douyin') == {'min_likes': 100, 'min_comments': 3, 'max_followers': 54000, 'min_like_fan_ratio': 0.02}
+    # Even if admin lowers Douyin base likes to 200, relaxation still enforces the 100-like quality floor.
+    custom = {'min_likes': 200, 'min_comments': 10, 'max_followers': 20000, 'min_like_fan_ratio': 0.05}
+    assert relax_low_fan_rule(custom, 4, 'douyin') == {'min_likes': 100, 'min_comments': 3, 'max_followers': 36000, 'min_like_fan_ratio': 0.02}
 
 
 def test_low_fan_auto_relaxation_stops_at_first_matching_round_with_zero_duplicate_calls(env):
     app, client, _, _ = env
     # Use default calibrated rules:
-    # - douyin: 500 / 15 / 30000 / 0.10
-    # - wechat_channels: 100 / 5 / 20000 / 0.05
+    # - douyin: 500 / 15 / 30000 / 0.10 (floor at Round 5: 100 / 3 / 54000 / 0.02)
+    # - wechat_channels: 100 / 5 / 20000 / 0.05 (floor at Round 5: 20 / 1 / 36000 / 0.01)
     call_paths: list[str] = []
 
     def handler(req):
@@ -1005,18 +1009,25 @@ def test_low_fan_auto_relaxation_stops_at_first_matching_round_with_zero_duplica
                         'statistics': {'digg_count': 120, 'comment_count': 4},
                         'video': {'duration': 60000},
                     }},
+                    # Weak low-interaction video (24 likes / 1 comment) -> must NEVER be admitted
+                    {'aweme_info': {
+                        'aweme_id': 'dy-weak', 'desc': '重疾险普通介绍',
+                        'author': {'uid': 'u-weak', 'nickname': '弱水博主'},
+                        'statistics': {'digg_count': 24, 'comment_count': 1},
+                        'video': {'duration': 60000},
+                    }},
                 ],
                 'has_more': 0,
             }})
         if path.endswith('fetch_search_videos'):
             return httpx.Response(200, json={'code': 200, 'data': {
                 'items': [
-                    {'title': '重疾险视频号长尾分享', 'exportId': 'exp/fallback', 'docID': 9001, 'jumpInfo': {'extInfo': {'feedNonceId': 9002}}},
+                    {'title': '重疾险视频号长尾分享', 'exportId': 'exp/weak', 'docID': 9001, 'jumpInfo': {'extInfo': {'feedNonceId': 9002}}},
                 ],
                 'continue_flag': False,
             }})
         if path.endswith('fetch_video_detail'):
-            # Low engagement (12 likes, 1 comment) -> fails Rounds 1..5, admitted at Round 6 fallback with ZERO duplicate detail calls!
+            # Low engagement (12 likes, 1 comment) -> below WeChat Channels Round 5 quality floor (20 likes) -> MUST BE REJECTED!
             return httpx.Response(200, json={'code': 200, 'data': {
                 'id': 9001, 'username': 'wx_fb@finder', 'nickname': '视频号新号', 'title': '重疾险视频号长尾分享',
                 'like_count': 12, 'comment_count': 1, 'create_time': 1770000000,
@@ -1030,6 +1041,7 @@ def test_low_fan_auto_relaxation_stops_at_first_matching_round_with_zero_duplica
             payload = resp.json()
             payload['data']['data'][0]['aweme_info']['author']['follower_count'] = 4800  # 310/4800 = 0.0646 >= 0.06
             payload['data']['data'][1]['aweme_info']['author']['follower_count'] = 3000  # 120/3000 = 0.04
+            payload['data']['data'][2]['aweme_info']['author']['follower_count'] = 1966  # 24/1966 = 0.012
             return httpx.Response(200, json=payload)
         return resp
 
@@ -1052,8 +1064,9 @@ def test_low_fan_auto_relaxation_stops_at_first_matching_round_with_zero_duplica
     assert call_paths.count('/api/v1/wechat_channels/v2/fetch_video_detail') == 1
 
     mats = client.get('/api/records/materials').json()
-    assert {m['platform_id'] for m in mats} == {'dy-r3', '9001'}  # dy-r5 NOT admitted because Round 3 stopped cleanly!
-    assert run['skipped_by_filter'] == 1  # only dy-r5 remains filtered out
+    # Only dy-r3 is admitted: dy-r5 skipped because Round 3 stopped cleanly; dy-weak (24 likes) & wx 9001 (12 likes) rejected by quality floor!
+    assert {m['platform_id'] for m in mats} == {'dy-r3'}
+    assert run['skipped_by_filter'] == 3
 
     relaxations = {rx['platform_key']: rx for rx in (run.get('low_fan_relaxations') or [])}
     assert relaxations['douyin']['round'] == 3
@@ -1061,11 +1074,9 @@ def test_low_fan_auto_relaxation_stops_at_first_matching_round_with_zero_duplica
     assert relaxations['douyin']['is_fallback'] is False
     assert relaxations['douyin']['admitted'] == 1
     assert relaxations['douyin']['effective_rule'] == {'min_likes': 300, 'min_comments': 9, 'max_followers': 42000, 'min_like_fan_ratio': 0.06}
-
-    assert relaxations['wechat_channels']['round'] == 6
-    assert relaxations['wechat_channels']['relax_pct'] == 100
-    assert relaxations['wechat_channels']['is_fallback'] is True
-    assert relaxations['wechat_channels']['admitted'] == 1
+    assert 'wechat_channels' not in relaxations
+    kw_stats = run.get('keyword_stats') or []
+    assert any(st.get('low_fan_floor_exhausted') is True for st in kw_stats)
 
 
 def test_low_fan_auto_relaxation_widens_max_followers_on_enriched_general_search(env):

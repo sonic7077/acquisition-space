@@ -643,3 +643,46 @@ def database(path):
 
 def as_record(row):
     return {**row.payload, 'id': row.id, 'ip_id': row.ip_id, 'created_at': row.created_at, 'updated_at': row.updated_at}
+
+
+def resolve_live_material_draft_counts(db) -> dict[str, int]:
+    """Return {material_id: live_draft_count} including derivative drafts via parent/root_draft_id."""
+    from sqlalchemy import func, select
+
+    rows = db.execute(
+        select(
+            Record.id,
+            func.json_extract(Record.payload, '$.material_id'),
+            func.json_extract(Record.payload, '$.parent_draft_id'),
+            func.json_extract(Record.payload, '$.root_draft_id'),
+        ).where(
+            Record.kind == 'drafts',
+            func.json_extract(Record.payload, '$.deleted_at').is_(None),
+        )
+    ).all()
+    meta: dict[str, tuple[str, str, str]] = {
+        str(did): (
+            str(mid or '').strip(),
+            str(pid or '').strip(),
+            str(rid or '').strip(),
+        )
+        for did, mid, pid, rid in rows
+    }
+    counts: dict[str, int] = {}
+    for did in meta:
+        cur = did
+        visited: set[str] = set()
+        resolved_mid = ''
+        while cur and cur not in visited and len(visited) < 8:
+            visited.add(cur)
+            entry = meta.get(cur)
+            if not entry:
+                break
+            mid, pid, rid = entry
+            if mid:
+                resolved_mid = mid
+                break
+            cur = pid or rid
+        if resolved_mid:
+            counts[resolved_mid] = counts.get(resolved_mid, 0) + 1
+    return counts

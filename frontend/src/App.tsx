@@ -794,7 +794,7 @@ export default function App() {
   const title = page === "users" && me.role === "leader" ? "数据分享" : (ALL.find((r) => r[0] === page)?.[1] as string) || "工作台";
   const pageHeading = page === "assets" ? "待发布内容" : title;
   const group = ACTIVE_GROUPS.find((g) => g.items.some((i) => i[0] === page))?.name;
-  const ctx = { me, version, run, go, notify, can };
+  const ctx = { me, version, run, go, notify, can, refresh };
   const expiredAccountsCount = Number(accountHealth.expired_operable_count || 0);
   const localNodeReadyForScan =
     localNodeState.status === "local_ready" ||

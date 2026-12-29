@@ -767,5 +767,82 @@ def test_transcript_queue_progress_in_notifications_with_isolation(tmp_path):
         assert all(i['material_id'] != 'mat-admin-only' for i in tq['items'])
 
 
+def test_material_lifecycle_single_source_of_truth_and_regression_guard(tmp_path):
+    """Materials with live drafts (including derivative chains) must stay `adopted`, never bounce back to `new`/`pending_rewrite`,
+    and stay in sync across GET /records/materials, PATCH /records/materials/{id}, startup reconciliation, and /notifications."""
+    import time as _time
+
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        admin = _login(client, 'admin', 'admin')
+        with app.state.Session() as db:
+            # 1) Pure candidate material (`new`, 0 drafts)
+            db.add(Record(id='m-new', kind='materials', owner_id=admin['id'], payload={'title': '新选题', 'status': 'new'}))
+            # 2) Pure pending_rewrite material (`pending_rewrite`, 0 drafts)
+            db.add(Record(id='m-pend', kind='materials', owner_id=admin['id'], payload={'title': '待处理对标', 'status': 'pending_rewrite'}))
+            # 3) Desynced material stuck in `new` even though it has a live draft + derivative draft
+            db.add(Record(id='m-desync-new', kind='materials', owner_id=admin['id'], payload={'title': '失步新素材', 'status': 'new'}))
+            db.add(Record(id='d-root-1', kind='drafts', owner_id=admin['id'], payload={'title': '母稿1', 'material_id': 'm-desync-new', 'body': '正文'}))
+            db.add(Record(id='d-child-1', kind='drafts', owner_id=admin['id'], payload={'title': '衍生图文1', 'parent_draft_id': 'd-root-1', 'body': '图文'}))
+            # 4) Desynced material stuck in `pending_rewrite` with a live draft
+            db.add(Record(id='m-desync-pend', kind='materials', owner_id=admin['id'], payload={'title': '失步待处理', 'status': 'pending_rewrite'}))
+            db.add(Record(id='d-root-2', kind='drafts', owner_id=admin['id'], payload={'title': '母稿2', 'material_id': 'm-desync-pend', 'body': '正文'}))
+            # 5) Adopted material with active transcript queue item -> must route to `pending-materials`
+            db.add(Record(id='m-adopted-tr', kind='materials', owner_id=admin['id'], payload={'title': '已采纳转写中', 'status': 'adopted'}))
+            db.add(Record(
+                id='tr-adopted', kind='material_transcript', owner_id=admin['id'],
+                payload={'material_id': 'm-adopted-tr', 'status': 'running', 'progress': 50, 'lease_until': _time.time() + 300},
+            ))
+            db.commit()
+
+        # GET /api/records/materials attaches authoritative draft_count and normalizes desynced statuses
+        mats = {m['id']: m for m in client.get('/api/records/materials').raise_for_status().json()}
+        assert mats['m-new']['status'] == 'new'
+        assert mats['m-new']['draft_count'] == 0
+        assert mats['m-pend']['status'] == 'pending_rewrite'
+        assert mats['m-pend']['draft_count'] == 0
+        assert mats['m-desync-new']['status'] == 'adopted'
+        assert mats['m-desync-new']['draft_count'] == 2  # root + derivative
+        assert mats['m-desync-pend']['status'] == 'adopted'
+        assert mats['m-desync-pend']['draft_count'] == 1
+
+        # /api/notifications counts ONLY true pending_rewrite with 0 drafts, and routes adopted transcript to pending-materials
+        notif = client.get('/api/notifications?limit=40').raise_for_status().json()
+        assert notif['pending_materials']['count'] == 1
+        tq_items = {i['material_id']: i for i in notif['transcript_queue']['items']}
+        assert tq_items['m-adopted-tr']['page'] == 'pending-materials'
+
+        # PATCH guard: attempting to regress a material with live drafts to `new` or `pending_rewrite` stays `adopted`
+        r1 = client.patch('/api/records/materials/m-desync-new', json={'status': 'new'}).raise_for_status().json()
+        assert r1['status'] == 'adopted'
+        assert r1['draft_count'] == 2
+        r2 = client.patch('/api/records/materials/m-desync-pend', json={'status': 'pending_rewrite'}).raise_for_status().json()
+        assert r2['status'] == 'adopted'
+        assert r2['draft_count'] == 1
+
+        # Excluding is allowed; restoring from `excluded` with live drafts restores to `adopted` (never `new`)
+        r3 = client.patch('/api/records/materials/m-desync-new', json={'status': 'excluded'}).raise_for_status().json()
+        assert r3['status'] == 'excluded'
+        r4 = client.patch('/api/records/materials/m-desync-new', json={'status': 'new'}).raise_for_status().json()
+        assert r4['status'] == 'adopted'
+
+        # Meanwhile a draft-free pending material can still move freely back to `new`
+        r5 = client.patch('/api/records/materials/m-pend', json={'status': 'new'}).raise_for_status().json()
+        assert r5['status'] == 'new'
+        assert client.get('/api/notifications?limit=40').raise_for_status().json()['pending_materials']['count'] == 0
+
+    # Startup reconciliation persists `adopted` for any `new` or `pending_rewrite` rows with live drafts
+    with app.state.Session() as db:
+        m = db.get(Record, 'm-desync-new')
+        m.payload = {**m.payload, 'status': 'new'}
+        m2 = db.get(Record, 'm-desync-pend')
+        m2.payload = {**m2.payload, 'status': 'pending_rewrite'}
+        db.commit()
+    app2 = create_app(tmp_path)
+    with app2.state.Session() as db:
+        assert db.get(Record, 'm-desync-new').payload['status'] == 'adopted'
+        assert db.get(Record, 'm-desync-pend').payload['status'] == 'adopted'
+
+
 
 

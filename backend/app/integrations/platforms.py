@@ -32,53 +32,76 @@ _LOW_FAN_LIMITS: dict[str, tuple[float, float, str, bool]] = {
     'min_like_fan_ratio': (0.0, 1000.0, '最低赞/粉比', False),
 }
 LOW_FAN_RELAX_STEP_PCT: int = 20
-LOW_FAN_MAX_RELAX_ROUNDS: int = 5  # Round 1=100%, Round 2=80% (-20%), Round 3=60% (-40%), Round 4=40% (-60%), Round 5=20% (-80%), Round 6=0% (fallback)
+LOW_FAN_MAX_RELAX_ROUNDS: int = 4  # Round 1=100%, Round 2=80% (-20%), Round 3=60% (-40%), Round 4=40% (-60%), Round 5=20% (-80% quality floor; never relaxes to 0)
+# Minimum engagement floor enforced during auto-relaxation so weak low-interaction videos
+# (e.g. 17-24 likes / 1 comment) are never admitted into the viral material pool.
+LOW_FAN_MIN_QUALITY_FLOOR: dict[str, dict[str, int | float]] = {
+    'douyin': {'min_likes': 100, 'min_comments': 3, 'min_like_fan_ratio': 0.02},
+    'xiaohongshu': {'min_likes': 30, 'min_comments': 2, 'min_like_fan_ratio': 0.016},
+    'wechat_channels': {'min_likes': 20, 'min_comments': 1, 'min_like_fan_ratio': 0.01},
+}
 
 
-def relax_low_fan_rule(rule: dict[str, int | float], step: int) -> dict[str, int | float]:
-    """Relax one platform's low-fan viral rule by `step * 20%` until a match is found.
+def relax_low_fan_rule(
+    rule: dict[str, int | float],
+    step: int,
+    platform: str | None = None,
+) -> dict[str, int | float]:
+    """Relax one platform's low-fan viral rule by `step * 20%`, capped at 20% floor (never 0).
 
-    - Lower bounds (`min_likes`, `min_comments`, `min_like_fan_ratio`) reduce by 20% per step.
-    - Upper bound (`max_followers`, when > 0) widens by +20% per step, becoming unlimited (0) on the final fallback round.
+    - Lower bounds (`min_likes`, `min_comments`, `min_like_fan_ratio`) reduce by 20% per step,
+      stopping at Round 5 (20%) and never dropping below the platform quality floor (when configured > 0).
+    - Upper bound (`max_followers`, when > 0) widens by +20% per step up to 180% (+80%), never becoming unlimited.
     """
-    if step <= 0:
-        return {
-            'min_likes': int(rule.get('min_likes') or 0),
-            'min_comments': int(rule.get('min_comments') or 0),
-            'max_followers': int(rule.get('max_followers') or 0),
-            'min_like_fan_ratio': round(float(rule.get('min_like_fan_ratio') or 0.0), 4),
-        }
-    if step >= LOW_FAN_MAX_RELAX_ROUNDS:
-        return {'min_likes': 0, 'min_comments': 0, 'max_followers': 0, 'min_like_fan_ratio': 0.0}
-    pct_down = max(0, 100 - LOW_FAN_RELAX_STEP_PCT * step)
-    pct_up = 100 + LOW_FAN_RELAX_STEP_PCT * step
     base_likes = int(rule.get('min_likes') or 0)
     base_cmts = int(rule.get('min_comments') or 0)
     base_fans = int(rule.get('max_followers') or 0)
     base_ratio = float(rule.get('min_like_fan_ratio') or 0.0)
+    if step <= 0:
+        return {
+            'min_likes': base_likes,
+            'min_comments': base_cmts,
+            'max_followers': base_fans,
+            'min_like_fan_ratio': round(base_ratio, 4),
+        }
+    clamped_step = min(int(step), LOW_FAN_MAX_RELAX_ROUNDS)
+    pct_down = max(LOW_FAN_RELAX_STEP_PCT, 100 - LOW_FAN_RELAX_STEP_PCT * clamped_step)
+    pct_up = 100 + LOW_FAN_RELAX_STEP_PCT * clamped_step
+    floor = LOW_FAN_MIN_QUALITY_FLOOR.get(platform or '') or {}
+
+    likes = (base_likes * pct_down) // 100
+    if base_likes > 0 and floor.get('min_likes'):
+        likes = max(likes, min(base_likes, int(floor['min_likes'])))
+    cmts = (base_cmts * pct_down) // 100
+    if base_cmts > 0 and floor.get('min_comments'):
+        cmts = max(cmts, min(base_cmts, int(floor['min_comments'])))
+    ratio = round(base_ratio * pct_down / 100.0, 4)
+    if base_ratio > 0 and floor.get('min_like_fan_ratio'):
+        ratio = max(ratio, min(base_ratio, float(floor['min_like_fan_ratio'])))
     return {
-        'min_likes': (base_likes * pct_down) // 100,
-        'min_comments': (base_cmts * pct_down) // 100,
+        'min_likes': likes,
+        'min_comments': cmts,
         'max_followers': ((base_fans * pct_up) + 50) // 100 if base_fans > 0 else 0,
-        'min_like_fan_ratio': round(base_ratio * pct_down / 100.0, 4),
+        'min_like_fan_ratio': round(ratio, 4),
     }
 
 
 def relaxed_opts_for_round(platform: str, opts: dict | None, step: int) -> tuple[dict, dict[str, int | float]]:
-    """Return a copy of `opts` with `platform`'s low-fan thresholds relaxed by `step * 20%`."""
+    """Return a copy of `opts` with `platform`'s low-fan thresholds relaxed by `step * 20%` (capped at quality floor)."""
     base_opts = dict(opts or {})
     all_rules = low_fan_rules_for({'low_fan_rules': base_opts.get('low_fan_rules')})
     base_rule = all_rules.get(platform) or DEFAULT_LOW_FAN_RULES['douyin']
-    relaxed_rule = relax_low_fan_rule(base_rule, step)
-    pct_down = 0 if step >= LOW_FAN_MAX_RELAX_ROUNDS else max(0, 100 - LOW_FAN_RELAX_STEP_PCT * step)
-    pct_up = 0 if step >= LOW_FAN_MAX_RELAX_ROUNDS else 100 + LOW_FAN_RELAX_STEP_PCT * step
+    relaxed_rule = relax_low_fan_rule(base_rule, step, platform=platform)
+    clamped_step = max(0, min(int(step), LOW_FAN_MAX_RELAX_ROUNDS))
+    pct_down = 100 if clamped_step == 0 else max(LOW_FAN_RELAX_STEP_PCT, 100 - LOW_FAN_RELAX_STEP_PCT * clamped_step)
+    pct_up = 100 + LOW_FAN_RELAX_STEP_PCT * clamped_step
     base_opts['low_fan_rules'] = {**all_rules, platform: relaxed_rule}
     if base_opts.get('filter_min_likes'):
         base_opts['filter_min_likes'] = (int(base_opts['filter_min_likes']) * pct_down) // 100
     if base_opts.get('filter_min_comments'):
         base_opts['filter_min_comments'] = (int(base_opts['filter_min_comments']) * pct_down) // 100
     if base_opts.get('filter_max_followers'):
-        base_opts['filter_max_followers'] = 0 if step >= LOW_FAN_MAX_RELAX_ROUNDS else ((int(base_opts['filter_max_followers']) * pct_up) + 50) // 100
+        base_opts['filter_max_followers'] = ((int(base_opts['filter_max_followers']) * pct_up) + 50) // 100
     return base_opts, relaxed_rule
 
 
@@ -157,7 +180,7 @@ _INSURANCE_CRITICAL: tuple[str, ...] = (
     '少儿重疾险', '成人重疾险', '重疾险', '少儿重疾', '重疾', '重大疾病险', '重大疾病', '大病险',
 )
 _INSURANCE_ACCIDENT: tuple[str, ...] = (
-    '少儿意外险', '成人意外险', '老人意外险', '综合意外险', '意外伤害险', '意外险', '意外保障', '意外医疗',
+    '少儿意外险', '儿童意外险', '成人意外险', '老人意外险', '综合意外险', '意外伤害险', '意外险', '意外保障', '意外医疗',
 )
 _INSURANCE_CANCER: tuple[str, ...] = ('防癌医疗险', '防癌医疗', '防癌险')
 _INSURANCE_SAVINGS: tuple[str, ...] = (
@@ -220,7 +243,7 @@ _DOMAIN_TERMS: tuple[str, ...] = tuple(sorted({
     '税优商业健康险', '增额终身寿险', '增额终身寿',
     '税优健康险', '税优医疗险', '税优护理险', '税优重疾险',
     '百万医疗险', '长期医疗险', '商业医疗险', '高端医疗险', '中端医疗险', '小额医疗险', '意外医疗险',
-    '少儿重疾险', '成人重疾险', '少儿意外险', '成人意外险', '老人意外险', '综合意外险', '意外伤害险',
+    '少儿重疾险', '成人重疾险', '少儿意外险', '儿童意外险', '成人意外险', '老人意外险', '综合意外险', '意外伤害险',
     '防癌医疗险', '养老年金险', '重大疾病险', '商业养老险',
     '商业保险', '百万医疗', '长期医疗', '中端医疗', '高端医疗', '小额医疗', '防癌医疗',
     '少儿重疾', '重大疾病', '定期寿险', '终身寿险', '养老年金', '健康告知', '带病投保',
