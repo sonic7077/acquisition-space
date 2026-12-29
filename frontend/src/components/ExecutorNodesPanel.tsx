@@ -11,8 +11,9 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { api, notifyExecutorNodesUpdated, post, probeLocalAgentHealth, rememberLocalAgentPort, type Row } from "../api";
-import { Card, Field, Modal, Notice } from "./ui";
+import { Card, Modal, Notice } from "./ui";
 import AgentDeployModal from "./AgentDeployModal";
+import AgentUpgradeModal from "./AgentUpgradeModal";
 import NodeCommandsModal from "./NodeCommandsModal";
 import VcatOnboardingCard from "./VcatOnboardingCard";
 import { useLocalNodeStatus } from "./LocalNodeDeployBanner";
@@ -952,68 +953,25 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
         </Modal>
       )}
 
-      {upgradeModal && (() => {
-        const currentOs =
-          OS_OPTIONS.some((o) => o.key === upgradeModal.plan.os_key)
-            ? String(upgradeModal.plan.os_key)
-            : "macos_arm64";
-        const installerMeta: Row | null =
-          upgradeModal.plan.installer ||
-          upgradeModal.plan.installers?.[currentOs] ||
-          null;
-        return (
-          <Modal
-            title="升级本机执行端"
-            onClose={() => setUpgradeModal(null)}
-          >
-            <div style={{ display: "grid", gap: 12 }}>
-              <Notice>{upgradeModal.plan.message}</Notice>
-              <Field label="目标操作系统">
-                <select
-                  value={currentOs}
-                  disabled={upgradingId === upgradeModal.node.id}
-                  onChange={(e) => triggerUpgrade(upgradeModal.node, e.target.value)}
-                >
-                  {OS_OPTIONS.map((opt) => (
-                    <option key={opt.key} value={opt.key}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-              <div style={{ display: "grid", gap: 8 }}>
-                {installerMeta?.available ? (
-                  <>
-                    <div className="button-row" style={{ flexWrap: "wrap" }}>
-                      <a
-                        className="button-link primary"
-                        href={installerMeta.download_url}
-                        download={installerMeta.filename || undefined}
-                      >
-                        <Download size={14} />
-                        下载最新版安装包（{installerMeta.filename}
-                        {installerMeta.size_bytes ? ` · ${formatInstallerBytes(installerMeta.size_bytes)}` : ""}）
-                      </a>
-                    </div>
-                    <small className="muted">
-                      目标版本 v{installerMeta.version || upgradeModal.plan.target_version || latestVersion} · 双击覆盖安装即可，自动保留原配对凭据与访问令牌，无需重新配对。
-                    </small>
-                  </>
-                ) : (
-                  <span className="badge warn">
-                    当前服务端尚未同步 {installerMeta?.filename || "该系统新版图形安装包"}，请联系管理员完成部署同步后再下载安装
-                  </span>
-                )}
-              </div>
-              <div className="modal-actions">
-                <button type="button" onClick={() => setUpgradeModal(null)}>
-                  关闭
-                </button>
-              </div>
-            </div>
-          </Modal>
-        );
-      })()}
+      {upgradeModal && (
+        <AgentUpgradeModal
+          node={upgradeModal.node}
+          plan={upgradeModal.plan}
+          latestVersion={latestVersion}
+          switchingOs={upgradingId === upgradeModal.node.id}
+          onChangeOs={(nextOs) => triggerUpgrade(upgradeModal.node, nextOs)}
+          onClose={() => setUpgradeModal(null)}
+          onNotify={ctx.notify}
+          onUpgraded={(next) => {
+            if (next) {
+              setData(next);
+              onChanged?.(next);
+            } else {
+              void fetchLatest();
+            }
+          }}
+        />
+      )}
       {commandsModalNode && (
         <NodeCommandsModal
           nodeId={commandsModalNode.id}
