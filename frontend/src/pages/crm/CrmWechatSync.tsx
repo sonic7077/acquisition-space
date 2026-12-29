@@ -393,7 +393,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
       if (timeMode === "since_date" && clampedSince !== sinceDate) {
         setSinceDate(clampedSince);
       }
-      const targetDir = saveDir.trim() || wbStatus?.default_suggested_dir || "";
+      const targetDir = saveDir.trim();
 
       const nextCfg = await put("/crm/wechat-sync/config", {
         ...(targetDir ? { local_export_dir: targetDir } : {}),
@@ -488,7 +488,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         if (String(st.os_platform || "").startsWith("win")) setClientOs("windows");
         else if (st.os_platform === "darwin") setClientOs("macos");
         if (st.saved_archive_dir) setSaveDir((cur) => cur || st.saved_archive_dir);
-        else if (st.default_suggested_dir) setSaveDir((cur) => cur || st.default_suggested_dir);
         return;
       } catch {
         // fall through to desktop agent
@@ -506,7 +505,6 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         if (String(st.os_platform || "").startsWith("win")) setClientOs("windows");
         else if (st.os_platform === "darwin") setClientOs("macos");
         if (st.saved_archive_dir) setSaveDir((cur) => cur || st.saved_archive_dir);
-        else if (st.default_suggested_dir) setSaveDir((cur) => cur || st.default_suggested_dir);
         return;
       } catch {
         // fall through
@@ -641,9 +639,13 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
   }
 
   async function handleOneClickInstallSkill() {
+    const targetDir = saveDir.trim();
+    if (!targetDir) {
+      c.notify("请先在上方自行选择或新建微信记录导出目录，再安装 / 更新 Skill");
+      return;
+    }
     setInstallingSkill(true);
     try {
-      const targetDir = saveDir.trim() || wbStatus?.default_suggested_dir || "";
       if (bridgeSource === "local_host") {
         const res = await post("/crm/wechat-sync/local-host/install-skills", {
           archive_dir: targetDir,
@@ -729,9 +731,25 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
         return;
       }
       if (!res.cancelled && res.path) {
-        setSaveDir(res.path);
-        await put("/crm/wechat-sync/config", { local_export_dir: res.path }).catch(() => {});
-        c.notify(`已设定微信聊天导出目录：${res.path}`);
+        const picked = String(res.path).trim();
+        setSaveDir(picked);
+        const nextCfg = await put("/crm/wechat-sync/config", { local_export_dir: picked }).catch(() => null);
+        if (nextCfg) setCfg(nextCfg);
+        const reloadRes = await triggerLocalSkillReload(
+          {
+            tags: selectedTags,
+            time_mode: timeMode,
+            lookback_days: lookbackDays,
+            export_since_date: timeMode === "since_date" ? (sinceDate > todayDate ? todayDate : sinceDate) : "",
+            auto_push_after_export: true,
+          },
+          picked,
+        );
+        c.notify(
+          reloadRes.reloaded
+            ? `已设定导出目录并通知 Skill 重新读取：${picked}`
+            : `已设定微信聊天导出目录：${picked}`,
+        );
       }
     } catch (e) {
       c.notify(getError(e));
@@ -987,6 +1005,20 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             <strong>{wbStatus?.os_label || osDisplay}</strong>
             <small>{tileOsPassed ? "已检测到本地 WorkBuddy 客户端" : "未检测到本机 WorkBuddy 客户端，请先安装并启动 WorkBuddy"}</small>
           </div>
+          <div className={`wb-status-tile ${tileDirPassed ? "is-passed" : "is-pending"}`} data-testid="wb-tile-dir">
+            <div className="wb-status-tile-head">
+              <span className="wb-status-label">
+                <FolderOpen size={14} /> 约定共享文件夹
+              </span>
+              <span className={`wb-status-badge ${tileDirPassed ? "is-passed" : "is-pending"}`}>
+                {tileDirPassed ? "✓ 已通过" : "待自行选择"}
+              </span>
+            </div>
+            <strong>{tileDirPassed ? "已指定导出目录" : "请自行选择目录"}</strong>
+            <small style={{ wordBreak: "break-all" }}>
+              {saveDir.trim() || "请在下方点击「弹窗选择 / 新建目录」自行选择"}
+            </small>
+          </div>
           <div className={`wb-status-tile ${tileSkillPassed ? "is-passed" : "is-pending"}`} data-testid="wb-tile-skill">
             <div className="wb-status-tile-head">
               <span className="wb-status-label">
@@ -1004,20 +1036,8 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                   : "待一键安装到 WorkBuddy"}
             </strong>
             <small>
-              内置 wechat-4x-decrypt v{decryptVersion || decryptTargetVersion} · 语音转写 / 图片解密 / 十类文件归档
+              内置 wechat-4x-decrypt v{decryptVersion || decryptTargetVersion} · 语音转写 / 图片解密 / 压缩包解压 / 十类归档
             </small>
-          </div>
-          <div className={`wb-status-tile ${tileDirPassed ? "is-passed" : "is-pending"}`} data-testid="wb-tile-dir">
-            <div className="wb-status-tile-head">
-              <span className="wb-status-label">
-                <FolderOpen size={14} /> 约定共享文件夹
-              </span>
-              <span className={`wb-status-badge ${tileDirPassed ? "is-passed" : "is-pending"}`}>
-                {tileDirPassed ? "✓ 已通过" : "待选择"}
-              </span>
-            </div>
-            <strong>{tileDirPassed ? "已指定导出目录" : "待选择目录"}</strong>
-            <small style={{ wordBreak: "break-all" }}>{saveDir || wbStatus?.default_suggested_dir || "请在下方选择或填写目录"}</small>
           </div>
           <div className={`wb-status-tile ${tileBridgePassed ? "is-passed" : "is-pending"}`} data-testid="wb-tile-bridge">
             <div className="wb-status-tile-head">
@@ -1039,11 +1059,76 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
           </div>
         </div>
 
+        {/* User-chosen export directory — placed right after system detection and directly above Skill install/update */}
+        <div
+          className="wb-cmd-block"
+          data-testid="wb-export-dir-block"
+          style={{
+            marginTop: 12,
+            marginBottom: 12,
+            borderColor: tileDirPassed ? "#bbf7d0" : "#fcd34d",
+            background: tileDirPassed ? "#f8fafc" : "#fffbeb",
+          }}
+        >
+          <div className="wb-cmd-step-title">
+            <FolderOpen size={15} style={{ color: tileDirPassed ? "#0f766e" : "#b45309", flexShrink: 0 }} />
+            <span>指定微信记录保存文件夹（由你自行选择，WorkBuddy 将导出到这里并自动增量导入 CRM）</span>
+          </div>
+          <div className="wb-dir-picker-row">
+            <input
+              value={saveDir}
+              onChange={(e) => setSaveDir(e.target.value)}
+              onBlur={async () => {
+                const trimmed = saveDir.trim();
+                if (trimmed && trimmed !== (cfg?.local_export_dir || "")) {
+                  const saved = await persistExportRules({ local_export_dir: trimmed });
+                  if (saved) {
+                    const reloadRes = await triggerLocalSkillReload(
+                      {
+                        tags: selectedTags,
+                        time_mode: timeMode,
+                        lookback_days: lookbackDays,
+                        export_since_date: timeMode === "since_date" ? (sinceDate > todayDate ? todayDate : sinceDate) : "",
+                        auto_push_after_export: true,
+                      },
+                      trimmed,
+                    );
+                    c.notify(
+                      reloadRes.reloaded
+                        ? `已保存导出目录并通知 Skill 重新读取：${trimmed}`
+                        : `已同步最新导出目录至 CRM：${trimmed}`,
+                    );
+                  }
+                }
+              }}
+              placeholder={
+                clientOs === "windows"
+                  ? "请点击右侧「弹窗选择 / 新建目录」自行选择文件夹（例如 D:\\我的微信归档）"
+                  : "请点击右侧「弹窗选择 / 新建目录」自行选择文件夹（例如 /Users/你的用户名/我的微信归档）"
+              }
+            />
+            <button
+              type="button"
+              className="primary"
+              onClick={() => void handlePickDirectory()}
+              disabled={pickingDir}
+              data-testid="wb-pick-dir-btn"
+            >
+              <FolderPlus size={15} /> {pickingDir ? "正在打开弹窗…" : "弹窗选择 / 新建目录"}
+            </button>
+          </div>
+          {!tileDirPassed && (
+            <div style={{ fontSize: 12, color: "#b45309", marginTop: 6 }}>
+              尚未选择导出目录：请先点击右侧「弹窗选择 / 新建目录」自行设定本地保存文件夹，再进行下方 Skill 安装或更新。
+            </div>
+          )}
+        </div>
+
         <div className="wb-installer-bar">
           <div className="wb-installer-copy">
-            <strong>Skill v2.0 极简协作原理（一次配置，终身免改定时指令）：</strong>
+            <strong>Skill v{CRM_SKILL_VERSION} 极简协作原理（一次配置，终身免改定时指令）：</strong>
             <p>
-              全部解密、标签+备注筛选、语音/图片/十类文件归档、增量合并与自动导入 CRM 逻辑均已封装进 <code>crm-wechat-sync</code> 技能；你在页面修改标签、天数或目录后自动同步至 CRM，<strong>WorkBuddy 定时任务只需保存一句话</strong>，无需再粘贴长命令或暴露密钥。
+              全部解密、标签+备注筛选、语音/图片/压缩包解压与十类文件归档、增量合并与自动导入 CRM 逻辑均已封装进 <code>crm-wechat-sync</code> 技能；你在页面修改范围、关键字或目录并确认变更后，Skill 会立即重新读取最新规则，<strong>WorkBuddy 定时任务只需保存一句话</strong>，无需再粘贴长命令或暴露密钥。
             </p>
           </div>
           <div className="wb-installer-actions">
@@ -1074,39 +1159,11 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
       </Card>
 
       {/* Configure Live Sync Rules -> 1-Line WorkBuddy Skill Trigger (Auto-Imports to CRM by Default) */}
-      <Card title="设定导出目录与匹配关键字 → 一句话保存到 WorkBuddy 定时任务">
+      <Card title="设定导出时间范围与匹配关键字 → 一句话保存到 WorkBuddy 定时任务">
         <div className="wb-commander-grid">
           <div className="wb-cmd-block">
             <div className="wb-cmd-step-title">
-              <span className="wb-step-num">1</span> 指定微信记录保存文件夹（WorkBuddy 导出到这里，并自动增量导入 CRM）
-            </div>
-            <div className="wb-dir-picker-row">
-              <input
-                value={saveDir}
-                onChange={(e) => setSaveDir(e.target.value)}
-                onBlur={() => {
-                  const trimmed = saveDir.trim();
-                  if (trimmed && trimmed !== (cfg?.local_export_dir || "")) {
-                    void persistExportRules({ local_export_dir: trimmed }, "已同步最新导出目录至 CRM");
-                  }
-                }}
-                placeholder={clientOs === "windows" ? "例如 D:\\wx_archive" : "例如 /Users/你的用户名/wx_archive"}
-              />
-              <button
-                type="button"
-                className="primary"
-                onClick={() => void handlePickDirectory()}
-                disabled={pickingDir}
-                data-testid="wb-pick-dir-btn"
-              >
-                <FolderPlus size={15} /> {pickingDir ? "正在打开弹窗…" : "弹窗选择 / 新建目录"}
-              </button>
-            </div>
-          </div>
-
-          <div className="wb-cmd-block">
-            <div className="wb-cmd-step-title">
-              <span className="wb-step-num">2</span> 指定每次导出的时间范围与匹配关键字（从微信通讯录「标签 + 备注」模糊匹配个人客户）
+              指定每次导出的时间范围与匹配关键字（从微信通讯录「标签 + 备注」模糊匹配个人客户）
             </div>
             <div className="wb-date-row" style={{ marginBottom: 10 }}>
               <div className="wb-date-quick">
@@ -1341,7 +1398,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
             </pre>
             <div className="crm-row-sub" style={{ margin: 0, fontSize: 12, color: "#0f766e" }}>
               当前生效配置：保存目录{" "}
-              <code>{saveDir || wbStatus?.default_suggested_dir || "~/wx_archive"}</code> · 时间范围{" "}
+              <code>{saveDir.trim() || "尚未选择（请在上方自行选择导出目录）"}</code> · 时间范围{" "}
               <strong>
                 {timeMode === "since_date" ? `从 ${sinceDate} 起` : `最近 ${lookbackDays} 天`}
               </strong>{" "}
