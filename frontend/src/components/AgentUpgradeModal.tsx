@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  AlertTriangle,
   CheckCircle2,
   Download,
+  ExternalLink,
   RefreshCw,
   ShieldAlert,
   Sparkles,
@@ -16,6 +16,12 @@ import {
   rememberLocalAgentPort,
   type Row,
 } from "../api";
+import {
+  buildAgentProtocolUrl,
+  buildHealthFromServerNode,
+  isInsecurePublicHttp,
+  parseIsoTimestampMs,
+} from "../utils/agentDualMode";
 import { Field, Modal, Notice } from "./ui";
 import MacInstallSecurityGuide from "./MacInstallSecurityGuide";
 import VcatOnboardingCard, { resolveVcatStatus } from "./VcatOnboardingCard";
@@ -66,9 +72,15 @@ function isVersionAtLeast(current?: string | null, target?: string | null): bool
   return true;
 }
 
+function isServerNodeOnline(n: Row | null | undefined): boolean {
+  if (!n || n.status === "revoked") return false;
+  return Boolean(n.agent_online === true || n.status === "online" || n.status === "mcp_error");
+}
+
 type Props = {
   node: Row;
   plan: Row;
+  currentUserId?: string;
   latestVersion?: string;
   switchingOs?: boolean;
   onChangeOs: (nextOsKey: string) => void;
@@ -80,6 +92,7 @@ type Props = {
 export default function AgentUpgradeModal({
   node,
   plan,
+  currentUserId,
   latestVersion = "",
   switchingOs = false,
   onChangeOs,
@@ -96,14 +109,17 @@ export default function AgentUpgradeModal({
   const targetVersion = String(
     installerMeta?.version || plan.target_version || latestVersion || "",
   ).trim();
+  const insecureHttp = isInsecurePublicHttp();
 
   const [vcatDownloadUrl, setVcatDownloadUrl] = useState<string>("https://baoteyun.com/vcat");
+  const [protocolScheme, setProtocolScheme] = useState<string>("acq-vcat-agent");
   const [localHealth, setLocalHealth] = useState<Row | null>(null);
   const [localOnline, setLocalOnline] = useState<boolean>(false);
   const [activeLocalPort, setActiveLocalPort] = useState<number>(
     () => Number(node.local_port || getCandidateLocalPorts()[0] || 18899),
   );
   const [serverNode, setServerNode] = useState<Row | null>(null);
+  const [protocolPairedNode, setProtocolPairedNode] = useState<Row | null>(null);
   const [checking, setChecking] = useState<boolean>(false);
   const [checkedAt, setCheckedAt] = useState<string>("");
 
@@ -118,6 +134,10 @@ export default function AgentUpgradeModal({
   const mountedRef = useRef(true);
   const inflightRef = useRef<Promise<void> | null>(null);
   const notifiedUpgradeRef = useRef(false);
+  const protocolTriggeredAtRef = useRef<number>(0);
+  const protocolBaselineIdsRef = useRef<Set<string>>(new Set());
+  const protocolBaselineHbRef = useRef<Map<string, number>>(new Map());
+  const latestNodesListRef = useRef<Row[]>([]);
   const activePortRef = useRef(activeLocalPort);
   activePortRef.current = activeLocalPort;
   const onNotifyRef = useRef(onNotify);
@@ -128,9 +148,9 @@ export default function AgentUpgradeModal({
   useEffect(() => {
     api<Row>("/ops/agent/deploy-config")
       .then((res) => {
-        if (mountedRef.current && res?.vcat_download_url) {
-          setVcatDownloadUrl(String(res.vcat_download_url));
-        }
+        if (!mountedRef.current) return;
+        if (res?.vcat_download_url) setVcatDownloadUrl(String(res.vcat_download_url));
+        if (res?.protocol_scheme) setProtocolScheme(String(res.protocol_scheme));
       })
       .catch(() => {});
   }, []);
@@ -181,9 +201,6 @@ export default function AgentUpgradeModal({
 
         const effectiveLocal = matchedData || foreignFallback?.data || null;
         const effectivePort = matchedData ? matchedPort : foreignFallback?.port || preferredPort;
-
-        let latestServerNode: Row | null = null;
-        let latestNodesPayload: Row | null = null;
         const matchedAppliesToTarget = Boolean(
           matchedData &&
             (!matchedData.paired ||
@@ -196,12 +213,49 @@ export default function AgentUpgradeModal({
             isVersionAtLeast(matchedData?.agent_version, targetVersion),
         );
 
-        if (includeServer || (localReached && !notifiedUpgradeRef.current)) {
+        let latestServerNode: Row | null = null;
+        let latestProtocolNode: Row | null = null;
+        let latestNodesPayload: Row | null = null;
+
+        // Always poll server in non-HTTPS fallback mode or after protocol trigger so detection is immediate.
+        const needServerPoll =
+          includeServer ||
+          (!effectiveLocal && insecureHttp) ||
+          protocolTriggeredAtRef.current > 0 ||
+          (localReached && !notifiedUpgradeRef.current);
+
+        if (needServerPoll) {
           try {
             const nodesRes = await api<Row>("/ops/nodes");
             latestNodesPayload = nodesRes;
             const list: Row[] = Array.isArray(nodesRes?.nodes) ? nodesRes.nodes : [];
+            latestNodesListRef.current = list;
             latestServerNode = list.find((item) => String(item.id) === String(node.id)) || null;
+
+            const triggeredAt = protocolTriggeredAtRef.current;
+            if (triggeredAt > 0) {
+              const ownCandidates = list.filter((item) => {
+                if (!isServerNodeOnline(item)) return false;
+                if (currentUserId && item.owner_user_id && String(item.owner_user_id) !== String(currentUserId)) {
+                  return false;
+                }
+                if (targetVersion && !isVersionAtLeast(item.agent_version, targetVersion)) {
+                  return false;
+                }
+                const id = String(item.id || "");
+                const hbMs = parseIsoTimestampMs(item.last_heartbeat_at);
+                const prevHbMs = protocolBaselineHbRef.current.get(id) || 0;
+                const isNewId = !protocolBaselineIdsRef.current.has(id);
+                const hasFreshHb = hbMs > 0 && (hbMs >= triggeredAt - 5000 || hbMs > prevHbMs);
+                return isNewId || hasFreshHb;
+              });
+              if (ownCandidates.length > 0) {
+                ownCandidates.sort(
+                  (a, b) => parseIsoTimestampMs(b.last_heartbeat_at) - parseIsoTimestampMs(a.last_heartbeat_at),
+                );
+                latestProtocolNode = ownCandidates[0];
+              }
+            }
           } catch {
             // ignore transient server error
           }
@@ -212,19 +266,23 @@ export default function AgentUpgradeModal({
         setLocalHealth(effectiveLocal);
         setLocalOnline(Boolean(effectiveLocal));
         if (latestServerNode) setServerNode(latestServerNode);
+        if (latestProtocolNode) setProtocolPairedNode(latestProtocolNode);
         setCheckedAt(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
 
-        const serverReached = Boolean(
+        const targetServerReached = Boolean(
           latestServerNode &&
-            latestServerNode.status !== "revoked" &&
-            (latestServerNode.agent_online === true ||
-              latestServerNode.status === "online" ||
-              latestServerNode.status === "mcp_error") &&
+            isServerNodeOnline(latestServerNode) &&
             targetVersion &&
             isVersionAtLeast(latestServerNode.agent_version, targetVersion),
         );
+        const protocolServerReached = Boolean(
+          latestProtocolNode &&
+            isServerNodeOnline(latestProtocolNode) &&
+            targetVersion &&
+            isVersionAtLeast(latestProtocolNode.agent_version, targetVersion),
+        );
 
-        if ((localReached || serverReached) && !notifiedUpgradeRef.current) {
+        if ((localReached || targetServerReached || protocolServerReached) && !notifiedUpgradeRef.current) {
           notifiedUpgradeRef.current = true;
           void probeLocalAgentHealth(true, effectivePort);
           if (latestNodesPayload) {
@@ -241,7 +299,10 @@ export default function AgentUpgradeModal({
               });
           }
           const finalVer = String(
-            matchedData?.agent_version || latestServerNode?.agent_version || targetVersion,
+            matchedData?.agent_version ||
+              latestServerNode?.agent_version ||
+              latestProtocolNode?.agent_version ||
+              targetVersion,
           );
           onNotifyRef.current?.(`已检测到本机执行端升级至 v${finalVer}`);
         }
@@ -252,7 +313,7 @@ export default function AgentUpgradeModal({
       inflightRef.current = run;
       return run;
     },
-    [node.id, node.local_port, targetVersion],
+    [currentUserId, insecureHttp, node.id, node.local_port, targetVersion],
   );
 
   useEffect(() => {
@@ -295,32 +356,43 @@ export default function AgentUpgradeModal({
   const localAppliesToUpgrade = Boolean(
     localOnline && !pairedToDifferentServer && !localIsOtherNode,
   );
+  const serverRelayMode = Boolean(!localOnline && insecureHttp);
 
   const localVersion = String(localHealth?.agent_version || "").trim();
-  const serverVersion = String(serverNode?.agent_version || "").trim();
+  const targetServerVersion = String(serverNode?.agent_version || "").trim();
   const localVersionReached = Boolean(
     localAppliesToUpgrade && targetVersion && isVersionAtLeast(localVersion, targetVersion),
   );
-  const serverVersionReached = Boolean(
+  const targetServerVersionReached = Boolean(
     serverNode &&
-      serverNode.status !== "revoked" &&
-      (serverNode.agent_online === true ||
-        serverNode.status === "online" ||
-        serverNode.status === "mcp_error") &&
+      isServerNodeOnline(serverNode) &&
       targetVersion &&
-      isVersionAtLeast(serverVersion, targetVersion),
+      isVersionAtLeast(targetServerVersion, targetVersion),
   );
+  const protocolServerVersionReached = Boolean(
+    protocolPairedNode &&
+      isServerNodeOnline(protocolPairedNode) &&
+      targetVersion &&
+      isVersionAtLeast(protocolPairedNode.agent_version, targetVersion),
+  );
+  const activeServerNode: Row | null = targetServerVersionReached
+    ? serverNode
+    : protocolServerVersionReached
+      ? protocolPairedNode
+      : serverNode;
+  const serverVersionReached = targetServerVersionReached || protocolServerVersionReached;
   const isUpgraded = localVersionReached || serverVersionReached;
   const detectedVersion =
     (localVersionReached ? localVersion : "") ||
-    (serverVersionReached ? serverVersion : "") ||
+    (targetServerVersionReached ? targetServerVersion : "") ||
+    (protocolServerVersionReached ? String(protocolPairedNode?.agent_version || "").trim() : "") ||
     (localAppliesToUpgrade ? localVersion : "") ||
-    serverVersion ||
+    targetServerVersion ||
     String(plan.previous_version || node.agent_version || "").trim();
 
   const fetchOptionalLocalTicket = async (): Promise<string> => {
     try {
-      const targetNodeId = localHealth?.node_id || node.id;
+      const targetNodeId = localHealth?.node_id || activeServerNode?.id || node.id;
       const tRes = (await post(
         "/ops/my-agent/local-ticket",
         targetNodeId ? { node_id: targetNodeId } : {},
@@ -385,10 +457,70 @@ export default function AgentUpgradeModal({
     }
   };
 
+  const triggerProtocolPair = async () => {
+    setPairingBusy(true);
+    setPairMessage("");
+    try {
+      const baselineIds = new Set<string>();
+      const baselineHb = new Map<string, number>();
+      for (const item of latestNodesListRef.current) {
+        const id = String(item.id || "");
+        if (!id) continue;
+        baselineIds.add(id);
+        baselineHb.set(id, parseIsoTimestampMs(item.last_heartbeat_at));
+      }
+      protocolBaselineIdsRef.current = baselineIds;
+      protocolBaselineHbRef.current = baselineHb;
+      protocolTriggeredAtRef.current = Date.now();
+
+      const pair = (await post("/ops/nodes/pair-code", {
+        label: "",
+      })) as Row;
+      const deepLink = buildAgentProtocolUrl(
+        "pair",
+        {
+          server: window.location.origin,
+          code: String(pair.pair_code || ""),
+          mcp_token: mcpTokenInput.trim() || undefined,
+        },
+        protocolScheme,
+      );
+      window.location.href = deepLink;
+      setPairMessage(
+        "已通过本机协议发送连接与配对指令！请在浏览器弹出的确认框中点击「打开获客空间执行端」，3~5 秒内服务端将自动收到新版心跳并更新本弹窗。",
+      );
+      window.setTimeout(() => {
+        void checkStatus(true);
+      }, 3000);
+    } catch (err: any) {
+      setPairMessage(`生成本机协议连接链接失败：${String(err?.message || err)}`);
+    } finally {
+      setPairingBusy(false);
+    }
+  };
+
   const triggerLaunchVcat = async () => {
     setVcatLaunching(true);
     setVcatFeedback("");
     try {
+      if (!localAppliesToUpgrade) {
+        const deepLink = buildAgentProtocolUrl(
+          "repair",
+          {
+            action: "launch_vcat",
+            server: window.location.origin,
+          },
+          protocolScheme,
+        );
+        window.location.href = deepLink;
+        setVcatFeedback(
+          "已通过本机协议发送启动渠道推广器指令，请在浏览器确认框中点击「打开」，启动后系统会自动刷新状态。",
+        );
+        window.setTimeout(() => {
+          void checkStatus(true);
+        }, 3000);
+        return;
+      }
       const ticket = await fetchOptionalLocalTicket();
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (ticket) headers["X-Local-Ticket"] = ticket;
@@ -426,6 +558,26 @@ export default function AgentUpgradeModal({
     setTokenSaving(true);
     setVcatFeedback("");
     try {
+      if (!localAppliesToUpgrade) {
+        const deepLink = buildAgentProtocolUrl(
+          "repair",
+          {
+            action: "update_mcp_token",
+            mcp_token: mcpTokenInput.trim(),
+            server: window.location.origin,
+          },
+          protocolScheme,
+        );
+        window.location.href = deepLink;
+        setMcpTokenInput("");
+        setVcatFeedback(
+          "已通过本机协议下发渠道推广器访问令牌！请在浏览器确认框中点击「打开」，约 3~5 秒后将自动回显验证结果。",
+        );
+        window.setTimeout(() => {
+          void checkStatus(true);
+        }, 3500);
+        return;
+      }
       const ticket = await fetchOptionalLocalTicket();
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (ticket) headers["X-Local-Ticket"] = ticket;
@@ -460,19 +612,21 @@ export default function AgentUpgradeModal({
     }
   };
 
-  const localVcatStatus =
+  const serverBasedHealth = serverVersionReached ? buildHealthFromServerNode(activeServerNode) : null;
+  const effectiveVcatHealth: Row | null =
     localAppliesToUpgrade && (pairedToCurrentServer || pairSucceeded)
-      ? resolveVcatStatus(localHealth)
-      : null;
+      ? localHealth
+      : serverBasedHealth;
+  const effectiveVcatStatus = effectiveVcatHealth ? resolveVcatStatus(effectiveVcatHealth) : null;
   const showVcatCard = Boolean(
-    localAppliesToUpgrade &&
-      (pairedToCurrentServer || pairSucceeded) &&
-      (isUpgraded || localVcatStatus !== "ready"),
+    effectiveVcatHealth && (isUpgraded || effectiveVcatStatus !== "ready"),
   );
-  const allReady = Boolean(
-    isUpgraded &&
-      ((localAppliesToUpgrade && (pairedToCurrentServer || pairSucceeded) && localVcatStatus === "ready") ||
-        (!localAppliesToUpgrade && serverVersionReached && serverNode?.mcp_online !== false)),
+  const allReady = Boolean(isUpgraded && effectiveVcatStatus === "ready");
+  const upgradedDisplayName = String(
+    (localAppliesToUpgrade && localHealth?.node_name) ||
+      activeServerNode?.name ||
+      node.name ||
+      "本机",
   );
 
   return (
@@ -523,12 +677,12 @@ export default function AgentUpgradeModal({
           </>
         )}
 
-        {/* Live installation & post-install check panel */}
+        {/* Live installation & post-install check panel (Auto Dual-Mode) */}
         <div
           data-testid="upgrade-live-check-panel"
           style={{
-            border: isUpgraded ? "1px solid #86efac" : "1px solid #cbd5e1",
-            background: isUpgraded ? "#f0fdf4" : "#f8fafc",
+            border: isUpgraded ? "1px solid #86efac" : serverRelayMode ? "1px solid #93c5fd" : "1px solid #cbd5e1",
+            background: isUpgraded ? "#f0fdf4" : serverRelayMode ? "#eff6ff" : "#f8fafc",
             borderRadius: 10,
             padding: "12px 14px",
             display: "grid",
@@ -545,8 +699,10 @@ export default function AgentUpgradeModal({
               )}
               <span>
                 {isUpgraded
-                  ? `安装完成！执行端已升级至 v${detectedVersion}`
-                  : "安装进度自动检测（每 2.5 秒刷新）"}
+                  ? `安装完成！执行端「${upgradedDisplayName}」已升级至 v${detectedVersion}`
+                  : serverRelayMode
+                    ? "服务端心跳自动检测模式（非 HTTPS 已自动切换）"
+                    : "安装进度自动检测（每 2.5 秒刷新）"}
               </span>
             </strong>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -564,7 +720,7 @@ export default function AgentUpgradeModal({
           </div>
 
           {!isUpgraded && (
-            <div style={{ display: "grid", gap: 4, color: "#334155", lineHeight: 1.5 }}>
+            <div style={{ display: "grid", gap: 8, color: "#334155", lineHeight: 1.5 }}>
               {localAppliesToUpgrade ? (
                 <span>
                   当前检测到本机执行端版本为 <strong>v{localVersion || "旧版"}</strong>，目标版本为{" "}
@@ -574,46 +730,71 @@ export default function AgentUpgradeModal({
                 <span>
                   正在等待「{node.name}」在目标电脑完成安装并上报新版心跳（目标版本{" "}
                   <strong>v{targetVersion}</strong>，当前服务端记录为{" "}
-                  <strong>{serverVersion ? `v${serverVersion}` : "旧版"}</strong>）。
+                  <strong>{targetServerVersion ? `v${targetServerVersion}` : "旧版"}</strong>）。
                 </span>
               ) : pairedToDifferentServer ? (
                 <span style={{ color: "#92400e", display: "flex", alignItems: "center", gap: 6 }}>
                   <ShieldAlert size={14} color="#d97706" style={{ flexShrink: 0 }} />
                   检测到本机当前运行的执行端配对的是另一套服务（{localHealth?.server_url}），若在当前电脑安装请确认目标环境。
                 </span>
+              ) : serverRelayMode ? (
+                <>
+                  <div data-testid="server-relay-mode-notice" style={{ display: "grid", gap: 4, color: "#1e3a8a" }}>
+                    <span>
+                      当前页面为非 HTTPS 公网地址，浏览器会拦截直连本机 <code>127.0.0.1</code>，已自动切换为
+                      <strong>服务端心跳检测模式</strong>（无需修改 Chrome 配置）：
+                    </span>
+                    <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 3, fontSize: 12.5 }}>
+                      <li>
+                        <strong>已配对电脑覆盖升级</strong>：完成安装后本机会自动上报新版心跳，此处<strong>无需点击</strong>，数秒内自动切换为安装完成；
+                      </li>
+                      <li>
+                        <strong>新安装或旧凭据失效</strong>：完成安装后请点下方按钮，通过本机协议一键连接并上报心跳。
+                      </li>
+                    </ul>
+                  </div>
+                  <div className="button-row" style={{ flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={pairingBusy}
+                      data-testid="upgrade-protocol-pair-btn"
+                      onClick={triggerProtocolPair}
+                    >
+                      <ExternalLink size={13} />
+                      {pairingBusy ? "正在唤起本机…" : "已安装完成？一键唤起本机执行端连接"}
+                    </button>
+                  </div>
+                  {pairMessage && <Notice>{pairMessage}</Notice>}
+                </>
               ) : (
-                <span>
-                  暂未检测到新版执行端运行（目标版本 <strong>v{targetVersion}</strong>）。完成下载并安装后无需刷新页面，此处将自动更新状态并检查渠道推广器连接。
-                </span>
+                <div style={{ display: "grid", gap: 8 }}>
+                  <span>
+                    暂未检测到新版执行端运行（目标版本 <strong>v{targetVersion}</strong>）。完成下载并安装后无需刷新页面，此处将自动更新状态并检查渠道推广器连接。
+                  </span>
+                  <div className="button-row" style={{ flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      disabled={pairingBusy}
+                      data-testid="upgrade-protocol-pair-btn"
+                      onClick={triggerProtocolPair}
+                    >
+                      <ExternalLink size={13} />
+                      已安装但未自动连通？通过本机协议唤起连接
+                    </button>
+                  </div>
+                  {pairMessage && <Notice>{pairMessage}</Notice>}
+                </div>
               )}
             </div>
           )}
 
           {isUpgraded && !localAppliesToUpgrade && serverVersionReached && (
-            <div style={{ display: "grid", gap: 6, color: "#166534" }}>
+            <div style={{ display: "grid", gap: 4, color: "#166534", fontSize: 12.5 }}>
               <span>
-                服务端已收到「{node.name}」新版（v{serverVersion}）心跳并确认在线。
+                服务端已收到「{upgradedDisplayName}」新版（v{detectedVersion}）实时心跳并确认在线
+                {serverRelayMode ? "（已通过服务端心跳模式自动核验）" : ""}。
               </span>
-              {serverNode?.mcp_online === false && (
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "flex-start",
-                    gap: 6,
-                    padding: "8px 10px",
-                    borderRadius: 8,
-                    border: "1px solid #fcd34d",
-                    background: "#fffbeb",
-                    color: "#92400e",
-                    fontSize: 12.5,
-                  }}
-                >
-                  <AlertTriangle size={15} color="#d97706" style={{ flexShrink: 0, marginTop: 1 }} />
-                  <span>
-                    但该设备上的渠道推广器尚未就绪：{serverNode.mcp_error || "请确认已安装并启动渠道推广器，且已开启「MCP 接入」"}。
-                  </span>
-                </div>
-              )}
             </div>
           )}
 
@@ -649,10 +830,10 @@ export default function AgentUpgradeModal({
 
           {showVcatCard && (
             <VcatOnboardingCard
-              localHealth={localHealth}
+              localHealth={effectiveVcatHealth}
               vcatDownloadUrl={vcatDownloadUrl}
               stepTitle={
-                localMatchesTargetNode || pairSucceeded
+                localMatchesTargetNode || pairSucceeded || serverVersionReached
                   ? "本机渠道推广器与 MCP 接入检查"
                   : "当前电脑渠道推广器与 MCP 接入检查"
               }

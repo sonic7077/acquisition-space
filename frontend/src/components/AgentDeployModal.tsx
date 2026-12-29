@@ -10,11 +10,18 @@ import {
 import {
   api,
   getCandidateLocalPorts,
+  notifyExecutorNodesUpdated,
   post,
   probeLocalAgentHealth,
   rememberLocalAgentPort,
   type Row,
 } from "../api";
+import {
+  buildAgentProtocolUrl,
+  buildHealthFromServerNode,
+  isInsecurePublicHttp,
+  parseIsoTimestampMs,
+} from "../utils/agentDualMode";
 import { Modal, Notice } from "./ui";
 import MacInstallSecurityGuide from "./MacInstallSecurityGuide";
 import VcatOnboardingCard from "./VcatOnboardingCard";
@@ -100,12 +107,19 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
   const [tokenSaving, setTokenSaving] = useState<boolean>(false);
   const [vcatLaunching, setVcatLaunching] = useState<boolean>(false);
   const [vcatFeedback, setVcatFeedback] = useState<string>("");
+  const [serverPairedNode, setServerPairedNode] = useState<Row | null>(null);
+  const insecureHttp = isInsecurePublicHttp();
   const autoPairedRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
   const inflightProbeRef = useRef<Promise<Row | null> | null>(null);
   const consecutiveProbeFailuresRef = useRef<number>(0);
   const localOnlineRef = useRef<boolean>(false);
   const localHealthRef = useRef<Row | null>(null);
+  const protocolTriggeredAtRef = useRef<number>(0);
+  const baselineNodeIdsRef = useRef<Set<string>>(new Set());
+  const baselineNodeHbRef = useRef<Map<string, number>>(new Map());
+  const latestServerNodesRef = useRef<Row[]>([]);
+  const notifiedServerPairRef = useRef<boolean>(false);
 
   useEffect(() => {
     // Refine OS & CPU architecture asynchronously via User-Agent Client Hints when supported (Chromium)
@@ -211,6 +225,56 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
         if (mountedRef.current) {
           setLocalOnline(false);
           setLocalHealth(null);
+        }
+        // Auto dual-mode: when loopback is blocked on non-HTTPS public address or after protocol pair,
+        // poll same-origin /ops/nodes to detect newly connected/re-paired node heartbeat.
+        if (insecureHttp || protocolTriggeredAtRef.current > 0) {
+          try {
+            const nodesRes = await api<Row>("/ops/nodes");
+            const list: Row[] = Array.isArray(nodesRes?.nodes) ? nodesRes.nodes : [];
+            latestServerNodesRef.current = list;
+            const currentUid = ctx.me?.id ? String(ctx.me.id) : "";
+            const triggeredAt = protocolTriggeredAtRef.current;
+            if (triggeredAt > 0) {
+              const matched = list
+                .filter((item) => {
+                  if (!item || item.status === "revoked") return false;
+                  const online = Boolean(
+                    item.agent_online === true || item.status === "online" || item.status === "mcp_error",
+                  );
+                  if (!online) return false;
+                  if (currentUid && item.owner_user_id && String(item.owner_user_id) !== currentUid) {
+                    return false;
+                  }
+                  const id = String(item.id || "");
+                  const hbMs = parseIsoTimestampMs(item.last_heartbeat_at);
+                  const prevHbMs = baselineNodeHbRef.current.get(id) || 0;
+                  const isNewId = !baselineNodeIdsRef.current.has(id);
+                  const hasFreshHb = hbMs > 0 && (hbMs >= triggeredAt - 5000 || hbMs > prevHbMs);
+                  return isNewId || hasFreshHb;
+                })
+                .sort(
+                  (a, b) => parseIsoTimestampMs(b.last_heartbeat_at) - parseIsoTimestampMs(a.last_heartbeat_at),
+                )[0];
+              if (matched && mountedRef.current) {
+                setServerPairedNode(matched);
+                setPairSucceeded(true);
+                notifyExecutorNodesUpdated(nodesRes);
+                if (!notifiedServerPairRef.current) {
+                  notifiedServerPairRef.current = true;
+                  setPairMessage(
+                    matched.mcp_ready || matched.mcp_online
+                      ? `连接成功！服务端已收到「${matched.name || "本机"}」心跳且渠道推广器已就绪。`
+                      : `连接成功！服务端已收到「${matched.name || "本机"}」心跳，请按下方第 4 步完成渠道推广器配置。`,
+                  );
+                  ctx.notify("本机执行端已通过服务端心跳确认上线");
+                  onDone?.();
+                }
+              }
+            }
+          } catch {
+            // ignore transient server poll error
+          }
         }
         return null;
       } finally {
@@ -334,24 +398,42 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
     const effectiveLabel = resolveDeviceLabel();
     const replaceNodeId = resolveReplaceNodeId();
     try {
+      const bIds = new Set<string>();
+      const bHb = new Map<string, number>();
+      for (const item of latestServerNodesRef.current) {
+        const id = String(item.id || "");
+        if (!id) continue;
+        bIds.add(id);
+        bHb.set(id, parseIsoTimestampMs(item.last_heartbeat_at));
+      }
+      baselineNodeIdsRef.current = bIds;
+      baselineNodeHbRef.current = bHb;
+      protocolTriggeredAtRef.current = Date.now();
+      notifiedServerPairRef.current = false;
+
       const pair = (await post("/ops/nodes/pair-code", {
         label: effectiveLabel,
       })) as Row;
       const scheme = String(config?.protocol_scheme || "acq-vcat-agent");
-      const deepLink =
-        `${scheme}://pair?server=${encodeURIComponent(window.location.origin)}` +
-        `&code=${encodeURIComponent(String(pair.pair_code || ""))}` +
-        (effectiveLabel ? `&name=${encodeURIComponent(effectiveLabel)}` : "") +
-        (replaceNodeId ? `&replace_node_id=${encodeURIComponent(replaceNodeId)}` : "") +
-        (mcpTokenInput.trim() ? `&mcp_token=${encodeURIComponent(mcpTokenInput.trim())}` : "");
+      const deepLink = buildAgentProtocolUrl(
+        "pair",
+        {
+          server: window.location.origin,
+          code: String(pair.pair_code || ""),
+          name: effectiveLabel || undefined,
+          replace_node_id: replaceNodeId || undefined,
+          mcp_token: mcpTokenInput.trim() || undefined,
+        },
+        scheme,
+      );
       window.location.href = deepLink;
       setPairMessage(
-        "已通过本机协议发送一次性配对指令！请在浏览器弹出的确认框中点击「打开获客空间执行端」，3~5 秒后列表将自动显示在线。",
+        "已通过本机协议发送一次性配对指令！请在浏览器弹出的确认框中点击「打开获客空间执行端」，3~5 秒后服务端将自动检测上线并更新状态。",
       );
       window.setTimeout(() => {
         onDone?.();
         void probeLocalSilent();
-      }, 3500);
+      }, 3000);
     } catch (err: any) {
       setPairMessage(`生成协议配对链接失败：${String(err?.message || err)}`);
     } finally {
@@ -364,6 +446,27 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
     setTokenSaving(true);
     setVcatFeedback("");
     try {
+      if (!localOnline) {
+        const scheme = String(config?.protocol_scheme || "acq-vcat-agent");
+        const deepLink = buildAgentProtocolUrl(
+          "repair",
+          {
+            action: "update_mcp_token",
+            mcp_token: mcpTokenInput.trim(),
+            server: window.location.origin,
+          },
+          scheme,
+        );
+        window.location.href = deepLink;
+        setMcpTokenInput("");
+        setVcatFeedback(
+          "已通过本机协议下发渠道推广器访问令牌！请在浏览器确认框中点击「打开」，约 3~5 秒后服务端将自动回显验证状态。",
+        );
+        window.setTimeout(() => {
+          void probeLocalSilent();
+        }, 3500);
+        return;
+      }
       let ticket = "";
       try {
         const tRes = (await post(
@@ -414,6 +517,25 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
     setVcatLaunching(true);
     setVcatFeedback("");
     try {
+      if (!localOnline) {
+        const scheme = String(config?.protocol_scheme || "acq-vcat-agent");
+        const deepLink = buildAgentProtocolUrl(
+          "repair",
+          {
+            action: "launch_vcat",
+            server: window.location.origin,
+          },
+          scheme,
+        );
+        window.location.href = deepLink;
+        setVcatFeedback(
+          "已通过本机协议发送启动渠道推广器指令，请在浏览器确认框中点击「打开」，启动后系统会自动刷新状态。",
+        );
+        window.setTimeout(() => {
+          void probeLocalSilent();
+        }, 3000);
+        return;
+      }
       let ticket = "";
       try {
         const tRes = (await post(
@@ -734,6 +856,73 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
                     </div>
                   </div>
                 )
+              ) : serverPairedNode ? (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: 8,
+                    padding: "8px 12px",
+                    borderRadius: 8,
+                    border: "1px solid #86efac",
+                    background: "#f0fdf4",
+                    color: "#166534",
+                    fontSize: 13,
+                  }}
+                >
+                  <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <CheckCircle2 size={15} color="#16a34a" />
+                    已连接本机执行端「{serverPairedNode.name || "本机"}」（v{serverPairedNode.agent_version || "?"} · 服务端心跳模式）
+                  </span>
+                  <button
+                    type="button"
+                    disabled={pairingBusy}
+                    onClick={triggerProtocolPair}
+                    style={{
+                      background: "transparent",
+                      border: "none",
+                      color: "#15803d",
+                      textDecoration: "underline",
+                      padding: "2px 4px",
+                      fontSize: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {pairingBusy ? "配对中…" : "重新配对"}
+                  </button>
+                </div>
+              ) : insecureHttp ? (
+                <div
+                  data-testid="deploy-server-relay-notice"
+                  style={{
+                    display: "grid",
+                    gap: 8,
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    border: "1px solid #93c5fd",
+                    background: "#eff6ff",
+                    color: "#1e3a8a",
+                    fontSize: 13,
+                  }}
+                >
+                  <span>
+                    当前通过非 HTTPS 公网地址访问，浏览器会拦截直连本机 <code>127.0.0.1</code>，已自动切换为
+                    <strong>服务端心跳检测模式</strong>（无需修改 Chrome 配置）。完成上方安装包安装后，点击下方按钮一键配对：
+                  </span>
+                  <div className="button-row" style={{ flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={pairingBusy}
+                      onClick={triggerProtocolPair}
+                    >
+                      <ExternalLink size={13} />
+                      {pairingBusy ? "正在唤起本机…" : "已安装完成？一键唤起本机执行端配对"}
+                    </button>
+                  </div>
+                </div>
               ) : (
                 <div style={{ display: "grid", gap: 8 }}>
                   <span className="muted" style={{ fontSize: 13 }}>
@@ -756,9 +945,9 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
               {pairMessage && <Notice>{pairMessage}</Notice>}
 
               {/* Step 4: Single-path Xiaovmao detection -> download / launch -> guide & token */}
-              {localOnline && (pairedToCurrentServer || pairSucceeded) && (
+              {((localOnline && (pairedToCurrentServer || pairSucceeded)) || serverPairedNode) && (
                 <VcatOnboardingCard
-                  localHealth={localHealth}
+                  localHealth={localOnline ? localHealth : buildHealthFromServerNode(serverPairedNode)}
                   vcatDownloadUrl={config?.vcat_download_url || "https://baoteyun.com/vcat"}
                   launching={vcatLaunching}
                   onLaunchVcat={triggerLaunchVcat}

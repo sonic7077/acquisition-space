@@ -957,6 +957,7 @@ export default function ExecutorNodesPanel({ ctx, nodesInfo, onChanged, embedded
         <AgentUpgradeModal
           node={upgradeModal.node}
           plan={upgradeModal.plan}
+          currentUserId={ctx.me?.id ? String(ctx.me.id) : undefined}
           latestVersion={latestVersion}
           switchingOs={upgradingId === upgradeModal.node.id}
           onChangeOs={(nextOs) => triggerUpgrade(upgradeModal.node, nextOs)}

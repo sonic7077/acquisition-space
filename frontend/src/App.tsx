@@ -1587,6 +1587,7 @@ export default function App() {
         <AgentUpgradeModal
           node={execUpgradeModal.node}
           plan={execUpgradeModal.plan}
+          currentUserId={me?.id ? String(me.id) : undefined}
           latestVersion={String(execInfo?.latest_agent_version || "")}
           switchingOs={upgradingNodeId === String(execUpgradeModal.node.id)}
           onChangeOs={(nextOs) => void triggerExecNodeUpgrade(execUpgradeModal.node, nextOs)}
