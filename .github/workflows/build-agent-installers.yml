@@ -253,7 +253,7 @@ jobs:
           def upload_with_retry(local_path: Path, key: str, content_type: str) -> None:
               local_size = local_path.stat().st_size
               last_err = None
-              for attempt in range(1, 5):
+              for attempt in range(1, 7):
                   started = time.monotonic()
                   put_url = presign(
                       "PUT",
@@ -263,11 +263,12 @@ jobs:
                   )
                   cmd = [
                       "curl", "-sS", "--http1.1",
-                      "--connect-timeout", "20",
-                      "--max-time", "180",
-                      "--speed-limit", "8192",
-                      "--speed-time", "30",
+                      "--connect-timeout", "15",
+                      "--max-time", "45",
+                      "--speed-limit", "32768",
+                      "--speed-time", "12",
                       "-X", "PUT",
+                      "-H", "Expect:",
                       "-H", f"Content-Type: {content_type}",
                       "-H", f"Content-Length: {local_size}",
                       "--data-binary", f"@{local_path}",
@@ -291,8 +292,8 @@ jobs:
                       resp_body = Path("/tmp/cos_put_resp.txt").read_text(encoding="utf-8", errors="replace")[:300] if Path("/tmp/cos_put_resp.txt").is_file() else ""
                       last_err = f"rc={res.returncode} http={http_code} stderr={res.stderr.strip()[:200]} body={resp_body}"
                   print(f"Upload attempt {attempt} failed for {key} ({elapsed:.1f}s): {last_err}", flush=True)
-                  if attempt < 4:
-                      time.sleep(attempt * 5)
+                  if attempt < 6:
+                      time.sleep(min(10, attempt * 2))
               raise SystemExit(f"Failed to upload {key} to COS: {last_err}")
 
           # Upload binary installers first so manifest.json only points to already-present COS objects.
