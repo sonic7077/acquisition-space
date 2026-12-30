@@ -2697,7 +2697,7 @@ def test_medical_7_long_screenshots_full_tiling_no_truncation_and_thumb(tmp_path
     # Paint non-white pixels near bottom so bottom isn't empty
     tall_img.putpixel((540, 20990), (20, 20, 20))
     tall_buf = io.BytesIO()
-    tall_img.save(tall_buf, format='PNG')
+    tall_img.save(tall_buf, format='PNG', compress_level=1)
     tiles = _slice_image_tiles(tall_buf.getvalue(), max_tiles=16)
     assert 2 <= len(tiles) <= 16
     total_tiled_span = sum(t.size[1] for t in tiles)
@@ -2740,7 +2740,7 @@ def test_medical_7_long_screenshots_full_tiling_no_truncation_and_thumb(tmp_path
 
         buf = io.BytesIO()
         ultra_tall = Image.new('RGB', (900, 19500), color=(248, 250, 252))
-        ultra_tall.save(buf, format='PNG')
+        ultra_tall.save(buf, format='PNG', compress_level=1)
         ultra_tall_bytes = buf.getvalue()
 
         seven_uploads = [

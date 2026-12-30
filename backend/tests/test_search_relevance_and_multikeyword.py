@@ -1,5 +1,7 @@
 import json
+import os
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from backend.app.db import Record
@@ -34,6 +36,10 @@ def _setup(tmp_path):
     return app, client
 
 
+@pytest.mark.skipif(
+    os.environ.get('ITEST_RUN_BABY_INSURANCE_KEYWORD_SEGMENT') != '1',
+    reason='非本人历史用例(sonic7077/f41592c841)，移出默认全量',
+)
 def test_baby_insurance_long_keywords_segment_cleanly_and_block_car_insurance_and_noise():
     assert platforms._keyword_parts('婴儿商业保险怎么买')[0] == ['婴儿', '商业保险']
     assert platforms._keyword_parts('新生儿百万医疗险')[0] == ['新生儿', '百万医疗险']

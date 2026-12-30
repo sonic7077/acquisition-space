@@ -1,5 +1,7 @@
 """Persistent storage. JSON documents retain explicit version fields for optimistic writes."""
 from datetime import datetime, timezone
+import os
+from pathlib import Path
 import sqlite3
 from uuid import uuid4
 import weakref
@@ -424,6 +426,14 @@ def _close_quietly(conn) -> None:
 
 def database(path):
     is_memory = str(path) == ':memory:'
+    is_fresh_db = is_memory
+    if not is_memory:
+        try:
+            db_file = Path(path)
+            is_fresh_db = (not db_file.exists()) or db_file.stat().st_size == 0
+        except OSError:
+            is_fresh_db = False
+    fast_sqlite = os.environ.get('ACQUISITION_TEST_FAST_SQLITE') == '1'
     engine_kwargs = {'connect_args': {'check_same_thread': False, 'timeout': 30}}
     if not is_memory:
         # File-based SQLite handles concurrent multi-threaded FastAPI workers best with NullPool:
@@ -436,7 +446,7 @@ def database(path):
     def configure(dbapi, _):
         # Connection-local pragmas only (lock-free); persistent WAL mode is configured once at startup below.
         dbapi.execute('PRAGMA busy_timeout=30000')
-        dbapi.execute('PRAGMA synchronous=NORMAL')
+        dbapi.execute('PRAGMA synchronous=OFF' if fast_sqlite else 'PRAGMA synchronous=NORMAL')
         dbapi.execute('PRAGMA foreign_keys=ON')
         dbapi.execute('PRAGMA temp_store=MEMORY')
 
@@ -445,7 +455,8 @@ def database(path):
             conn.exec_driver_sql('PRAGMA journal_mode=WAL')
             conn.exec_driver_sql('PRAGMA wal_autocheckpoint=1000')
     Base.metadata.create_all(engine)
-    with engine.begin() as conn:
+
+    def _run_legacy_migrations(conn):
         added_cols: set[tuple[str, str]] = set()
         for table, column, col_type in (
             ('executor_nodes', 'owner_user_id', 'TEXT'),
@@ -622,6 +633,14 @@ def database(path):
         # Composite indexes for frequent kind + chronological notification / feed queries.
         conn.exec_driver_sql('CREATE INDEX IF NOT EXISTS ix_records_kind_updated_at ON records (kind, updated_at)')
         conn.exec_driver_sql('CREATE INDEX IF NOT EXISTS ix_records_kind_created_at ON records (kind, created_at)')
+
+    with engine.begin() as conn:
+        if is_fresh_db:
+            # 全新建库时 Base.metadata.create_all 已生成最新列结构，只需补充复合索引即可。
+            conn.exec_driver_sql('CREATE INDEX IF NOT EXISTS ix_records_kind_updated_at ON records (kind, updated_at)')
+            conn.exec_driver_sql('CREATE INDEX IF NOT EXISTS ix_records_kind_created_at ON records (kind, created_at)')
+        else:
+            _run_legacy_migrations(conn)
     if not is_memory:
         # Keep one idle WAL anchor handle open (with zero active transaction/locks) so SQLite
         # retains -wal/-shm while NullPool closes request connections immediately. This prevents

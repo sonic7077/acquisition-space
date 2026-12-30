@@ -25,7 +25,7 @@ from .db import (
     database, now, uid, as_record, business_today, live_record, mark_deleted,
     resolve_live_material_draft_counts,
 )
-from .security import password_hash, password_ok, public_user, admin_only, approver, active_ip, can_ip, require_ip, SecretStore, ROLES, can_access_owner, can_record, require_record, sharing_key
+from .security import password_hash, password_ok, dummy_timing_guard_hash, public_user, admin_only, approver, active_ip, can_ip, require_ip, SecretStore, ROLES, can_access_owner, can_record, require_record, sharing_key
 from .knowledge import expand_uploads, MAX_BATCH, MAX_FILE, MAX_FILES, shared_documents, template_text, verified_document, writer_knowledge_documents
 from .writing import (
     DRAFT_LIMITS, DRAFT_TEXT_INSTRUCTION, SKILLS, build_context, clean_format_markers,
@@ -203,6 +203,9 @@ def _is_non_asr_chat_model(model_name: str) -> bool:
     return bool(_NON_ASR_CHAT_MODEL_RE.match(m))
 
 
+_CREATED_APPS_FOR_TEST: list = []
+
+
 def create_app(data_dir=None):
     folder = Path(data_dir or os.environ.get('ACQUISITION_DATA_DIR', '.data')).resolve()
 
@@ -260,6 +263,11 @@ def create_app(data_dir=None):
             _app.state.credits_engine.dispose()
         except Exception:
             pass
+        try:
+            if getattr(_app.state, 'engine', None) is not None:
+                _app.state.engine.dispose()
+        except Exception:
+            pass
 
     app = FastAPI(title='获客空间', version='0.1.0', lifespan=lifespan)
     app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -270,6 +278,7 @@ def create_app(data_dir=None):
     configure_runtime_env(folder)
     cleanup_obsolete_local_tts_files(folder)
     engine, Session = database(folder / 'system.db')
+    app.state.engine = engine
     app.state.Session = Session
     app.state.secrets = SecretStore(folder)
     from .storage import StorageManager
@@ -280,7 +289,9 @@ def create_app(data_dir=None):
     app.state.metrics_tracker = metrics_tracker
     with Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-        if not db.scalar(select(func.count()).select_from(User)):
+        has_users = bool(db.scalar(select(func.count()).select_from(User)))
+        has_records = bool(db.scalar(select(func.count()).select_from(Record)))
+        if not has_users:
             user = User(username='admin', name='管理员', password_hash=password_hash('admin', default_admin=True), role='admin', ip_ids=[])
             db.add(user)
             db.flush()
@@ -346,7 +357,7 @@ def create_app(data_dir=None):
     login_ip_lock = Lock()
     login_ip_failures: dict[str, list[float]] = {}
     pw_change_failures: dict[str, list[float]] = {}
-    dummy_password_hash = password_hash('Dummy-Timing-Guard-999!')
+    dummy_password_hash = dummy_timing_guard_hash()
 
     def _is_forbidden_upstream_ip(hostname: str) -> bool:
         try:
@@ -4098,4 +4109,7 @@ def create_app(data_dir=None):
         @app.get('/')
         def index():
             return FileResponse(dist / 'index.html')
+    if 'PYTEST_CURRENT_TEST' in os.environ:
+        import weakref
+        _CREATED_APPS_FOR_TEST.append(weakref.ref(app))
     return app

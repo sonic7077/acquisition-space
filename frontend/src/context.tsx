@@ -12,7 +12,8 @@ export type Ctx = {
 export function canUseFeature(user: Row | null, feature: string) {
   if (!user) return false;
   if (feature === "workshop-create") return true;
-  if (feature === "my-settings" || feature === "my-credits") return user.role !== "admin";
+  if (feature === "my-settings") return true;
+  if (feature === "my-credits") return user.role !== "admin";
   if (feature === "credits" || feature === "ai-usage" || feature === "local-workshop" || feature === "skill-studio") return user.role === "admin";
   if (feature === "pending-materials") return canUseFeature(user, "materials");
   return user.role === "admin" || (feature === "users" && user.role === "leader") ||

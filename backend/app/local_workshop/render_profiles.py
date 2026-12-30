@@ -311,7 +311,7 @@ def resolve_render_spec(
 
 def infer_plan_primary_modality(plan: dict[str, Any]) -> str:
     ops = [str(s.get("op") or "") for s in (plan.get("steps") or [])]
-    if any(op in ("media.assemble_video", "media.video_polish", "image.render_storyboard_frames") for op in ops):
+    if any(op in ("media.assemble_video", "media.video_polish", "image.render_storyboard_frames", "render.timeline_video") for op in ops):
         return "video"
     return "image"
 
@@ -358,6 +358,22 @@ def retarget_master_plan(
         elif op == "render.html_frames":
             params["width"] = int(render_spec["width"])
             params["height"] = int(render_spec["height"])
+
+        elif op == "render.timeline_video":
+            params["width"] = int(render_spec["width"])
+            params["height"] = int(render_spec["height"])
+            params["fps"] = int(render_spec.get("fps") or 30)
+            params["render_tier"] = str(render_spec.get("render_tier") or "final")
+            params.pop("max_duration_sec", None)
+            enc = dict(params.get("encode") or {})
+            enc["crf"] = int(render_spec.get("crf") or 20)
+            enc["preset"] = str(render_spec.get("ffmpeg_preset") or "faster")
+            enc["target_bitrate_kbps"] = int(render_spec.get("target_bitrate_kbps") or 6000)
+            enc.pop("max_file_mb", None)
+            if params["render_tier"] == "final":
+                enc["audio_bitrate_kbps"] = 192
+                enc["audio_channels"] = 2
+            params["encode"] = enc
 
         elif op == "media.assemble_video":
             params["width"] = int(render_spec["width"])

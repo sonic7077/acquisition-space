@@ -105,19 +105,26 @@ def resolve_gui_installers(
     clean_base = base_url.rstrip("/")
     custom = custom_installer_urls if isinstance(custom_installer_urls, dict) else {}
     manifest_items: dict[str, dict[str, Any]] = {}
+    cos_manifest_items: dict[str, dict[str, Any]] = {}
     if data_dir:
-        manifest_path = Path(data_dir) / "agent-installers" / "manifest.json"
-        if manifest_path.is_file():
-            try:
-                import json
+        import json
 
-                raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    items = raw.get("installers") if isinstance(raw.get("installers"), dict) else raw
-                    if isinstance(items, dict):
-                        manifest_items = {str(k): v for k, v in items.items() if isinstance(v, dict)}
-            except Exception:
-                manifest_items = {}
+        for fname, target in (
+            ("manifest.json", manifest_items),
+            ("workshop_cos_manifest.json", cos_manifest_items),
+        ):
+            manifest_path = Path(data_dir) / "agent-installers" / fname
+            if manifest_path.is_file():
+                try:
+                    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        items = raw.get("installers") if isinstance(raw.get("installers"), dict) else raw
+                        if isinstance(items, dict):
+                            for k, v in items.items():
+                                if isinstance(v, dict):
+                                    target[str(k)] = v
+                except Exception:
+                    pass
 
     out: dict[str, dict[str, Any]] = {}
     for os_key in SUPPORTED_AGENT_OS:
@@ -145,6 +152,13 @@ def resolve_gui_installers(
 
         local_file = find_local_gui_installer(data_dir, os_key)
         m_item = manifest_items.get(os_key) or {}
+        cos_item = cos_manifest_items.get(os_key) or {}
+        cos_key = ""
+        if str(cos_item.get("storage_mode") or "").strip() == "oss" and str(cos_item.get("cos_object_key") or "").strip():
+            cos_key = str(cos_item.get("cos_object_key") or "").strip()
+        elif str(m_item.get("storage_mode") or "").strip() == "oss" and str(m_item.get("cos_object_key") or "").strip():
+            cos_key = str(m_item.get("cos_object_key") or "").strip()
+
         if ext_url:
             out[os_key] = {
                 "supported": True,
@@ -171,6 +185,21 @@ def resolve_gui_installers(
                 "download_url": f"{clean_base}/api/ops/agent/installer?os={os_key}",
                 "external_url": None,
                 "source": "local_file",
+            }
+        elif cos_key:
+            out[os_key] = {
+                "supported": True,
+                "available": True,
+                "os_key": os_key,
+                "filename": str(cos_item.get("filename") or m_item.get("filename") or spec["filename"]),
+                "version": str(cos_item.get("version") or m_item.get("version") or CURRENT_AGENT_VERSION),
+                "size_bytes": cos_item.get("size_bytes") or m_item.get("size_bytes"),
+                "sha256": str(cos_item.get("sha256") or m_item.get("sha256") or "") or None,
+                "download_url": f"{clean_base}/api/ops/agent/installer?os={os_key}",
+                "external_url": None,
+                "cos_object_key": cos_key,
+                "storage_mode": "oss",
+                "source": "cos",
             }
         else:
             out[os_key] = {

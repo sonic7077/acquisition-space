@@ -25,7 +25,7 @@ import urllib.request
 from urllib.parse import urlparse
 import zipfile
 
-from .demo_storage import get_workshop_cos_client
+from .demo_storage import get_workshop_cos_client, workshop_cos_prefix
 from ..operations.agent_installer import CURRENT_AGENT_VERSION, GUI_INSTALLER_SPECS, find_local_gui_installer
 
 LOG = logging.getLogger("acquisition.local_workshop.packs")
@@ -36,6 +36,18 @@ SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 PACK_DOWNLOAD_SEMAPHORE = threading.BoundedSemaphore(4)
 
 COS_PACK_CATALOG_KEY = "workshop-plugin-packs/catalog.json"
+
+
+def _cos_pack_prefix() -> str:
+    return workshop_cos_prefix("plugin-packs")
+
+
+def _cos_pack_catalog_key() -> str:
+    return f"{_cos_pack_prefix()}/catalog.json"
+
+
+def _cos_installer_prefix() -> str:
+    return workshop_cos_prefix("agent-installers")
 
 DEFAULT_CLIENT_PLATFORMS: tuple[str, ...] = ("macos_arm64", "macos_x64", "windows_x64")
 SUPPORTED_PACK_PLATFORMS: tuple[str, ...] = (
@@ -103,11 +115,22 @@ STANDARD_PACK_SPECS: dict[str, dict[str, Any]] = {
         "estimated_mb": 20,
         "tools": ["fonts.cjk"],
     },
+    "pack-fonts-web": {
+        "pack_id": "pack-fonts-web",
+        "name": "网页动效与矢量视频共享字体包（Web Fonts）",
+        "description": "统一打包 Noto Sans SC / Noto Serif SC / 得意黑及蓝书 10 套风格与导图手写 woff2 字体，客户端一次安装后供平涂矢量、思维导图、蓝书三引擎零流量共享。",
+        "default_version": "1.0.0",
+        "arch_scoped": False,
+        "buildable": True,
+        "optional_only": False,
+        "estimated_mb": 45,
+        "tools": ["fonts.web", "render.timeline_video"],
+    },
     "pack-web-render": {
         "pack_id": "pack-web-render",
         "name": "统一网页动效渲染包（阶段二）",
         "description": "统一无头渲染驱动配置（跨平台 noarch，优先复用本机 Chrome/Edge >= 120；缺失时自动按需拉取便携浏览器内核）。",
-        "default_version": "1.0.0",
+        "default_version": "1.1.0",
         "arch_scoped": False,
         "buildable": True,
         "optional_only": False,
@@ -124,7 +147,7 @@ STANDARD_PACK_SPECS: dict[str, dict[str, Any]] = {
         "optional_only": False,
         "browser_fallback_only": True,
         "estimated_mb": 110,
-        "tools": ["render.html_snapshot", "render.html_frames"],
+        "tools": ["render.html_snapshot", "render.html_frames", "render.timeline_video"],
     },
     "pack-asr-local": {
         "pack_id": "pack-asr-local",
@@ -403,7 +426,7 @@ def hydrate_catalog_from_cos(
 
     changed = False
     # 1. Try remote catalog.json first (zero large-file downloads!)
-    remote_raw = cos.get_object_bytes(COS_PACK_CATALOG_KEY, timeout=15, max_bytes=2 * 1024 * 1024)
+    remote_raw = cos.get_object_bytes(_cos_pack_catalog_key(), timeout=15, max_bytes=2 * 1024 * 1024)
     if remote_raw:
         try:
             remote_doc = json.loads(remote_raw.decode("utf-8"))
@@ -443,7 +466,7 @@ def hydrate_catalog_from_cos(
         if eff_plat not in (pack_entry.get("artifacts") or {}):
             fname = f"{pack_id}-{ver}-{eff_plat}.tar.gz"
             rel = f"{pack_id}/{ver}/{fname}"
-            obj_key = f"workshop-plugin-packs/{pack_id}/{ver}/{eff_plat}/{fname}"
+            obj_key = f"{_cos_pack_prefix()}/{pack_id}/{ver}/{eff_plat}/{fname}"
             head = cos.head_object(obj_key)
             if head and int(head.get("size_bytes") or 0) > 0:
                 local_dest = packs_root(data_dir) / rel
@@ -584,6 +607,104 @@ def _add_file_to_tar(tar: tarfile.TarFile, src: Path, arcname: str, *, executabl
         tar.addfile(info, fh)
 
 
+def _test_pack_cache_dir() -> Path | None:
+    raw = str(os.environ.get("ACQUISITION_TEST_PACK_CACHE_DIR") or "").strip()
+    if not raw:
+        return None
+    return Path(raw)
+
+
+def _link_or_copy_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink(missing_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _source_file_sig(path: Path | None) -> list[Any] | None:
+    if path is None:
+        return None
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+        return [str(resolved), st.st_size, st.st_mtime_ns]
+    except OSError:
+        return [str(path)]
+
+
+def _materialize_tar_gz(
+    *,
+    cache_identity: dict[str, Any] | None,
+    target_archive: Path,
+    write_tar: Callable[[tarfile.TarFile], None],
+) -> tuple[str, int]:
+    """构建标准 .tar.gz 插件包；若启用测试共享只读缓存且命中源指纹，则硬链接复用。"""
+    cache_dir = _test_pack_cache_dir() if cache_identity is not None else None
+    if cache_dir is None:
+        target_archive.parent.mkdir(parents=True, exist_ok=True)
+        tmp_archive = target_archive.with_suffix(".tar.gz.tmp")
+        with tarfile.open(tmp_archive, "w:gz") as tar:
+            write_tar(tar)
+        tmp_archive.replace(target_archive)
+        return _sha256_file(target_archive), target_archive.stat().st_size
+
+    key = hashlib.sha256(
+        json.dumps(cache_identity, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:24]
+    archives_dir = cache_dir / "archives"
+    locks_dir = cache_dir / "locks"
+    archives_dir.mkdir(parents=True, exist_ok=True)
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    cached_archive = archives_dir / f"{key}.tar.gz"
+    cached_meta = archives_dir / f"{key}.json"
+    lock_path = locks_dir / f"{key}.lock"
+
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+
+    with lock_path.open("a+") as lock_fh:
+        if fcntl is not None:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            if cached_archive.is_file() and cached_meta.is_file():
+                try:
+                    meta = json.loads(cached_meta.read_text(encoding="utf-8"))
+                    digest = str(meta.get("sha256") or "")
+                    size_bytes = int(meta.get("size_bytes") or 0)
+                    if digest and size_bytes > 0 and cached_archive.stat().st_size == size_bytes:
+                        _link_or_copy_file(cached_archive, target_archive)
+                        return digest, size_bytes
+                except (OSError, ValueError):
+                    pass
+
+            tmp_cached = archives_dir / f"{key}.{os.getpid()}.tmp.tar.gz"
+            with tarfile.open(tmp_cached, "w:gz", compresslevel=1) as tar:
+                write_tar(tar)
+            digest = _sha256_file(tmp_cached)
+            size_bytes = tmp_cached.stat().st_size
+            try:
+                os.chmod(tmp_cached, 0o444)
+            except OSError:
+                pass
+            tmp_cached.replace(cached_archive)
+            tmp_meta = archives_dir / f"{key}.{os.getpid()}.tmp.json"
+            tmp_meta.write_text(
+                json.dumps({"sha256": digest, "size_bytes": size_bytes}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            tmp_meta.replace(cached_meta)
+            _link_or_copy_file(cached_archive, target_archive)
+            return digest, size_bytes
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
 def _build_media_core_for_platform(
     data_dir: Path,
     catalog: dict[str, Any],
@@ -664,15 +785,28 @@ def _build_media_core_for_platform(
             "conflicts": [],
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
-        tmp_archive = media_archive.with_suffix(".tar.gz.tmp")
-        with tarfile.open(tmp_archive, "w:gz") as tar:
+        cache_identity = None
+        if plat == host_plat and wheel_fetcher is None and temp_dir is None:
+            cache_identity = {
+                "pack_id": "pack-media-core",
+                "version": media_ver,
+                "platform": plat,
+                "entries": entries,
+                "ffmpeg": _source_file_sig(ffmpeg_bin),
+                "ffprobe": _source_file_sig(ffprobe_bin),
+            }
+
+        def _write_media_tar(tar: tarfile.TarFile) -> None:
             _add_json_to_tar(tar, "manifest.json", manifest)
             _add_file_to_tar(tar, ffmpeg_bin, f"bin/ffmpeg{ext}", executable=True)
             if ffprobe_bin:
                 _add_file_to_tar(tar, ffprobe_bin, f"bin/ffprobe{ext}", executable=True)
-        tmp_archive.replace(media_archive)
-        digest = _sha256_file(media_archive)
-        size_bytes = media_archive.stat().st_size
+
+        digest, size_bytes = _materialize_tar_gz(
+            cache_identity=cache_identity,
+            target_archive=media_archive,
+            write_tar=_write_media_tar,
+        )
         art = {
             "version": media_ver,
             "platform": plat,
@@ -730,14 +864,23 @@ def _build_fonts_cjk(
         "conflicts": [],
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    tmp_archive = fonts_archive.with_suffix(".tar.gz.tmp")
-    with tarfile.open(tmp_archive, "w:gz") as tar:
+    cache_identity = {
+        "pack_id": "pack-fonts-cjk",
+        "version": fonts_ver,
+        "platform": "noarch",
+        "fonts": [[alias, _source_file_sig(fpath)] for alias, fpath in font_files],
+    }
+
+    def _write_fonts_tar(tar: tarfile.TarFile) -> None:
         _add_json_to_tar(tar, "manifest.json", manifest)
         for alias, fpath in font_files:
             _add_file_to_tar(tar, fpath, f"fonts/{alias}", executable=False)
-    tmp_archive.replace(fonts_archive)
-    digest = _sha256_file(fonts_archive)
-    size_bytes = fonts_archive.stat().st_size
+
+    digest, size_bytes = _materialize_tar_gz(
+        cache_identity=cache_identity,
+        target_archive=fonts_archive,
+        write_tar=_write_fonts_tar,
+    )
     art = {
         "version": fonts_ver,
         "platform": "noarch",
@@ -756,6 +899,177 @@ def _build_fonts_cjk(
         "platform": "noarch",
         "size_bytes": size_bytes,
         "sha256": digest,
+    }
+
+
+def _find_lanshu_font_node_modules(data_dir: Path) -> Path | None:
+    """Locate managed node_modules containing @fontsource-variable / @fontsource / @chinese-fonts packs."""
+    candidates: list[Path] = [
+        Path(data_dir).resolve() / "video-runtime" / "lanshu" / "node_modules",
+    ]
+    env_rt = str(os.getenv("ACQUISITION_VIDEO_RUNTIME_DIR") or "").strip()
+    if env_rt:
+        candidates.append(Path(env_rt).expanduser().resolve() / "lanshu" / "node_modules")
+    env_ls = str(os.getenv("ACQUISITION_LANSHU_RUNTIME") or "").strip()
+    if env_ls:
+        candidates.append(Path(env_ls).expanduser().resolve() / "node_modules")
+    candidates.append(Path.home() / ".local" / "share" / "acquisition-space" / "lanshu-runtime" / "node_modules")
+    for cand in candidates:
+        if (cand / "@fontsource-variable" / "noto-sans-sc" / "files").is_dir():
+            return cand
+    return None
+
+
+def _build_fonts_web(
+    data_dir: Path,
+    catalog: dict[str, Any],
+    *,
+    force: bool = False,
+) -> tuple[str, dict[str, Any] | str]:
+    """Build cross-platform noarch `pack-fonts-web` archive shared by flat / markmap / lanshu client renders."""
+    root = packs_root(data_dir)
+    pack = catalog["packs"]["pack-fonts-web"]
+    ver = pack["latest_version"]
+    rel = f"pack-fonts-web/{ver}/pack-fonts-web-{ver}-noarch.tar.gz"
+    archive = root / rel
+    existing_art = (pack.get("artifacts") or {}).get("noarch")
+    if not force and existing_art and (archive.is_file() or existing_art.get("cos_object_key")):
+        return "skipped", f"pack-fonts-web@{ver} (noarch)"
+
+    nm = _find_lanshu_font_node_modules(data_dir)
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    tmp_archive = archive.with_suffix(".tar.gz.tmp")
+
+    packed_keys: list[str] = []
+    file_count = 0
+    source_mode = "lanshu_node_modules"
+
+    def _add_bytes(tar: tarfile.TarFile, arcname: str, data: bytes) -> None:
+        info = tarfile.TarInfo(name=arcname)
+        info.size = len(data)
+        info.mode = 0o644
+        tar.addfile(info, io.BytesIO(data))
+
+    if nm is not None:
+        from scripts.lanshu_runtime import FONT_PACKS, SMILEY_PACK
+
+        with tarfile.open(tmp_archive, "w:gz") as tar:
+            for key, pkg_rel in FONT_PACKS.items():
+                src_dir = nm / pkg_rel
+                files_dir = src_dir / "files"
+                index_css = src_dir / "index.css"
+                if not files_dir.is_dir() or not index_css.is_file():
+                    continue
+                css_text = index_css.read_text(encoding="utf-8", errors="ignore")
+                if key == "instrument" and (src_dir / "400-italic.css").is_file():
+                    css_text += "\n" + (src_dir / "400-italic.css").read_text(encoding="utf-8", errors="ignore")
+                # Keep both original family name and Variable-stripped alias for flat/markmap/lanshu parity
+                aliased = css_text.replace(" Variable'", "'").replace(' Variable"', '"')
+                combined_css = css_text if aliased == css_text else (css_text + "\n" + aliased)
+                combined_css = re.sub(r'''url\((["']?)(?:\./)?files/''', rf"url(\1/__fonts__/{key}/files/", combined_css)
+                _add_bytes(tar, f"fonts/{key}/index.css", combined_css.encode("utf-8"))
+                file_count += 1
+                for fpath in sorted(files_dir.iterdir()):
+                    if fpath.is_file() and fpath.suffix.lower() in (".woff2", ".woff", ".ttf", ".otf"):
+                        _add_file_to_tar(tar, fpath, f"fonts/{key}/files/{fpath.name}", executable=False)
+                        file_count += 1
+                packed_keys.append(key)
+
+            smiley_dir = nm / SMILEY_PACK
+            smiley_css_path = smiley_dir / "result.css"
+            if smiley_dir.is_dir() and smiley_css_path.is_file():
+                s_css = smiley_css_path.read_text(encoding="utf-8", errors="ignore")
+                s_css = s_css.replace("Smiley Sans Oblique", "Smiley Sans").replace('local("Smiley Sans"),', "")
+                s_css = re.sub(r'''url\((["']?)(?:\./)?''', r"url(\1/__fonts__/smiley/", s_css)
+                _add_bytes(tar, "fonts/smiley/index.css", s_css.encode("utf-8"))
+                file_count += 1
+                for fpath in sorted(smiley_dir.iterdir()):
+                    if fpath.is_file() and fpath.suffix.lower() in (".woff2", ".woff", ".ttf", ".otf"):
+                        _add_file_to_tar(tar, fpath, f"fonts/smiley/{fpath.name}", executable=False)
+                        file_count += 1
+                packed_keys.append("smiley")
+
+            if not packed_keys:
+                source_mode = "fallback_empty"
+            else:
+                font_catalog = {"source_mode": source_mode, "keys": packed_keys, "file_count": file_count}
+                manifest = {
+                    "pack_id": "pack-fonts-web",
+                    "version": ver,
+                    "platform": "noarch",
+                    "entries": {"catalog": "fonts/catalog.json"},
+                    "font_keys": packed_keys,
+                    "requires": [],
+                    "conflicts": [],
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+                _add_json_to_tar(tar, "fonts/catalog.json", font_catalog)
+                _add_json_to_tar(tar, "manifest.json", manifest)
+
+    if not packed_keys:
+        # Lightweight fallback using host/managed CJK font so tests & bare dev hosts still build a valid pack
+        cjk_fonts = _find_host_cjk_fonts(data_dir)
+        if not cjk_fonts:
+            tmp_archive.unlink(missing_ok=True)
+            return "warning", "当前服务器未检测到 Web 字体包或可用中文字体，暂无法自动生成 pack-fonts-web"
+        source_mode = "host_cjk_fallback"
+        alias, primary_path = cjk_fonts[0]
+        ext = primary_path.suffix.lower()
+        fmt = "opentype" if ext == ".otf" else ("woff2" if ext == ".woff2" else "truetype")
+        css_sans = (
+            f'@font-face {{ font-family: "Noto Sans SC Variable"; font-style: normal; font-weight: 100 900; '
+            f'font-display: block; src: url("/__fonts__/sans/files/{alias}") format("{fmt}"); }}\n'
+            f'@font-face {{ font-family: "Noto Sans SC"; font-style: normal; font-weight: 100 900; '
+            f'font-display: block; src: url("/__fonts__/sans/files/{alias}") format("{fmt}"); }}\n'
+        )
+        css_serif = (
+            f'@font-face {{ font-family: "Noto Serif SC"; font-style: normal; font-weight: 100 900; '
+            f'font-display: block; src: url("/__fonts__/sans/files/{alias}") format("{fmt}"); }}\n'
+        )
+        packed_keys = ["sans", "serif"]
+        with tarfile.open(tmp_archive, "w:gz") as tar:
+            _add_file_to_tar(tar, primary_path, f"fonts/sans/files/{alias}", executable=False)
+            _add_bytes(tar, "fonts/sans/index.css", css_sans.encode("utf-8"))
+            _add_bytes(tar, "fonts/serif/index.css", css_serif.encode("utf-8"))
+            file_count = 3
+            font_catalog = {"source_mode": source_mode, "keys": packed_keys, "file_count": file_count}
+            manifest = {
+                "pack_id": "pack-fonts-web",
+                "version": ver,
+                "platform": "noarch",
+                "entries": {"catalog": "fonts/catalog.json"},
+                "font_keys": packed_keys,
+                "requires": [],
+                "conflicts": [],
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            _add_json_to_tar(tar, "fonts/catalog.json", font_catalog)
+            _add_json_to_tar(tar, "manifest.json", manifest)
+
+    tmp_archive.replace(archive)
+    digest = _sha256_file(archive)
+    size_bytes = archive.stat().st_size
+    art = {
+        "version": ver,
+        "platform": "noarch",
+        "filename": archive.name,
+        "relative_path": rel,
+        "sha256": digest,
+        "size_bytes": size_bytes,
+        "download_path": f"/internal/agents/plugin-packs/pack-fonts-web/{ver}/noarch",
+        "font_keys": packed_keys,
+        "source_mode": source_mode,
+        "file_count": file_count,
+    }
+    pack.setdefault("artifacts", {})["noarch"] = art
+    pack["ready"] = True
+    return "built", {
+        "pack_id": "pack-fonts-web",
+        "version": ver,
+        "platform": "noarch",
+        "size_bytes": size_bytes,
+        "sha256": digest,
+        "font_keys": packed_keys,
     }
 
 
@@ -799,13 +1113,22 @@ def _build_web_render(
             "--virtual-time-budget=2500",
         ],
     }
-    tmp_archive = web_archive.with_suffix(".tar.gz.tmp")
-    with tarfile.open(tmp_archive, "w:gz") as tar:
+    cache_identity = {
+        "pack_id": "pack-web-render",
+        "version": web_ver,
+        "platform": "noarch",
+        "driver_cfg": driver_cfg,
+    }
+
+    def _write_web_tar(tar: tarfile.TarFile) -> None:
         _add_json_to_tar(tar, "manifest.json", manifest)
         _add_json_to_tar(tar, "driver.json", driver_cfg)
-    tmp_archive.replace(web_archive)
-    digest = _sha256_file(web_archive)
-    size_bytes = web_archive.stat().st_size
+
+    digest, size_bytes = _materialize_tar_gz(
+        cache_identity=cache_identity,
+        target_archive=web_archive,
+        write_tar=_write_web_tar,
+    )
     art = {
         "version": web_ver,
         "platform": "noarch",
@@ -1066,6 +1389,8 @@ def ensure_pack_artifact(
             )
         elif pack_id == "pack-fonts-cjk":
             status, _ = _build_fonts_cjk(data_dir, catalog, force=False)
+        elif pack_id == "pack-fonts-web":
+            status, _ = _build_fonts_web(data_dir, catalog, force=False)
         elif pack_id == "pack-web-render":
             status, _ = _build_web_render(data_dir, catalog, force=False)
         else:
@@ -1136,6 +1461,15 @@ def bootstrap_host_packs(
     elif st_f == "warning" and isinstance(info_f, str):
         warnings.append(info_f)
 
+    # 2b. pack-fonts-web (noarch, shared by flat/markmap/lanshu client rendering)
+    st_fw, info_fw = _build_fonts_web(data_dir, catalog, force=force)
+    if st_fw == "built" and isinstance(info_fw, dict):
+        built.append(info_fw)
+    elif st_fw == "skipped" and isinstance(info_fw, str):
+        skipped.append(info_fw)
+    elif st_fw == "warning" and isinstance(info_fw, str):
+        warnings.append(info_fw)
+
     # 3. pack-web-render (noarch)
     st_w, info_w = _build_web_render(data_dir, catalog, force=force)
     if st_w == "built" and isinstance(info_w, dict):
@@ -1179,7 +1513,7 @@ def bootstrap_host_packs(
 
 def _upload_catalog_json_to_cos(cos, catalog: dict[str, Any]) -> None:
     payload = json.dumps(catalog, ensure_ascii=False, indent=2).encode("utf-8")
-    cos.put_object(COS_PACK_CATALOG_KEY, payload, content_type="application/json")
+    cos.put_object(_cos_pack_catalog_key(), payload, content_type="application/json")
 
 
 def sync_packs_to_cos(data_dir: Path, *, force: bool = False) -> dict[str, Any]:
@@ -1201,7 +1535,7 @@ def sync_packs_to_cos(data_dir: Path, *, force: bool = False) -> dict[str, Any]:
             if not fpath.is_file():
                 continue
             ver = str(art.get("version") or pack.get("latest_version") or "1.0.0")
-            obj_key = f"workshop-plugin-packs/{pack_id}/{ver}/{plat_key}/{fpath.name}"
+            obj_key = f"{_cos_pack_prefix()}/{pack_id}/{ver}/{plat_key}/{fpath.name}"
             size_bytes = fpath.stat().st_size
             head = None if force else cos.head_object(obj_key)
             if head and head.get("size_bytes") == size_bytes:
@@ -1255,7 +1589,7 @@ def resolve_cos_agent_installer_redirect(
     if cos is None or not spec:
         return None
     fname = spec["filename"]
-    obj_key = f"workshop-agent-installers/{fname}"
+    obj_key = f"{_cos_installer_prefix()}/{fname}"
 
     meta_path = _agent_installer_cos_meta_path(data_dir)
     saved_item: dict[str, Any] = {}
@@ -1283,13 +1617,141 @@ def resolve_cos_agent_installer_redirect(
             return cos.presign_get_url(obj_key, expires_in=3600, attachment_filename=fname)
         return None
 
-    # No local file: allow pure COS redirect if COS hosts it
+    # No local file: allow pure COS redirect if COS hosts it (preferring manifest metadata without extra HEAD)
     if saved_item.get("storage_mode") == "oss" and saved_item.get("cos_object_key") == obj_key:
         return cos.presign_get_url(obj_key, expires_in=3600, attachment_filename=fname)
+    raw_manifest_path = Path(data_dir).resolve() / "agent-installers" / "manifest.json"
+    if raw_manifest_path.is_file():
+        try:
+            m_doc = json.loads(raw_manifest_path.read_text(encoding="utf-8"))
+            m_item = ((m_doc.get("installers") or {}) if isinstance(m_doc, dict) else {}).get(os_key) or {}
+            if isinstance(m_item, dict) and m_item.get("storage_mode") == "oss" and m_item.get("cos_object_key"):
+                return cos.presign_get_url(
+                    str(m_item["cos_object_key"]),
+                    expires_in=3600,
+                    attachment_filename=fname,
+                )
+        except Exception:
+            pass
     head = cos.head_object(obj_key)
     if head and int(head.get("size_bytes") or 0) > 0:
         return cos.presign_get_url(obj_key, expires_in=3600, attachment_filename=fname)
     return None
+
+
+def sync_agent_installers_manifest_from_cos(
+    data_dir: Path,
+    *,
+    expected_source_hash: str = "",
+    verify_objects: bool = True,
+) -> dict[str, Any]:
+    """Pull only the tiny manifest.json from COS and HEAD-verify installers without downloading binaries to server disk."""
+    cos = get_workshop_cos_client(data_dir)
+    if cos is None:
+        return {"ok": False, "cos_enabled": False, "error": "COS 未配置，无法从 COS 同步安装包清单"}
+
+    prefix = _cos_installer_prefix().strip("/")
+    manifest_key = f"{prefix}/manifest.json"
+    raw_bytes = cos.get_object_bytes(manifest_key, timeout=20, max_bytes=2 * 1024 * 1024)
+    if not raw_bytes:
+        return {"ok": False, "cos_enabled": True, "manifest_key": manifest_key, "error": f"COS 中未找到清单 {manifest_key}"}
+    try:
+        manifest = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        return {"ok": False, "cos_enabled": True, "manifest_key": manifest_key, "error": f"COS 清单解析失败: {exc}"}
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("installers"), dict):
+        return {"ok": False, "cos_enabled": True, "manifest_key": manifest_key, "error": "COS 清单缺少 installers 字段"}
+
+    remote_hash = str(manifest.get("source_hash") or "").strip()
+    if expected_source_hash and remote_hash != expected_source_hash:
+        return {
+            "ok": False,
+            "cos_enabled": True,
+            "manifest_key": manifest_key,
+            "source_hash": remote_hash,
+            "expected_source_hash": expected_source_hash,
+            "error": f"COS 清单 source_hash={remote_hash or 'empty'} 与期望 {expected_source_hash} 不一致",
+        }
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    cos_items: dict[str, Any] = {}
+    verified: list[str] = []
+    missing: list[str] = []
+    for os_key, spec in GUI_INSTALLER_SPECS.items():
+        m_item = (manifest.get("installers") or {}).get(os_key)
+        if not isinstance(m_item, dict):
+            missing.append(os_key)
+            continue
+        fname = str(m_item.get("filename") or spec["filename"])
+        obj_key = str(m_item.get("cos_object_key") or f"{prefix}/{fname}").lstrip("/")
+        expected_size = int(m_item.get("size_bytes") or 0)
+        size_bytes = expected_size
+        if verify_objects:
+            head = cos.head_object(obj_key)
+            if not head or int(head.get("size_bytes") or 0) <= 0:
+                missing.append(os_key)
+                continue
+            actual_size = int(head.get("size_bytes") or 0)
+            if expected_size > 0 and actual_size != expected_size:
+                return {
+                    "ok": False,
+                    "cos_enabled": True,
+                    "manifest_key": manifest_key,
+                    "error": f"COS 对象 {obj_key} 大小不匹配: manifest={expected_size} head={actual_size}",
+                }
+            size_bytes = actual_size
+        cos_items[os_key] = {
+            "os_key": os_key,
+            "filename": fname,
+            "version": str(m_item.get("version") or manifest.get("version") or CURRENT_AGENT_VERSION),
+            "size_bytes": size_bytes,
+            "sha256": str(m_item.get("sha256") or ""),
+            "cos_object_key": obj_key,
+            "storage_mode": "oss",
+            "synced_at": now_iso,
+        }
+        verified.append(os_key)
+
+    if not cos_items:
+        return {"ok": False, "cos_enabled": True, "manifest_key": manifest_key, "missing": missing, "error": "COS 中无可用安装包"}
+
+    root = Path(data_dir).resolve() / "agent-installers"
+    root.mkdir(parents=True, exist_ok=True)
+    normalized_manifest = dict(manifest)
+    normalized_manifest["storage_mode"] = "oss"
+    normalized_manifest["cos_prefix"] = prefix
+    normalized_manifest["installers"] = {
+        k: {**dict((manifest.get("installers") or {}).get(k) or {}), **v}
+        for k, v in cos_items.items()
+    }
+    tmp_manifest = root / ".manifest.json.tmp"
+    tmp_manifest.write_text(json.dumps(normalized_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_manifest, root / "manifest.json")
+
+    meta_path = _agent_installer_cos_meta_path(data_dir)
+    out_doc = {
+        "updated_at": now_iso,
+        "source_hash": remote_hash,
+        "source_commit": str(manifest.get("source_commit") or ""),
+        "cos_prefix": prefix,
+        "installers": cos_items,
+    }
+    tmp_meta = root / ".workshop_cos_manifest.json.tmp"
+    tmp_meta.write_text(json.dumps(out_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_meta, meta_path)
+
+    return {
+        "ok": True,
+        "cos_enabled": True,
+        "manifest_key": manifest_key,
+        "cos_prefix": prefix,
+        "source_hash": remote_hash,
+        "source_commit": str(manifest.get("source_commit") or ""),
+        "version": str(manifest.get("version") or CURRENT_AGENT_VERSION),
+        "verified": verified,
+        "missing": missing,
+        "installers": cos_items,
+    }
 
 
 def sync_agent_installers_to_cos(data_dir: Path, *, force: bool = False) -> dict[str, Any]:
@@ -1306,9 +1768,23 @@ def sync_agent_installers_to_cos(data_dir: Path, *, force: bool = False) -> dict
     uploaded: list[str] = []
     skipped: list[str] = []
 
+    has_any_local = any(_find_workshop_agent_installer_file(data_dir, k) is not None for k in GUI_INSTALLER_SPECS)
+    if cos is not None and not has_any_local:
+        pulled = sync_agent_installers_manifest_from_cos(data_dir, verify_objects=True)
+        if pulled.get("ok"):
+            return {
+                "ok": True,
+                "cos_enabled": True,
+                "mode": "cos_manifest_pull",
+                "uploaded": [],
+                "skipped": list(pulled.get("verified") or []),
+                "installers": pulled.get("installers") or {},
+                "source_hash": pulled.get("source_hash") or "",
+            }
+
     for os_key, spec in GUI_INSTALLER_SPECS.items():
         fname = spec["filename"]
-        obj_key = f"workshop-agent-installers/{fname}"
+        obj_key = f"{_cos_installer_prefix()}/{fname}"
         fpath = _find_workshop_agent_installer_file(data_dir, os_key)
         if fpath is not None:
             size_bytes = fpath.stat().st_size
@@ -1382,7 +1858,7 @@ def get_workshop_downloads_catalog(data_dir: Path) -> dict[str, Any]:
         local_file = _find_workshop_agent_installer_file(data_dir, os_key)
         cos_key = str(meta.get("cos_object_key") or "")
         if cos is not None and not cos_key:
-            probe_key = f"workshop-agent-installers/{fname}"
+            probe_key = f"{_cos_installer_prefix()}/{fname}"
             head = cos.head_object(probe_key)
             if head:
                 cos_key = probe_key

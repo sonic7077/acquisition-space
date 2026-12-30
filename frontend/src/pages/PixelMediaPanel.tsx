@@ -4,6 +4,7 @@ import { api, post, type Row } from "../api";
 import ChanjingAudioPlayer, { preloadChanjingPreview } from "../components/ChanjingAudioPlayer";
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
+import UnifiedMediaStudioPanel from "../components/UnifiedMediaStudioPanel";
 import type { Ctx } from "../context";
 
 const ANIMATION_SCHEME_IDS = new Set(["pixel", "lanshu", "markmap", "flat"]);
@@ -96,6 +97,17 @@ type PixelJob = {
   queue_can_cancel_blocker?: boolean;
   can_cancel?: boolean;
   render_detail?: string;
+  render_mode?: "auto" | "cloud_only";
+  render_node_name?: string;
+  render_metrics?: {
+    elapsed_sec?: number;
+    render_elapsed_sec?: number;
+    upload_elapsed_sec?: number;
+    avg_fps?: number;
+    frame_count?: number;
+    chunks?: number;
+    gpu_accelerated?: boolean;
+  };
   cancel_requested?: boolean;
   created_at?: string;
   version_index?: number;
@@ -150,6 +162,13 @@ type PixelConfig = {
   jaycen_ready?: boolean;
   llm_director_ready?: boolean;
   pixel_word_align_ready?: boolean;
+  client_timeline_node?: {
+    online: boolean;
+    node_id: string;
+    node_name: string;
+    platform_key?: string;
+    engines?: string[];
+  } | null;
   runtime_setup?: RuntimeSetup;
   transition_available?: boolean;
   image_cover_enabled?: boolean;
@@ -296,6 +315,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
 }) {
   const [config, setConfig] = useState<PixelConfig>();
   const [job, setJob] = useState<PixelJob | null>();
+  const [videoStudioMode, setVideoStudioMode] = useState<"unified" | "classic">("unified");
   const [previous, setPrevious] = useState<PixelJob>();
   const [versions, setVersions] = useState<PixelJob[]>([]);
   const [selectedVersionId, setSelectedVersionId] = useState("");
@@ -312,6 +332,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [schemeId, setSchemeId] = useState("pixel");
   const [variantId, setVariantId] = useState("arcade");
   const [quality, setQuality] = useState<"ai" | "refined">("ai");
+  const [cloudOnlyRender, setCloudOnlyRender] = useState(false);
   const [transition, setTransition] = useState(false);
   const [digitalPerson, setDigitalPerson] = useState<DigitalPerson>("public");
   const [demoOpen, setDemoOpen] = useState(false);
@@ -690,6 +711,10 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     payload.append("scheme", scheme.id);
     payload.append("variant", variant.id);
     payload.append("aspect_ratio", "16:9");
+    const supportsClientTimeline = scheme.id === "flat" || scheme.id === "markmap" || scheme.id === "lanshu";
+    if (supportsClientTimeline) {
+      payload.append("render_mode", cloudOnlyRender ? "cloud_only" : "auto");
+    }
     const supportsRefinedDirector = scheme.id === "lanshu";
     if (!isFramevideo) {
       payload.append("quality", supportsRefinedDirector ? quality : "ai");
@@ -943,7 +968,41 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     }
   };
 
+  const effectiveVideoMode = active || job?.recoverable ? "classic" : videoStudioMode;
+
   return <section ref={sectionRef} className="pixel-media" aria-label="根据文案生成视频">
+    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 10 }}>
+      <strong style={{ fontSize: 13 }}>短视频制作模式</strong>
+      <div className="ums-seg-group" role="tablist" aria-label="视频制作模式切换">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={effectiveVideoMode === "unified"}
+          className={`ums-seg-btn${effectiveVideoMode === "unified" ? " is-active" : ""}`}
+          onClick={() => setVideoStudioMode("unified")}
+        >
+          ⚡ 统一工作台（版本树 · 0 AI 换肤 · 多端正片）
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={effectiveVideoMode === "classic"}
+          className={`ums-seg-btn${effectiveVideoMode === "classic" ? " is-active" : ""}`}
+          onClick={() => setVideoStudioMode("classic")}
+        >
+          经典配音 / 数字人视频
+        </button>
+      </div>
+    </div>
+    {effectiveVideoMode === "unified" ? (
+      <UnifiedMediaStudioPanel
+        draftId={draftId}
+        version={version}
+        modality="video"
+        run={run}
+        onAttached={onAttached}
+      />
+    ) : (<>
     {!accessReady && !loadError && <CartoonLoading compact text="正在读取生成配置，请稍等…" />}
     {loadError && <div role="alert" className="error-text">
       <p>{loadError}</p>
@@ -1553,6 +1612,35 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             : "可直接描述镜头、图表、对比、重点词、节奏或配色要求，也支持「关闭配乐、暖色、冷色、大字幕、封面文案：…」。"}
         </p>
       </>}
+      {["flat", "markmap", "lanshu"].includes(scheme.id) && config.client_timeline_node?.online && (
+        <div
+          style={{
+            padding: "8px 12px",
+            borderRadius: 8,
+            border: "1px solid #bbf7d0",
+            background: "#f0fdf4",
+            fontSize: 12,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <span style={{ color: "#166534", fontWeight: 500 }}>
+            ⚡ 本机执行端「{config.client_timeline_node.node_name}」在线：将优先利用客户端本地算力加速渲染（离线自动回落云端）
+          </span>
+          <label className="check-row" style={{ margin: 0, color: "#166534" }}>
+            <input
+              type="checkbox"
+              checked={cloudOnlyRender}
+              disabled={busy}
+              onChange={(event) => setCloudOnlyRender(event.target.checked)}
+            />
+            本次仅使用云端渲染
+          </label>
+        </div>
+      )}
       <div className="pixel-media-actions">
         {editing && <button type="button" disabled={busy} onClick={() => {
           setEditing(false);
@@ -1637,6 +1725,13 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             })}
           </div>
         </div>
+      )}
+      {preview.render_node_name && (
+        <p className="muted" style={{ margin: "0 0 6px", fontSize: 12, color: "#166534" }}>
+          ⚡ 由厚客户端「{preview.render_node_name}」本机加速渲染
+          {typeof preview.render_metrics?.elapsed_sec === "number" ? ` · 端侧耗时 ${preview.render_metrics.elapsed_sec}s` : ""}
+          {typeof preview.render_metrics?.avg_fps === "number" ? `（${preview.render_metrics.avg_fps} fps）` : ""}
+        </p>
       )}
       <video
         ref={videoRef}
@@ -1882,5 +1977,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         )}
       </>}
     </div>}
+    </>)}
   </section>;
 }

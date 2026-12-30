@@ -352,7 +352,9 @@ def _close_quietly(conn) -> None:
 
 
 def credits_database(path: Path | str):
+    import os
     is_memory = str(path) == ':memory:'
+    fast_sqlite = os.environ.get('ACQUISITION_TEST_FAST_SQLITE') == '1'
     engine_kwargs: dict[str, Any] = {'connect_args': {'check_same_thread': False, 'timeout': 30}}
     if not is_memory:
         engine_kwargs['poolclass'] = NullPool
@@ -361,7 +363,7 @@ def credits_database(path: Path | str):
     @event.listens_for(engine, 'connect')
     def configure(dbapi, _):
         dbapi.execute('PRAGMA busy_timeout=30000')
-        dbapi.execute('PRAGMA synchronous=NORMAL')
+        dbapi.execute('PRAGMA synchronous=OFF' if fast_sqlite else 'PRAGMA synchronous=NORMAL')
         dbapi.execute('PRAGMA foreign_keys=ON')
         dbapi.execute('PRAGMA temp_store=MEMORY')
 

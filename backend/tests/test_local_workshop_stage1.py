@@ -165,7 +165,7 @@ def test_stage1_full_hybrid_chain_kb_cards_ffmpeg_and_local_preview(tmp_path: Pa
         assert len(ov["nodes"]) == 1
         node_info = ov["nodes"][0]
         assert node_info["workshop_ready"] is True
-        assert node_info["skill_runner_protocol"] == "v1"
+        assert node_info["skill_runner_protocol"] == "v2"
         assert node_info["mcp_ready"] is False
 
         # 2. Flow 1: Existing text -> Cloud KB enrichment (knowledge_policy, zero client payload)

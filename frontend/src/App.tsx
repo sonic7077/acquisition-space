@@ -81,7 +81,6 @@ import PersonalSettingsPage from "./pages/PersonalSettingsPage";
 import CreditsAdminPage from "./pages/CreditsAdminPage";
 import AiUsagePage from "./pages/AiUsagePage";
 import SkillStudioPage from "./pages/SkillStudioPage";
-import WorkshopCreatePage from "./pages/WorkshopCreatePage";
 import MyCreditsPage from "./pages/MyCreditsPage";
 import UsersPage from "./pages/UsersPage";
 import Topics, { type TopicSearchRequest } from "./pages/Topics";
@@ -114,7 +113,6 @@ const ACQUISITION_GROUPS = [
   {
     name: "内容生产",
     items: [
-      ["workshop-create", "内容创作（试用）", Sparkles],
       ["materials", "选题库", Lightbulb],
       ["pending-materials", "待处理素材", ListTodo],
       ["drafts", "审稿", FileCheck],
@@ -226,7 +224,7 @@ function currentPage() {
   if (hash === "schedules") return "ops-tasks";
   if (hash === "crm") return "crm-customers";
   if (hash === "crm-inbox") return "crm-customers";
-  if (hash === "local-workshop") return "workshop-create";
+  if (hash === "local-workshop" || hash === "workshop-create") return "assets";
   return ALL.some(([id]) => id === hash) ? hash : "dashboard";
 }
 function hashParam(param: string, targetPage: string) {
@@ -279,6 +277,8 @@ export default function App() {
     [execInfo, setExecInfo] = useState<Row | null>(null),
     [execOpen, setExecOpen] = useState(false),
     [execViewScope, setExecViewScope] = useState<"mine" | "all">("mine"),
+    [localRenderQueue, setLocalRenderQueue] = useState<Row | null>(null),
+    [cancellingRenderId, setCancellingRenderId] = useState(""),
     [deployOpen, setDeployOpen] = useState(false),
     [tourOpen, setTourOpen] = useState(false),
     tourOpenRef = useRef(false),
@@ -818,6 +818,41 @@ export default function App() {
     tourOpenRef.current = tourOpen;
   }, [tourOpen]);
 
+  const loadLocalRenderQueue = useCallback(async () => {
+    if (!me) return;
+    try {
+      const q = await api<Row>("/admin/local-workshop/queue?limit=8", { cache: "no-store", retries: 0 });
+      setLocalRenderQueue(q);
+    } catch {
+      /* ignore when queue endpoint unavailable */
+    }
+  }, [me]);
+
+  useEffect(() => {
+    if (!me) return;
+    void loadLocalRenderQueue();
+    const activeTotal = Number(localRenderQueue?.summary?.active_total || 0);
+    const intervalMs = execOpen || activeTotal > 0 ? 4000 : 25000;
+    const timer = window.setInterval(() => {
+      void loadLocalRenderQueue();
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [me, execOpen, localRenderQueue?.summary?.active_total, loadLocalRenderQueue]);
+
+  async function cancelLocalRenderJob(jobId: string) {
+    if (cancellingRenderId) return;
+    setCancellingRenderId(jobId);
+    try {
+      await post(`/admin/local-workshop/jobs/${encodeURIComponent(jobId)}/cancel`, {});
+      notify("已取消本机渲染任务");
+      await loadLocalRenderQueue();
+    } catch (err) {
+      notify(`取消失败：${getError(err)}`);
+    } finally {
+      setCancellingRenderId("");
+    }
+  }
+
   useEffect(() => {
     if (!me?.id) {
       setTourOpen(false);
@@ -1055,10 +1090,11 @@ export default function App() {
               });
               const scopedOnlineCount = scopedExecNodes.filter((n) => n.status === "online").length;
               const runningSourceNodes = localMatched ? [localMatched] : ownExecNodes;
-              const runningCount = runningSourceNodes.reduce(
-                (sum, n) => sum + Number(n.queued_commands || 0) + Number(n.running_commands || 0),
-                0,
-              );
+              const runningCount =
+                runningSourceNodes.reduce(
+                  (sum, n) => sum + Number(n.queued_commands || 0) + Number(n.running_commands || 0),
+                  0,
+                ) + Number(localRenderQueue?.summary?.active_total || 0);
               const isLocalReady = localNodeState.status === "local_ready";
               const isLocalMcpErr = localNodeState.status === "local_mcp_error";
               const isLocalUnpaired = localNodeState.status === "local_unpaired";
@@ -1081,7 +1117,9 @@ export default function App() {
                           ? "本机待配对"
                           : "本机执行端";
               const pillSub = isLocalReady
-                ? ""
+                ? matchedViaRelay
+                  ? "在线"
+                  : "本机在线"
                 : isPortConflict
                   ? "点击启动 / 改端口"
                   : isInstalledStopped
@@ -1326,6 +1364,111 @@ export default function App() {
                           <p className="muted">尚未在任何电脑部署本机执行端</p>
                         )}
                       </div>
+                      {/* Global Cross-Page Local Async Render Queue */}
+                      {(() => {
+                        const qRun: Row[] = Array.isArray(localRenderQueue?.running) ? localRenderQueue.running : [];
+                        const qWait: Row[] = Array.isArray(localRenderQueue?.queued) ? localRenderQueue.queued : [];
+                        const qDone: Row[] = Array.isArray(localRenderQueue?.recent_done) ? localRenderQueue.recent_done.slice(0, 5) : [];
+                        const qSummary = localRenderQueue?.summary || {};
+                        return (
+                          <div
+                            style={{
+                              margin: "8px 12px 4px",
+                              padding: "10px",
+                              borderRadius: 10,
+                              background: "#f8fafc",
+                              border: "1px solid #e2e8f0",
+                              display: "grid",
+                              gap: 8,
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12 }}>
+                              <strong>全局本机异步渲染队列</strong>
+                              <span className="muted">
+                                进行中 {qSummary.running_count || 0} · 排队 {qSummary.queued_count || 0} · 已完成 {qSummary.completed_count || 0}
+                              </span>
+                            </div>
+                            {[...qRun, ...qWait].map((job: Row) => (
+                              <div
+                                key={String(job.job_id)}
+                                style={{
+                                  display: "grid",
+                                  gap: 4,
+                                  padding: "7px 8px",
+                                  borderRadius: 8,
+                                  background: "#fff",
+                                  border: "1px solid #cbd5e1",
+                                  fontSize: 12,
+                                }}
+                              >
+                                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                                  <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                    {job.title || job.skill_name || "本机渲染任务"}
+                                  </strong>
+                                  <button
+                                    type="button"
+                                    className="text-button danger"
+                                    style={{ fontSize: 11, padding: "1px 5px" }}
+                                    disabled={cancellingRenderId === String(job.job_id)}
+                                    onClick={() => void cancelLocalRenderJob(String(job.job_id))}
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "#475569" }}>
+                                  <span>{job.stage_label || "渲染中"} · {job.preset_label || ""}</span>
+                                  <strong>{job.percent || 0}%</strong>
+                                </div>
+                                <progress value={Number(job.percent || 0)} max={100} style={{ width: "100%", height: 5 }} />
+                              </div>
+                            ))}
+                            {qDone.length > 0 ? (
+                              <div style={{ display: "grid", gap: 5 }}>
+                                {qDone.map((job: Row) => (
+                                  <div
+                                    key={String(job.job_id)}
+                                    style={{
+                                      display: "flex",
+                                      alignItems: "center",
+                                      justifyContent: "space-between",
+                                      gap: 8,
+                                      fontSize: 11,
+                                      padding: "5px 7px",
+                                      borderRadius: 7,
+                                      background: "#fff",
+                                      border: "1px solid #e2e8f0",
+                                    }}
+                                  >
+                                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                      {job.status === "succeeded" ? "✅" : job.status === "cancelled" ? "⚪" : "⚠️"}{" "}
+                                      {job.title || job.skill_name}
+                                    </span>
+                                    {job.draft_id ? (
+                                      <button
+                                        type="button"
+                                        className="text-button"
+                                        style={{ fontSize: 11, padding: "1px 5px", whiteSpace: "nowrap" }}
+                                        onClick={() => {
+                                          setExecOpen(false);
+                                          go("assets", String(job.draft_id));
+                                        }}
+                                      >
+                                        直达稿件 →
+                                      </button>
+                                    ) : (
+                                      <span className="muted">{job.stage_label}</span>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            ) : qRun.length === 0 && qWait.length === 0 ? (
+                              <p className="muted" style={{ margin: 0, fontSize: 11 }}>
+                                当前暂无排队中的本机渲染任务；在「待发布任务」发起视频或图文制作后可切页随时查看进度。
+                              </p>
+                            ) : null}
+                          </div>
+                        );
+                      })()}
                       <div className="exec-popover-foot">
                         <button
                           type="button"
@@ -1451,7 +1594,7 @@ export default function App() {
                       leads: "按来源查看评论和咨询，从有效需求直接创建选题。",
                       knowledge: "双系统共享知识库：获客内容与 CRM 客户档案统一沉淀、按权限协同。",
                       settings: "统一管理模型、密钥与外部服务。",
-                      "my-settings": "仅对当前账号有效的个人配置、专属声音克隆、禅境数字人、登录密码修改与微信公众号接入，数据独立隔离。",
+                      "my-settings": "个人品牌视觉与常用模板（全角色可用）、专属声音克隆、禅境数字人、登录密码修改与微信公众号接入，数据独立隔离。",
                       "my-credits": "查看当前可用积分、进行中冻结、消费与充值流水，以及个人凭证操作明细。",
                       credits: "全平台成员与操作项积分消耗统计、外部供应商只读余额对账与规则配置。",
                       "ai-usage": "系统内全部 AI 功能的模型分配、调用次数与 Token 消耗，仅管理员可见。",
@@ -1560,8 +1703,6 @@ export default function App() {
             <CreditsAdminPage {...ctx} />
           ) : page === "ai-usage" ? (
             <AiUsagePage {...ctx} />
-          ) : page === "workshop-create" ? (
-            <WorkshopCreatePage {...ctx} />
           ) : page === "skill-studio" ? (
             <SkillStudioPage {...ctx} />
           ) : page === "my-credits" ? (

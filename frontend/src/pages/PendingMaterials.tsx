@@ -93,6 +93,7 @@ export default function PendingMaterials(
   const [manualFile, setManualFile] = useState<File | null>(null);
   const [manualBusy, setManualBusy] = useState(false);
   const [manualError, setManualError] = useState('');
+  const [localExtractStatus, setLocalExtractStatus] = useState('');
   const mountedRef = useRef(true);
   const timersRef = useRef<Map<string, number>>(new Map());
   const controllersRef = useRef<Map<string, AbortController>>(new Map());
@@ -484,6 +485,85 @@ export default function PendingMaterials(
     setManualText('');
     setManualFile(null);
     setManualError('');
+  }
+
+  async function extractLocalVideoAndTranscribe() {
+    if (!manualModalMat || manualBusy) return;
+    setManualError('');
+    setLocalExtractStatus('正在连接本机执行端并打开本地视频选择框…');
+    setManualBusy(true);
+    try {
+      const ticketRes = await post('/ops/my-agent/local-ticket', {});
+      const localPort = Number(ticketRes?.local_port || 18899);
+      const localTicket = String(ticketRes?.ticket || '');
+      const localBase = `http://127.0.0.1:${localPort}`;
+      const extResp = await fetch(`${localBase}/local/media/extract-audio`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(localTicket ? { 'X-Local-Ticket': localTicket } : {}),
+        },
+        body: JSON.stringify({ pick_file: true, sample_rate: 16000, bitrate_kbps: 32 }),
+      });
+      const extData = await extResp.json().catch(() => ({}));
+      if (!extResp.ok) {
+        throw new Error(String(extData?.detail || `本机抽轨失败（HTTP ${extResp.status}）`));
+      }
+      if (extData?.cancelled) {
+        setLocalExtractStatus('');
+        return;
+      }
+      const origMb = (Number(extData.original_size_bytes || 0) / (1024 * 1024)).toFixed(1);
+      const audMb = (Number(extData.audio_size_bytes || 0) / (1024 * 1024)).toFixed(2);
+      setLocalExtractStatus(
+        `本机抽轨完成：原视频 ${origMb} MB → 轻量音频 ${audMb} MB（节省 ${extData.saved_percent ?? 95}% 流量，原视频不上传），正在提交服务端转写…`,
+      );
+      const audResp = await fetch(`${localBase}${String(extData.preview_path)}`, {
+        headers: localTicket ? { 'X-Local-Ticket': localTicket } : undefined,
+      });
+      if (!audResp.ok) {
+        throw new Error(`读取本机抽离音频失败（HTTP ${audResp.status}）`);
+      }
+      const audBlob = await audResp.blob();
+      const audFile = new File([audBlob], String(extData.audio_filename || 'extracted.mp3'), {
+        type: audBlob.type || 'audio/mpeg',
+      });
+      const fd = new FormData();
+      fd.append('file', audFile);
+      fd.append('source_mode', 'local_extracted_audio');
+      fd.append('original_size_bytes', String(extData.original_size_bytes || 0));
+      const resp = await fetch(`/api/materials/${encodeURIComponent(String(manualModalMat.id))}/transcript/manual`, {
+        method: 'POST',
+        body: fd,
+        credentials: 'same-origin',
+      });
+      if (!resp.ok) {
+        let detail = `音频转写失败（HTTP ${resp.status}）`;
+        try {
+          const payload = await resp.json();
+          if (payload?.detail) detail = String(payload.detail);
+        } catch {
+          // ignore
+        }
+        throw new Error(detail);
+      }
+      c.notify(`本机零上传抽轨转写成功（原视频 ${origMb} MB → 音频 ${audMb} MB），已解锁「调用写手」`);
+      setManualModalMat(null);
+      setManualText('');
+      setManualFile(null);
+      setLocalExtractStatus('');
+      setPulse((v) => v + 1);
+    } catch (err) {
+      const msg = getError(err);
+      setManualError(
+        /Failed to fetch|NetworkError|ECONNREFUSED/i.test(msg)
+          ? '本机执行端未在线，无法执行本机抽轨；请启动本机端，或直接使用下方普通文件上传。'
+          : msg,
+      );
+      setLocalExtractStatus('');
+    } finally {
+      setManualBusy(false);
+    }
   }
 
   async function submitManualTranscript() {
@@ -1478,7 +1558,39 @@ export default function PendingMaterials(
             </>
           ) : (
             <>
-              <Field label="选择本地音视频或字幕文件（MP4 / MOV / MP3 / M4A / WAV / SRT / TXT，上限 200 MB）">
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  background: '#ecfdf5',
+                  border: '1px solid #a7f3d0',
+                  marginBottom: 10,
+                  display: 'grid',
+                  gap: 6,
+                }}
+              >
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <strong style={{ fontSize: 13, color: '#065f46' }}>
+                    ⚡ 推荐：本机零上传抽轨转写（大视频不上传服务器）
+                  </strong>
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={manualBusy}
+                    onClick={() => void extractLocalVideoAndTranscribe()}
+                  >
+                    选择本机大视频（仅传轻量音频）
+                  </button>
+                </div>
+                <span style={{ fontSize: 12, color: '#047857' }}>
+                  自动在本机用 FFmpeg 抽离 16kHz 单声道音频（几百 MB 视频压缩至约 1–2 MB），再交给服务端转写，零视频上传等待；本机端离线时可直接使用下方普通上传。
+                </span>
+                {localExtractStatus && (
+                  <span style={{ fontSize: 12, fontWeight: 600, color: '#065f46' }}>{localExtractStatus}</span>
+                )}
+              </div>
+
+              <Field label="备选普通上传：选择本地音视频或字幕文件（MP4 / MOV / MP3 / M4A / WAV / SRT / TXT，上限 200 MB）">
                 <input
                   type="file"
                   disabled={manualBusy}
@@ -1487,7 +1599,7 @@ export default function PendingMaterials(
                 />
               </Field>
               <p className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                上传后系统自动抽离 16kHz 纯音轨并按 2 分钟分段执行本机语音转写；转写完成后自动保存并解锁「调用写手」。
+                上传后系统自动抽离 16kHz 纯音轨并按 2 分钟分段执行语音转写；转写完成后自动保存并解锁「调用写手」。
               </p>
             </>
           )}

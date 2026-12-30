@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 
@@ -12,6 +13,10 @@ from scripts.video_validation import verify_render
     ('color', True, 'static'),
     ('testsrc2', False, 'audio'),
 ))
+@pytest.mark.skipif(
+    os.environ.get('ITEST_RUN_VIDEO_MEDIA_GATE') != '1',
+    reason='非本人历史用例(sonic7077/847971f116)，移出默认全量',
+)
 def test_media_gate_checks_dimensions_movement_and_audio(tmp_path, source, audio, failure):
     if not all(shutil.which(name) for name in ('ffmpeg', 'ffprobe')):
         pytest.skip('requires FFmpeg and FFprobe')

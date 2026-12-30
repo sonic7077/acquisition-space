@@ -1,0 +1,1271 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  ImagePlus,
+  LayoutGrid,
+  Loader2,
+  MessageSquarePlus,
+  Palette,
+  Send,
+  Sparkles,
+  Star,
+  Wand2,
+  Zap,
+} from "lucide-react";
+import { api, post, type Row } from "../api";
+import type { Ctx } from "../context";
+import ImageLightbox from "./ImageLightbox";
+import WorkshopTemplatePickerModal from "./WorkshopTemplatePickerModal";
+import { getError } from "./ui";
+import "./UnifiedMediaStudioPanel.css";
+
+interface TreeNode extends Row {
+  node_id: string;
+  parent_node_id: string;
+  version_label: string;
+  modality: "video" | "card";
+  skill_id: string;
+  skill_name: string;
+  channel_type: "initial" | "visual_restyle" | "semantic_refine";
+  ai_invoked: boolean;
+  tts_reused: boolean;
+  execution_mode: "local_agent" | "server_fallback";
+  agent_node_name?: string;
+  agent_local_port?: number;
+  feedback_text?: string;
+  change_summary?: string;
+  style_overlay: Row;
+  palette?: Row;
+  demo_status: string;
+  demo_percent?: number;
+  demo_elapsed_ms?: number;
+  demo_outputs: Row[];
+  final_exports: Row[];
+  saved_template_id?: string;
+}
+
+interface TreeFlatRow {
+  node: TreeNode;
+  depth: number;
+}
+
+function buildTreeOrder(nodes: TreeNode[]): TreeFlatRow[] {
+  const byParent = new Map<string, TreeNode[]>();
+  const idSet = new Set(nodes.map((n) => n.node_id));
+  for (const n of nodes) {
+    const pid = n.parent_node_id && idSet.has(n.parent_node_id) ? n.parent_node_id : "";
+    const arr = byParent.get(pid) || [];
+    arr.push(n);
+    byParent.set(pid, arr);
+  }
+  const out: TreeFlatRow[] = [];
+  const visit = (pid: string, depth: number) => {
+    for (const child of byParent.get(pid) || []) {
+      out.push({ node: child, depth });
+      visit(child.node_id, Math.min(depth + 1, 3));
+    }
+  };
+  visit("", 0);
+  return out;
+}
+
+function resolveOutputSrc(output: Row, fallbackPort = 18899, localTicket = ""): string {
+  if (output.preview_url) return String(output.preview_url);
+  if (output.storage_mode === "local_path" && output.local_asset_id) {
+    const port = Number(output.local_port || fallbackPort || 18899);
+    const qs = localTicket ? `?ticket=${encodeURIComponent(localTicket)}` : "";
+    return `http://127.0.0.1:${port}/local/workshop/preview/${encodeURIComponent(String(output.local_asset_id))}${qs}`;
+  }
+  return "";
+}
+
+function defaultScheduleDateTime(): string {
+  const d = new Date(Date.now() + 15 * 60 * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatVideoTimestampSec(sec: number): string {
+  const safe = Number.isFinite(sec) && sec > 0 ? sec : 0;
+  const rounded = Math.round(safe * 10) / 10;
+  return Math.abs(rounded - Math.round(rounded)) < 0.05 ? String(Math.round(rounded)) : rounded.toFixed(1);
+}
+
+export default function UnifiedMediaStudioPanel({
+  draftId,
+  version,
+  modality,
+  run,
+  onAttached,
+}: {
+  draftId: string;
+  version: number;
+  modality: "video" | "card";
+  run: Ctx["run"];
+  onAttached: () => void;
+}) {
+  const [loading, setLoading] = useState(true);
+  const [treeData, setTreeData] = useState<Row | null>(null);
+  const [nodes, setNodes] = useState<TreeNode[]>([]);
+  const [selectedNodeId, setSelectedNodeId] = useState("");
+  const [previewTab, setPreviewTab] = useState<string>("demo");
+
+  const [selectedSkillId, setSelectedSkillId] = useState("");
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [initInstruction, setInitInstruction] = useState("");
+  const [refineText, setRefineText] = useState("");
+  const [customColor, setCustomColor] = useState("#226448");
+
+  // Multi-size export selection
+  const [checkedPresets, setCheckedPresets] = useState<string[]>([]);
+  const [showCustomSize, setShowCustomSize] = useState(false);
+  const [customWidth, setCustomWidth] = useState(modality === "video" ? 1080 : 1080);
+  const [customHeight, setCustomHeight] = useState(modality === "video" ? 1920 : 1440);
+  const [customFps, setCustomFps] = useState(30);
+
+  // Delivery & inline schedule publish
+  const [deliverExportId, setDeliverExportId] = useState("");
+  const [publishOpen, setPublishOpen] = useState(false);
+  const [scheduleAccounts, setScheduleAccounts] = useState<Row[]>([]);
+  const [selectedAccountId, setSelectedAccountId] = useState("");
+  const [publishMode, setPublishMode] = useState<"now" | "scheduled">("scheduled");
+  const [plannedAt, setPlannedAt] = useState(defaultScheduleDateTime);
+
+  // Star as personal template
+  const [starOpen, setStarOpen] = useState(false);
+  const [starName, setStarName] = useState("");
+
+  // Async states
+  const [busyAction, setBusyAction] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
+  const [brokenLocalUrls, setBrokenLocalUrls] = useState<Record<string, boolean>>({});
+  const [localTicket, setLocalTicket] = useState("");
+  const styleRefInputRef = useRef<HTMLInputElement>(null);
+  const videoPlayerRef = useRef<HTMLVideoElement | null>(null);
+  const refineTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [videoPaused, setVideoPaused] = useState(true);
+  const [videoCurrentTime, setVideoCurrentTime] = useState(0);
+
+  const timestampCommentCount = useMemo(() => {
+    const matches = refineText.match(/\d+(?:\.\d+)?\s*秒附近修改意见\s*[:：]/g);
+    return matches ? matches.length : 0;
+  }, [refineText]);
+
+  useEffect(() => {
+    setVideoPaused(true);
+    setVideoCurrentTime(0);
+  }, [selectedNodeId, previewTab]);
+
+  function handleInsertVideoTimestampComment() {
+    if (!videoPaused) return;
+    const rawSec = videoPlayerRef.current ? videoPlayerRef.current.currentTime : videoCurrentTime;
+    const secLabel = formatVideoTimestampSec(rawSec);
+    const prefix = `${secLabel}秒附近修改意见: `;
+    setRefineText((prev) => {
+      const cleaned = prev.replace(/[ \t]+$/, "");
+      return cleaned ? `${cleaned}\n${prefix}` : prefix;
+    });
+    window.requestAnimationFrame(() => {
+      const el = refineTextareaRef.current;
+      if (!el) return;
+      el.focus();
+      const pos = el.value.length;
+      el.setSelectionRange(pos, pos);
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  }
+
+  useEffect(() => {
+    if (!treeData?.active_agent?.workshop_ready) return;
+    post("/ops/my-agent/local-ticket", {})
+      .then((res) => {
+        if (res?.ticket) setLocalTicket(String(res.ticket));
+      })
+      .catch(() => {});
+  }, [treeData?.active_agent?.workshop_ready]);
+
+  const loadTree = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      try {
+        const res = await api<Row>(
+          `/media-studio/drafts/${encodeURIComponent(draftId)}/tree?modality=${modality}&version=${version}`,
+          { cache: "no-store" },
+        );
+        setTreeData(res);
+        const list: TreeNode[] = Array.isArray(res.nodes) ? res.nodes : [];
+        setNodes(list);
+        if (!selectedNodeId && list.length > 0) {
+          setSelectedNodeId(list[list.length - 1].node_id);
+        }
+        if (res.brand_visual?.primary_color && !silent) {
+          setCustomColor(String(res.brand_visual.primary_color));
+        }
+        if (res.default_preset_id && !silent) {
+          setCheckedPresets((prev) => (prev.length > 0 ? prev : [String(res.default_preset_id)]));
+        }
+      } catch (err) {
+        if (!silent) setError(getError(err));
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [draftId, modality, version, selectedNodeId],
+  );
+
+  useEffect(() => {
+    setSelectedNodeId("");
+    setPreviewTab("demo");
+    setCheckedPresets([]);
+    setNotice("");
+    setError("");
+    void loadTree(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftId, version, modality]);
+
+  const hasActiveAsync = useMemo(
+    () =>
+      nodes.some(
+        (n) =>
+          ["queued", "running"].includes(String(n.demo_status || "")) ||
+          (n.final_exports || []).some((e: Row) => ["queued", "running"].includes(String(e.status || ""))),
+      ),
+    [nodes],
+  );
+
+  useEffect(() => {
+    if (!hasActiveAsync) return;
+    const timer = window.setInterval(() => {
+      void loadTree(true);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [hasActiveAsync, loadTree]);
+
+  const flatTree = useMemo(() => buildTreeOrder(nodes), [nodes]);
+  const selectedNode = useMemo(
+    () => nodes.find((n) => n.node_id === selectedNodeId) || nodes[nodes.length - 1] || null,
+    [nodes, selectedNodeId],
+  );
+
+  const succeededExports = useMemo(
+    () => (selectedNode?.final_exports || []).filter((e: Row) => e.status === "succeeded"),
+    [selectedNode],
+  );
+
+  useEffect(() => {
+    if (selectedNode?.style_overlay?.brand_primary_color) {
+      setCustomColor(String(selectedNode.style_overlay.brand_primary_color));
+    }
+    if (succeededExports.length > 0) {
+      const stillExists = succeededExports.some((e: Row) => e.export_id === deliverExportId);
+      if (!stillExists) setDeliverExportId(String(succeededExports[0].export_id));
+    } else {
+      setDeliverExportId("");
+      setPreviewTab("demo");
+    }
+  }, [selectedNode, succeededExports, deliverExportId]);
+
+  useEffect(() => {
+    if (!publishOpen) return;
+    api<Row[]>("/ops/schedule-accounts")
+      .then((rows) => setScheduleAccounts(Array.isArray(rows) ? rows : []))
+      .catch(() => setScheduleAccounts([]));
+  }, [publishOpen]);
+
+  const activeDeliverExport = useMemo(
+    () => succeededExports.find((e: Row) => e.export_id === deliverExportId) || succeededExports[0] || null,
+    [succeededExports, deliverExportId],
+  );
+
+  const lockedPlatform = String(
+    activeDeliverExport?.platform || treeData?.draft?.recommended_platform || (modality === "video" ? "抖音" : "小红书"),
+  );
+
+  const filteredAccounts = useMemo(
+    () => scheduleAccounts.filter((a) => String(a.platform || "") === lockedPlatform),
+    [scheduleAccounts, lockedPlatform],
+  );
+
+  useEffect(() => {
+    if (filteredAccounts.length > 0 && !filteredAccounts.some((a) => String(a.id) === selectedAccountId)) {
+      setSelectedAccountId(String(filteredAccounts[0].id));
+    } else if (filteredAccounts.length === 0) {
+      setSelectedAccountId("");
+    }
+  }, [filteredAccounts, selectedAccountId]);
+
+  const templates: Row[] = Array.isArray(treeData?.templates) ? treeData.templates : [];
+  const presets: Row[] = Array.isArray(treeData?.presets) ? treeData.presets : [];
+  const colorPresets: Row[] = Array.isArray(treeData?.color_presets) ? treeData.color_presets : [];
+  const layoutArchetypes: Row[] = Array.isArray(treeData?.layout_archetypes) ? treeData.layout_archetypes : [];
+  const activeAgent: Row | null = treeData?.active_agent || null;
+  const selectedTemplate = templates.find((t) => String(t.id) === selectedSkillId) || templates[0] || null;
+
+  async function handleCreateRoot() {
+    if (busyAction) return;
+    setBusyAction("create_root");
+    setError("");
+    setNotice("");
+    try {
+      const res = await post(`/media-studio/drafts/${encodeURIComponent(draftId)}/nodes`, {
+        modality,
+        draft_version: version,
+        skill_id: selectedSkillId || undefined,
+        custom_instructions: initInstruction.trim(),
+      });
+      if (Array.isArray(res?.nodes)) setNodes(res.nodes);
+      if (res?.node?.node_id) {
+        setSelectedNodeId(String(res.node.node_id));
+        setPreviewTab("demo");
+      }
+      setInitInstruction("");
+      setNotice(
+        res?.node?.execution_mode === "local_agent"
+          ? `已派发本机节点【${res.node.agent_node_name || "本机端"}】极速生成小样 ${res.node.version_label}…`
+          : `已生成极轻小样 ${res?.node?.version_label || "v0"}（耗时 ${res?.node?.demo_elapsed_ms || 0}ms），可 0 AI 秒换肤或导出高清正片。`,
+      );
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handleZeroAiRestyle(patch: Record<string, unknown>, label?: string) {
+    if (!selectedNode || busyAction) return;
+    setBusyAction("restyle");
+    setError("");
+    setNotice("");
+    try {
+      const res = await post(`/media-studio/nodes/${encodeURIComponent(selectedNode.node_id)}/restyle`, {
+        ...patch,
+        change_summary: label,
+      });
+      if (Array.isArray(res?.nodes)) setNodes(res.nodes);
+      if (res?.node?.node_id) {
+        setSelectedNodeId(String(res.node.node_id));
+        setPreviewTab("demo");
+      }
+      setNotice(`⚡ 0 AI 热重渲完成 → 新分支 ${res?.node?.version_label}（0 Token · 0 配音重跑）`);
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handleStyleRefUpload(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !selectedNode || busyAction) return;
+    setBusyAction("style_ref");
+    setError("");
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const prof = await api<Row>("/media-studio/style-reference", { method: "POST", body: fd });
+      await handleZeroAiRestyle(
+        {
+          style_reference_id: prof.id,
+          brand_primary_color: prof.primary_color,
+          brand_surface_mode: prof.tone_mode,
+        },
+        `参考图吸色 ${prof.primary_color || ""}`,
+      );
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handleRefine() {
+    if (!selectedNode || !refineText.trim() || busyAction) return;
+    setBusyAction("refine");
+    setError("");
+    setNotice("");
+    try {
+      const res = await post(`/media-studio/nodes/${encodeURIComponent(selectedNode.node_id)}/refine`, {
+        feedback_text: refineText.trim(),
+      });
+      if (Array.isArray(res?.nodes)) setNodes(res.nodes);
+      if (res?.node?.node_id) {
+        setSelectedNodeId(String(res.node.node_id));
+        setPreviewTab("demo");
+      }
+      setRefineText("");
+      setNotice(
+        res?.node?.ai_invoked
+          ? `✨ 已按语义意见生成新分支 ${res.node.version_label}`
+          : `⚡ 识别为纯视觉偏好，已自动走 0 AI 通道生成 ${res?.node?.version_label}（0 Token）`,
+      );
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handleExportFinals() {
+    if (!selectedNode || busyAction) return;
+    const donePresetIds = new Set(succeededExports.map((e: Row) => String(e.preset_id)));
+    const pendingPresets = checkedPresets.filter((pid) => !donePresetIds.has(pid));
+    if (pendingPresets.length === 0 && !showCustomSize) {
+      setError("请勾选至少 1 个尚未生成的高清规格，或开启自定义尺寸");
+      return;
+    }
+    setBusyAction("export");
+    setError("");
+    setNotice("");
+    try {
+      const res = await post(`/media-studio/nodes/${encodeURIComponent(selectedNode.node_id)}/export-finals`, {
+        preset_ids: pendingPresets,
+        custom_spec: showCustomSize
+          ? {
+              width: Number(customWidth) || 1080,
+              height: Number(customHeight) || (modality === "video" ? 1920 : 1440),
+              fps: modality === "video" ? Number(customFps) || 30 : undefined,
+            }
+          : undefined,
+      });
+      if (Array.isArray(res?.nodes)) setNodes(res.nodes);
+      const firstReady = (res?.exports || []).find((e: Row) => e.status === "succeeded");
+      if (firstReady) {
+        setPreviewTab(`export:${firstReady.export_id}`);
+        setDeliverExportId(String(firstReady.export_id));
+      }
+      setNotice(`⚡ 0 AI 正式成品导出已提交（共 ${(res?.exports || []).length} 项，0 Token）`);
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handleDeliver(alsoSchedule: boolean) {
+    if (!selectedNode || !activeDeliverExport || busyAction) return;
+    if (alsoSchedule && !selectedAccountId && lockedPlatform !== "朋友圈") {
+      setError(`当前尚未绑定「${lockedPlatform}」渠道账号，请先在「运营账号」授权，或点击「仅关联到待发布任务」`);
+      return;
+    }
+    setBusyAction(alsoSchedule ? "deliver_schedule" : "deliver");
+    setError("");
+    setNotice("");
+    try {
+      await run(async () => {
+        const delRes = await post(
+          `/media-studio/nodes/${encodeURIComponent(selectedNode.node_id)}/exports/${encodeURIComponent(String(activeDeliverExport.export_id))}/deliver`,
+          {},
+        );
+        if (alsoSchedule) {
+          const isoTime =
+            publishMode === "now"
+              ? new Date(Date.now() + 2 * 60 * 1000).toISOString()
+              : new Date(plannedAt).toISOString();
+          await post("/schedules", {
+            draft_id: draftId,
+            draft_version: version,
+            platform: lockedPlatform,
+            ...(selectedAccountId ? { account_id: selectedAccountId } : { account: "朋友圈人工发布", mode: "manual" }),
+            planned_at: isoTime,
+            content_type: delRes?.content_type || (modality === "video" ? "video" : "image"),
+          });
+        }
+        await loadTree(true);
+        onAttached();
+      }, alsoSchedule ? `已关联高清正片并排入「${lockedPlatform}」发布队列` : "已将高清正片关联到当前待发布任务");
+      setPublishOpen(false);
+      setNotice(
+        alsoSchedule
+          ? `✅ 已关联 ${activeDeliverExport.preset_label} 并自动安排到「${lockedPlatform}」发布队列！`
+          : `✅ 已将 ${activeDeliverExport.preset_label} 关联到当前待发布任务。`,
+      );
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handleSaveTemplate() {
+    if (!selectedNode || !starName.trim() || busyAction) return;
+    setBusyAction("star");
+    setError("");
+    try {
+      await post(`/media-studio/nodes/${encodeURIComponent(selectedNode.node_id)}/save-template`, {
+        name: starName.trim(),
+        pin_demo: true,
+      });
+      setStarOpen(false);
+      setStarName("");
+      await loadTree(true);
+      setNotice("⭐ 已收藏为个人常用模板，可在「个人配置 → 品牌视觉与常用模板」与模板选择器中复用。");
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  // Active preview outputs
+  const activePreviewExport = previewTab.startsWith("export:")
+    ? succeededExports.find((e: Row) => `export:${e.export_id}` === previewTab) || null
+    : null;
+  const activeOutputs: Row[] = activePreviewExport
+    ? activePreviewExport.outputs || []
+    : selectedNode?.demo_outputs || [];
+
+  const donePresetMap = useMemo(() => {
+    const m = new Map<string, Row>();
+    for (const e of succeededExports) m.set(String(e.preset_id), e);
+    return m;
+  }, [succeededExports]);
+
+  const pendingExportCount =
+    checkedPresets.filter((pid) => !donePresetMap.has(pid)).length + (showCustomSize ? 1 : 0);
+
+  if (loading && !treeData) {
+    return (
+      <div className="ums-init-box" style={{ textAlign: "center", padding: 24 }}>
+        <Loader2 size={18} className="spin" style={{ margin: "0 auto" }} />
+        <span className="muted" style={{ fontSize: 12 }}>正在加载统一媒体制作工作台与个人品牌视觉…</span>
+      </div>
+    );
+  }
+
+  const curColor = String(selectedNode?.style_overlay?.brand_primary_color || customColor || "#226448");
+  const curSurface = String(selectedNode?.style_overlay?.brand_surface_mode || treeData?.brand_visual?.surface_mode || "light");
+  const curLayout = String(selectedNode?.style_overlay?.layout_archetype || treeData?.brand_visual?.layout_archetype || "editorial_framed");
+  const curFontScale = Number(selectedNode?.style_overlay?.font_scale || 1.0);
+  const curSafeArea = String(selectedNode?.style_overlay?.safe_area || "none");
+
+  return (
+    <div className="ums-root">
+      {/* Top Bar */}
+      <div className="ums-topbar">
+        <div className="ums-topbar-left">
+          <button type="button" className="secondary" onClick={() => setPickerOpen(true)}>
+            <LayoutGrid size={14} />
+            模板：{selectedTemplate?.name ? String(selectedTemplate.name).replace(/[（(]副本[^）)]*[）)]/g, "") : modality === "video" ? "标准短视频模板" : "标准图文卡片模板"}
+            <span className="muted" style={{ fontSize: 11 }}>（共 {templates.length} 款）</span>
+          </button>
+          <span className={`ums-pill ${activeAgent?.workshop_ready ? "is-local" : "is-fallback"}`}>
+            <Zap size={12} />
+            {activeAgent?.workshop_ready
+              ? `本机极速算力 · ${activeAgent.name}`
+              : "本机端离线 · 已平滑回退云端渲染"}
+          </span>
+        </div>
+        <div className="ums-topbar-right">
+          {treeData?.brand_visual?.enabled && (
+            <span className="ums-pill" title="已自动继承个人配置默认品牌主色">
+              <span className="ums-brand-dot" style={{ background: String(treeData.brand_visual.primary_color) }} />
+              默认品牌色 {treeData.brand_visual.primary_color}
+            </span>
+          )}
+          {nodes.length > 0 && (
+            <button type="button" className="secondary" disabled={Boolean(busyAction)} onClick={handleCreateRoot}>
+              <Sparkles size={13} /> 新建根小样
+            </button>
+          )}
+        </div>
+      </div>
+
+      {error && <p role="alert" className="error-text" style={{ margin: 0 }}>{error}</p>}
+      {notice && <p className="ums-pill is-zero-ai" style={{ justifyContent: "flex-start", borderRadius: 8 }}>{notice}</p>}
+
+      {/* Empty State: Initial Demo Creation */}
+      {nodes.length === 0 ? (
+        <div className="ums-init-box">
+          <div style={{ display: "grid", gap: 4 }}>
+            <strong style={{ fontSize: 14 }}>
+              先秒出极轻小样（v0）确认视觉，再 0 AI 一键导出多平台高清正片
+            </strong>
+            <span className="muted" style={{ fontSize: 12 }}>
+              后续换主色调、切深浅底、换版式、调字号及导出多尺寸正片均走 <strong>⚡ 0 AI 热重渲通道（0 Token · 0 配音重跑）</strong>。
+            </span>
+          </div>
+          <div className="ums-init-row">
+            <input
+              type="text"
+              value={initInstruction}
+              onChange={(e) => setInitInstruction(e.target.value)}
+              placeholder="可选：首次生成补充要求（如：重点突出避坑数字、偏深色商务风，留空则按默认模板直出）"
+            />
+            <button type="button" className="primary" disabled={Boolean(busyAction)} onClick={handleCreateRoot}>
+              {busyAction === "create_root" ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
+              生成极轻小样 (v0)
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="ums-workspace">
+          {/* Left Column: Demo Version Tree */}
+          <aside className="ums-tree-col" aria-label="小样版本树">
+            <div className="ums-tree-head">
+              <span>小样版本树 ({nodes.length})</span>
+              <button
+                type="button"
+                className="secondary"
+                style={{ padding: "3px 8px", fontSize: 11 }}
+                disabled={!selectedNode || Boolean(busyAction)}
+                onClick={() => {
+                  setStarName(
+                    `${selectedNode?.skill_name?.replace(/[（(]副本[^）)]*[）)]/g, "") || "我的模板"} · ${selectedNode?.version_label || "v0"}`,
+                  );
+                  setStarOpen((v) => !v);
+                }}
+              >
+                <Star size={12} /> 收藏模板
+              </button>
+            </div>
+
+            {starOpen && selectedNode && (
+              <div className="ums-star-box">
+                <input
+                  type="text"
+                  value={starName}
+                  onChange={(e) => setStarName(e.target.value)}
+                  placeholder="给常用模板起个名字…"
+                />
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="primary"
+                    style={{ flex: 1, fontSize: 11, padding: "4px 8px" }}
+                    disabled={!starName.trim() || Boolean(busyAction)}
+                    onClick={handleSaveTemplate}
+                  >
+                    确认收藏
+                  </button>
+                  <button type="button" className="secondary" style={{ fontSize: 11, padding: "4px 8px" }} onClick={() => setStarOpen(false)}>
+                    取消
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="ums-tree-list">
+              {flatTree.map(({ node, depth }) => {
+                const isSelected = selectedNode?.node_id === node.node_id;
+                const firstOut = (node.demo_outputs || [])[0];
+                const thumbSrc = firstOut ? resolveOutputSrc(firstOut, node.agent_local_port, localTicket) : "";
+                const readyFinals = (node.final_exports || []).filter((e: Row) => e.status === "succeeded").length;
+                return (
+                  <button
+                    key={node.node_id}
+                    type="button"
+                    className={`ums-tree-node${isSelected ? " is-selected" : ""}`}
+                    style={{ marginLeft: depth * 12 }}
+                    onClick={() => {
+                      setSelectedNodeId(node.node_id);
+                      setPreviewTab("demo");
+                    }}
+                  >
+                    <div className="ums-tree-node-top">
+                      <span className="ums-ver-tag">{node.version_label}</span>
+                      <span
+                        className={`ums-channel-badge ${
+                          node.channel_type === "visual_restyle"
+                            ? "is-zero"
+                            : node.channel_type === "semantic_refine"
+                              ? "is-ai"
+                              : "is-init"
+                        }`}
+                      >
+                        {node.channel_type === "visual_restyle"
+                          ? "⚡ 0 AI 换肤"
+                          : node.channel_type === "semantic_refine"
+                            ? "✨ AI 改稿"
+                            : "初始小样"}
+                      </span>
+                    </div>
+                    <div className="ums-tree-thumb-row">
+                      {thumbSrc && firstOut?.modality !== "video" ? (
+                        <img className="ums-tree-thumb" src={thumbSrc} alt={node.version_label} />
+                      ) : (
+                        <div
+                          className="ums-tree-thumb"
+                          style={{
+                            background: String(node.style_overlay?.brand_primary_color || "#1e293b"),
+                            display: "grid",
+                            placeItems: "center",
+                            color: "#fff",
+                            fontSize: 10,
+                            fontWeight: 700,
+                          }}
+                        >
+                          {modality === "video" ? "MP4" : "PIC"}
+                        </div>
+                      )}
+                      <span className="ums-tree-summary">{node.change_summary || "极轻小样"}</span>
+                    </div>
+                    <div className="ums-tree-meta">
+                      <span>
+                        {node.demo_status === "succeeded"
+                          ? `${((node.demo_elapsed_ms || 0) / 1000).toFixed(2)}s`
+                          : node.demo_status === "failed"
+                            ? "渲染失败"
+                            : "渲染中…"}
+                      </span>
+                      {readyFinals > 0 && <span style={{ color: "#15803d", fontWeight: 700 }}>已出 {readyFinals} 正片</span>}
+                      {node.saved_template_id && <span style={{ color: "#b45309" }}>★ 已收藏</span>}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </aside>
+
+          {/* Right Column: 3-Step Flow */}
+          {selectedNode && (
+            <div className="ums-main-col">
+              {/* Step 1: Preview + Dual-Channel Restyle & Semantic Refine */}
+              <section className="ums-card">
+                <div className="ums-step-head">
+                  <span className="ums-step-title">
+                    <span className="ums-step-num">1</span>
+                    预览确认 & 双通道微调（当前选中 {selectedNode.version_label}）
+                  </span>
+                  <span className={`ums-pill ${selectedNode.ai_invoked ? "is-ai" : "is-zero-ai"}`}>
+                    {selectedNode.ai_invoked ? "✨ 本节点已按需调 AI" : "⚡ 本节点 0 AI 消耗"}
+                  </span>
+                </div>
+
+                {/* Preview Switcher Tabs (Demo + Succeeded Formal Exports) */}
+                <div className="ums-preview-tabs">
+                  <button
+                    type="button"
+                    className={`ums-preview-tab${previewTab === "demo" ? " is-active" : ""}`}
+                    onClick={() => setPreviewTab("demo")}
+                  >
+                    快速预览小样 ({selectedNode.version_label})
+                  </button>
+                  {succeededExports.map((exp: Row) => (
+                    <button
+                      key={String(exp.export_id)}
+                      type="button"
+                      className={`ums-preview-tab${previewTab === `export:${exp.export_id}` ? " is-active" : ""}`}
+                      onClick={() => {
+                        setPreviewTab(`export:${exp.export_id}`);
+                        setDeliverExportId(String(exp.export_id));
+                      }}
+                    >
+                      <CheckCircle2 size={13} color="#16a34a" />
+                      高清正片 · {exp.preset_label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Preview Stage */}
+                <div className="ums-preview-stage">
+                  {selectedNode.demo_status === "queued" || selectedNode.demo_status === "running" ? (
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, padding: 14, fontSize: 12 }}>
+                      <Loader2 size={16} className="spin" />
+                      正在本机渲染小样（{selectedNode.demo_percent || 15}%）…
+                    </div>
+                  ) : activeOutputs.length === 0 ? (
+                    <p className="muted" style={{ margin: 0, fontSize: 12 }}>暂无可展示产物，请重新生成。</p>
+                  ) : modality === "video" ? (
+                    <div className="ums-video-stage">
+                      {activeOutputs.map((out, i) => {
+                        const src = resolveOutputSrc(out, selectedNode.agent_local_port, localTicket);
+                        const isBroken = Boolean(brokenLocalUrls[src]);
+                        if (isBroken) {
+                          return (
+                            <div key={i} className="ums-pill is-fallback" style={{ borderRadius: 8 }}>
+                              本机文件已移动或删除（{out.filename}），可重新 0 AI 导出
+                            </div>
+                          );
+                        }
+                        if (out.modality === "video") {
+                          return (
+                            <div key={i} className="ums-video-player-wrap">
+                              <video
+                                ref={videoPlayerRef}
+                                className="ums-video-player"
+                                controls
+                                playsInline
+                                preload="metadata"
+                                src={src}
+                                onPlay={() => setVideoPaused(false)}
+                                onPause={(e) => {
+                                  setVideoPaused(true);
+                                  setVideoCurrentTime(e.currentTarget.currentTime || 0);
+                                }}
+                                onTimeUpdate={(e) => setVideoCurrentTime(e.currentTarget.currentTime || 0)}
+                                onSeeked={(e) => setVideoCurrentTime(e.currentTarget.currentTime || 0)}
+                                onEnded={(e) => {
+                                  setVideoPaused(true);
+                                  setVideoCurrentTime(e.currentTarget.currentTime || 0);
+                                }}
+                                onError={() => setBrokenLocalUrls((prev) => ({ ...prev, [src]: true }))}
+                              />
+                              <div className="ums-video-comment-bar">
+                                <span className="ums-video-time-pill">
+                                  <Clock size={13} />
+                                  当前位置：{formatVideoTimestampSec(videoCurrentTime)} 秒
+                                  <em className={videoPaused ? "is-paused" : "is-playing"}>
+                                    {videoPaused ? "已暂停" : "播放中"}
+                                  </em>
+                                </span>
+                                <button
+                                  type="button"
+                                  className="secondary ums-ts-insert-btn"
+                                  disabled={!videoPaused || Boolean(busyAction)}
+                                  title={
+                                    videoPaused
+                                      ? "将当前暂停时间点加入下方修改说明，可多次添加多条意见"
+                                      : "请先暂停视频，再点击加入当前时间点修改说明"
+                                  }
+                                  onClick={handleInsertVideoTimestampComment}
+                                >
+                                  <MessageSquarePlus size={14} />
+                                  加入修改说明
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        }
+                        return (
+                          <div
+                            key={i}
+                            className="ums-card-thumb"
+                            style={{ width: 156 }}
+                            onClick={() => setLightbox({ src, alt: String(out.label || out.filename) })}
+                          >
+                            <img
+                              src={src}
+                              alt={String(out.label || out.filename)}
+                              onError={() => setBrokenLocalUrls((prev) => ({ ...prev, [src]: true }))}
+                            />
+                            <span>{out.label || out.filename}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="ums-cards-grid">
+                      {activeOutputs.map((out, i) => {
+                        const src = resolveOutputSrc(out, selectedNode.agent_local_port, localTicket);
+                        return (
+                          <div
+                            key={i}
+                            className="ums-card-thumb"
+                            onClick={() => setLightbox({ src, alt: String(out.label || `第 ${i + 1} 页`) })}
+                          >
+                            <img src={src} alt={String(out.label || `第 ${i + 1} 页`)} />
+                            <span>
+                              {out.label || `第 ${i + 1} 页`}
+                              {out.width && out.height ? ` · ${out.width}×${out.height}` : ""}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* ⚡ 0 AI Instant Visual Restyle Strip */}
+                <div className="ums-restyle-bar">
+                  <div className="ums-restyle-row" style={{ justifyContent: "space-between" }}>
+                    <strong style={{ fontSize: 12, color: "#065f46", display: "inline-flex", alignItems: "center", gap: 5 }}>
+                      <Palette size={14} /> ⚡ 0 AI 秒换肤条（改色 / 深浅底 / 版式 / 字号均 0 Token、不重跑配音）
+                    </strong>
+                    <button
+                      type="button"
+                      className="secondary"
+                      style={{ fontSize: 11, padding: "3px 8px" }}
+                      disabled={Boolean(busyAction)}
+                      onClick={() => styleRefInputRef.current?.click()}
+                    >
+                      <ImagePlus size={12} /> 吸取参考图配色
+                    </button>
+                    <input
+                      ref={styleRefInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      style={{ display: "none" }}
+                      onChange={handleStyleRefUpload}
+                    />
+                  </div>
+
+                  <div className="ums-restyle-row">
+                    <div className="ums-swatch-list" aria-label="主色调预设">
+                      {colorPresets.map((cp: Row) => {
+                        const hex = String(cp.primary || cp.hex || "#226448");
+                        const active = curColor.toLowerCase() === hex.toLowerCase();
+                        return (
+                          <button
+                            key={hex}
+                            type="button"
+                            className={`ums-swatch-btn${active ? " is-active" : ""}`}
+                            style={{ background: hex }}
+                            title={`${cp.name || hex}（0 AI 立即换肤）`}
+                            disabled={Boolean(busyAction)}
+                            onClick={() => handleZeroAiRestyle({ brand_primary_color: hex }, `换主色 ${cp.name || hex}`)}
+                          />
+                        );
+                      })}
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, color: "#334155" }}>
+                        自定义
+                        <input
+                          type="color"
+                          value={curColor}
+                          disabled={Boolean(busyAction)}
+                          onChange={(e) => setCustomColor(e.target.value)}
+                          onBlur={(e) => handleZeroAiRestyle({ brand_primary_color: e.target.value }, `自定义色 ${e.target.value}`)}
+                          style={{ width: 24, height: 24, padding: 0, border: "none", background: "transparent", cursor: "pointer" }}
+                        />
+                      </label>
+                    </div>
+
+                    <div className="ums-seg-group" role="group" aria-label="深浅底倾向">
+                      {[
+                        { id: "light", label: "浅色底" },
+                        { id: "dark", label: "深色底" },
+                        { id: "auto", label: "自动" },
+                      ].map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          className={`ums-seg-btn${curSurface === m.id ? " is-active" : ""}`}
+                          disabled={Boolean(busyAction)}
+                          onClick={() => handleZeroAiRestyle({ brand_surface_mode: m.id }, m.label)}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {modality === "card" ? (
+                      <div className="ums-seg-group" role="group" aria-label="卡片版式">
+                        {layoutArchetypes.slice(0, 2).map((la: Row) => (
+                          <button
+                            key={String(la.id)}
+                            type="button"
+                            className={`ums-seg-btn${curLayout === String(la.id) ? " is-active" : ""}`}
+                            disabled={Boolean(busyAction)}
+                            onClick={() => handleZeroAiRestyle({ layout_archetype: la.id }, String(la.label))}
+                          >
+                            {String(la.label).slice(0, 6)}
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="ums-seg-group" role="group" aria-label="字幕安全区">
+                        {[
+                          { id: "none", label: "标准" },
+                          { id: "douyin", label: "抖音安全区" },
+                          { id: "xiaohongshu", label: "小红书安全区" },
+                        ].map((sa) => (
+                          <button
+                            key={sa.id}
+                            type="button"
+                            className={`ums-seg-btn${curSafeArea === sa.id ? " is-active" : ""}`}
+                            disabled={Boolean(busyAction)}
+                            onClick={() => handleZeroAiRestyle({ safe_area: sa.id }, sa.label)}
+                          >
+                            {sa.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="ums-seg-group" role="group" aria-label="字号大小">
+                      {[
+                        { val: 0.9, label: "小字" },
+                        { val: 1.0, label: "标准" },
+                        { val: 1.15, label: "大字" },
+                      ].map((fs) => (
+                        <button
+                          key={fs.val}
+                          type="button"
+                          className={`ums-seg-btn${Math.abs(curFontScale - fs.val) < 0.05 ? " is-active" : ""}`}
+                          disabled={Boolean(busyAction)}
+                          onClick={() => handleZeroAiRestyle({ font_scale: fs.val }, `字号 ${fs.label}`)}
+                        >
+                          {fs.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* ✨ Dual-channel Natural Language Refine Input */}
+                <div className="ums-refine-box">
+                  {modality === "video" && (
+                    <div className="ums-refine-hint-row">
+                      <span>
+                        视频优化评论：播放小样并暂停后点击「加入修改说明」，可在同一评论中添加多条时间点意见
+                      </span>
+                      {timestampCommentCount > 0 && (
+                        <span className="ums-ts-count-badge">已含 {timestampCommentCount} 条时间点意见</span>
+                      )}
+                    </div>
+                  )}
+                  <div className="ums-refine-row">
+                    <textarea
+                      ref={refineTextareaRef}
+                      className="ums-refine-textarea"
+                      rows={modality === "video" ? 3 : 2}
+                      value={refineText}
+                      onChange={(e) => setRefineText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                          e.preventDefault();
+                          void handleRefine();
+                        }
+                      }}
+                      placeholder={
+                        modality === "video"
+                          ? "输入修改意见，或暂停上方视频后点击「加入修改说明」插入如“12.5秒附近修改意见: ”（支持多条换行，Ctrl/Cmd + Enter 提交）"
+                          : "基于当前分支继续微调（改色/字号自动走 0 AI；改文案/缩成3页/更犀利按需调 AI，Ctrl/Cmd + Enter 提交）"
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="secondary ums-refine-submit-btn"
+                      disabled={!refineText.trim() || Boolean(busyAction)}
+                      onClick={handleRefine}
+                    >
+                      {busyAction === "refine" ? <Loader2 size={14} className="spin" /> : <Wand2 size={14} />}
+                      生成新分支
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              {/* Step 2: 0-AI Multi-Size Formal Export */}
+              <section className="ums-card">
+                <div className="ums-step-head">
+                  <span className="ums-step-title">
+                    <span className="ums-step-num">2</span>
+                    满意后 → 0 AI 多端一键导出高清正片
+                  </span>
+                  <button
+                    type="button"
+                    className="secondary"
+                    style={{ fontSize: 11, padding: "3px 8px" }}
+                    onClick={() => setShowCustomSize((v) => !v)}
+                  >
+                    {showCustomSize ? "收起自定义尺寸" : "+ 自定义尺寸"}
+                  </button>
+                </div>
+
+                <div className="ums-preset-grid">
+                  {presets.map((pr: Row) => {
+                    const pid = String(pr.id);
+                    const doneExp = donePresetMap.get(pid);
+                    const checked = checkedPresets.includes(pid);
+                    if (doneExp) {
+                      return (
+                        <div
+                          key={pid}
+                          className="ums-preset-item is-done"
+                          onClick={() => {
+                            setPreviewTab(`export:${doneExp.export_id}`);
+                            setDeliverExportId(String(doneExp.export_id));
+                          }}
+                        >
+                          <div className="ums-preset-label">
+                            <strong>{pr.name}</strong>
+                            <small>{pr.width}×{pr.height}</small>
+                          </div>
+                          <span className="ums-done-badge">
+                            <CheckCircle2 size={11} /> 已生成 · 查看
+                          </span>
+                        </div>
+                      );
+                    }
+                    return (
+                      <label key={pid} className={`ums-preset-item${checked ? " is-checked" : ""}`}>
+                        <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              setCheckedPresets((prev) =>
+                                e.target.checked ? [...prev, pid] : prev.filter((x) => x !== pid),
+                              );
+                            }}
+                          />
+                          <div className="ums-preset-label">
+                            <strong>{pr.name}</strong>
+                            <small>{pr.width}×{pr.height}{pr.fps ? ` @ ${pr.fps}fps` : ""}</small>
+                          </div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+
+                {showCustomSize && (
+                  <div className="ums-custom-size-row">
+                    <span>自定义高清规格：</span>
+                    <label>
+                      宽 <input type="number" min={320} max={3840} value={customWidth} onChange={(e) => setCustomWidth(Number(e.target.value))} />
+                    </label>
+                    <label>
+                      高 <input type="number" min={180} max={3840} value={customHeight} onChange={(e) => setCustomHeight(Number(e.target.value))} />
+                    </label>
+                    {modality === "video" && (
+                      <label>
+                        帧率 <input type="number" min={12} max={60} value={customFps} onChange={(e) => setCustomFps(Number(e.target.value))} />
+                      </label>
+                    )}
+                  </div>
+                )}
+
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={pendingExportCount === 0 || Boolean(busyAction)}
+                    onClick={handleExportFinals}
+                  >
+                    {busyAction === "export" ? <Loader2 size={14} className="spin" /> : <Zap size={14} />}
+                    ⚡ 0 AI 导出已选 {pendingExportCount} 项高清正式成品
+                  </button>
+                </div>
+              </section>
+
+              {/* Step 3: Unified Dual-Exit Delivery (Guardrail: Demo CANNOT be published!) */}
+              <section className="ums-card">
+                <div className="ums-deliver-bar">
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                    <span className="ums-step-title">
+                      <span className="ums-step-num">3</span>
+                      交付与发布
+                    </span>
+                    {succeededExports.length > 0 ? (
+                      <select
+                        value={deliverExportId}
+                        onChange={(e) => setDeliverExportId(e.target.value)}
+                        style={{ minWidth: 210 }}
+                      >
+                        {succeededExports.map((exp: Row) => (
+                          <option key={String(exp.export_id)} value={String(exp.export_id)}>
+                            {exp.preset_label}（目标渠道：{exp.platform}）
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="muted" style={{ fontSize: 12 }}>
+                        请先在第 2 步导出至少 1 项高清正式成品（小样禁止直接关联或发布）
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="ums-deliver-actions">
+                    <button
+                      type="button"
+                      className="secondary"
+                      disabled={!activeDeliverExport || Boolean(busyAction)}
+                      onClick={() => handleDeliver(false)}
+                    >
+                      仅关联到待发布任务
+                    </button>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={!activeDeliverExport || Boolean(busyAction)}
+                      onClick={() => setPublishOpen((v) => !v)}
+                    >
+                      <Send size={13} />
+                      关联并安排发布
+                      {publishOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                    </button>
+                  </div>
+                </div>
+
+                {publishOpen && activeDeliverExport && (
+                  <div className="ums-publish-drawer">
+                    <div className="ums-publish-grid">
+                      <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
+                        <span>自动锁定发布渠道</span>
+                        <input type="text" value={`${lockedPlatform}（按所选成品规格锁定）`} readOnly />
+                      </label>
+                      <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
+                        <span>选择「{lockedPlatform}」发布账号</span>
+                        <select
+                          value={selectedAccountId}
+                          onChange={(e) => setSelectedAccountId(e.target.value)}
+                          disabled={filteredAccounts.length === 0}
+                        >
+                          {filteredAccounts.length === 0 ? (
+                            <option value="">
+                              {lockedPlatform === "朋友圈" ? "朋友圈人工发布任务" : `暂无已授权的${lockedPlatform}账号`}
+                            </option>
+                          ) : (
+                            filteredAccounts.map((a) => (
+                              <option key={String(a.id)} value={String(a.id)}>
+                                {a.nickname || a.account_name || a.id}
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      </label>
+                      <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
+                        <span>内容类型（自动带入）</span>
+                        <input type="text" value={modality === "video" ? "短视频 (video)" : "图文卡片 (image)"} readOnly />
+                      </label>
+                      <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
+                        <span>发布时间</span>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <select value={publishMode} onChange={(e) => setPublishMode(e.target.value as "now" | "scheduled")} style={{ width: 92 }}>
+                            <option value="scheduled">定时</option>
+                            <option value="now">立即</option>
+                          </select>
+                          {publishMode === "scheduled" && (
+                            <input type="datetime-local" value={plannedAt} onChange={(e) => setPlannedAt(e.target.value)} style={{ flex: 1 }} />
+                          )}
+                        </div>
+                      </label>
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                      <button type="button" className="secondary" onClick={() => setPublishOpen(false)}>
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={Boolean(busyAction)}
+                        onClick={() => handleDeliver(true)}
+                      >
+                        {busyAction === "deliver_schedule" ? <Loader2 size={14} className="spin" /> : <Send size={13} />}
+                        确认关联并加入「{lockedPlatform}」发布队列
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Unified Visual Template Picker Modal (shared with Skill Studio!) */}
+      <WorkshopTemplatePickerModal
+        open={pickerOpen}
+        mode="creator"
+        items={templates}
+        selectedId={selectedSkillId || String(selectedTemplate?.id || "")}
+        initialInputFilter="text"
+        customerCount={templates.filter((t) => Boolean(t.is_customer_skill)).length}
+        onClose={() => setPickerOpen(false)}
+        onConfirm={(item) => {
+          setSelectedSkillId(String(item.id));
+          setPickerOpen(false);
+        }}
+      />
+
+      <ImageLightbox image={lightbox} onClose={() => setLightbox(null)} />
+    </div>
+  );
+}

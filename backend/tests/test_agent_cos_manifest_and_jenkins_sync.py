@@ -1,0 +1,307 @@
+"""Unit tests for pure-COS agent installer manifests and Jenkins server-side agent sync."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from backend.app.local_workshop import packs
+from backend.app.operations.agent_installer import resolve_gui_installers
+from scripts import jenkins_agent_sync
+
+
+def test_resolve_gui_installers_supports_pure_cos_manifest_without_local_binaries(tmp_path: Path) -> None:
+    inst_dir = tmp_path / "agent-installers"
+    inst_dir.mkdir(parents=True)
+    cos_meta = {
+        "updated_at": "2026-12-30T12:00:00+00:00",
+        "source_hash": "abcd1234ef567890",
+        "installers": {
+            "macos_arm64": {
+                "os_key": "macos_arm64",
+                "filename": "AcquisitionAgent-macOS-arm64.pkg",
+                "version": "3.8.1",
+                "size_bytes": 41234567,
+                "sha256": "a" * 64,
+                "cos_object_key": "workshop-test-agent-installers/AcquisitionAgent-macOS-arm64.pkg",
+                "storage_mode": "oss",
+            }
+        },
+    }
+    (inst_dir / "workshop_cos_manifest.json").write_text(json.dumps(cos_meta), encoding="utf-8")
+
+    # Confirm no local .pkg binary exists on server disk
+    assert not (inst_dir / "AcquisitionAgent-macOS-arm64.pkg").exists()
+
+    resolved = resolve_gui_installers("http://103.236.78.56:28787", data_dir=tmp_path)
+    arm = resolved["macos_arm64"]
+    assert arm["available"] is True
+    assert arm["source"] == "cos"
+    assert arm["storage_mode"] == "oss"
+    assert arm["version"] == "3.8.1"
+    assert arm["size_bytes"] == 41234567
+    assert arm["sha256"] == "a" * 64
+    assert arm["cos_object_key"] == "workshop-test-agent-installers/AcquisitionAgent-macOS-arm64.pkg"
+    assert arm["download_url"] == "http://103.236.78.56:28787/api/ops/agent/installer?os=macos_arm64"
+    assert resolved["windows_x64"]["available"] is False
+
+
+def test_sync_agent_installers_manifest_from_cos_and_pure_redirect(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("WORKSHOP_COS_NAMESPACE", "test")
+    remote_manifest = {
+        "version": "3.8.2",
+        "source_hash": "1122334455667788",
+        "source_commit": "a" * 40,
+        "installers": {
+            "macos_arm64": {
+                "filename": "AcquisitionAgent-macOS-arm64.pkg",
+                "size_bytes": 12345,
+                "sha256": "1" * 64,
+                "cos_object_key": "workshop-test-agent-installers/AcquisitionAgent-macOS-arm64.pkg",
+            },
+            "macos_x64": {
+                "filename": "AcquisitionAgent-macOS-x64.pkg",
+                "size_bytes": 23456,
+                "sha256": "2" * 64,
+                "cos_object_key": "workshop-test-agent-installers/AcquisitionAgent-macOS-x64.pkg",
+            },
+            "windows_x64": {
+                "filename": "AcquisitionAgent-Windows-x64-Setup.exe",
+                "size_bytes": 34567,
+                "sha256": "3" * 64,
+                "cos_object_key": "workshop-test-agent-installers/AcquisitionAgent-Windows-x64-Setup.exe",
+            },
+        },
+    }
+
+    head_calls: list[str] = []
+
+    class FakeCos:
+        def get_object_bytes(self, key: str, **kwargs):
+            if key == "workshop-test-agent-installers/manifest.json":
+                return json.dumps(remote_manifest).encode("utf-8")
+            return None
+
+        def head_object(self, key: str, **kwargs):
+            head_calls.append(key)
+            sizes = {
+                "workshop-test-agent-installers/AcquisitionAgent-macOS-arm64.pkg": 12345,
+                "workshop-test-agent-installers/AcquisitionAgent-macOS-x64.pkg": 23456,
+                "workshop-test-agent-installers/AcquisitionAgent-Windows-x64-Setup.exe": 34567,
+            }
+            if key in sizes:
+                return {"exists": True, "object_key": key, "size_bytes": sizes[key]}
+            return None
+
+        def presign_get_url(self, key: str, *, expires_in: int = 3600, attachment_filename: str | None = None):
+            return f"https://fake.cos/{key}?fn={attachment_filename}"
+
+    monkeypatch.setattr(packs, "get_workshop_cos_client", lambda data_dir=None: FakeCos())
+
+    res = packs.sync_agent_installers_to_cos(tmp_path)
+    assert res["ok"] is True
+    assert res["mode"] == "cos_manifest_pull"
+    assert sorted(res["skipped"]) == ["macos_arm64", "macos_x64", "windows_x64"]
+    assert not (tmp_path / "agent-installers" / "AcquisitionAgent-macOS-arm64.pkg").exists()
+
+    # Subsequent pure COS redirect should hit saved manifest without extra HEAD
+    head_calls.clear()
+    redir = packs.resolve_cos_agent_installer_redirect(tmp_path, "macos_arm64", local_file=None)
+    assert redir == "https://fake.cos/workshop-test-agent-installers/AcquisitionAgent-macOS-arm64.pkg?fn=AcquisitionAgent-macOS-arm64.pkg"
+    assert head_calls == []
+
+
+def test_parse_systemd_cos_dropin(tmp_path: Path) -> None:
+    env_file = tmp_path / "cos.env"
+    env_file.write_text("COS_SECRET_ID=AKID_DEMO\nCOS_SECRET_KEY=SK_DEMO\n", encoding="utf-8")
+    conf = tmp_path / "45-cos.conf"
+    conf.write_text(
+        f'[Service]\nEnvironmentFile=-{env_file}\nEnvironment="COS_BUCKET=huoke-workshop-1303033034"\nEnvironment=WORKSHOP_COS_NAMESPACE=test\n',
+        encoding="utf-8",
+    )
+    parsed = jenkins_agent_sync.parse_env_or_systemd_file(conf)
+    assert parsed["COS_SECRET_ID"] == "AKID_DEMO"
+    assert parsed["COS_SECRET_KEY"] == "SK_DEMO"
+    assert parsed["COS_BUCKET"] == "huoke-workshop-1303033034"
+    assert parsed["WORKSHOP_COS_NAMESPACE"] == "test"
+
+
+def test_jenkins_agent_sync_skips_actions_when_cos_matches_and_prunes_stale_binaries(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    commit = "b" * 40
+    data_dir = tmp_path / "data"
+    inst_dir = data_dir / "agent-installers"
+    inst_dir.mkdir(parents=True)
+    stale_pkg = inst_dir / "AcquisitionAgent-macOS-arm64.pkg"
+    stale_pkg.write_bytes(b"stale-local-binary")
+
+    remote_manifest = {
+        "version": "3.8.5",
+        "source_hash": "deadbeef12345678",
+        "source_commit": commit,
+        "installers": {
+            "macos_arm64": {"filename": "AcquisitionAgent-macOS-arm64.pkg", "size_bytes": 100, "sha256": "1" * 64},
+            "macos_x64": {"filename": "AcquisitionAgent-macOS-x64.pkg", "size_bytes": 200, "sha256": "2" * 64},
+            "windows_x64": {"filename": "AcquisitionAgent-Windows-x64-Setup.exe", "size_bytes": 300, "sha256": "3" * 64},
+        },
+    }
+
+    class FakeCos:
+        def get_json(self, key: str):
+            return remote_manifest if key == "workshop-test-agent-installers/manifest.json" else None
+
+        def head_object(self, key: str):
+            sizes = {
+                "workshop-test-agent-installers/AcquisitionAgent-macOS-arm64.pkg": 100,
+                "workshop-test-agent-installers/AcquisitionAgent-macOS-x64.pkg": 200,
+                "workshop-test-agent-installers/AcquisitionAgent-Windows-x64-Setup.exe": 300,
+            }
+            if key in sizes:
+                return {"exists": True, "object_key": key, "size_bytes": sizes[key]}
+            return None
+
+    with (
+        patch.object(jenkins_agent_sync, "compute_source_hash", return_value="deadbeef12345678"),
+        patch.object(jenkins_agent_sync, "resolve_cos_client", return_value=FakeCos()),
+        patch.object(jenkins_agent_sync, "find_or_trigger_actions_run") as mock_actions,
+        patch.object(
+            jenkins_agent_sync,
+            "trigger_online_node_upgrades",
+            return_value={"skipped": False, "upgraded": [{"id": "n1", "name": "niekun-test"}], "failed": []},
+        ) as mock_upgrade,
+    ):
+        res = jenkins_agent_sync.run_agent_sync(
+            commit=commit,
+            branch="test",
+            repo_dir=tmp_path,
+            cos_prefix="workshop-test-agent-installers",
+            data_dir=data_dir,
+            owner="",
+            upgrade_online_nodes=True,
+        )
+
+    assert res["ok"] is True
+    assert res["actions_run_id"] is None
+    mock_actions.assert_not_called()
+    mock_upgrade.assert_called_once()
+    assert not stale_pkg.exists()
+    assert (inst_dir / "manifest.json").is_file()
+    assert (inst_dir / "workshop_cos_manifest.json").is_file()
+    assert f"AGENT_SYNC_OK {commit}" in capsys.readouterr().out
+
+
+def test_jenkins_agent_sync_triggers_actions_then_verifies_cos(tmp_path: Path) -> None:
+    commit = "c" * 40
+    data_dir = tmp_path / "data"
+    state = {"uploaded": False}
+
+    remote_manifest = {
+        "version": "3.8.6",
+        "source_hash": "cafebabe00112233",
+        "source_commit": commit,
+        "installers": {
+            "macos_arm64": {"filename": "AcquisitionAgent-macOS-arm64.pkg", "size_bytes": 111, "sha256": "1" * 64},
+            "macos_x64": {"filename": "AcquisitionAgent-macOS-x64.pkg", "size_bytes": 222, "sha256": "2" * 64},
+            "windows_x64": {"filename": "AcquisitionAgent-Windows-x64-Setup.exe", "size_bytes": 333, "sha256": "3" * 64},
+        },
+    }
+
+    class FakeCos:
+        def get_json(self, key: str):
+            return remote_manifest if state["uploaded"] and key.endswith("manifest.json") else None
+
+        def head_object(self, key: str):
+            if not state["uploaded"]:
+                return None
+            if key.endswith("arm64.pkg"):
+                return {"exists": True, "size_bytes": 111}
+            if key.endswith("x64.pkg"):
+                return {"exists": True, "size_bytes": 222}
+            if key.endswith(".exe"):
+                return {"exists": True, "size_bytes": 333}
+            return None
+
+    def _fake_actions(**kwargs):
+        state["uploaded"] = True
+        return {"id": 998877, "status": "completed", "conclusion": "success"}
+
+    with (
+        patch.object(jenkins_agent_sync, "compute_source_hash", return_value="cafebabe00112233"),
+        patch.object(jenkins_agent_sync, "resolve_cos_client", return_value=FakeCos()),
+        patch.object(jenkins_agent_sync, "resolve_github_token", return_value="fake-token"),
+        patch.object(jenkins_agent_sync, "find_or_trigger_actions_run", side_effect=_fake_actions) as mock_actions,
+    ):
+        res = jenkins_agent_sync.run_agent_sync(
+            commit=commit,
+            branch="main",
+            repo_dir=tmp_path,
+            cos_prefix="workshop-agent-installers",
+            data_dir=data_dir,
+            owner="",
+            upgrade_online_nodes=False,
+        )
+
+    assert res["ok"] is True
+    assert res["actions_run_id"] == 998877
+    mock_actions.assert_called_once()
+    written_meta = json.loads((data_dir / "agent-installers" / "workshop_cos_manifest.json").read_text(encoding="utf-8"))
+    assert written_meta["source_hash"] == "cafebabe00112233"
+    assert written_meta["installers"]["windows_x64"]["cos_object_key"] == "workshop-agent-installers/AcquisitionAgent-Windows-x64-Setup.exe"
+
+
+def test_find_or_trigger_actions_run_retries_once_on_cancelled() -> None:
+    commit = "d" * 40
+    dispatches: list[dict] = []
+    poll_seq = iter([
+        # Initial list: none
+        (200, {"workflow_runs": []}),
+        # After dispatch #1: found run 101
+        (200, {"workflow_runs": [{"id": 101, "head_sha": commit, "status": "queued", "created_at": "2099-01-01T00:00:00Z", "html_url": "https://gh/101"}]}),
+        # Poll run 101 -> cancelled
+        (200, {"id": 101, "status": "completed", "conclusion": "cancelled", "html_url": "https://gh/101"}),
+        # After dispatch #2: found run 102 (101 excluded)
+        (200, {"workflow_runs": [
+            {"id": 102, "head_sha": commit, "status": "in_progress", "created_at": "2099-01-01T00:00:01Z", "html_url": "https://gh/102"},
+            {"id": 101, "head_sha": commit, "status": "completed", "conclusion": "cancelled", "created_at": "2099-01-01T00:00:00Z", "html_url": "https://gh/101"},
+        ]}),
+        # Poll run 102 -> success
+        (200, {"id": 102, "status": "completed", "conclusion": "success", "html_url": "https://gh/102"}),
+    ])
+
+    def _fake_api(method: str, path: str, **kwargs):
+        if method == "POST":
+            dispatches.append({"path": path, "payload": kwargs.get("payload")})
+            return 204, {}
+        return next(poll_seq)
+
+    with (
+        patch.object(jenkins_agent_sync, "github_api_request", side_effect=_fake_api),
+        patch.object(jenkins_agent_sync.time, "sleep"),
+    ):
+        res = jenkins_agent_sync.find_or_trigger_actions_run(
+            gh_repo="sonic7077/acquisition-space",
+            workflow_file="build-agent-installers.yml",
+            branch="test",
+            commit=commit,
+            release_tag="agent-installers-test",
+            token="fake-token",
+            wait_timeout=300,
+            max_cancelled_retries=1,
+        )
+
+    assert res["id"] == 102
+    assert len(dispatches) == 2
+
+
+def test_main_prints_error_to_stdout_on_failure(capsys: pytest.CaptureFixture[str]) -> None:
+    with patch.object(jenkins_agent_sync, "run_agent_sync", side_effect=RuntimeError("boom-cos-timeout")):
+        with pytest.raises(RuntimeError, match="boom-cos-timeout"):
+            jenkins_agent_sync.main(["--commit", "e" * 40, "--repo-dir", "/tmp"])
+    assert "ERROR: boom-cos-timeout" in capsys.readouterr().out
