@@ -122,6 +122,7 @@ from .service import (
     upsert_wb_schedule,
     visible_crm,
 )
+from .analytics import build_crm_analytics
 from .workbuddy_skill import (
     build_oneclick_installer_script,
     build_skill_files_dict,
@@ -1027,6 +1028,16 @@ def register_crm(app, get_db, current, audit, authenticated_user):
                 'filter_mode': cfg.get('filter_mode') or 'ai_business',
             },
         }
+
+    @app.get('/api/crm/analytics')
+    def crm_analytics(
+        period: str = 'month',
+        span: int | None = None,
+        offset: int = 0,
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        return build_crm_analytics(db, user, period=period, span=span, offset=offset)
 
     # --- Customers CRUD & 360 Detail ---
     @app.get('/api/crm/customers')

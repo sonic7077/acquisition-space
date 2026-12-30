@@ -93,6 +93,7 @@ import OpsInteractions from "./pages/ops/OpsInteractions";
 import OpsMonitors from "./pages/ops/OpsMonitors";
 import OpsCorrections from "./pages/ops/OpsCorrections";
 import CrmOverview from "./pages/crm/CrmOverview";
+import CrmAnalytics from "./pages/crm/CrmAnalytics";
 import CrmCustomers from "./pages/crm/CrmCustomers";
 import CrmWechatSync from "./pages/crm/CrmWechatSync";
 import CrmResources from "./pages/crm/CrmResources";
@@ -148,6 +149,7 @@ const CRM_GROUPS = [
     items: [
       ["crm-customers", "客户档案与跟进", Users],
       ["crm-overview", "客户看板", Briefcase],
+      ["crm-analytics", "经营看板", ChartNoAxesCombined],
     ],
   },
   {
@@ -186,6 +188,7 @@ const ALL = [
 
 const CRM_PAGE_IDS = new Set([
   "crm-overview",
+  "crm-analytics",
   "crm-customers",
   "crm-wechat-sync",
   "crm-resources",
@@ -296,10 +299,13 @@ export default function App() {
     [creditBalance, setCreditBalance] = useState<Row | null>(null),
     [creditAlert, setCreditAlert] = useState<Row | null>(null);
   const can = (feature: string) =>
-    canUseFeature(me, feature) || (feature === "ops-calendar" && canUseFeature(me, "ops-tasks"));
+    canUseFeature(me, feature) ||
+    (feature === "ops-calendar" && canUseFeature(me, "ops-tasks")) ||
+    (feature === "crm-analytics" && canUseFeature(me, "crm-overview"));
   const canManageAccounts = can("ops-accounts") || can("crm-wechat-sync");
   const canAnyCrm =
     can("crm-overview") ||
+    can("crm-analytics") ||
     can("crm-customers") ||
     can("crm-wechat-sync") ||
     can("crm-resources");
@@ -1299,7 +1305,7 @@ export default function App() {
           <div className="page-title">
             <div>
               <h1>{pageHeading}</h1>
-              {page !== "crm-customers" && page !== "crm-wechat-sync" && (
+              {page !== "crm-customers" && page !== "crm-wechat-sync" && page !== "crm-analytics" && (
                 <p>
                   {(
                     {
@@ -1384,6 +1390,8 @@ export default function App() {
             />
           ) : page === "crm-overview" ? (
             <CrmOverview {...ctx} />
+          ) : page === "crm-analytics" ? (
+            <CrmAnalytics {...ctx} />
           ) : page === "crm-customers" ? (
             <CrmCustomers
               {...ctx}
