@@ -8,9 +8,10 @@ import PersonalChanjingAudioSection, {
   type PersonalChanjingAudioStatus,
   type PersonalChanjingVoiceBinding,
 } from "./PersonalChanjingAudioSection";
+import PersonalBrandVisualSection from "./PersonalBrandVisualSection";
 import type { Ctx } from "../context";
 
-type PersonalTab = "wechat" | "voice" | "chanjing" | "password";
+type PersonalTab = "brand" | "wechat" | "voice" | "chanjing" | "password";
 type PersonalChanjingPerson = {
   id: string;
   name: string;
@@ -84,25 +85,28 @@ const MAX_CLONE_BYTES = 20 * 1024 * 1024;
 export const PERSONAL_SETTINGS_TAB_KEY = "acq.personal_settings_tab";
 const PERSONAL_SETTINGS_LAST_TAB_KEY = "acq.personal_settings_last_tab";
 
-function consumeInitialPersonalTab(): PersonalTab {
+function consumeInitialPersonalTab(isAdmin: boolean): PersonalTab {
   try {
     const wanted = window.sessionStorage.getItem(PERSONAL_SETTINGS_TAB_KEY);
     if (wanted) {
       window.sessionStorage.removeItem(PERSONAL_SETTINGS_TAB_KEY);
-      if (wanted === "voice" || wanted === "chanjing" || wanted === "password" || wanted === "wechat") {
+      if (wanted === "brand" || wanted === "password") return wanted;
+      if (!isAdmin && (wanted === "voice" || wanted === "chanjing" || wanted === "wechat")) {
         return wanted;
       }
     }
     const last = window.sessionStorage.getItem(PERSONAL_SETTINGS_LAST_TAB_KEY);
-    if (last === "voice" || last === "chanjing" || last === "password" || last === "wechat") return last;
+    if (last === "brand" || last === "password") return last;
+    if (!isAdmin && (last === "voice" || last === "chanjing" || last === "wechat")) return last;
   } catch {
     // ignore storage errors
   }
-  return "wechat";
+  return "brand";
 }
 
 export default function PersonalSettingsPage(c: Ctx) {
-  const [tab, setTab] = useState<PersonalTab>(consumeInitialPersonalTab);
+  const isAdmin = c.me.role === "admin";
+  const [tab, setTab] = useState<PersonalTab>(() => consumeInitialPersonalTab(c.me.role === "admin"));
   useEffect(() => {
     try {
       window.sessionStorage.setItem(PERSONAL_SETTINGS_LAST_TAB_KEY, tab);
@@ -186,10 +190,11 @@ export default function PersonalSettingsPage(c: Ctx) {
   }
 
   useEffect(() => {
+    if (isAdmin) return;
     load();
     loadVoiceState();
     loadChanjingState();
-  }, [c.version]);
+  }, [c.version, isAdmin]);
 
   useEffect(() => {
     if (!voiceSample) {
@@ -583,7 +588,11 @@ export default function PersonalSettingsPage(c: Ctx) {
 
   return (
     <>
-      {tab === "wechat" ? (
+      {tab === "brand" ? (
+        <Notice>
+          「品牌视觉与常用模板」向全角色（含管理员）开放：配置一次默认主色调与深/浅底倾向，自动带入公众号排版、图文卡片、短视频制作与 AI 封面；并可在此统一管理本人收藏的常用风格模板。
+        </Notice>
+      ) : tab === "wechat" ? (
         <Notice>
           当前配置仅对你的登录账号（<strong>{c.me.name}</strong>）有效，与管理员及其他成员完全隔离；AppSecret 加密存储，页面仅展示是否已配置，留空保留原密钥。
         </Notice>
@@ -604,35 +613,47 @@ export default function PersonalSettingsPage(c: Ctx) {
         <div className="settings-nav">
           <button
             type="button"
-            className={tab === "wechat" ? "active" : ""}
-            onClick={() => setTab("wechat")}
+            className={tab === "brand" ? "active" : ""}
+            onClick={() => setTab("brand")}
           >
-            微信公众号
+            品牌视觉与常用模板
             <ChevronRight size={14} />
           </button>
-          <button
-            type="button"
-            className={tab === "voice" ? "active" : ""}
-            onClick={() => {
-              setTab("voice");
-              setVoiceMsg(null);
-            }}
-          >
-            声音克隆
-            <ChevronRight size={14} />
-          </button>
-          <button
-            type="button"
-            className={tab === "chanjing" ? "active" : ""}
-            onClick={() => {
-              setTab("chanjing");
-              setChanjingCheckMsg(null);
-              setChanjingPersonMsg(null);
-            }}
-          >
-            禅境数字人
-            <ChevronRight size={14} />
-          </button>
+          {!isAdmin && (
+            <>
+              <button
+                type="button"
+                className={tab === "wechat" ? "active" : ""}
+                onClick={() => setTab("wechat")}
+              >
+                微信公众号
+                <ChevronRight size={14} />
+              </button>
+              <button
+                type="button"
+                className={tab === "voice" ? "active" : ""}
+                onClick={() => {
+                  setTab("voice");
+                  setVoiceMsg(null);
+                }}
+              >
+                声音克隆
+                <ChevronRight size={14} />
+              </button>
+              <button
+                type="button"
+                className={tab === "chanjing" ? "active" : ""}
+                onClick={() => {
+                  setTab("chanjing");
+                  setChanjingCheckMsg(null);
+                  setChanjingPersonMsg(null);
+                }}
+              >
+                禅境数字人
+                <ChevronRight size={14} />
+              </button>
+            </>
+          )}
           <button
             type="button"
             className={tab === "password" ? "active" : ""}
@@ -646,7 +667,9 @@ export default function PersonalSettingsPage(c: Ctx) {
           </button>
         </div>
 
-        {tab === "wechat" ? (
+        {tab === "brand" ? (
+          <PersonalBrandVisualSection ctx={c} />
+        ) : tab === "wechat" ? (
           <PersonalWechatSection
             ctx={c}
             cfg={cfg}

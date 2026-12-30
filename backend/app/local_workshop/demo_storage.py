@@ -216,25 +216,33 @@ def compress_demo_video_bytes(
             except Exception:
                 pass
 
+        fast_ffmpeg = os.environ.get("ACQUISITION_TEST_FAST_FFMPEG") == "1"
+        enc_fps = min(int(fps), 6) if fast_ffmpeg else int(fps)
+        scale_flags = "fast_bilinear" if fast_ffmpeg else "lanczos"
+        ff_preset = "ultrafast" if fast_ffmpeg else "veryfast"
+        eff_max_dur = min(int(max_duration_sec), 2) if (fast_ffmpeg and max_duration_sec) else (2 if fast_ffmpeg else max_duration_sec)
+
         if src_w and src_h:
             if src_w <= src_h:
                 tw = min(src_w, short_edge)
                 tw = tw if tw % 2 == 0 else max(240, tw - 1)
-                vf = f"fps={fps},scale={tw}:-2:flags=lanczos,format=yuv420p"
+                vf = f"fps={enc_fps},scale={tw}:-2:flags={scale_flags},format=yuv420p"
             else:
                 th = min(src_h, short_edge)
                 th = th if th % 2 == 0 else max(240, th - 1)
-                vf = f"fps={fps},scale=-2:{th}:flags=lanczos,format=yuv420p"
+                vf = f"fps={enc_fps},scale=-2:{th}:flags={scale_flags},format=yuv420p"
         else:
-            vf = f"fps={fps},scale='if(lte(iw,ih),min(iw,{short_edge}),-2)':'if(gt(iw,ih),min(ih,{short_edge}),-2)':flags=lanczos,format=yuv420p"
+            vf = f"fps={enc_fps},scale='if(lte(iw,ih),min(iw,{short_edge}),-2)':'if(gt(iw,ih),min(ih,{short_edge}),-2)':flags={scale_flags},format=yuv420p"
 
         cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", "-i", str(in_path)]
-        if max_duration_sec and max_duration_sec > 0:
-            cmd.extend(["-t", str(int(max_duration_sec))])
+        if eff_max_dur and eff_max_dur > 0:
+            cmd.extend(["-t", str(int(eff_max_dur))])
+        if fast_ffmpeg:
+            cmd.extend(["-threads", "2"])
         cmd.extend([
             "-vf", vf,
             "-c:v", "libx264",
-            "-preset", "veryfast",
+            "-preset", ff_preset,
             "-crf", str(crf),
             "-maxrate", f"{max_bitrate_kbps}k",
             "-bufsize", f"{max_bitrate_kbps * 2}k",
@@ -444,6 +452,36 @@ class LocalDiskDemoStorage:
         }
 
 
+_COS_NAMESPACE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+
+def _normalize_cos_namespace(raw: str | None) -> str:
+    val = str(raw or "").strip().strip("/").strip("-").lower()
+    if not val:
+        return ""
+    if not _COS_NAMESPACE_RE.fullmatch(val):
+        raise ValueError(f"非法的 WORKSHOP_COS_NAMESPACE 值：{raw!r}（仅允许小写字母、数字与连字符）")
+    return val
+
+
+def resolve_workshop_cos_namespace() -> str:
+    """Resolve optional COS path isolation namespace (empty for prod, e.g. 'test' for test env)."""
+    return _normalize_cos_namespace(os.getenv("WORKSHOP_COS_NAMESPACE"))
+
+
+def workshop_cos_prefix(category: str, *, namespace: str | None = None) -> str:
+    """Build Tencent COS prefix preserving `workshop-*/*` sub-account policy boundaries.
+
+    - Production (`namespace=""`): `workshop-demos`, `workshop-plugin-packs`, `workshop-agent-installers`
+    - Test (`namespace="test"`): `workshop-test-demos`, `workshop-test-plugin-packs`, `workshop-test-agent-installers`
+    """
+    cat = str(category or "").strip().strip("/")
+    ns = resolve_workshop_cos_namespace() if namespace is None else _normalize_cos_namespace(namespace)
+    if not cat:
+        return f"workshop-{ns}" if ns else "workshop"
+    return f"workshop-{ns}-{cat}" if ns else f"workshop-{cat}"
+
+
 class S3CompatibleOssDemoStorage:
     """Zero-dependency Tencent Cloud COS (Native V5 virtual-hosted) & S3 SigV4 object storage driver.
 
@@ -469,11 +507,14 @@ class S3CompatibleOssDemoStorage:
         signing_secret: str = "",
         browser_direct_upload: bool | None = None,
         provider: str = "auto",
+        namespace: str = "",
     ) -> None:
         self.bucket = bucket.strip()
         self.access_key = access_key.strip()
         self.secret_key = secret_key.strip()
         self.region = region.strip() or "ap-beijing"
+        self.namespace = _normalize_cos_namespace(namespace)
+        self.allowed_write_prefix = f"workshop-{self.namespace}-" if self.namespace else ""
         self.prefix = prefix.strip("/")
         self.cdn_domain = cdn_domain.rstrip("/")
 
@@ -635,6 +676,13 @@ class S3CompatibleOssDemoStorage:
             qp = {"response-content-disposition": f'attachment; filename="{safe_fn}"'}
         return self.presign_url("GET", clean_key, expires_in=expires_in, query_params=qp)
 
+    def _assert_write_key_allowed(self, clean_key: str) -> None:
+        if self.allowed_write_prefix and not clean_key.startswith(self.allowed_write_prefix):
+            raise PermissionError(
+                f"COS 路径隔离拦截：当前环境命名空间 ({self.namespace}) 仅允许写入 "
+                f"{self.allowed_write_prefix}*，拒绝写入越界路径 {clean_key}"
+            )
+
     def put_object(
         self,
         object_key: str,
@@ -644,6 +692,7 @@ class S3CompatibleOssDemoStorage:
         timeout: int = 120,
     ) -> dict[str, Any]:
         clean_key = object_key.lstrip("/")
+        self._assert_write_key_allowed(clean_key)
         ct = str(content_type or mimetypes.guess_type(clean_key)[0] or "application/octet-stream")
         put_url = self.presign_url(
             "PUT",
@@ -778,6 +827,14 @@ class S3CompatibleOssDemoStorage:
 
     def delete_object(self, skill_id: str, filename: str, *, object_key: str | None = None) -> None:
         key = (object_key or self.make_object_key(skill_id, filename)).lstrip("/")
+        if self.allowed_write_prefix and not key.startswith(self.allowed_write_prefix):
+            LOG.warning(
+                "COS delete_object blocked by namespace isolation (ns=%s allowed=%s* key=%s); skipping remote delete",
+                self.namespace,
+                self.allowed_write_prefix,
+                key,
+            )
+            return
         del_url = self.presign_url("DELETE", key, expires_in=120)
         try:
             with urllib.request.urlopen(urllib.request.Request(del_url, method="DELETE"), timeout=15):
@@ -801,6 +858,7 @@ class S3CompatibleOssDemoStorage:
         safe_ext = Path(filename or "").suffix.lower() or (".mp4" if ct.startswith("video/") else ".webp")
         locked_name = f"u-{uid()[:10]}{safe_ext}"
         key = self.make_object_key(skill_id, locked_name)
+        self._assert_write_key_allowed(key)
 
         # Native clients (vcat_agent) or CORS-enabled buckets get direct COS Presigned PUT with locked Content-Length!
         if for_native_client or self.browser_direct_upload:
@@ -863,6 +921,9 @@ class S3CompatibleOssDemoStorage:
             "bucket": self.bucket,
             "region": self.region,
             "host": self.host,
+            "namespace": self.namespace,
+            "prefix": self.prefix,
+            "allowed_write_prefix": self.allowed_write_prefix,
             "browser_direct_upload": self.browser_direct_upload,
             "read_mode": "cos_presigned_direct",
             "upload_mode": "cos_direct" if self.browser_direct_upload else "server_proxy_to_cos_and_agent_direct",
@@ -937,29 +998,271 @@ def _resolve_cos_env() -> dict[str, Any] | None:
     if not endpoint:
         endpoint = f"https://{bucket}.cos.{region}.myqcloud.com"
     browser_direct = str(os.getenv("WORKSHOP_OSS_BROWSER_DIRECT_UPLOAD") or "1").strip().lower() in ("1", "true", "yes")
+    namespace = resolve_workshop_cos_namespace()
+    default_prefix = workshop_cos_prefix("demos", namespace=namespace)
+    explicit_prefix = str(os.getenv("WORKSHOP_OSS_PREFIX") or "").strip("/")
+    prefix = explicit_prefix or default_prefix
     return {
         "endpoint": endpoint,
         "bucket": bucket,
         "region": region,
         "access_key": ak,
         "secret_key": sk,
-        "prefix": str(os.getenv("WORKSHOP_OSS_PREFIX") or "workshop-demos").strip("/"),
+        "prefix": prefix,
+        "namespace": namespace,
         "cdn_domain": str(os.getenv("WORKSHOP_OSS_CDN_DOMAIN") or "").strip(),
         "browser_direct_upload": browser_direct,
     }
 
 
-def get_workshop_cos_client(data_dir: Path | None = None, *, signing_secret: str | None = None) -> S3CompatibleOssDemoStorage | None:
-    """Return active COS/OSS client if configured, else None."""
-    cfg = _resolve_cos_env()
-    if not cfg:
+_PLATFORM_STORAGE_MANAGER: Any = None
+
+
+def register_platform_storage_manager(storage_manager: Any) -> None:
+    """Bind the main app's StorageManager so workshop seamlessly reuses SettingsPage OSS/COS config."""
+    global _PLATFORM_STORAGE_MANAGER
+    _PLATFORM_STORAGE_MANAGER = storage_manager
+
+
+class PlatformOssDemoStorageAdapter:
+    """Adapter bridging SettingsPage's unified StorageManager (Aliyun OSS / Tencent COS / S3)
+    into the Local Workshop Demo/Pack/Installer storage protocol without duplicate configuration."""
+
+    storage_mode = "oss"
+
+    def __init__(self, oss_client: Any, *, signing_secret: str = "") -> None:
+        self._client = oss_client
+        self._cfg = oss_client.config
+        self._proxy_secret = (signing_secret or self._cfg.access_key_secret or "workshop-platform-oss").encode("utf-8")
+        raw_prefix = str(getattr(self._cfg, "normalized_prefix", "") or "").strip("/")
+        self._base_prefix = "" if (not raw_prefix or raw_prefix.startswith("workshop")) else raw_prefix
+        self.prefix = f"{self._base_prefix}/workshop-demos" if self._base_prefix else "workshop-demos"
+        self.bucket = str(self._cfg.bucket or "").strip()
+        self.region = str(self._cfg.resolved_region or "").strip()
+        _, api_host, _ = self._cfg.public_endpoint_parts
+        self.host = f"{self.bucket}.{api_host}" if (self.bucket and api_host and not self._cfg.path_style) else api_host
+        self.browser_direct_upload = bool(getattr(self._cfg, "direct_upload", False))
+
+    def _qualify_key(self, object_key: str) -> str:
+        clean = str(object_key or "").lstrip("/")
+        if self._base_prefix and not clean.startswith(f"{self._base_prefix}/"):
+            return f"{self._base_prefix}/{clean}"
+        return clean
+
+    def make_object_key(self, skill_id: str, filename: str) -> str:
+        safe_fn = Path(filename).name
+        return self._qualify_key(f"workshop-demos/{_safe_segment(skill_id)}/{safe_fn}")
+
+    def presign_get_url(
+        self,
+        object_key: str,
+        *,
+        expires_in: int = 3600,
+        attachment_filename: str | None = None,
+    ) -> str:
+        key = self._qualify_key(object_key)
+        return self._client.presign_url(
+            "GET",
+            key,
+            expires=int(expires_in),
+            download_filename=attachment_filename,
+            inline=not bool(attachment_filename),
+            use_public=True,
+        )
+
+    def put_object(
+        self,
+        object_key: str,
+        data: bytes,
+        *,
+        content_type: str = "application/octet-stream",
+        timeout: int = 120,
+    ) -> dict[str, Any]:
+        del timeout
+        key = self._qualify_key(object_key)
+        ct = str(content_type or mimetypes.guess_type(key)[0] or "application/octet-stream")
+        try:
+            res = self._client.put_bytes(key, data, content_type=ct)
+        except Exception as exc:
+            raise HTTPException(502, f"平台统一对象存储写入失败: {exc}") from exc
+        return {
+            "storage_mode": self.storage_mode,
+            "object_key": key,
+            "size_bytes": len(data),
+            "etag": str(res.get("etag") or hashlib.sha256(data).hexdigest()[:16]),
+        }
+
+    def put_file(
+        self,
+        object_key: str,
+        file_path: Path,
+        *,
+        content_type: str = "application/octet-stream",
+        timeout: int = 240,
+    ) -> dict[str, Any]:
+        del timeout
+        key = self._qualify_key(object_key)
+        ct = str(content_type or mimetypes.guess_type(key)[0] or "application/octet-stream")
+        try:
+            res = self._client.put_file(key, Path(file_path), content_type=ct)
+        except Exception as exc:
+            raise HTTPException(502, f"平台统一对象存储文件上传失败: {exc}") from exc
+        return {
+            "storage_mode": self.storage_mode,
+            "object_key": key,
+            "size_bytes": int(res.get("bytes") or Path(file_path).stat().st_size),
+            "etag": str(res.get("etag") or ""),
+        }
+
+    def head_object(self, object_key: str, *, timeout: int = 12) -> dict[str, Any] | None:
+        del timeout
+        key = self._qualify_key(object_key)
+        try:
+            meta = self._client.head_object(key)
+        except Exception as exc:
+            LOG.warning("Platform OSS head_object error key=%s err=%s", key, exc)
+            return None
+        if not meta or not meta.get("exists"):
+            return None
+        return {
+            "exists": True,
+            "object_key": key,
+            "size_bytes": int(meta.get("bytes") or 0),
+            "etag": str(meta.get("etag") or ""),
+            "content_type": str(meta.get("content_type") or ""),
+        }
+
+    def put_bytes(self, skill_id: str, filename: str, data: bytes, *, content_type: str = "") -> dict[str, Any]:
+        key = self.make_object_key(skill_id, filename)
+        ct = content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        res = self.put_object(key, data, content_type=ct)
+        return {
+            **res,
+            "filename": Path(filename).name,
+            "asset_url": self.get_read_url(skill_id, filename, object_key=key),
+        }
+
+    def get_read_url(
+        self,
+        skill_id: str,
+        filename: str,
+        *,
+        object_key: str | None = None,
+        expires_in: int = 3600,
+    ) -> str:
+        key = self._qualify_key(object_key) if object_key else self.make_object_key(skill_id, filename)
+        return self.presign_get_url(key, expires_in=expires_in)
+
+    def delete_object(self, skill_id: str, filename: str, *, object_key: str | None = None) -> None:
+        key = self._qualify_key(object_key) if object_key else self.make_object_key(skill_id, filename)
+        try:
+            self._client.delete_object(key)
+        except Exception as exc:
+            LOG.warning("Platform OSS delete_object skipped key=%s err=%s", key, exc)
+
+    def issue_presigned_upload(
+        self,
+        *,
+        skill_id: str,
+        filename: str,
+        content_type: str,
+        size_bytes: int,
+        user_id: str,
+        max_duration_sec: int | None = None,
+        expires_in: int = 300,
+        for_native_client: bool = False,
+    ) -> dict[str, Any]:
+        ct = _validate_upload_content_type(content_type, filename)
+        safe_ext = Path(filename or "").suffix.lower() or (".mp4" if ct.startswith("video/") else ".webp")
+        locked_name = f"u-{uid()[:10]}{safe_ext}"
+        key = self.make_object_key(skill_id, locked_name)
+        if for_native_client or self.browser_direct_upload:
+            put_url = self._client.presign_url("PUT", key, expires=int(expires_in), use_public=True)
+            headers = {"Content-Type": ct}
+            return {
+                "storage_mode": self.storage_mode,
+                "upload_transport": "cos_direct",
+                "upload_method": "PUT",
+                "upload_url": put_url,
+                "upload_token": "",
+                "headers": headers,
+                "expires_in": int(expires_in),
+                "object_key": key,
+                "filename": locked_name,
+                "read_url": self.get_read_url(skill_id, locked_name, object_key=key),
+            }
+        exp = int(time.time()) + max(60, min(900, int(expires_in)))
+        claims = {
+            "tid": secrets.token_urlsafe(16),
+            "sid": _safe_segment(skill_id),
+            "raw_sid": skill_id,
+            "fn": Path(filename or "demo.bin").name[:80],
+            "ct": ct[:80],
+            "sz": int(size_bytes),
+            "uid": user_id,
+            "max_dur": max_duration_sec,
+            "exp": exp,
+        }
+        token = _make_signed_server_token(self._proxy_secret, claims)
+        return {
+            "storage_mode": self.storage_mode,
+            "upload_transport": "server_proxy_to_cos",
+            "upload_method": "PUT",
+            "upload_url": f"/api/admin/local-workshop/demos/direct-upload/{token}",
+            "upload_token": token,
+            "headers": {"Content-Type": ct},
+            "expires_in": exp - int(time.time()),
+            "object_key": key,
+            "filename": locked_name,
+        }
+
+    def verify_upload_token(self, token: str) -> dict[str, Any]:
+        return _verify_signed_server_token(self._proxy_secret, token)
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "storage_mode": self.storage_mode,
+            "provider": str(self._cfg.resolved_provider or "s3_compatible"),
+            "source": "platform_settings_oss",
+            "cos_enabled": True,
+            "bucket": self.bucket,
+            "region": self.region,
+            "host": self.host,
+            "prefix": self.prefix,
+            "browser_direct_upload": self.browser_direct_upload,
+            "read_mode": "cos_presigned_direct",
+            "upload_mode": "cos_direct" if self.browser_direct_upload else "server_proxy_to_cos_and_agent_direct",
+        }
+
+
+def get_workshop_cos_client(
+    data_dir: Path | None = None, *, signing_secret: str | None = None
+) -> S3CompatibleOssDemoStorage | PlatformOssDemoStorageAdapter | None:
+    """Return active COS/OSS client: explicit WORKSHOP_OSS_* env vars first, then SettingsPage unified OSS."""
+    mode = str(os.getenv("WORKSHOP_DEMO_STORAGE") or "").strip().lower()
+    if mode == "local_server":
         return None
-    sec = signing_secret or str(os.getenv("WORKSHOP_DEMO_SIGN_SECRET") or (hashlib.sha256(str(Path(data_dir).resolve()).encode()).hexdigest() if data_dir else ""))
-    return S3CompatibleOssDemoStorage(signing_secret=sec, **cfg)
+    sec = signing_secret or str(
+        os.getenv("WORKSHOP_DEMO_SIGN_SECRET")
+        or (hashlib.sha256(str(Path(data_dir).resolve()).encode()).hexdigest() if data_dir else "")
+    )
+    cfg = _resolve_cos_env()
+    if cfg:
+        return S3CompatibleOssDemoStorage(signing_secret=sec, **cfg)
+    if _PLATFORM_STORAGE_MANAGER is not None:
+        try:
+            active_oss = _PLATFORM_STORAGE_MANAGER.active_client()
+            if active_oss is not None:
+                return PlatformOssDemoStorageAdapter(active_oss, signing_secret=sec)
+        except Exception as exc:
+            LOG.warning("Fallback to platform SettingsPage OSS failed: %s", exc)
+    return None
 
 
-def get_demo_storage(data_dir: Path, *, signing_secret: str | None = None) -> LocalDiskDemoStorage | S3CompatibleOssDemoStorage:
-    """Resolve active Demo Storage backend (`local_server` by default; `oss` when COS/OSS configured)."""
+def get_demo_storage(
+    data_dir: Path, *, signing_secret: str | None = None
+) -> LocalDiskDemoStorage | S3CompatibleOssDemoStorage | PlatformOssDemoStorageAdapter:
+    """Resolve active Demo Storage backend (`local_server` by default; `oss` when env or SettingsPage OSS configured)."""
     cos_client = get_workshop_cos_client(data_dir, signing_secret=signing_secret)
     if cos_client is not None:
         return cos_client

@@ -2123,9 +2123,16 @@ def register(app, audit, authenticated_user):
         pasted_text = ''
         upload_bytes: bytes | None = None
         upload_filename = ''
+        source_mode = ''
+        original_size_bytes = 0
         if 'multipart/form-data' in content_type:
             form = await request.form()
             pasted_text = str(form.get('text') or '').strip()
+            source_mode = str(form.get('source_mode') or '').strip()
+            try:
+                original_size_bytes = int(form.get('original_size_bytes') or 0)
+            except (TypeError, ValueError):
+                original_size_bytes = 0
             upload = form.get('file')
             if upload is not None and hasattr(upload, 'read'):
                 upload_filename = str(getattr(upload, 'filename', '') or 'upload.mp4')
@@ -2156,11 +2163,20 @@ def register(app, audit, authenticated_user):
                 final_text = transcribe_uploaded_media_file(app, upload_bytes, upload_filename)
             except IntegrationError as exc:
                 raise HTTPException(502, str(exc)) from None
-            source_kind = 'uploaded_media'
+            source_kind = 'local_extracted_audio' if source_mode == 'local_extracted_audio' else 'uploaded_media'
         else:
             final_text = transcript_text(_clean_subtitle_text(pasted_text) if '-->' in pasted_text else pasted_text)
 
-        stage_text = '已通过本地文件转写保存逐字稿' if source_kind == 'uploaded_media' else '已手工补录并保存逐字稿'
+        if source_kind == 'local_extracted_audio':
+            if original_size_bytes > 0 and upload_bytes:
+                orig_mb = original_size_bytes / (1024 * 1024)
+                aud_mb = len(upload_bytes) / (1024 * 1024)
+                saved_pct = max(0.0, (1.0 - len(upload_bytes) / max(1, original_size_bytes)) * 100.0)
+                stage_text = f'本机零上传抽轨转写完成（原视频 {orig_mb:.1f} MB → 音频 {aud_mb:.2f} MB，节省 {saved_pct:.1f}% 流量）'
+            else:
+                stage_text = '已通过本机零上传抽轨音频完成转写并保存逐字稿'
+        else:
+            stage_text = '已通过本地文件转写保存逐字稿' if source_kind == 'uploaded_media' else '已手工补录并保存逐字稿'
         with app.state.Session() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             user = authenticated_user(request, db)

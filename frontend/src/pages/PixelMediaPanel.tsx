@@ -4,6 +4,7 @@ import { api, post, type Row } from "../api";
 import ChanjingAudioPlayer, { preloadChanjingPreview } from "../components/ChanjingAudioPlayer";
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
+import UnifiedMediaStudioPanel from "../components/UnifiedMediaStudioPanel";
 import type { Ctx } from "../context";
 
 const ANIMATION_SCHEME_IDS = new Set(["pixel", "lanshu", "markmap", "flat"]);
@@ -296,6 +297,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
 }) {
   const [config, setConfig] = useState<PixelConfig>();
   const [job, setJob] = useState<PixelJob | null>();
+  const [videoStudioMode, setVideoStudioMode] = useState<"unified" | "classic">("unified");
   const [previous, setPrevious] = useState<PixelJob>();
   const [versions, setVersions] = useState<PixelJob[]>([]);
   const [selectedVersionId, setSelectedVersionId] = useState("");
@@ -943,7 +945,41 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     }
   };
 
+  const effectiveVideoMode = active || job?.recoverable ? "classic" : videoStudioMode;
+
   return <section ref={sectionRef} className="pixel-media" aria-label="根据文案生成视频">
+    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 10 }}>
+      <strong style={{ fontSize: 13 }}>短视频制作模式</strong>
+      <div className="ums-seg-group" role="tablist" aria-label="视频制作模式切换">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={effectiveVideoMode === "unified"}
+          className={`ums-seg-btn${effectiveVideoMode === "unified" ? " is-active" : ""}`}
+          onClick={() => setVideoStudioMode("unified")}
+        >
+          ⚡ 统一工作台（版本树 · 0 AI 换肤 · 多端正片）
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={effectiveVideoMode === "classic"}
+          className={`ums-seg-btn${effectiveVideoMode === "classic" ? " is-active" : ""}`}
+          onClick={() => setVideoStudioMode("classic")}
+        >
+          经典配音 / 数字人视频
+        </button>
+      </div>
+    </div>
+    {effectiveVideoMode === "unified" ? (
+      <UnifiedMediaStudioPanel
+        draftId={draftId}
+        version={version}
+        modality="video"
+        run={run}
+        onAttached={onAttached}
+      />
+    ) : (<>
     {!accessReady && !loadError && <CartoonLoading compact text="正在读取生成配置，请稍等…" />}
     {loadError && <div role="alert" className="error-text">
       <p>{loadError}</p>
@@ -1882,5 +1918,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         )}
       </>}
     </div>}
+    </>)}
   </section>;
 }

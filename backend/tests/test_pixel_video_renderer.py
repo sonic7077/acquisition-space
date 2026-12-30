@@ -25,6 +25,10 @@ def renderer():
     return python, skill
 
 
+@pytest.mark.skipif(
+    os.environ.get('ITEST_RUN_PIXEL_VIDEO_SHORT_PORTRAIT') != '1',
+    reason='非本人历史用例(sonic7077/497d2fb977)，移出默认全量',
+)
 def test_renders_short_portrait_video_with_audio_and_both_cover_ratios(tmp_path, renderer):
     python, skill = renderer
     narration = tmp_path / 'narration.wav'

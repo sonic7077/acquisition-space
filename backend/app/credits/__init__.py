@@ -1,6 +1,7 @@
 """Blnk-backed credits system & unified external resource telemetry."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -45,8 +46,10 @@ def init_credits(
     main_session_factory,
     *,
     blnk_client: BlnkClient | InMemoryBlnkClient | None = None,
-    async_writer: bool = True,
+    async_writer: bool | None = None,
 ) -> CreditsService:
+    if async_writer is None:
+        async_writer = os.environ.get('ACQUISITION_TEST_SYNC_CREDITS') != '1'
     engine, CreditsSession = credits_database(Path(folder) / 'credits_meta.db')
     service = CreditsService(
         main_session_factory=main_session_factory,

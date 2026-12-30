@@ -18,7 +18,7 @@ const STUDIO_STATUS_LABEL: Record<string, string> = {
   draft: "待审查改造",
   audited: "已改造待试跑",
   verified: "试跑通过",
-  lab_published: "已上架创作页",
+  lab_published: "已上架统一工作台",
   disabled: "已停用",
 };
 

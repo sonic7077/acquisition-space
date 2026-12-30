@@ -25,7 +25,7 @@ import urllib.request
 from urllib.parse import urlparse
 import zipfile
 
-from .demo_storage import get_workshop_cos_client
+from .demo_storage import get_workshop_cos_client, workshop_cos_prefix
 from ..operations.agent_installer import CURRENT_AGENT_VERSION, GUI_INSTALLER_SPECS, find_local_gui_installer
 
 LOG = logging.getLogger("acquisition.local_workshop.packs")
@@ -36,6 +36,18 @@ SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 PACK_DOWNLOAD_SEMAPHORE = threading.BoundedSemaphore(4)
 
 COS_PACK_CATALOG_KEY = "workshop-plugin-packs/catalog.json"
+
+
+def _cos_pack_prefix() -> str:
+    return workshop_cos_prefix("plugin-packs")
+
+
+def _cos_pack_catalog_key() -> str:
+    return f"{_cos_pack_prefix()}/catalog.json"
+
+
+def _cos_installer_prefix() -> str:
+    return workshop_cos_prefix("agent-installers")
 
 DEFAULT_CLIENT_PLATFORMS: tuple[str, ...] = ("macos_arm64", "macos_x64", "windows_x64")
 SUPPORTED_PACK_PLATFORMS: tuple[str, ...] = (
@@ -403,7 +415,7 @@ def hydrate_catalog_from_cos(
 
     changed = False
     # 1. Try remote catalog.json first (zero large-file downloads!)
-    remote_raw = cos.get_object_bytes(COS_PACK_CATALOG_KEY, timeout=15, max_bytes=2 * 1024 * 1024)
+    remote_raw = cos.get_object_bytes(_cos_pack_catalog_key(), timeout=15, max_bytes=2 * 1024 * 1024)
     if remote_raw:
         try:
             remote_doc = json.loads(remote_raw.decode("utf-8"))
@@ -443,7 +455,7 @@ def hydrate_catalog_from_cos(
         if eff_plat not in (pack_entry.get("artifacts") or {}):
             fname = f"{pack_id}-{ver}-{eff_plat}.tar.gz"
             rel = f"{pack_id}/{ver}/{fname}"
-            obj_key = f"workshop-plugin-packs/{pack_id}/{ver}/{eff_plat}/{fname}"
+            obj_key = f"{_cos_pack_prefix()}/{pack_id}/{ver}/{eff_plat}/{fname}"
             head = cos.head_object(obj_key)
             if head and int(head.get("size_bytes") or 0) > 0:
                 local_dest = packs_root(data_dir) / rel
@@ -584,6 +596,104 @@ def _add_file_to_tar(tar: tarfile.TarFile, src: Path, arcname: str, *, executabl
         tar.addfile(info, fh)
 
 
+def _test_pack_cache_dir() -> Path | None:
+    raw = str(os.environ.get("ACQUISITION_TEST_PACK_CACHE_DIR") or "").strip()
+    if not raw:
+        return None
+    return Path(raw)
+
+
+def _link_or_copy_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink(missing_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _source_file_sig(path: Path | None) -> list[Any] | None:
+    if path is None:
+        return None
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+        return [str(resolved), st.st_size, st.st_mtime_ns]
+    except OSError:
+        return [str(path)]
+
+
+def _materialize_tar_gz(
+    *,
+    cache_identity: dict[str, Any] | None,
+    target_archive: Path,
+    write_tar: Callable[[tarfile.TarFile], None],
+) -> tuple[str, int]:
+    """构建标准 .tar.gz 插件包；若启用测试共享只读缓存且命中源指纹，则硬链接复用。"""
+    cache_dir = _test_pack_cache_dir() if cache_identity is not None else None
+    if cache_dir is None:
+        target_archive.parent.mkdir(parents=True, exist_ok=True)
+        tmp_archive = target_archive.with_suffix(".tar.gz.tmp")
+        with tarfile.open(tmp_archive, "w:gz") as tar:
+            write_tar(tar)
+        tmp_archive.replace(target_archive)
+        return _sha256_file(target_archive), target_archive.stat().st_size
+
+    key = hashlib.sha256(
+        json.dumps(cache_identity, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:24]
+    archives_dir = cache_dir / "archives"
+    locks_dir = cache_dir / "locks"
+    archives_dir.mkdir(parents=True, exist_ok=True)
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    cached_archive = archives_dir / f"{key}.tar.gz"
+    cached_meta = archives_dir / f"{key}.json"
+    lock_path = locks_dir / f"{key}.lock"
+
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+
+    with lock_path.open("a+") as lock_fh:
+        if fcntl is not None:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            if cached_archive.is_file() and cached_meta.is_file():
+                try:
+                    meta = json.loads(cached_meta.read_text(encoding="utf-8"))
+                    digest = str(meta.get("sha256") or "")
+                    size_bytes = int(meta.get("size_bytes") or 0)
+                    if digest and size_bytes > 0 and cached_archive.stat().st_size == size_bytes:
+                        _link_or_copy_file(cached_archive, target_archive)
+                        return digest, size_bytes
+                except (OSError, ValueError):
+                    pass
+
+            tmp_cached = archives_dir / f"{key}.{os.getpid()}.tmp.tar.gz"
+            with tarfile.open(tmp_cached, "w:gz", compresslevel=1) as tar:
+                write_tar(tar)
+            digest = _sha256_file(tmp_cached)
+            size_bytes = tmp_cached.stat().st_size
+            try:
+                os.chmod(tmp_cached, 0o444)
+            except OSError:
+                pass
+            tmp_cached.replace(cached_archive)
+            tmp_meta = archives_dir / f"{key}.{os.getpid()}.tmp.json"
+            tmp_meta.write_text(
+                json.dumps({"sha256": digest, "size_bytes": size_bytes}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            tmp_meta.replace(cached_meta)
+            _link_or_copy_file(cached_archive, target_archive)
+            return digest, size_bytes
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
 def _build_media_core_for_platform(
     data_dir: Path,
     catalog: dict[str, Any],
@@ -664,15 +774,28 @@ def _build_media_core_for_platform(
             "conflicts": [],
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
-        tmp_archive = media_archive.with_suffix(".tar.gz.tmp")
-        with tarfile.open(tmp_archive, "w:gz") as tar:
+        cache_identity = None
+        if plat == host_plat and wheel_fetcher is None and temp_dir is None:
+            cache_identity = {
+                "pack_id": "pack-media-core",
+                "version": media_ver,
+                "platform": plat,
+                "entries": entries,
+                "ffmpeg": _source_file_sig(ffmpeg_bin),
+                "ffprobe": _source_file_sig(ffprobe_bin),
+            }
+
+        def _write_media_tar(tar: tarfile.TarFile) -> None:
             _add_json_to_tar(tar, "manifest.json", manifest)
             _add_file_to_tar(tar, ffmpeg_bin, f"bin/ffmpeg{ext}", executable=True)
             if ffprobe_bin:
                 _add_file_to_tar(tar, ffprobe_bin, f"bin/ffprobe{ext}", executable=True)
-        tmp_archive.replace(media_archive)
-        digest = _sha256_file(media_archive)
-        size_bytes = media_archive.stat().st_size
+
+        digest, size_bytes = _materialize_tar_gz(
+            cache_identity=cache_identity,
+            target_archive=media_archive,
+            write_tar=_write_media_tar,
+        )
         art = {
             "version": media_ver,
             "platform": plat,
@@ -730,14 +853,23 @@ def _build_fonts_cjk(
         "conflicts": [],
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    tmp_archive = fonts_archive.with_suffix(".tar.gz.tmp")
-    with tarfile.open(tmp_archive, "w:gz") as tar:
+    cache_identity = {
+        "pack_id": "pack-fonts-cjk",
+        "version": fonts_ver,
+        "platform": "noarch",
+        "fonts": [[alias, _source_file_sig(fpath)] for alias, fpath in font_files],
+    }
+
+    def _write_fonts_tar(tar: tarfile.TarFile) -> None:
         _add_json_to_tar(tar, "manifest.json", manifest)
         for alias, fpath in font_files:
             _add_file_to_tar(tar, fpath, f"fonts/{alias}", executable=False)
-    tmp_archive.replace(fonts_archive)
-    digest = _sha256_file(fonts_archive)
-    size_bytes = fonts_archive.stat().st_size
+
+    digest, size_bytes = _materialize_tar_gz(
+        cache_identity=cache_identity,
+        target_archive=fonts_archive,
+        write_tar=_write_fonts_tar,
+    )
     art = {
         "version": fonts_ver,
         "platform": "noarch",
@@ -799,13 +931,22 @@ def _build_web_render(
             "--virtual-time-budget=2500",
         ],
     }
-    tmp_archive = web_archive.with_suffix(".tar.gz.tmp")
-    with tarfile.open(tmp_archive, "w:gz") as tar:
+    cache_identity = {
+        "pack_id": "pack-web-render",
+        "version": web_ver,
+        "platform": "noarch",
+        "driver_cfg": driver_cfg,
+    }
+
+    def _write_web_tar(tar: tarfile.TarFile) -> None:
         _add_json_to_tar(tar, "manifest.json", manifest)
         _add_json_to_tar(tar, "driver.json", driver_cfg)
-    tmp_archive.replace(web_archive)
-    digest = _sha256_file(web_archive)
-    size_bytes = web_archive.stat().st_size
+
+    digest, size_bytes = _materialize_tar_gz(
+        cache_identity=cache_identity,
+        target_archive=web_archive,
+        write_tar=_write_web_tar,
+    )
     art = {
         "version": web_ver,
         "platform": "noarch",
@@ -1179,7 +1320,7 @@ def bootstrap_host_packs(
 
 def _upload_catalog_json_to_cos(cos, catalog: dict[str, Any]) -> None:
     payload = json.dumps(catalog, ensure_ascii=False, indent=2).encode("utf-8")
-    cos.put_object(COS_PACK_CATALOG_KEY, payload, content_type="application/json")
+    cos.put_object(_cos_pack_catalog_key(), payload, content_type="application/json")
 
 
 def sync_packs_to_cos(data_dir: Path, *, force: bool = False) -> dict[str, Any]:
@@ -1201,7 +1342,7 @@ def sync_packs_to_cos(data_dir: Path, *, force: bool = False) -> dict[str, Any]:
             if not fpath.is_file():
                 continue
             ver = str(art.get("version") or pack.get("latest_version") or "1.0.0")
-            obj_key = f"workshop-plugin-packs/{pack_id}/{ver}/{plat_key}/{fpath.name}"
+            obj_key = f"{_cos_pack_prefix()}/{pack_id}/{ver}/{plat_key}/{fpath.name}"
             size_bytes = fpath.stat().st_size
             head = None if force else cos.head_object(obj_key)
             if head and head.get("size_bytes") == size_bytes:
@@ -1255,7 +1396,7 @@ def resolve_cos_agent_installer_redirect(
     if cos is None or not spec:
         return None
     fname = spec["filename"]
-    obj_key = f"workshop-agent-installers/{fname}"
+    obj_key = f"{_cos_installer_prefix()}/{fname}"
 
     meta_path = _agent_installer_cos_meta_path(data_dir)
     saved_item: dict[str, Any] = {}
@@ -1283,13 +1424,141 @@ def resolve_cos_agent_installer_redirect(
             return cos.presign_get_url(obj_key, expires_in=3600, attachment_filename=fname)
         return None
 
-    # No local file: allow pure COS redirect if COS hosts it
+    # No local file: allow pure COS redirect if COS hosts it (preferring manifest metadata without extra HEAD)
     if saved_item.get("storage_mode") == "oss" and saved_item.get("cos_object_key") == obj_key:
         return cos.presign_get_url(obj_key, expires_in=3600, attachment_filename=fname)
+    raw_manifest_path = Path(data_dir).resolve() / "agent-installers" / "manifest.json"
+    if raw_manifest_path.is_file():
+        try:
+            m_doc = json.loads(raw_manifest_path.read_text(encoding="utf-8"))
+            m_item = ((m_doc.get("installers") or {}) if isinstance(m_doc, dict) else {}).get(os_key) or {}
+            if isinstance(m_item, dict) and m_item.get("storage_mode") == "oss" and m_item.get("cos_object_key"):
+                return cos.presign_get_url(
+                    str(m_item["cos_object_key"]),
+                    expires_in=3600,
+                    attachment_filename=fname,
+                )
+        except Exception:
+            pass
     head = cos.head_object(obj_key)
     if head and int(head.get("size_bytes") or 0) > 0:
         return cos.presign_get_url(obj_key, expires_in=3600, attachment_filename=fname)
     return None
+
+
+def sync_agent_installers_manifest_from_cos(
+    data_dir: Path,
+    *,
+    expected_source_hash: str = "",
+    verify_objects: bool = True,
+) -> dict[str, Any]:
+    """Pull only the tiny manifest.json from COS and HEAD-verify installers without downloading binaries to server disk."""
+    cos = get_workshop_cos_client(data_dir)
+    if cos is None:
+        return {"ok": False, "cos_enabled": False, "error": "COS 未配置，无法从 COS 同步安装包清单"}
+
+    prefix = _cos_installer_prefix().strip("/")
+    manifest_key = f"{prefix}/manifest.json"
+    raw_bytes = cos.get_object_bytes(manifest_key, timeout=20, max_bytes=2 * 1024 * 1024)
+    if not raw_bytes:
+        return {"ok": False, "cos_enabled": True, "manifest_key": manifest_key, "error": f"COS 中未找到清单 {manifest_key}"}
+    try:
+        manifest = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        return {"ok": False, "cos_enabled": True, "manifest_key": manifest_key, "error": f"COS 清单解析失败: {exc}"}
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("installers"), dict):
+        return {"ok": False, "cos_enabled": True, "manifest_key": manifest_key, "error": "COS 清单缺少 installers 字段"}
+
+    remote_hash = str(manifest.get("source_hash") or "").strip()
+    if expected_source_hash and remote_hash != expected_source_hash:
+        return {
+            "ok": False,
+            "cos_enabled": True,
+            "manifest_key": manifest_key,
+            "source_hash": remote_hash,
+            "expected_source_hash": expected_source_hash,
+            "error": f"COS 清单 source_hash={remote_hash or 'empty'} 与期望 {expected_source_hash} 不一致",
+        }
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    cos_items: dict[str, Any] = {}
+    verified: list[str] = []
+    missing: list[str] = []
+    for os_key, spec in GUI_INSTALLER_SPECS.items():
+        m_item = (manifest.get("installers") or {}).get(os_key)
+        if not isinstance(m_item, dict):
+            missing.append(os_key)
+            continue
+        fname = str(m_item.get("filename") or spec["filename"])
+        obj_key = str(m_item.get("cos_object_key") or f"{prefix}/{fname}").lstrip("/")
+        expected_size = int(m_item.get("size_bytes") or 0)
+        size_bytes = expected_size
+        if verify_objects:
+            head = cos.head_object(obj_key)
+            if not head or int(head.get("size_bytes") or 0) <= 0:
+                missing.append(os_key)
+                continue
+            actual_size = int(head.get("size_bytes") or 0)
+            if expected_size > 0 and actual_size != expected_size:
+                return {
+                    "ok": False,
+                    "cos_enabled": True,
+                    "manifest_key": manifest_key,
+                    "error": f"COS 对象 {obj_key} 大小不匹配: manifest={expected_size} head={actual_size}",
+                }
+            size_bytes = actual_size
+        cos_items[os_key] = {
+            "os_key": os_key,
+            "filename": fname,
+            "version": str(m_item.get("version") or manifest.get("version") or CURRENT_AGENT_VERSION),
+            "size_bytes": size_bytes,
+            "sha256": str(m_item.get("sha256") or ""),
+            "cos_object_key": obj_key,
+            "storage_mode": "oss",
+            "synced_at": now_iso,
+        }
+        verified.append(os_key)
+
+    if not cos_items:
+        return {"ok": False, "cos_enabled": True, "manifest_key": manifest_key, "missing": missing, "error": "COS 中无可用安装包"}
+
+    root = Path(data_dir).resolve() / "agent-installers"
+    root.mkdir(parents=True, exist_ok=True)
+    normalized_manifest = dict(manifest)
+    normalized_manifest["storage_mode"] = "oss"
+    normalized_manifest["cos_prefix"] = prefix
+    normalized_manifest["installers"] = {
+        k: {**dict((manifest.get("installers") or {}).get(k) or {}), **v}
+        for k, v in cos_items.items()
+    }
+    tmp_manifest = root / ".manifest.json.tmp"
+    tmp_manifest.write_text(json.dumps(normalized_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_manifest, root / "manifest.json")
+
+    meta_path = _agent_installer_cos_meta_path(data_dir)
+    out_doc = {
+        "updated_at": now_iso,
+        "source_hash": remote_hash,
+        "source_commit": str(manifest.get("source_commit") or ""),
+        "cos_prefix": prefix,
+        "installers": cos_items,
+    }
+    tmp_meta = root / ".workshop_cos_manifest.json.tmp"
+    tmp_meta.write_text(json.dumps(out_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_meta, meta_path)
+
+    return {
+        "ok": True,
+        "cos_enabled": True,
+        "manifest_key": manifest_key,
+        "cos_prefix": prefix,
+        "source_hash": remote_hash,
+        "source_commit": str(manifest.get("source_commit") or ""),
+        "version": str(manifest.get("version") or CURRENT_AGENT_VERSION),
+        "verified": verified,
+        "missing": missing,
+        "installers": cos_items,
+    }
 
 
 def sync_agent_installers_to_cos(data_dir: Path, *, force: bool = False) -> dict[str, Any]:
@@ -1306,9 +1575,23 @@ def sync_agent_installers_to_cos(data_dir: Path, *, force: bool = False) -> dict
     uploaded: list[str] = []
     skipped: list[str] = []
 
+    has_any_local = any(_find_workshop_agent_installer_file(data_dir, k) is not None for k in GUI_INSTALLER_SPECS)
+    if cos is not None and not has_any_local:
+        pulled = sync_agent_installers_manifest_from_cos(data_dir, verify_objects=True)
+        if pulled.get("ok"):
+            return {
+                "ok": True,
+                "cos_enabled": True,
+                "mode": "cos_manifest_pull",
+                "uploaded": [],
+                "skipped": list(pulled.get("verified") or []),
+                "installers": pulled.get("installers") or {},
+                "source_hash": pulled.get("source_hash") or "",
+            }
+
     for os_key, spec in GUI_INSTALLER_SPECS.items():
         fname = spec["filename"]
-        obj_key = f"workshop-agent-installers/{fname}"
+        obj_key = f"{_cos_installer_prefix()}/{fname}"
         fpath = _find_workshop_agent_installer_file(data_dir, os_key)
         if fpath is not None:
             size_bytes = fpath.stat().st_size
@@ -1382,7 +1665,7 @@ def get_workshop_downloads_catalog(data_dir: Path) -> dict[str, Any]:
         local_file = _find_workshop_agent_installer_file(data_dir, os_key)
         cos_key = str(meta.get("cos_object_key") or "")
         if cos is not None and not cos_key:
-            probe_key = f"workshop-agent-installers/{fname}"
+            probe_key = f"{_cos_installer_prefix()}/{fname}"
             head = cos.head_object(probe_key)
             if head:
                 cos_key = probe_key

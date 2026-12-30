@@ -29,7 +29,7 @@ const STATUS_LABEL: Record<string, string> = {
   draft: "待审查改造",
   audited: "已改造待试跑",
   verified: "试跑通过",
-  lab_published: "已上架创作页",
+  lab_published: "已上架统一工作台",
   disabled: "已停用",
 };
 
@@ -346,7 +346,7 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
     setError("");
     try {
       await post(`/admin/local-workshop/studio/skills/${activeSkill.id}/publish`, { action });
-      notify(action === "publish" ? "已上架至「本机工坊」菜单" : "已下架停用");
+      notify(action === "publish" ? "已上架至「待发布任务」统一媒体制作工作台" : "已下架停用");
       await loadAll();
     } catch (e) {
       setError(e instanceof Error ? e.message : "发布操作失败");
@@ -632,8 +632,8 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
             <button type="button" className="primary" disabled={busy} onClick={() => void handleImportAllLegacy()}>
               <Copy size={14} /> 一键导入存量 Skills ({legacyCatalog.length})
             </button>
-            <button type="button" className="text-button" onClick={() => go("workshop-create")}>
-              <Rocket size={14} /> 前往内容创作（试用）
+            <button type="button" className="text-button" onClick={() => go("assets")}>
+              <Rocket size={14} /> 前往待发布工作台
             </button>
           </div>
         </div>
@@ -998,7 +998,7 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
                       disabled={busy || (activeSkill.status !== "verified" && activeSkill.status !== "lab_published")}
                       onClick={() => void handlePublish(activeSkill.status === "lab_published" ? "disable" : "publish")}
                     >
-                      {activeSkill.status === "lab_published" ? "停用下架" : "上架至内容创作页"}
+                      {activeSkill.status === "lab_published" ? "停用下架" : "上架至统一工作台"}
                     </button>
                   </div>
                 </div>
@@ -1220,7 +1220,7 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
               {/* Stage 4: Multi-dimensional Tagging */}
               <div className="lw-panel">
                 <h3 style={{ margin: "0 0 10px", fontSize: 15, display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <Tag size={14} /> 步骤 4：多维标签标定（驱动本机工坊智能推荐）
+                  <Tag size={14} /> 步骤 4：多维标签标定（驱动统一媒体工作台智能推荐）
                 </h3>
                 <div style={{ display: "grid", gap: 10, fontSize: 12 }}>
                   <div>
@@ -1274,7 +1274,7 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
               <div className="lw-panel">
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10, gap: 8 }}>
                   <h3 style={{ margin: 0, fontSize: 15, display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <Eye size={14} /> 步骤 5：固定效果 Demo 管理（供本机工坊所见即所得预览）
+                    <Eye size={14} /> 步骤 5：固定效果 Demo 管理（供统一工作台所见即所得预览）
                   </h3>
                   <span className="badge">{(activeSkill.demos || []).length} 份固定样片</span>
                 </div>

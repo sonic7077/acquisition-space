@@ -330,6 +330,64 @@ class PluginManager:
             raise ValueError("插件包 manifest.json 格式无效")
         return manifest
 
+    def _extract_with_test_cache(self, archive: Path, dest_dir: Path, sha256_hex: str) -> dict[str, Any]:
+        """在测试态复用已通过安全解压校验的只读解包目录（硬链接文件树），避免跨分片重复解压大体积二进制。"""
+        raw_cache = str(os.environ.get("ACQUISITION_TEST_PACK_CACHE_DIR") or "").strip()
+        if not raw_cache or not sha256_hex:
+            return self._safe_extract_tar_gz(archive, dest_dir)
+        cache_dir = Path(raw_cache)
+        extracted_root = cache_dir / "extracted"
+        locks_dir = cache_dir / "locks"
+        extracted_root.mkdir(parents=True, exist_ok=True)
+        locks_dir.mkdir(parents=True, exist_ok=True)
+        cached_dir = extracted_root / sha256_hex.lower()
+        ready_flag = cached_dir / ".ready"
+        lock_path = locks_dir / f"extract-{sha256_hex.lower()[:24]}.lock"
+
+        def _hardlink_tree(src_root: Path, dst_root: Path) -> None:
+            dst_root.mkdir(parents=True, exist_ok=True)
+            for item in src_root.rglob("*"):
+                if item.name == ".ready":
+                    continue
+                rel = item.relative_to(src_root)
+                out = dst_root / rel
+                if item.is_dir():
+                    out.mkdir(parents=True, exist_ok=True)
+                elif item.is_file():
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        os.link(item, out)
+                    except OSError:
+                        shutil.copy2(item, out)
+
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+
+        with lock_path.open("a+") as lock_fh:
+            if fcntl is not None:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                if ready_flag.is_file() and (cached_dir / "manifest.json").is_file():
+                    _hardlink_tree(cached_dir, dest_dir)
+                    return json.loads((dest_dir / "manifest.json").read_text(encoding="utf-8"))
+                tmp_cached = extracted_root / f".tmp-{sha256_hex.lower()[:16]}-{os.getpid()}-{secrets.token_hex(3)}"
+                try:
+                    manifest = self._safe_extract_tar_gz(archive, tmp_cached)
+                    (tmp_cached / ".ready").write_text("ok", encoding="utf-8")
+                    if cached_dir.exists():
+                        shutil.rmtree(cached_dir, ignore_errors=True)
+                    tmp_cached.replace(cached_dir)
+                finally:
+                    if tmp_cached.exists():
+                        shutil.rmtree(tmp_cached, ignore_errors=True)
+                _hardlink_tree(cached_dir, dest_dir)
+                return manifest
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
     def install_pack(
         self,
         *,
@@ -401,7 +459,7 @@ class PluginManager:
         stage_dir = self.plugins_dir / pack_id / f".stage-{version}-{secrets.token_hex(4)}"
         target_dir = self.plugins_dir / pack_id / version
         try:
-            manifest = self._safe_extract_tar_gz(final_archive, stage_dir)
+            manifest = self._extract_with_test_cache(final_archive, stage_dir, actual_sha)
             with self._lock:
                 if target_dir.exists():
                     shutil.rmtree(target_dir, ignore_errors=True)
@@ -1223,38 +1281,46 @@ class SkillRunner:
         if not items:
             raise RuntimeError("分镜帧清单为空")
 
+        fast_ffmpeg = os.environ.get("ACQUISITION_TEST_FAST_FFMPEG") == "1"
         concat_file = scratch_dir / "concat.txt"
         lines: list[str] = []
         total_dur = 0.0
+        enc_total_dur = 0.0
         for item in items:
             fpath = Path(str(item["path"])).as_posix().replace("'", "'\\''")
             dur = max(0.5, float(item.get("duration_sec") or 3.0))
+            enc_dur = min(dur, 0.35) if fast_ffmpeg else dur
             total_dur += dur
+            enc_total_dur += enc_dur
             lines.append(f"file '{fpath}'")
-            lines.append(f"duration {dur:.3f}")
+            lines.append(f"duration {enc_dur:.3f}")
         # FFmpeg concat demuxer requires repeating the final file entry
         last_path = Path(str(items[-1]["path"])).as_posix().replace("'", "'\\''")
         lines.append(f"file '{last_path}'")
         concat_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
         fps = int(params.get("fps") or 24)
+        enc_fps = min(fps, 6) if fast_ffmpeg else fps
         w = int(params.get("width") or 720)
         h = int(params.get("height") or 1280)
         crf = str(max(15, min(35, int(params.get("crf") or 20))))
         ff_preset = str(params.get("ffmpeg_preset") or "veryfast")
         if ff_preset not in ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"):
             ff_preset = "veryfast"
+        if fast_ffmpeg:
+            ff_preset = "ultrafast"
         render_tier = str(params.get("render_tier") or "final")
         target_br = int(params.get("target_bitrate_kbps") or (650 if render_tier == "demo" else 4500))
         max_file_mb = params.get("max_file_mb")
         if max_file_mb and total_dur > 0:
             ceil_kbps = max(250, int((float(max_file_mb) * 8192.0 * 0.88) / total_dur) - 96)
             target_br = min(target_br, ceil_kbps)
-        threads = str(max(2, int((os.cpu_count() or 4) * 0.6)))
+        threads = "2" if fast_ffmpeg else str(max(2, int((os.cpu_count() or 4) * 0.6)))
+        scale_flags = "fast_bilinear" if fast_ffmpeg else "lanczos"
         out_mp4 = output_dir / ("demo-preview.mp4" if render_tier == "demo" else "video.mp4")
 
         encoders = []
-        if params.get("prefer_hw_encode") and render_tier != "demo" and current_platform_key().startswith("macos"):
+        if (not fast_ffmpeg) and params.get("prefer_hw_encode") and render_tier != "demo" and current_platform_key().startswith("macos"):
             encoders.append(["-c:v", "h264_videotoolbox", "-b:v", f"{target_br}k"])
         x264_flags = ["-c:v", "libx264", "-preset", ff_preset, "-crf", crf, "-maxrate", f"{target_br}k", "-bufsize", f"{target_br * 2}k"]
         encoders.append(x264_flags)
@@ -1266,9 +1332,9 @@ class SkillRunner:
             ff_args = [
                 "-y", "-hide_banner", "-loglevel", "error",
                 "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                "-f", "lavfi", "-i", f"anullsrc=r=44100:cl={'mono' if render_tier == 'demo' else 'stereo'}:d={total_dur:.3f}",
+                "-f", "lavfi", "-i", f"anullsrc=r=44100:cl={'mono' if render_tier == 'demo' else 'stereo'}:d={enc_total_dur:.3f}",
                 "-threads", threads,
-                "-vf", f"fps={fps},scale={w}:{h}:flags=lanczos,format=yuv420p",
+                "-vf", f"fps={enc_fps},scale={w}:{h}:flags={scale_flags},format=yuv420p",
                 *enc_flags,
                 "-pix_fmt", "yuv420p",
                 "-colorspace", "bt709",
@@ -1331,18 +1397,22 @@ class SkillRunner:
         if not in_file.is_file():
             raise RuntimeError(f"待加工视频文件不存在: {in_file}")
 
+        fast_ffmpeg = os.environ.get("ACQUISITION_TEST_FAST_FFMPEG") == "1"
         w = int(params.get("width") or 720)
         h = int(params.get("height") or 1280)
         fps = int(params.get("fps") or 24)
+        enc_fps = min(fps, 6) if fast_ffmpeg else fps
         crf = str(max(15, min(35, int(params.get("crf") or 20))))
         ff_preset = str(params.get("ffmpeg_preset") or "veryfast")
         if ff_preset not in ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"):
             ff_preset = "veryfast"
+        if fast_ffmpeg:
+            ff_preset = "ultrafast"
         render_tier = str(params.get("render_tier") or "final")
         target_br = int(params.get("target_bitrate_kbps") or (650 if render_tier == "demo" else 4500))
         banner_title = str(params.get("banner_title") or "").strip()
         accent_rgb = _hex_to_rgb(params.get("accent_color"), (255, 174, 63))
-        threads = str(max(2, int((os.cpu_count() or 4) * 0.6)))
+        threads = "2" if fast_ffmpeg else str(max(2, int((os.cpu_count() or 4) * 0.6)))
         out_mp4 = output_dir / ("polished-demo.mp4" if render_tier == "demo" else "polished.mp4")
 
         # Render transparent title banner with Pillow (scaled cleanly to target width)
@@ -1362,7 +1432,7 @@ class SkillRunner:
         banner.save(banner_png, format="PNG")
 
         filter_complex = (
-            f"[0:v]fps={fps},scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"[0:v]fps={enc_fps},scale={w}:{h}:force_original_aspect_ratio=decrease,"
             f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#0B1020,setsar=1[base];"
             f"[base][1:v]overlay=0:0,format=yuv420p[v]"
         )
