@@ -1286,16 +1286,20 @@ export default function Topics(
           ? r.transcript_feishu_status === 'synced'
           : (!transcriptIncomplete && !!r.feishu_synced_at);
         const syncStateLabel = synced
-          ? '飞书已同步'
+          ? '逐字稿已同步'
           : r.transcript_feishu_status === 'pending'
-            ? '飞书同步中'
+            ? '逐字稿同步中'
             : r.transcript_feishu_status === 'failed'
-              ? '飞书同步失败'
+              ? '逐字稿同步失败'
               : r.transcript_feishu_status === 'conflict'
-                ? '飞书同步冲突'
+                ? '逐字稿同步冲突'
                 : transcriptIncomplete && r.feishu_synced_at
                   ? '作品信息已同步'
-                  : '飞书未同步';
+                  : '逐字稿未同步';
+        const syncStateTitle = String(r.transcript_feishu_message || '逐字稿同步状态')
+          .replace(/飞书多维表|飞书作品表/g, '云端作品表')
+          .replace(/飞书逐字稿同步|飞书回写|飞书同步/g, '逐字稿同步')
+          .replace(/飞书/g, '逐字稿');
         const syncStateError = r.transcript_feishu_status === 'failed' || r.transcript_feishu_status === 'conflict';
         const canRetryTranscriptFeishu = !r.read_only && feishuReady && r.transcript_status === 'completed'
           && r.transcript_feishu_status && !['synced', 'pending'].includes(r.transcript_feishu_status);
@@ -1498,7 +1502,7 @@ export default function Topics(
                 </button>
               )}
               {feishuReady && (
-                <small className={syncStateError ? 'error-text' : (transcriptIncomplete && r.feishu_synced_at ? 'muted' : undefined)} title={r.transcript_feishu_message || '飞书多维表同步状态'}>{syncStateLabel}</small>
+                <small className={syncStateError ? 'error-text' : (transcriptIncomplete && r.feishu_synced_at ? 'muted' : undefined)} title={syncStateTitle}>{syncStateLabel}</small>
               )}
               {canRetryTranscriptFeishu && (
                 <button
