@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { Field, getError } from "../components/ui";
+import { toChanjingPreviewProxyUrl } from "../utils/chanjingPreviewUrl";
 
 type Voice = { id: string; name: string; ready: boolean; status?: number; reason?: string; preview_url?: string };
 type Binding = { id: string; name: string; preview_url?: string };
@@ -72,7 +73,7 @@ export default function ChanjingVoiceSettings({ revision }: { revision: number }
     {binding?.preview_url && (
       <div className="pixel-voice-sample">
         <span className="muted">已绑定声音试听</span>
-        <audio controls preload="metadata" src={binding.preview_url} aria-label="试听已绑定蝉镜本人声音" />
+        <audio controls preload="metadata" src={toChanjingPreviewProxyUrl(binding.preview_url, { voiceId: binding.id, voiceSource: 1 })} aria-label="试听已绑定蝉镜本人声音" />
       </div>
     )}
     <div className="button-row">
@@ -94,7 +95,7 @@ export default function ChanjingVoiceSettings({ revision }: { revision: number }
       {chosenVoice?.preview_url && (
         <div className="pixel-voice-sample">
           <span className="muted">试听：{chosenVoice.name}</span>
-          <audio key={chosenVoice.id} controls preload="metadata" src={chosenVoice.preview_url} aria-label={`试听 ${chosenVoice.name}`} />
+          <audio key={chosenVoice.id} controls preload="metadata" src={toChanjingPreviewProxyUrl(chosenVoice.preview_url, { voiceId: chosenVoice.id, voiceSource: 1 })} aria-label={`试听 ${chosenVoice.name}`} />
         </div>
       )}
       {(pageNumber > 1 || hasMore) && <div className="button-row">

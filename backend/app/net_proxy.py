@@ -73,6 +73,8 @@ _CN_DIRECT_DOMAINS = (
     'api.minimaxi.com',
     'open-api.chanjing.cc',
     'openapi.chanjing.cc',
+    'res.chanjing.cc',
+    'chanjing.cc',
     'dashscope.aliyuncs.com',
     'ark.cn-beijing.volces.com',
     'api.deepseek.com',
