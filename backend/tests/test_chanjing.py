@@ -556,3 +556,77 @@ def test_create_audio_task_retries_pre_connect_timeout_but_not_post_connect_prot
     assert calls_proto.count('/create_audio_task') == 1
 
 
+def test_synthesize_narration_accepts_cicada2_mp3_and_transcodes_to_pcm16_wav(tmp_path):
+    """Regression test: Chanjing cicada2.0 OpenAPI custom voices (e.g. 李驰) return MP3 (audio/mpeg), not WAV."""
+    import subprocess
+    import wave
+    from scripts.pyav_media import ffmpeg_bin
+
+    ff = ffmpeg_bin()
+    if not ff:
+        pytest.skip('ffmpeg required to synthesize real MP3 test fixture')
+    mp3_file = tmp_path / 'cicada2_sample.mp3'
+    subprocess.run(
+        [ff, '-y', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1.2', '-c:a', 'libmp3lame', str(mp3_file)],
+        check=True,
+    )
+    mp3_bytes = mp3_file.read_bytes()
+    assert mp3_bytes[:3] == b'ID3' or (mp3_bytes[0] == 0xFF and (mp3_bytes[1] & 0xE0) == 0xE0)
+
+    clock = Clock()
+
+    def handle(request):
+        if request.url.host == 'res.chanjing.cc':
+            return httpx.Response(
+                200,
+                stream=httpx.ByteStream(mp3_bytes),
+                headers={'content-type': 'audio/mpeg', 'content-length': str(len(mp3_bytes))},
+            )
+        path = request.url.path.removeprefix('/open/v1')
+        if path == '/access_token':
+            return httpx.Response(200, json={'code': 0, 'data': {'access_token': 'tok-mp3', 'expire_in': clock.now() + 3600}})
+        if path == '/create_audio_task':
+            return httpx.Response(200, json={'code': 0, 'data': {'task_id': 'audio-mp3-1'}})
+        if path == '/audio_task_state':
+            return httpx.Response(200, json={'code': 0, 'data': {
+                'status': 9,
+                'full': {'url': 'https://res.chanjing.cc/cicada2-out.mp3', 'duration': 1.2},
+            }})
+        raise AssertionError(path)
+
+    work = tmp_path / 'work'
+    with ChanjingClient('test-id', 'test-secret', clock=clock.now, wall_clock=clock.now,
+                        sleep=clock.sleep, transport=httpx.MockTransport(handle)) as service:
+        dur = service.synthesize_narration(work, '孩子确诊重疾到底能赔多少。', voice_id='C-Audio-7fa7e5a6f68343cc9cde5ccfe7e30ee6')
+
+    assert 0.9 <= dur <= 1.6
+    nar = work / 'narration.wav'
+    assert nar.is_file()
+    with wave.open(str(nar), 'rb') as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 24000
+        assert wf.getnframes() > 20000
+
+
+def test_probe_audio_accepts_all_valid_containers_and_rejects_html_or_json():
+    assert ChanjingClient._is_valid_audio_signature(b'RIFF\x24\x00\x00\x00WAVEfmt ') is True
+    assert ChanjingClient._is_valid_audio_signature(b'ID3\x04\x00\x00\x00\x00\x00\x00') is True
+    assert ChanjingClient._is_valid_audio_signature(b'\xff\xfb\x90\x00\x00\x00\x00\x00') is True
+    assert ChanjingClient._is_valid_audio_signature(b'\x00\x00\x00\x20ftypM4A ') is True
+    assert ChanjingClient._is_valid_audio_signature(b'OggS\x00\x02\x00\x00') is True
+    assert ChanjingClient._is_valid_audio_signature(b'fLaC\x00\x00\x00\x22') is True
+    assert ChanjingClient._is_valid_audio_signature(b'<!DOCTYPE html><html>') is False
+    assert ChanjingClient._is_valid_audio_signature(b'{"code":50000,"msg":"err"}') is False
+
+    clock = Clock()
+
+    def handle_html(request):
+        return httpx.Response(200, stream=httpx.ByteStream(b'<html><body>error</body></html>'),
+                              headers={'content-type': 'text/html', 'content-length': '31'})
+
+    with ChanjingClient('test-id', 'test-secret', clock=clock.now, wall_clock=clock.now,
+                        sleep=clock.sleep, transport=httpx.MockTransport(handle_html)) as service:
+        with pytest.raises(ChanjingError, match='媒体格式') as caught:
+            service._probe('audio', 'https://res.chanjing.cc/bad.mp3')
+        assert caught.value.details.get('content_type') == 'text/html'

@@ -886,6 +886,21 @@ class ChanjingClient:
         checked_url = self._verify_url(url)
         return self._retry(lambda: self._probe_once(kind, checked_url, destination, on_progress=on_progress))
 
+    @staticmethod
+    def _is_valid_audio_signature(head: bytes) -> bool:
+        """Accept WAV, MP3 (ID3 or MPEG frame sync), M4A/MP4, OGG, and FLAC returned by Chanjing cicada1.0/2.0/3.0."""
+        if len(head) >= 12 and head[:4] in (b'RIFF', b'RF64') and head[8:12] == b'WAVE':
+            return True
+        if len(head) >= 3 and head[:3] == b'ID3':
+            return True
+        if len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
+            return True
+        if len(head) >= 8 and head[4:8] == b'ftyp':
+            return True
+        if len(head) >= 4 and head[:4] in (b'OggS', b'fLaC'):
+            return True
+        return False
+
     def _probe_once(self, kind, url, destination, *, on_progress=None):
         start = self._clock()
         status, length = None, None
@@ -903,10 +918,26 @@ class ChanjingClient:
                                             media=kind, http_status=status, bytes=length)
                     chunks = response.iter_raw(chunk_size=64 * 1024)
                     first_bytes = next(chunks, b'')
-                    signature = (first_bytes[:4] in (b'RIFF', b'RF64') and first_bytes[8:12] == b'WAVE'
-                                 if kind == 'audio' else first_bytes[4:8] == b'ftyp')
-                    if not signature or not (content_type.startswith(kind + '/') or content_type == 'application/octet-stream'):
-                        raise ChanjingError('数字人媒体响应未返回预期的媒体格式', media=kind, http_status=status)
+                    while len(first_bytes) < 16:
+                        nxt = next(chunks, b'')
+                        if not nxt:
+                            break
+                        first_bytes += nxt
+                    if kind == 'audio':
+                        signature = self._is_valid_audio_signature(first_bytes)
+                        type_ok = (
+                            content_type.startswith('audio/')
+                            or content_type in ('application/octet-stream', 'binary/octet-stream')
+                            or (content_type == 'video/mp4' and len(first_bytes) >= 8 and first_bytes[4:8] == b'ftyp')
+                        )
+                    else:
+                        signature = len(first_bytes) >= 8 and first_bytes[4:8] == b'ftyp'
+                        type_ok = content_type.startswith('video/') or content_type in ('application/octet-stream', 'binary/octet-stream')
+                    if not signature or not type_ok:
+                        raise ChanjingError(
+                            '数字人媒体响应未返回预期的媒体格式',
+                            media=kind, http_status=status, content_type=content_type or 'unknown',
+                        )
                     if destination is not None:
                         with TemporaryDirectory(prefix='.media-', dir=destination.parent) as scratch:
                             pending = Path(scratch) / destination.name
@@ -1172,6 +1203,7 @@ class ChanjingClient:
         audio_duration = duration(audio['full'].get('duration'), AUDIO_POLL.path)
         audio_check = self._probe('audio', audio_url, work / 'narration.wav') if work is not None else None
         if work is not None:
+            audio_duration = self._ensure_pcm_wav_duration(work / 'narration.wav', audio_duration)
             self._save_captions(work, audio, audio_duration)
 
         if person is None:
@@ -1221,7 +1253,7 @@ class ChanjingClient:
 
     @staticmethod
     def _ensure_pcm_wav_duration(wav_path: Path, fallback_duration: float) -> float:
-        """Ensure downloaded WAV is readable by Python wave.open (PCM16) and return exact duration."""
+        """Ensure downloaded audio (WAV/MP3/M4A/OGG/FLAC) is converted to PCM16 WAV readable by wave.open."""
         import wave
 
         try:
@@ -1232,7 +1264,14 @@ class ChanjingClient:
                     return frames / rate
         except Exception:
             pass
-        # Transcode non-standard WAV (e.g. IEEE float32 / RF64 / extensible) into standard PCM16 WAV
+        head = b''
+        try:
+            with wav_path.open('rb') as fp:
+                head = fp.read(16)
+        except OSError:
+            pass
+        is_riff_wav = len(head) >= 12 and head[:4] in (b'RIFF', b'RF64') and head[8:12] == b'WAVE'
+        # Transcode non-WAV (e.g. cicada2.0 MP3/M4A) or non-PCM WAV (IEEE float32 / RF64) into standard PCM16 WAV
         from scripts.pyav_media import convert_audio_to_wav
 
         fixed = wav_path.with_suffix('.pcm16.wav')
@@ -1244,8 +1283,10 @@ class ChanjingClient:
                 rate = wf.getframerate()
                 if frames > 0 and rate > 0:
                     return frames / rate
-        except Exception:
+        except Exception as exc:
             fixed.unlink(missing_ok=True)
+            if not is_riff_wav:
+                raise ChanjingError('禅境返回的非 WAV 音频转码失败，请重试', reason=type(exc).__name__) from None
         return float(fallback_duration)
 
     @staticmethod
@@ -1285,6 +1326,7 @@ class ChanjingClient:
         self._save_captions(work, audio, seconds)
         if not narration.is_file() or not narration.stat().st_size:
             self._probe('audio', audio['full']['url'], narration)
+            self._ensure_pcm_wav_duration(narration, seconds)
         if not picture.is_file() or not picture.stat().st_size:
             self._probe('video', video['video_url'], picture, on_progress=on_progress)
 

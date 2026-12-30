@@ -628,7 +628,7 @@ export default function PersonalChanjingAudioSection({
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         {v.preview_url && (
-                          <audio controls preload="none" src={toChanjingPreviewProxyUrl(v.preview_url, { voiceId: v.id, voiceSource: v.source })} style={{ height: 30, maxWidth: 220 }} />
+                          <audio controls preload="metadata" src={toChanjingPreviewProxyUrl(v.preview_url, { voiceId: v.id, voiceSource: v.source })} style={{ height: 30, maxWidth: 220 }} />
                         )}
                         <button
                           type="button"
@@ -684,7 +684,7 @@ export default function PersonalChanjingAudioSection({
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         {v.preview_url && (
-                          <audio controls preload="none" src={toChanjingPreviewProxyUrl(v.preview_url, { voiceId: v.id, voiceSource: v.source })} style={{ height: 30, maxWidth: 220 }} />
+                          <audio controls preload="metadata" src={toChanjingPreviewProxyUrl(v.preview_url, { voiceId: v.id, voiceSource: v.source })} style={{ height: 30, maxWidth: 220 }} />
                         )}
                         <button
                           type="button"
