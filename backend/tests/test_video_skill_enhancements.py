@@ -96,6 +96,93 @@ def test_extract_owner_persona_from_owner_manual_and_reject_placeholder():
     )
     assert placeholder is None
 
+    # Explicit 所属行业 from 《老板说明书》 MUST take priority over verbose Q1 auto-filled intro
+    with_industry = video_director.extract_owner_persona(
+        '张总·老板说明书',
+        '# 张总 · 老板说明书\n- 所属行业：保险经纪人\n### 1. 你是谁？\n深耕结节、养老金、医保方向的实战主理人。',
+        industry='保险经纪人',
+        fixed_name='张总',
+    )
+    assert with_industry is not None
+    assert with_industry['name'] == '张总'
+    assert with_industry['industry'] == '保险经纪人'
+    assert with_industry['role'] == '保险经纪人'
+    assert with_industry['display'] == '张总 · 保险经纪人'
+    assert video_director.build_owner_outro_line(with_industry) == '我是张总，保险经纪人。'
+
+    # Bare industry noun stays clean on badge and reads naturally in spoken outro
+    bare_industry = video_director.extract_owner_persona(
+        '李总·老板说明书',
+        '# 李总 · 老板说明书\n- 所属行业：保险',
+    )
+    assert bare_industry is not None
+    assert bare_industry['name'] == '李总'
+    assert bare_industry['role'] == '保险'
+    assert video_director.build_owner_outro_line(bare_industry) == '我是李总，专注保险。'
+
+
+def test_resolve_owner_persona_strictly_uses_current_account_boss_manual(env):
+    from sqlalchemy import select
+    from backend.app.db import User
+    app, admin, ip, users = env
+    leader = users['leader']
+
+    # Create a draft owned by leader, deliberately carrying an old/other-account owner_manual_integrated
+    # plus a CRM customer doc in knowledge base
+    with app.state.Session.begin() as db:
+        leader_user = db.scalars(select(User).where(User.role == 'leader')).first()
+        admin_user = db.scalars(select(User).where(User.role == 'admin')).first()
+        other_manual = Record(
+            kind='knowledge',
+            ip_id=None,
+            owner_id=admin_user.id,
+            payload={
+                'title': '热心市民李先生·老板说明书',
+                'text': '# 热心市民李先生 · 老板说明书\n### 1. 你是谁？\n结节养老金医保实战主理人',
+                'category_id': 'owner-manual',
+                'status': 'verified',
+            },
+        )
+        db.add(other_manual)
+        leader_writer = Record(
+            kind='writers',
+            ip_id=None,
+            owner_id=leader_user.id,
+            payload={
+                'name': '张总',
+                'industry': '保险经纪人',
+                'status': 'active',
+                'is_default': True,
+                'answers': ['深耕结节、养老金、医保方向的实战主理人'],
+                'skill_text': '# 张总 · 老板说明书\n- 所属行业：保险经纪人\n### 1. 你是谁？\n深耕结节、养老金、医保方向的实战主理人',
+            },
+        )
+        db.add(leader_writer)
+        draft_row = Record(
+            kind='drafts',
+            ip_id=ip['id'],
+            owner_id=leader_user.id,
+            payload={
+                'title': '重疾险责任拆解',
+                'body': '逐项看清楚八笔赔付责任。',
+                'skill': 'original-video-writer',
+                'version': 1,
+                'approved_version': 1,
+                'status': 'approved',
+                'owner_manual_integrated': {'id': other_manual.id, 'title': '热心市民李先生·老板说明书'},
+            },
+        )
+        db.add(draft_row)
+        db.flush()
+
+        resolved = pixel_media._resolve_owner_persona_for_draft(db, leader_user, draft_row)
+        assert resolved is not None
+        assert resolved['name'] == '张总'
+        assert resolved['industry'] == '保险经纪人'
+        assert resolved['role'] == '保险经纪人'
+        assert '热心市民' not in resolved['name']
+        assert '实战主理人' not in resolved['role']
+
 
 def test_orchestrate_video_script_polishes_jumbled_and_disputable_copy(env, monkeypatch):
     app, admin, _, _ = env
@@ -140,8 +227,9 @@ def test_orchestrate_video_script_polishes_jumbled_and_disputable_copy(env, monk
     assert res['body'] == polished_expected
     assert len(res['issues_fixed']) == 2
     assert res['persona']['name'] == '张总'
-    assert res['persona']['role'] == '9年家庭保障顾问'
-    assert res['persona']['display'] == '张总 · 9年家庭保障顾问'
+    # Fixed Boss Manual identity must NOT be overwritten by LLM-suggested persona_role
+    assert res['persona']['role'] == persona['role']
+    assert res['persona']['display'] == persona['display']
     assert captured['user']['generic_title'] == '55岁爸妈医疗险怎么配'
 
     # Guardrail: refusal or severely truncated output safely falls back to original body
@@ -271,17 +359,18 @@ def test_pixel_media_pipeline_runs_script_orchestration_persona_and_matched_cove
     assert pixel_media.run_once(app)
 
     # Verify Requirement 5 (script orchestrated BEFORE narration/generate) + fixed boss outro appended (identity only, no consultation CTA)
+    # Fixed Boss Manual identity must NOT be overwritten by LLM-suggested persona_role ('9年家庭保障独立顾问')
     assert seen_generate['body'].startswith(polished_text)
-    assert seen_generate['body'].endswith('我是张总，9年家庭保障独立顾问。')
+    assert seen_generate['body'].endswith('我是张总，9年家庭风险保障独立顾问。')
     assert '欢迎前来咨询' not in seen_generate['body']
     assert '欢迎咨询' not in seen_generate['body']
     assert '错乱句' in seen_generate['raw_body']
     assert seen_generate['orch_file_exists'] is True
     assert seen_generate['orch_data']['applied'] is True
 
-    # Verify Requirement 4 (owner persona resolved & passed into video generation)
+    # Verify Requirement 4 (owner persona resolved & passed into video generation, keeping fixed Boss Manual identity)
     assert seen_generate['owner_persona']['name'] == '张总'
-    assert seen_generate['owner_persona']['role'] == '9年家庭保障独立顾问'
+    assert seen_generate['owner_persona']['role'] == '9年家庭风险保障独立顾问'
 
     # Verify Requirement 1 & 2 (cover follows draft title strictly & matches lanshu:reasoning)
     assert len(seen_cover_prompts) == 1

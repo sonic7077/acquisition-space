@@ -2259,8 +2259,115 @@ def _resolve_generic_title_for_draft(db, draft: Record) -> str:
 
 
 def _resolve_owner_persona_for_draft(db, user: User | None, draft: Record) -> dict[str, str] | None:
-    """Resolve boss name & role from the verified 老板说明书 linked to this draft or user."""
-    # 1. Check owner_manual_integrated on draft or its parent/root draft
+    """Resolve fixed boss name & industry identity strictly from the current account's 老板说明书.
+
+    Priority:
+      1. Current account's own 老板说明书 profile (`writers` owned by `user.id`, non-archived).
+      2. Current account's own `owner-manual` knowledge doc (`knowledge` owned by `user.id`,
+         excluding any CRM customer archive docs).
+      3. Only when current account has NO own 老板说明书 at all: draft's linked `owner-manual`
+         knowledge doc owned by current user or system (`owner_id in (user.id, None)`), never
+         another teammate's manual or any customer archive document.
+    """
+    from .knowledge import is_customer_archive_document, verified_document
+
+    target_user = user
+    if target_user is None and draft is not None and draft.owner_id:
+        target_user = db.get(User, draft.owner_id)
+
+    def _persona_from_writer(wrow: Record) -> dict[str, str] | None:
+        wp = wrow.payload or {}
+        w_name = str(wp.get('name') or '').strip()
+        w_industry = str(wp.get('industry') or '').strip()
+        w_text = str(wp.get('skill_text') or '')
+        linked_id = wp.get('owner_manual_doc_id')
+        if isinstance(linked_id, str) and linked_id:
+            linked_doc = db.get(Record, linked_id)
+            if (
+                live_record(linked_doc, 'knowledge')
+                and not is_customer_archive_document(linked_doc)
+                and (target_user is None or linked_doc.owner_id in (target_user.id, None))
+            ):
+                ldp = linked_doc.payload or {}
+                if not w_industry:
+                    w_industry = str(ldp.get('industry') or '').strip()
+                if not w_text:
+                    w_text = str(ldp.get('text') or '')
+        if not w_text:
+            answers = wp.get('answers')
+            if isinstance(answers, list) and answers and str(answers[0] or '').strip():
+                w_text = f'### 1. 你是谁？\n{str(answers[0]).strip()}'
+        return extract_owner_persona(w_name, w_text, industry=w_industry, fixed_name=w_name)
+
+    def _persona_from_owner_doc(doc: Record) -> dict[str, str] | None:
+        if not live_record(doc, 'knowledge') or is_customer_archive_document(doc):
+            return None
+        dp = doc.payload or {}
+        if dp.get('category_id') != 'owner-manual':
+            return None
+        d_name = str(dp.get('source_writer_name') or '').strip()
+        d_industry = str(dp.get('industry') or '').strip()
+        src_wid = dp.get('source_writer_id')
+        if isinstance(src_wid, str) and src_wid:
+            src_w = db.get(Record, src_wid)
+            if live_record(src_w, 'writers') and (target_user is None or src_w.owner_id == target_user.id):
+                swp = src_w.payload or {}
+                if not d_name:
+                    d_name = str(swp.get('name') or '').strip()
+                if not d_industry:
+                    d_industry = str(swp.get('industry') or '').strip()
+        return extract_owner_persona(
+            str(dp.get('title') or ''),
+            str(dp.get('text') or ''),
+            industry=d_industry,
+            fixed_name=d_name,
+        )
+
+    # 1. Current account's own 老板说明书 writer profile (direct name & industry)
+    if target_user is not None:
+        own_writers = [
+            w for w in db.scalars(
+                select(Record).where(Record.kind == 'writers', Record.owner_id == target_user.id)
+            )
+            if live_record(w, 'writers') and (w.payload or {}).get('status') != 'archived'
+        ]
+        own_writers.sort(
+            key=lambda w: (
+                1 if (w.payload or {}).get('status') == 'active' else 0,
+                1 if (w.payload or {}).get('is_default') else 0,
+                str(w.updated_at or w.created_at or ''),
+                w.id,
+            ),
+            reverse=True,
+        )
+        for wrow in own_writers:
+            persona = _persona_from_writer(wrow)
+            if persona:
+                return persona
+
+        # 2. Current account's own owner-manual document in knowledge base
+        own_docs = [
+            d for d in db.scalars(
+                select(Record).where(Record.kind == 'knowledge', Record.owner_id == target_user.id)
+            )
+            if live_record(d, 'knowledge')
+            and not is_customer_archive_document(d)
+            and (d.payload or {}).get('category_id') == 'owner-manual'
+        ]
+        own_docs.sort(
+            key=lambda d: (
+                1 if verified_document(d) else 0,
+                str(d.updated_at or d.created_at or ''),
+                d.id,
+            ),
+            reverse=True,
+        )
+        for doc in own_docs:
+            persona = _persona_from_owner_doc(doc)
+            if persona:
+                return persona
+
+    # 3. Fallback: draft's linked owner-manual ONLY if owned by current user or system (owner_id=None)
     cur = draft
     visited = set()
     for _ in range(5):
@@ -2273,9 +2380,12 @@ def _resolve_owner_persona_for_draft(db, user: User | None, draft: Record) -> di
             doc_id = om.get('id') or om.get('doc_id')
             if doc_id:
                 doc = db.get(Record, doc_id)
-                if live_record(doc, 'knowledge') and (user is None or can_record(db, user, doc)):
-                    dp = doc.payload or {}
-                    persona = extract_owner_persona(str(dp.get('title') or om.get('title') or ''), str(dp.get('text') or ''))
+                if (
+                    doc is not None
+                    and (target_user is None or doc.owner_id in (target_user.id, None))
+                    and (user is None or can_record(db, user, doc))
+                ):
+                    persona = _persona_from_owner_doc(doc)
                     if persona:
                         return persona
         parent_id = p.get('parent_draft_id') or p.get('root_draft_id')
@@ -2283,27 +2393,6 @@ def _resolve_owner_persona_for_draft(db, user: User | None, draft: Record) -> di
             break
         cur = db.get(Record, parent_id)
 
-    # 2. Fall back to user's latest verified owner-manual document in knowledge base
-    if user is not None:
-        try:
-            from .demand_analysis import _latest_owner_manual_context
-            manual_title, manual_text = _latest_owner_manual_context(db, user)
-            if manual_title or manual_text:
-                persona = extract_owner_persona(manual_title, manual_text)
-                if persona:
-                    return persona
-        except Exception as exc:
-            LOG.debug('Owner manual lookup for video skipped: %s', exc)
-
-    # 3. Last fallback: personal writer snapshot attached to the draft
-    ws = (draft.payload or {}).get('writer_snapshot')
-    if isinstance(ws, dict) and not ws.get('is_system'):
-        wname = str(ws.get('name') or '').strip()
-        answers = ws.get('answers')
-        intro = str(answers[0]).strip() if isinstance(answers, list) and answers else str(ws.get('skill_text') or '')[:400]
-        persona = extract_owner_persona(wname, intro)
-        if persona:
-            return persona
     return None
 
 
@@ -2586,6 +2675,10 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
                     try:
                         cached_sb = json.loads(storyboard_path.read_text(encoding='utf-8'))
                         if isinstance(cached_sb, dict) and isinstance(cached_sb.get('beats'), list) and cached_sb['beats']:
+                            if payload.get('owner_persona'):
+                                cached_sb['persona'] = dict(payload['owner_persona'])
+                            else:
+                                cached_sb.pop('persona', None)
                             directed = cached_sb
                             LOG.info('Resuming pixel media job %s: reusing saved storyboard.json', Path(work).name)
                     except (OSError, ValueError):
@@ -3129,8 +3222,6 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                         if cached_orch.get('applied') and cached_orch.get('body'):
                             payload['raw_body'] = payload['body']
                             payload['body'] = cached_orch['body']
-                        if cached_orch.get('persona'):
-                            payload['owner_persona'] = cached_orch['persona']
                         LOG.info('Pixel media job %s: reusing saved script_orchestration.json', work.name)
                 except (OSError, ValueError):
                     pass
@@ -3153,8 +3244,6 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                     if orch.get('applied') and orch.get('body'):
                         payload['raw_body'] = payload['body']
                         payload['body'] = orch['body']
-                    if orch.get('persona'):
-                        payload['owner_persona'] = orch['persona']
                 except Exception as exc:
                     LOG.warning('Video script orchestration skipped for %s (%s): %s', work.name, type(exc).__name__, str(exc)[:180])
             outro_line = build_owner_outro_line(payload.get('owner_persona'))

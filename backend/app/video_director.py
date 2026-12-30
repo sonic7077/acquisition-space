@@ -33,8 +33,12 @@ LOG = logging.getLogger(__name__)
 _PLACEHOLDER_PERSONA_TOKENS = ('待核实', '请替换', '默认写手', '系统默认', '未知', '未填写', '暂无')
 _ROLE_SUFFIX_RE = re.compile(
     r'([^\s，。！？；：,.;:（）()]{2,16}?'
-    r'(?:独立顾问|规划师|咨询师|顾问|经纪人|理财师|专家|创始人|主理人|合伙人|讲师|导师|老师|律师|医生|博主|策划师|经理|总监|设计师|教练|店主|老板|团队长|从业者))'
+    r'(?:独立顾问|规划师|咨询师|顾问|经纪人|经纪从业人员|从业人员|理财师|专家|创始人|主理人|合伙人|讲师|导师|老师|律师|医生|博主|策划师|经理|总监|设计师|教练|店主|老板|团队长|从业者))'
 )
+_ROLE_NOUN_END_RE = re.compile(
+    r'(?:顾问|规划师|咨询师|经纪人|从业人员|从业者|理财师|专家|创始人|主理人|合伙人|讲师|导师|老师|律师|医生|博主|策划师|经理|总监|设计师|教练|店主|老板|团队长|达人|管家|员|师|人)$'
+)
+_INDUSTRY_LINE_RE = re.compile(r'(?m)^\s*[-*•]?\s*所属行业[：:]\s*([^\n]{1,60})')
 _MD_NOISE_RE = re.compile(r'(?m)^(?:\s*#{1,6}\s+|\s*[-*•]\s+)')
 _STAGE_DIR_RE = re.compile(r'(?:【[^】]{1,18}(?:镜头|画面|字幕|配乐|转场|音效|特写|旁白)[^】]*】|\[[^\]]{1,18}(?:镜头|画面|字幕|配乐|转场|音效)\])')
 _REFUSAL_RE = re.compile(r'作为\s*(?:一个\s*)?AI|以下(?:是|为您)|我无法(?:提供|完成|修改)|抱歉，?我(?:不能|无法)')
@@ -81,10 +85,26 @@ def _extract_role_from_intro(intro: str) -> str:
     return candidate[:16] if len(candidate) >= 2 else ''
 
 
-def extract_owner_persona(title: str, text: str) -> dict[str, str] | None:
-    """Deterministically extract boss name & role from a verified 老板说明书 document."""
+def _clean_owner_industry(raw: str) -> str:
+    text = re.sub(r'\s+', ' ', str(raw or '')).strip()
+    text = text.strip('·•-—|｜/:："\'「」《》()（） ')
+    if not text or any(tok in text for tok in _PLACEHOLDER_PERSONA_TOKENS):
+        return ''
+    return text[:16]
+
+
+def extract_owner_persona(
+    title: str,
+    text: str,
+    *,
+    industry: str = '',
+    fixed_name: str = '',
+) -> dict[str, str] | None:
+    """Deterministically extract fixed boss name & industry identity from current account's 老板说明书."""
     raw_text = str(text or '')
-    name = _clean_owner_name(title)
+    name = _clean_owner_name(fixed_name) if fixed_name else ''
+    if not name:
+        name = _clean_owner_name(title)
     if not name:
         m_h1 = re.search(r'(?m)^#\s+(.+)$', raw_text)
         if m_h1:
@@ -93,6 +113,12 @@ def extract_owner_persona(title: str, text: str) -> dict[str, str] | None:
         m_desc = re.search(r'description\s*:\s*["\']?([^"\'\n]+)', raw_text)
         if m_desc:
             name = _clean_owner_name(m_desc.group(1))
+
+    clean_industry = _clean_owner_industry(industry)
+    if not clean_industry:
+        m_ind = _INDUSTRY_LINE_RE.search(raw_text)
+        if m_ind:
+            clean_industry = _clean_owner_industry(m_ind.group(1))
 
     raw_intro = ''
     m_q1 = re.search(
@@ -106,12 +132,14 @@ def extract_owner_persona(title: str, text: str) -> dict[str, str] | None:
         if m_id:
             raw_intro = m_id.group(1).strip()
 
-    role = _extract_role_from_intro(raw_intro)
+    # Strictly pin role to 《老板说明书》's 所属行业身份 when provided; only fall back to Q1 intro if industry is blank.
+    role = clean_industry or _extract_role_from_intro(raw_intro)
     if not name and not role:
         return None
     display = f'{name} · {role}' if (name and role) else (name or role)
     return {
         'name': name,
+        'industry': clean_industry,
         'role': role,
         'display': display,
         'raw_intro': raw_intro[:160],
@@ -126,11 +154,13 @@ def build_owner_outro_line(owner_persona: dict[str, str] | None) -> str:
     name = re.sub(r'\s+', '', str(owner_persona.get('name') or '')).strip('·•-—|｜/:："\'「」 ')
     role = re.sub(r'\s+', '', str(owner_persona.get('role') or '')).strip('·•-—|｜/:："\'「」 ')
     if name and role:
-        return f'我是{name}，{role}。'
+        if _ROLE_NOUN_END_RE.search(role):
+            return f'我是{name}，{role}。'
+        return f'我是{name}，专注{role}。'
     if name:
         return f'我是{name}。'
     if role:
-        return f'我是{role}。'
+        return f'我是{role}。' if _ROLE_NOUN_END_RE.search(role) else f'专注{role}。'
     return ''
 
 
@@ -207,10 +237,10 @@ def orchestrate_video_script(
         '3. 【整体结构编排】保持「开场切入 → 核心要点/对比/步骤 → 清晰收尾」的流畅节奏，合理分段分句（每句 10–28 字为宜），方便后续配音断句与分镜呈现。\n'
         '4. 【严守事实底线】必须保留原文全部真实数字、年龄、金额、险种逻辑与核心观点，严禁编造原文未出现的产品、价格、案例、政策或承诺；总字数控制在原文的 85%–115% 之间（且不超过 3000 字），严禁大幅删减或概括压缩原稿要点。\n'
         '5. 【纯口播格式】仅输出纯口播正文，禁止 Markdown 符号（#、*、-）、破折号、括号舞台指示（如（笑）[镜头]）及导流词（评论区、私信、加微信等）。\n'
-        '6. 【老板说明书身份】如提供了 owner_persona（来自《老板说明书》的名称与角色简介），可据此提炼 6–14 字的精炼视频角色称谓输出到 persona_role（严禁虚构原简介没有的头衔），并让口播口吻自然贴合其身份。\n'
+        '6. 【老板说明书固定身份】如提供了 owner_persona（来自当前账号《老板说明书》的固定名称与所属行业身份），请让口播口吻自然贴合其身份，严禁擅自更改、替换或杜撰左上角名片中的人物名称与所属行业身份。\n'
         '7. 【遵循导演要求】如 `user_prompt` 指定了重点词（如“重点突出等待期和免赔额”）或节奏要求（如“节奏紧凑”），校对时必须原样保留这些重点词不被改写替换，并按要求优化断句节奏。\n'
         '严格仅输出纯 JSON 对象（禁止 markdown 代码围栏与多余说明）：\n'
-        '{"polished_body":"校对编排后的纯口播正文","issues_fixed":["修正说明1"],"persona_role":"精炼角色称谓或空串"}'
+        '{"polished_body":"校对编排后的纯口播正文","issues_fixed":["修正说明1"]}'
     )
     user_payload = json.dumps(
         {
@@ -260,14 +290,8 @@ def orchestrate_video_script(
         LOG.warning('Video script orchestration failed guardrails (orig=%d, polished=%d); keeping original body', orig_len, pol_len)
         return fallback
 
-    if persona_copy is not None:
-        refined_role = re.sub(r'\s+', '', str(parsed.get('persona_role') or '')).strip('·•-—|｜/:："\'「」 ')
-        if refined_role and 2 <= len(refined_role) <= 16 and not any(tok in refined_role for tok in _PLACEHOLDER_PERSONA_TOKENS):
-            persona_copy['role'] = refined_role
-            persona_copy['display'] = (
-                f"{persona_copy['name']} · {refined_role}" if persona_copy.get('name') else refined_role
-            )
-
+    # Always keep owner_persona strictly locked to 《老板说明书》's fixed name & industry identity
+    # (never allow LLM output to overwrite or invent presenter name/role).
     issues_raw = parsed.get('issues_fixed')
     issues = [str(item).strip()[:80] for item in issues_raw[:5] if str(item).strip()] if isinstance(issues_raw, list) else []
     return {

@@ -1152,8 +1152,10 @@
     });
     // Persistent top-left luminous gold-bordered executive business-card badge (老板说明书)
     const persona = window.ACQUISITION_PERSONA || story.persona || null;
-    const cardName = persona && persona.name ? String(persona.name).trim().slice(0, 10) : "";
-    const cardRole = persona && persona.role ? String(persona.role).trim().slice(0, 16) : "";
+    const cardName = persona && persona.name ? String(persona.name).trim().slice(0, 12) : "";
+    const cardRole = persona && (persona.industry || persona.role)
+      ? String(persona.industry || persona.role).trim().slice(0, 16)
+      : "";
     const hasCard = Boolean(cardName || cardRole);
     let cornerBadge = null;
     if (hasCard) {
@@ -1212,16 +1214,18 @@
         letterSpacing: "0.02em",
       }, displayName);
       if (displayRole) {
-        el("span", nameRow, {
-          padding: "1px 7px",
-          borderRadius: "5px",
-          background: "rgba(245,196,81,0.18)",
-          border: "1px solid rgba(245,196,81,0.65)",
-          color: "#FFEAAC",
-          fontSize: "12px",
-          fontWeight: "600",
-          lineHeight: "1.35",
-        }, "主理人");
+        if (!displayRole.includes("主理人")) {
+          el("span", nameRow, {
+            padding: "1px 7px",
+            borderRadius: "5px",
+            background: "rgba(245,196,81,0.18)",
+            border: "1px solid rgba(245,196,81,0.65)",
+            color: "#FFEAAC",
+            fontSize: "12px",
+            fontWeight: "600",
+            lineHeight: "1.35",
+          }, "主理人");
+        }
         el("span", infoCol, {
           color: "#F8FAFC",
           fontSize: "15px",

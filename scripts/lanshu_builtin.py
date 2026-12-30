@@ -256,9 +256,9 @@ def _render_frame(
     # Top-left persistent gold-bordered luminous business card (when 老板说明书 persona is loaded)
     pad_x = int(96 * s)
     top_y = int(42 * s)
-    persona_name = display_text((persona or {}).get('name') or '')[:10]
-    persona_role = display_text((persona or {}).get('role') or '')[:16]
-    persona_display = display_text((persona or {}).get('display') or '')[:22]
+    persona_name = display_text((persona or {}).get('name') or '')[:12]
+    persona_role = display_text((persona or {}).get('industry') or (persona or {}).get('role') or '')[:16]
+    persona_display = display_text((persona or {}).get('display') or '')[:24]
     has_gold_card = bool(persona_name or persona_role)
     th = int(72 * s) if has_gold_card else int(46 * s)
     left_cursor = pad_x

@@ -228,8 +228,8 @@ def _step_timings(steps: list[dict], start: float, end: float, trigger: float) -
 
 
 def _effective_outro_parts(persona: dict | None, outro_line: str) -> tuple[bool, str, str]:
-    p_name = _clean((persona or {}).get("name") or "", 10) if isinstance(persona, dict) else ""
-    p_role = _clean((persona or {}).get("role") or "", 18) if isinstance(persona, dict) else ""
+    p_name = _clean((persona or {}).get("name") or "", 12) if isinstance(persona, dict) else ""
+    p_role = _clean((persona or {}).get("industry") or (persona or {}).get("role") or "", 18) if isinstance(persona, dict) else ""
     has_outro = bool(_clean(outro_line, 40) or p_name or p_role)
     return has_outro, p_name, p_role
 

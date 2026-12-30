@@ -696,7 +696,7 @@ def _sanitize_and_solve_storyboard(
     badge: dict | bool = False
     if isinstance(owner_persona, dict):
         p_name = str(owner_persona.get("name") or "").strip()
-        p_role = str(owner_persona.get("role") or "").strip()
+        p_role = str(owner_persona.get("industry") or owner_persona.get("role") or "").strip()
         if p_name:
             badge = {
                 "enabled": True,

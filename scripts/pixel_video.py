@@ -789,12 +789,12 @@ def _draw_gold_namecard(px, canvas, persona: dict | None, t: float) -> int:
     """
     if not isinstance(persona, dict):
         return 0
-    name = display_text(persona.get('name') or '')[:10]
-    role = display_text(persona.get('role') or '')[:16]
+    name = display_text(persona.get('name') or '')[:12]
+    role = display_text(persona.get('industry') or persona.get('role') or '')[:16]
     if not name and not role:
         return 0
     if not name:
-        name, role = role[:10], ''
+        name, role = role[:12], ''
 
     landscape = px.W > px.H
     x0 = 42 if landscape else 24
@@ -807,7 +807,8 @@ def _draw_gold_namecard(px, canvas, persona: dict | None, t: float) -> int:
 
     name_w = int(px.font(name_size).getlength(name))
     tag_txt = '主理人'
-    tag_w = int(px.font(tag_size).getlength(tag_txt)) + 16 if role else 0
+    show_tag = bool(role and '主理人' not in role)
+    tag_w = int(px.font(tag_size).getlength(tag_txt)) + 16 if show_tag else 0
     role_w = int(px.font(role_size).getlength(role)) if role else 0
     text_block_w = max(name_w + (tag_w + 10 if tag_w else 0), role_w)
     card_w = min(500 if landscape else 440, max(240 if landscape else 210, medallion + 34 + text_block_w + 26))
@@ -843,9 +844,9 @@ def _draw_gold_namecard(px, canvas, persona: dict | None, t: float) -> int:
         name_cy = y0 + int(card_h * 0.34)
         role_cy = y0 + int(card_h * 0.72)
         px.put(canvas, px.txt(name, name_size, (255, 228, 136), stroke=0), tx, name_cy, anchor='l')
-        # Small subtle gold pill tag beside boss name
+        # Small subtle gold pill tag beside boss name (omit if role already contains 主理人)
         tag_x0 = tx + name_w + 10
-        if tag_x0 + tag_w < x1 - 14:
+        if show_tag and tag_x0 + tag_w < x1 - 14:
             tl = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
             td = ImageDraw.Draw(tl)
             td.rounded_rectangle((tag_x0, name_cy - 11, tag_x0 + tag_w, name_cy + 11), radius=6,

@@ -544,8 +544,8 @@ def _repair_stage_props(stage: str, props: dict, fallback_props: dict) -> dict:
 def _build_badge(owner_persona: dict | None) -> dict | None:
     if not isinstance(owner_persona, dict):
         return None
-    name = _clean_text(owner_persona.get("name") or "", 8)
-    role = _clean_text(owner_persona.get("role") or "", 14)
+    name = _clean_text(owner_persona.get("name") or "", 12)
+    role = _clean_text(owner_persona.get("industry") or owner_persona.get("role") or "", 16)
     if not (name or role):
         return None
     return {"name": name or "主讲顾问", "role": role}

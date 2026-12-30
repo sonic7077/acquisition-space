@@ -38,11 +38,12 @@ function makeSegHUD(badge) {
   const g = group({ transform: 'translate(36 30)' });
   const hasOwner = Boolean(badge && (badge.name || badge.role));
   if (hasOwner) {
-    const name = String(badge.name || '').slice(0, 8);
-    const role = String(badge.role || '').slice(0, 14);
+    const name = String(badge.name || '').slice(0, 12);
+    const role = String(badge.industry || badge.role || '').slice(0, 16);
+    const nameSize = name.length > 9 ? 24 : name.length > 7 ? 28 : 32;
     g.appendChild(roundRect(0, 0, 444, 108, 14, 'rgba(12,14,20,0.80)'));
     g.appendChild(roundRect(0, 0, 8, 108, 4, '#f0c25c'));
-    g.appendChild(text(name || '主讲顾问', { x: 26, y: 46, size: 32, fill: '#ffffff', weight: 800, anchor: 'start', letter: 1 }));
+    g.appendChild(text(name || '主讲顾问', { x: 26, y: 46, size: nameSize, fill: '#ffffff', weight: 800, anchor: 'start', letter: 1 }));
     if (role) {
       g.appendChild(text(role, { x: 26, y: 84, size: 21, fill: '#c9d0de', weight: 500, anchor: 'start' }));
     }
