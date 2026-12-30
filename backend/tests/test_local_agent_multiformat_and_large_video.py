@@ -442,36 +442,40 @@ def test_large_video_dynamic_lease_progress_renewal_async_in_progress_and_deep_r
 
         # 2. Simulate 45s sync timeout while Agent has leased command & sends /progress renewal -> stays SUBMITTING (IN_PROGRESS!)
         leased_action: dict[str, str] = {}
+        progress_reported = threading.Event()
+        c_slow = TestClient(app)
+
         def _slow_agent():
-            c = TestClient(app)
-            for _ in range(50):
-                p = c.post("/internal/agents/poll", headers={"Authorization": f"Bearer {runner.node_secret}"}, json={}).json()
+            import time
+            for _ in range(200):
+                p = c_slow.post("/internal/agents/poll", headers={"Authorization": f"Bearer {runner.node_secret}"}, json={}).json()
                 if p.get("command"):
                     aid = p["command"]["action_id"]
                     leased_action["action_id"] = aid
                     # Send /progress heartbeat to extend lease and update verification_detail
-                    pr = c.post(
+                    pr = c_slow.post(
                         f"/internal/agents/commands/{aid}/progress",
                         headers={"Authorization": f"Bearer {runner.node_secret}"},
                         json={"phase": "downloading", "message": "大视频流式拉取 250 MB / 50%", "downloaded_bytes": 250_000_000, "total_bytes": 500_000_000, "extend_lease_sec": 420},
                     )
                     assert pr.status_code == 200
+                    progress_reported.set()
                     break
-                import time
                 time.sleep(0.02)
 
         th_slow = threading.Thread(target=_slow_agent, daemon=True)
         th_slow.start()
 
-        # Shrink sync_wait_sec to 0.4s so wait elapses while AgentCommand is leased with live lease!
+        # Shrink sync_wait_sec to 2.0s so wait elapses after Agent leases command & posts /progress even under heavy parallel load
         orig_exec = app.state.ops_service._execute_mcp
         def _fast_wait_exec(*args, **kwargs):
-            kwargs["sync_wait_sec"] = 0.4
+            kwargs["sync_wait_sec"] = 2.0
             return orig_exec(*args, **kwargs)
 
         with patch.object(app.state.ops_service, "_execute_mcp", side_effect=_fast_wait_exec):
             disp = admin.post(f"/api/ops/schedules/{sched['id']}/dispatch", json={"account_id": dy_id, "mode": "publish"})
-        th_slow.join(timeout=2)
+        th_slow.join(timeout=5)
+        assert progress_reported.is_set(), "slow agent did not report /progress in time"
         assert disp.status_code == 200, disp.text
         att_in_prog = disp.json()
         assert att_in_prog["state"] == "SUBMITTING"  # NOT prematurely UNKNOWN!

@@ -1295,13 +1295,141 @@ def resolve_cos_agent_installer_redirect(
             return cos.presign_get_url(obj_key, expires_in=3600, attachment_filename=fname)
         return None
 
-    # No local file: allow pure COS redirect if COS hosts it
+    # No local file: allow pure COS redirect if COS hosts it (preferring manifest metadata without extra HEAD)
     if saved_item.get("storage_mode") == "oss" and saved_item.get("cos_object_key") == obj_key:
         return cos.presign_get_url(obj_key, expires_in=3600, attachment_filename=fname)
+    raw_manifest_path = Path(data_dir).resolve() / "agent-installers" / "manifest.json"
+    if raw_manifest_path.is_file():
+        try:
+            m_doc = json.loads(raw_manifest_path.read_text(encoding="utf-8"))
+            m_item = ((m_doc.get("installers") or {}) if isinstance(m_doc, dict) else {}).get(os_key) or {}
+            if isinstance(m_item, dict) and m_item.get("storage_mode") == "oss" and m_item.get("cos_object_key"):
+                return cos.presign_get_url(
+                    str(m_item["cos_object_key"]),
+                    expires_in=3600,
+                    attachment_filename=fname,
+                )
+        except Exception:
+            pass
     head = cos.head_object(obj_key)
     if head and int(head.get("size_bytes") or 0) > 0:
         return cos.presign_get_url(obj_key, expires_in=3600, attachment_filename=fname)
     return None
+
+
+def sync_agent_installers_manifest_from_cos(
+    data_dir: Path,
+    *,
+    expected_source_hash: str = "",
+    verify_objects: bool = True,
+) -> dict[str, Any]:
+    """Pull only the tiny manifest.json from COS and HEAD-verify installers without downloading binaries to server disk."""
+    cos = get_workshop_cos_client(data_dir)
+    if cos is None:
+        return {"ok": False, "cos_enabled": False, "error": "COS 未配置，无法从 COS 同步安装包清单"}
+
+    prefix = _cos_installer_prefix().strip("/")
+    manifest_key = f"{prefix}/manifest.json"
+    raw_bytes = cos.get_object_bytes(manifest_key, timeout=20, max_bytes=2 * 1024 * 1024)
+    if not raw_bytes:
+        return {"ok": False, "cos_enabled": True, "manifest_key": manifest_key, "error": f"COS 中未找到清单 {manifest_key}"}
+    try:
+        manifest = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        return {"ok": False, "cos_enabled": True, "manifest_key": manifest_key, "error": f"COS 清单解析失败: {exc}"}
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("installers"), dict):
+        return {"ok": False, "cos_enabled": True, "manifest_key": manifest_key, "error": "COS 清单缺少 installers 字段"}
+
+    remote_hash = str(manifest.get("source_hash") or "").strip()
+    if expected_source_hash and remote_hash != expected_source_hash:
+        return {
+            "ok": False,
+            "cos_enabled": True,
+            "manifest_key": manifest_key,
+            "source_hash": remote_hash,
+            "expected_source_hash": expected_source_hash,
+            "error": f"COS 清单 source_hash={remote_hash or 'empty'} 与期望 {expected_source_hash} 不一致",
+        }
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    cos_items: dict[str, Any] = {}
+    verified: list[str] = []
+    missing: list[str] = []
+    for os_key, spec in GUI_INSTALLER_SPECS.items():
+        m_item = (manifest.get("installers") or {}).get(os_key)
+        if not isinstance(m_item, dict):
+            missing.append(os_key)
+            continue
+        fname = str(m_item.get("filename") or spec["filename"])
+        obj_key = str(m_item.get("cos_object_key") or f"{prefix}/{fname}").lstrip("/")
+        expected_size = int(m_item.get("size_bytes") or 0)
+        size_bytes = expected_size
+        if verify_objects:
+            head = cos.head_object(obj_key)
+            if not head or int(head.get("size_bytes") or 0) <= 0:
+                missing.append(os_key)
+                continue
+            actual_size = int(head.get("size_bytes") or 0)
+            if expected_size > 0 and actual_size != expected_size:
+                return {
+                    "ok": False,
+                    "cos_enabled": True,
+                    "manifest_key": manifest_key,
+                    "error": f"COS 对象 {obj_key} 大小不匹配: manifest={expected_size} head={actual_size}",
+                }
+            size_bytes = actual_size
+        cos_items[os_key] = {
+            "os_key": os_key,
+            "filename": fname,
+            "version": str(m_item.get("version") or manifest.get("version") or CURRENT_AGENT_VERSION),
+            "size_bytes": size_bytes,
+            "sha256": str(m_item.get("sha256") or ""),
+            "cos_object_key": obj_key,
+            "storage_mode": "oss",
+            "synced_at": now_iso,
+        }
+        verified.append(os_key)
+
+    if not cos_items:
+        return {"ok": False, "cos_enabled": True, "manifest_key": manifest_key, "missing": missing, "error": "COS 中无可用安装包"}
+
+    root = Path(data_dir).resolve() / "agent-installers"
+    root.mkdir(parents=True, exist_ok=True)
+    normalized_manifest = dict(manifest)
+    normalized_manifest["storage_mode"] = "oss"
+    normalized_manifest["cos_prefix"] = prefix
+    normalized_manifest["installers"] = {
+        k: {**dict((manifest.get("installers") or {}).get(k) or {}), **v}
+        for k, v in cos_items.items()
+    }
+    tmp_manifest = root / ".manifest.json.tmp"
+    tmp_manifest.write_text(json.dumps(normalized_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_manifest, root / "manifest.json")
+
+    meta_path = _agent_installer_cos_meta_path(data_dir)
+    out_doc = {
+        "updated_at": now_iso,
+        "source_hash": remote_hash,
+        "source_commit": str(manifest.get("source_commit") or ""),
+        "cos_prefix": prefix,
+        "installers": cos_items,
+    }
+    tmp_meta = root / ".workshop_cos_manifest.json.tmp"
+    tmp_meta.write_text(json.dumps(out_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_meta, meta_path)
+
+    return {
+        "ok": True,
+        "cos_enabled": True,
+        "manifest_key": manifest_key,
+        "cos_prefix": prefix,
+        "source_hash": remote_hash,
+        "source_commit": str(manifest.get("source_commit") or ""),
+        "version": str(manifest.get("version") or CURRENT_AGENT_VERSION),
+        "verified": verified,
+        "missing": missing,
+        "installers": cos_items,
+    }
 
 
 def sync_agent_installers_to_cos(data_dir: Path, *, force: bool = False) -> dict[str, Any]:
@@ -1317,6 +1445,20 @@ def sync_agent_installers_to_cos(data_dir: Path, *, force: bool = False) -> dict
     items = dict(saved.get("installers") or {})
     uploaded: list[str] = []
     skipped: list[str] = []
+
+    has_any_local = any(_find_workshop_agent_installer_file(data_dir, k) is not None for k in GUI_INSTALLER_SPECS)
+    if cos is not None and not has_any_local:
+        pulled = sync_agent_installers_manifest_from_cos(data_dir, verify_objects=True)
+        if pulled.get("ok"):
+            return {
+                "ok": True,
+                "cos_enabled": True,
+                "mode": "cos_manifest_pull",
+                "uploaded": [],
+                "skipped": list(pulled.get("verified") or []),
+                "installers": pulled.get("installers") or {},
+                "source_hash": pulled.get("source_hash") or "",
+            }
 
     for os_key, spec in GUI_INSTALLER_SPECS.items():
         fname = spec["filename"]
