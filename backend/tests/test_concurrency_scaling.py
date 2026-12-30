@@ -339,10 +339,17 @@ def test_pixel_media_queue_position_per_lane(tmp_path, monkeypatch):
         assert j_lq1['queue_running'] == 1
         assert j_lq1['queue_capacity'] == 1
         assert j_lq1['queue_total'] == 3
+        # New explicit fields: no queued job ahead, blocked only by the running job (admin sees owner/title).
+        assert j_lq1['queue_waiting_ahead'] == 0
+        assert j_lq1['queue_blocker']['progress'] == 50
+        assert j_lq1['queue_blocker']['title'] == '本地执行中'
+        assert j_lq1['queue_can_cancel_blocker'] is True
+        assert j_lq1['can_cancel'] is True
 
         j_lq3 = client.get('/api/assets/pixel', params={'draft_id': d_local_q3, 'version': 1}).raise_for_status().json()['job']
         assert j_lq3['queue_position'] == 3
         assert j_lq3['queue_ahead'] == 3
+        assert j_lq3['queue_waiting_ahead'] == 2
 
         j_cq1 = client.get('/api/assets/pixel', params={'draft_id': d_cloud_q1, 'version': 1}).raise_for_status().json()['job']
         assert j_cq1['queue_lane'] == 'cloud'
@@ -385,6 +392,55 @@ def test_pixel_media_queue_position_per_lane(tmp_path, monkeypatch):
         assert j_cq2_full['queue_ahead'] == 2
         assert j_cq2_full['queue_running'] == 5
         assert j_cq2_full['queue_capacity'] == 5
+
+        # Cancel: queued job is failed immediately, running job (no live worker lock) is released.
+        lq2_job = client.get('/api/assets/pixel', params={'draft_id': d_local_q2, 'version': 1}).raise_for_status().json()['job']
+        cancelled = client.post(f"/api/assets/pixel/{lq2_job['id']}/cancel").raise_for_status().json()
+        assert cancelled['status'] == 'failed'
+        assert '终止' in cancelled['error']
+        run_job = client.get('/api/assets/pixel', params={'draft_id': d_local_run, 'version': 1}).raise_for_status().json()['job']
+        released = client.post(f"/api/assets/pixel/{run_job['id']}/cancel").raise_for_status().json()
+        assert released['status'] == 'failed'
+        j_lq1_after = client.get('/api/assets/pixel', params={'draft_id': d_local_q1, 'version': 1}).raise_for_status().json()['job']
+        assert j_lq1_after['queue_running'] == 0
+        assert j_lq1_after['queue_ahead'] == 0
+        assert 'queue_blocker' not in j_lq1_after
+
+
+def test_flat_frame_progress_and_parallel_policy(monkeypatch, capsys):
+    from scripts import flat_runtime
+    from backend.app.pixel_media import _frames_detail
+
+    monkeypatch.delenv('ACQUISITION_FLAT_PARALLEL', raising=False)
+    monkeypatch.setattr(flat_runtime.os, 'cpu_count', lambda: 2)
+    assert flat_runtime.flat_parallel_chunks(3200) == 1
+    monkeypatch.setattr(flat_runtime.os, 'cpu_count', lambda: 8)
+    assert flat_runtime.flat_parallel_chunks(3200) == 2
+    assert flat_runtime.flat_parallel_chunks(900) == 1
+    assert flat_runtime.flat_chunk_timeout(3200) >= 3200
+
+    tracker = flat_runtime._FrameProgress(200)
+    tracker.feed(0, 'FRAMES 50 100\n')
+    tracker.feed(1, 'FRAMES 50 100\n')
+    out = capsys.readouterr().out
+    assert 'FRAMES 100 200' in out
+    assert 'PROGRESS 60' in out  # 26 + 100*68//200 -> both chunks count
+    assert _frames_detail(b'FRAMES 100 200 300\n') == '已渲染 100/200 帧，预计还需 5 分钟'
+
+
+def test_flat_stream_watchdog_kills_stalled_renderer(tmp_path):
+    import sys as _sys
+    import time as _time
+    import pytest
+    from scripts import flat_runtime
+
+    started = _time.monotonic()
+    with pytest.raises(flat_runtime.FlatRenderStall):
+        flat_runtime._stream_checked(
+            [_sys.executable, '-c', 'import time; print("FRAMES 1 10", flush=True); time.sleep(60)'],
+            cwd=tmp_path, env={'PATH': '/usr/bin:/bin'}, timeout=120, stall_seconds=3,
+        )
+    assert _time.monotonic() - started < 20
 
 
 def _write_valid_wav(path, seconds: float = 1.0):

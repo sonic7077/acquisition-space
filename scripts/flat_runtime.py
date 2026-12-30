@@ -9,8 +9,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+import time
 import wave
 
 if __package__:
@@ -1081,6 +1084,95 @@ def _mix_flat_audio(
     return out_wav
 
 
+class FlatRenderStall(RuntimeError):
+    """Renderer produced no output for too long (headless Chrome / ffmpeg hang)."""
+
+
+FLAT_STALL_SECONDS = int(os.environ.get("ACQUISITION_FLAT_STALL_SECONDS", "150") or 150)
+FLAT_SCREENSHOT_FORMAT = (os.environ.get("ACQUISITION_FLAT_FRAME_FORMAT", "jpeg") or "jpeg").strip().lower()
+FLAT_X264_PRESET = (os.environ.get("ACQUISITION_FLAT_X264_PRESET", "faster") or "faster").strip()
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _stream_checked(
+    cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: int,
+    on_line=None, stall_seconds: int | None = None, registry: set | None = None,
+    registry_lock: threading.Lock | None = None, abort: threading.Event | None = None,
+) -> str:
+    """Run a renderer subprocess with an enforced wall-clock timeout AND a no-output stall watchdog.
+
+    The previous implementation only checked the timeout after stdout closed, so a hung headless
+    Chrome kept the job frozen (e.g. stuck at 63%) until the outer 40 min deadline.
+    """
+    stall = stall_seconds or FLAT_STALL_SECONDS
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        start_new_session=True,
+    )
+    if registry is not None and registry_lock is not None:
+        with registry_lock:
+            registry.add(proc)
+    lines: list[str] = []
+    state = {"last": time.monotonic()}
+
+    def _pump() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            state["last"] = time.monotonic()
+            lines.append(line)
+            if on_line is not None:
+                try:
+                    on_line(line)
+                except Exception:  # progress reporting must never break the render
+                    pass
+
+    reader = threading.Thread(target=_pump, name="flat-render-pump", daemon=True)
+    reader.start()
+    started = time.monotonic()
+    try:
+        while True:
+            try:
+                rc = proc.wait(timeout=2)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            now_t = time.monotonic()
+            if abort is not None and abort.is_set():
+                _kill_tree(proc)
+                raise RuntimeError("平涂矢量渲染已中止（其他分段失败）")
+            if now_t - started > timeout:
+                _kill_tree(proc)
+                raise RuntimeError(f"平涂矢量渲染超时（>{timeout}s）")
+            if now_t - state["last"] > stall:
+                _kill_tree(proc)
+                raise FlatRenderStall(f"平涂矢量渲染超过 {stall}s 无进展，已终止卡死的渲染进程")
+    finally:
+        if proc.poll() is None:
+            _kill_tree(proc)
+        reader.join(timeout=5)
+        if registry is not None and registry_lock is not None:
+            with registry_lock:
+                registry.discard(proc)
+    if rc != 0:
+        raise RuntimeError(f"平涂矢量渲染失败（code={rc}）: {''.join(lines[-20:])[-800:]}")
+    return "".join(lines)
+
+
 def _run_checked(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: int, stream_progress: bool = False) -> str:
     if not stream_progress:
         res = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
@@ -1089,24 +1181,60 @@ def _run_checked(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: int
             raise RuntimeError(f"命令执行失败（code={res.returncode}）: {tail}")
         return res.stdout or ""
 
-    proc = subprocess.Popen(
-        cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
-    )
-    lines: list[str] = []
-    assert proc.stdout is not None
-    try:
-        for line in proc.stdout:
-            lines.append(line)
-            if line.startswith("PROGRESS "):
-                print(line.strip(), flush=True)
-        rc = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-        raise RuntimeError(f"平涂矢量渲染超时（>{timeout}s）")
-    if rc != 0:
-        raise RuntimeError(f"平涂矢量渲染失败（code={rc}）: {''.join(lines[-20:])[-800:]}")
-    return "".join(lines)
+    def _echo(line: str) -> None:
+        if line.startswith("PROGRESS ") or line.startswith("FRAMES "):
+            print(line.strip(), flush=True)
+
+    return _stream_checked(cmd, cwd=cwd, env=env, timeout=timeout, on_line=_echo)
+
+
+def flat_parallel_chunks(total_frames: int) -> int:
+    """Split long renders into 2 parallel Chromium workers only when the host has enough CPU.
+
+    On small 2-vCPU servers two headless Chromes + two x264 encoders thrash each other and are
+    slower than one sequential worker.
+    """
+    override = (os.environ.get("ACQUISITION_FLAT_PARALLEL") or "").strip()
+    if override.isdigit():
+        return max(1, min(2, int(override))) if total_frames > 1200 else 1
+    if total_frames <= 1200:
+        return 1
+    return 2 if (os.cpu_count() or 2) >= 4 else 1
+
+
+def flat_chunk_timeout(frames: int) -> int:
+    # ~1.0 s/frame worst case on slow servers, never below 15 min.
+    return max(900, int(frames * 1.0) + 120)
+
+
+class _FrameProgress:
+    """Aggregate `FRAMES done total` lines from every chunk into one PROGRESS/ETA stream."""
+
+    def __init__(self, total: int, base: int = 26, span: int = 68) -> None:
+        self.total = max(1, total)
+        self.base, self.span = base, span
+        self.done: dict[int, int] = {}
+        self.lock = threading.Lock()
+        self.started = time.monotonic()
+        self.last_pct = -1
+
+    def feed(self, chunk: int, line: str) -> None:
+        if not line.startswith("FRAMES "):
+            return
+        try:
+            done = int(line.split()[1])
+        except (IndexError, ValueError):
+            return
+        with self.lock:
+            self.done[chunk] = done
+            total_done = min(self.total, sum(self.done.values()))
+            elapsed = max(0.001, time.monotonic() - self.started)
+            eta = int((self.total - total_done) * elapsed / total_done) if total_done else -1
+            pct = self.base + total_done * self.span // self.total
+            print(f"FRAMES {total_done} {self.total} {eta}", flush=True)
+            if pct != self.last_pct:
+                self.last_pct = pct
+                print(f"PROGRESS {pct}", flush=True)
 
 
 def render_flat(manifest_path: Path) -> dict:
@@ -1178,36 +1306,64 @@ def render_flat(manifest_path: Path) -> dict:
     total_frames = max(1, int(round(duration * FPS)))
     out_mp4 = work / "video.mp4"
     render_script = stage / "engine" / "render_flat_pipe.mjs"
+    tracker = _FrameProgress(total_frames)
+    frame_args = ["--format", FLAT_SCREENSHOT_FORMAT, "--preset", FLAT_X264_PRESET, "--crf", "18"]
 
-    if total_frames > 1200:
+    def _render_range(chunk: int, f0: int, f1: int, target: Path, *, audio: Path | None,
+                      registry: set | None = None, registry_lock: threading.Lock | None = None,
+                      abort: threading.Event | None = None, full: bool = False) -> None:
+        cmd = [
+            *node_cli, str(render_script),
+            "--dir", str(stage),
+            *([] if full else ["--from", str(f0), "--to", str(f1)]),
+            "--out", str(target),
+            "--ffmpeg", str(ffmpeg_bin),
+            *frame_args,
+        ]
+        if audio is not None:
+            cmd += ["--audio", str(audio)]
+        attempts = 2
+        for attempt in range(1, attempts + 1):
+            tracker.feed(chunk, "FRAMES 0")
+            try:
+                _stream_checked(
+                    cmd, cwd=stage, env=env, timeout=flat_chunk_timeout(f1 - f0),
+                    on_line=lambda line, _c=chunk: tracker.feed(_c, line),
+                    registry=registry, registry_lock=registry_lock, abort=abort,
+                )
+                return
+            except FlatRenderStall:
+                if attempt >= attempts or (abort is not None and abort.is_set()):
+                    raise
+                print(f"[flat] chunk {chunk} stalled, retrying ({attempt}/{attempts - 1})", file=sys.stderr, flush=True)
+
+    chunks = flat_parallel_chunks(total_frames)
+    if chunks > 1:
         mid = total_frames // 2
         c1, c2 = stage / "chunk_0.mp4", stage / "chunk_1.mp4"
-        jobs = [
-            (0, mid, c1, 26, 33),
-            (mid, total_frames, c2, 59, 33),
+        registry: set = set()
+        registry_lock = threading.Lock()
+        abort = threading.Event()
+        pool = ThreadPoolExecutor(max_workers=2)
+        futs = [
+            pool.submit(_render_range, 0, 0, mid, c1, audio=None,
+                        registry=registry, registry_lock=registry_lock, abort=abort),
+            pool.submit(_render_range, 1, mid, total_frames, c2, audio=None,
+                        registry=registry, registry_lock=registry_lock, abort=abort),
         ]
-
-        def _run_chunk(f0: int, f1: int, target: Path, pbase: int, pspan: int) -> None:
-            _run_checked(
-                [
-                    *node_cli, str(render_script),
-                    "--dir", str(stage),
-                    "--from", str(f0), "--to", str(f1),
-                    "--out", str(target),
-                    "--ffmpeg", str(ffmpeg_bin),
-                    "--preset", "medium", "--crf", "18",
-                    "--progress-base", str(pbase), "--progress-span", str(pspan),
-                ],
-                cwd=stage,
-                env=env,
-                timeout=900,
-                stream_progress=(f0 == 0),
-            )
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futs = [pool.submit(_run_chunk, *jb) for jb in jobs]
+        try:
             for fut in as_completed(futs):
                 fut.result()
+        except BaseException:
+            # One chunk failed: stop the sibling immediately instead of waiting for it to finish.
+            abort.set()
+            with registry_lock:
+                running_procs = list(registry)
+            for proc in running_procs:
+                _kill_tree(proc)
+            raise
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
 
         concat_txt = stage / "concat.txt"
         concat_txt.write_text(f"file '{c1.name}'\nfile '{c2.name}'\n", encoding="utf-8")
@@ -1225,21 +1381,7 @@ def render_flat(manifest_path: Path) -> dict:
             cwd=stage, env=env, timeout=180,
         )
     else:
-        _run_checked(
-            [
-                *node_cli, str(render_script),
-                "--dir", str(stage),
-                "--out", str(out_mp4),
-                "--audio", str(mix_wav),
-                "--ffmpeg", str(ffmpeg_bin),
-                "--preset", "medium", "--crf", "18",
-                "--progress-base", "26", "--progress-span", "68",
-            ],
-            cwd=stage,
-            env=env,
-            timeout=900,
-            stream_progress=True,
-        )
+        _render_range(0, 0, total_frames, out_mp4, audio=mix_wav, full=True)
 
     print("PROGRESS 95", flush=True)
     meta = {

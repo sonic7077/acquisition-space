@@ -21,6 +21,13 @@ const preset = arg('--preset', 'medium');
 const crf = arg('--crf', '18');
 const progressBase = parseInt(arg('--progress-base', '0'), 10);
 const progressSpan = parseInt(arg('--progress-span', '100'), 10);
+// JPEG screenshots are several times cheaper than PNG (zlib) at 1920x1080 on CPU-only servers.
+const frameFormat = arg('--format', 'png') === 'jpeg' ? 'jpeg' : 'png';
+const jpegQuality = Math.max(60, Math.min(100, parseInt(arg('--quality', '92'), 10) || 92));
+const shot = () => (frameFormat === 'jpeg'
+  ? page.screenshot({ type: 'jpeg', quality: jpegQuality })
+  : page.screenshot({ type: 'png' }));
+let page;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -56,7 +63,7 @@ fs.mkdirSync(path.dirname(outFile), { recursive: true });
 
 const browser = await launchBrowser();
 try {
-  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1 });
+  page = await browser.newPage({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1 });
   page.on('pageerror', e => console.error('[flat pageerror]', e.message));
   await page.goto(`http://127.0.0.1:${port}/index.html`, { waitUntil: 'networkidle' });
   await page.waitForFunction(() => window.__ready === true || Boolean(window.__bootError), null, { timeout: 30000 });
@@ -75,7 +82,7 @@ try {
 
   const ffArgs = [
     '-y', '-loglevel', 'error',
-    '-f', 'image2pipe', '-vcodec', 'png', '-framerate', String(FPS), '-i', 'pipe:0',
+    '-f', 'image2pipe', '-vcodec', frameFormat === 'jpeg' ? 'mjpeg' : 'png', '-framerate', String(FPS), '-i', 'pipe:0',
   ];
   if (audioFile) {
     ffArgs.push('-i', audioFile);
@@ -108,12 +115,13 @@ try {
   for (let i = from; i < to; i++) {
     const t = i / FPS;
     await page.evaluate(tt => window.renderAt(tt), t);
-    const buf = await page.screenshot({ type: 'png' });
+    const buf = await shot();
     if (!ff.stdin.write(buf)) {
       await new Promise(resolve => ff.stdin.once('drain', resolve));
     }
     const done = i - from + 1;
     if (count > 0 && (done === count || done % 15 === 0)) {
+      console.log(`FRAMES ${done} ${count}`);
       const pct = Math.min(100, progressBase + Math.floor((done * progressSpan) / count));
       if (pct !== lastPct) {
         console.log(`PROGRESS ${pct}`);

@@ -83,7 +83,7 @@ TRANSITION_SOURCES = ('explainer-source.mp4', 'narration.wav', 'captions.json')
 FRAMEVIDEO_RENDER_TIMEOUT = 4650
 LANSHU_RENDER_TIMEOUT = 2400
 MARKMAP_RENDER_TIMEOUT = 2400
-FLAT_RENDER_TIMEOUT = 2400
+FLAT_RENDER_TIMEOUT = 3600
 DEFAULT_CLOUD_VIDEO_CONCURRENCY = 5
 MAX_CLOUD_VIDEO_CONCURRENCY = 8
 MAX_RESTART_RETRIES = 2
@@ -95,6 +95,21 @@ _COMPOSE_THREAD_LOCK = __import__('threading').Lock()
 _ACTIVE_STATE_LOCK = __import__('threading').Lock()
 _ACTIVE_JOBS: dict[str, str] = {}
 _ACTIVE_PROCS: set[subprocess.Popen] = set()
+_JOB_CONTEXT = __import__('threading').local()
+
+
+def _frames_detail(line: bytes) -> str:
+    """`FRAMES <done> <total> <eta_seconds>` -> human readable render detail."""
+    try:
+        parts = line.decode('utf-8', 'replace').split()
+        done, total = int(parts[1]), int(parts[2])
+        eta = int(parts[3]) if len(parts) > 3 else -1
+    except (IndexError, ValueError):
+        return ''
+    text = f'已渲染 {done}/{total} 帧'
+    if eta >= 0 and done < total:
+        text += f'，预计还需 {max(1, round(eta / 60))} 分钟' if eta >= 60 else f'，预计还需 {max(1, eta)} 秒'
+    return text
 
 
 def cloud_video_concurrency() -> int:
@@ -427,8 +442,25 @@ def completed_cloud_video(payload):
     return payload.get('progress', 0) >= 75
 
 
-def queue_info_for_job(db, row) -> dict:
-    """Compute per-lane FIFO queue rank and tasks ahead for a queued video generation job."""
+def _is_admin(user) -> bool:
+    return bool(user is not None and getattr(user, 'role', None) == 'admin')
+
+
+def can_cancel_job(user, row) -> bool:
+    payload = row.payload or {}
+    if payload.get('status') not in RUNNING | {'queued'}:
+        return False
+    return _is_admin(user) or (user is not None and payload.get('requested_by') == user.id)
+
+
+def queue_info_for_job(db, row, viewer=None) -> dict:
+    """Compute per-lane FIFO queue rank and tasks ahead for a queued video generation job.
+
+    `queue_ahead` keeps its legacy meaning (running blockers + queued jobs ahead that cannot start yet),
+    while `queue_waiting_ahead` only counts queued jobs ahead and `queue_blocker` describes the job
+    currently occupying the lane so the UI can say "waiting for the running task (63%)" instead of the
+    contradictory "position 1 · 1 task ahead".
+    """
     payload = row.payload or {}
     if payload.get('status') != 'queued':
         return {}
@@ -441,36 +473,64 @@ def queue_info_for_job(db, row) -> dict:
         )
         if job_lane(cand.payload) == lane
     ]
-    running_in_lane = sum(
-        1 for cand in db.scalars(jobs().where(Record.payload['status'].as_string().in_(RUNNING)))
+    running_rows = [
+        cand for cand in db.scalars(
+            jobs().where(Record.payload['status'].as_string().in_(RUNNING))
+            .order_by(Record.created_at, Record.id)
+        )
         if job_lane(cand.payload) == lane
-    )
+    ]
+    running_in_lane = len(running_rows)
     pos = next((idx for idx, cand in enumerate(queued_in_lane, start=1) if cand.id == row.id), None)
     if pos is None:
         pos = len(queued_in_lane) + 1
     free_slots = max(0, capacity - running_in_lane)
     ahead = max(0, pos - free_slots)
-    return {
+    info = {
         'queue_position': pos,
         'queue_ahead': ahead,
+        'queue_waiting_ahead': max(0, pos - 1),
         'queue_total': max(len(queued_in_lane), pos),
         'queue_lane': lane,
         'queue_running': running_in_lane,
         'queue_capacity': capacity,
     }
+    if running_rows and free_slots == 0:
+        blocker = running_rows[0]
+        bp = blocker.payload or {}
+        view = {
+            'id': blocker.id,
+            'status': bp.get('status'),
+            'progress': int(bp.get('progress') or 0),
+            'detail': bp.get('render_detail') or '',
+            'mine': bool(viewer is not None and bp.get('requested_by') == getattr(viewer, 'id', None)),
+        }
+        if _is_admin(viewer):
+            owner = db.get(User, bp.get('requested_by'))
+            draft = db.get(Record, bp.get('draft_id')) if bp.get('draft_id') else None
+            view['owner_name'] = (getattr(owner, 'name', '') or getattr(owner, 'username', '')) if owner else ''
+            view['title'] = str(((draft.payload or {}).get('title') if draft else '') or '')[:60]
+            view['updated_at'] = blocker.updated_at
+        info['queue_blocker'] = view
+        info['queue_can_cancel_blocker'] = bool(_is_admin(viewer) or view['mine'])
+    return info
 
 
-def job_view(row, *, db=None):
+def job_view(row, *, db=None, viewer=None):
     fields = ('draft_id', 'version', 'status', 'progress', 'error', 'cover', 'covers', 'cover_ratios',
               'scheme', 'variant', 'aspect_ratio', 'quality', 'director_mode', 'render_engine',
               'beats_source', 'word_timing', 'voice', 'prompt', 'replace_job_id',
               'transition_person', 'transition_gender', 'public_avatar_id', 'framevideo_self',
               'personal_voice_name', 'minimax_voice_name', 'minimax_voice_record_id',
-              'chanjing_voice_name', 'cover_source', 'cover_error')
+              'chanjing_voice_name', 'cover_source', 'cover_error', 'render_detail', 'cancel_requested')
     payload = row.payload
     view = {'id': row.id, 'saved_voice': bool(payload.get('saved_voice')), **{field: payload[field] for field in fields if field in payload}}
+    if payload.get('status') not in RUNNING:
+        view.pop('render_detail', None)
+    if viewer is not None:
+        view['can_cancel'] = can_cancel_job(viewer, row)
     if db is not None and payload.get('status') == 'queued':
-        view.update(queue_info_for_job(db, row))
+        view.update(queue_info_for_job(db, row, viewer))
     if payload['status'] == 'failed' and completed_cloud_video(payload):
         view.update(recoverable=True, video_task_id=payload['video_task_id'])
     return view
@@ -933,7 +993,7 @@ def register(app, get_db, current, audit):
         row = current_job(db, draft_id, version)
         if not row:
             return {'job': None, 'pronunciation_calibration': calibration}
-        job = job_view(row, db=db)
+        job = job_view(row, db=db, viewer=user)
         if row.payload['status'] == 'attached' and not package_assets(db, app, user, draft, row):
             job = {**job, 'status': 'failed', 'error': '已关联媒体已被删除，可以重新生成'}
         previous = db.scalar(jobs().where(
@@ -1258,6 +1318,46 @@ def register(app, get_db, current, audit):
         db.commit()
         return job_view(row, db=db)
 
+    @app.post('/api/assets/pixel/{key}/cancel')
+    def cancel(key: str, user=Depends(current), db=Depends(get_db)):
+        """Stop a queued/running video job (job owner or admin). Frees the render lane for the next user."""
+        row = db.get(Record, key)
+        if not live_record(row, KIND):
+            raise HTTPException(404, '生成任务不存在')
+        payload = row.payload or {}
+        if not (_is_admin(user) or payload.get('requested_by') == user.id):
+            raise HTTPException(403, '只有任务提交人或管理员可以终止该任务')
+        status_now = payload.get('status')
+        if status_now not in RUNNING | {'queued'}:
+            return job_view(row, db=db, viewer=user)
+        by_admin = _is_admin(user) and payload.get('requested_by') != user.id
+        message = '任务已被管理员终止，可重新提交生成' if by_admin else '任务已手动终止，可重新提交生成'
+        work = job_root(app, key)
+        owner_slot = payload.get('worker_slot')
+        lease_expired = str(payload.get('lease_until') or '') < now()
+        worker_gone = status_now in RUNNING and (
+            lease_expired
+            or not payload.get('worker_lock')
+            or (_lock_file_free(_slot_lock_path(app.state.data_dir, owner_slot)) if owner_slot else False)
+        )
+        op_id = None
+        if status_now == 'queued' or worker_gone:
+            op_id = payload.get('cover_credits_op_id' if payload.get('cover_only') else 'credits_op_id')
+            fail_job(row, work, message)
+        else:
+            row.payload = {**payload, 'cancel_requested': True, 'cancel_message': message,
+                           'cancel_by': user.id}
+            row.updated_at = now()
+        audit(db, user, '终止视频生成任务', payload.get('draft_id') or key)
+        db.commit()
+        credits_svc = getattr(app.state, 'credits', None)
+        if op_id and credits_svc is not None:
+            try:
+                credits_svc.settle_by_op_id(op_id, success=False, error_message=message)
+            except Exception as exc:  # pragma: no cover - credit settlement must not block the stop action
+                LOG.warning('Credit settle on cancel failed for %s: %s', key, exc)
+        return job_view(row, db=db, viewer=user)
+
     @app.post('/api/assets/pixel/{key}/recover', status_code=202)
     def recover(key: str, user=Depends(current), db=Depends(get_db)):
         row, draft = require_job(key, db, user, write=True)
@@ -1409,6 +1509,9 @@ def run_command(command, work, timeout, error, progress=None, *, exit_errors=Non
     env['PYTHONPATH'] = f'{ROOT}{os.pathsep}{existing_pp}' if existing_pp else str(ROOT)
     log_path = work / 'output.log'
     deadline = monotonic() + timeout
+    ctx_cancel = getattr(_JOB_CONTEXT, 'cancel_check', None)
+    ctx_detail = getattr(_JOB_CONTEXT, 'detail', None)
+    poll = 3 if (progress or ctx_cancel or ctx_detail) else None
     with log_path.open('ab') as log, log_path.open('rb') as reader:
         reader.seek(0, os.SEEK_END)
         proc = subprocess.Popen(command, cwd=work, env=env, stdout=log, stderr=log, start_new_session=True)
@@ -1420,7 +1523,7 @@ def run_command(command, work, timeout, error, progress=None, *, exit_errors=Non
                 if remaining <= 0:
                     raise RenderError('生成超时，请缩短正文或检查生成环境')
                 try:
-                    code = proc.wait(timeout=min(remaining, 3) if progress else remaining)
+                    code = proc.wait(timeout=min(remaining, poll) if poll else remaining)
                     if code:
                         tail = ''
                         try:
@@ -1435,11 +1538,20 @@ def run_command(command, work, timeout, error, progress=None, *, exit_errors=Non
                         raise RenderError((exit_errors or {}).get(code, error))
                     return
                 except subprocess.TimeoutExpired:
+                    if ctx_cancel is not None:
+                        stop_message = ctx_cancel()
+                        if stop_message:
+                            raise RenderError(stop_message)
+                    new_lines = reader.readlines()
                     if progress:
-                        values = [int(line[9:]) for line in reader.readlines()
+                        values = [int(line[9:]) for line in new_lines
                                   if line.startswith(b'PROGRESS ') and line[9:].strip().isdigit()]
                         if values:
                             progress(45 + min(100, max(values)) * 53 // 100)
+                    if ctx_detail is not None:
+                        frames = [line for line in new_lines if line.startswith(b'FRAMES ')]
+                        if frames:
+                            ctx_detail(_frames_detail(frames[-1]))
         finally:
             with _ACTIVE_STATE_LOCK:
                 _ACTIVE_PROCS.discard(proc)
@@ -2289,6 +2401,13 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                     # Legacy pre-slot job used global pixel-media.lock
                     is_dead = _lock_file_free(app.state.data_dir / 'pixel-media.lock')
 
+            if is_dead and running.payload.get('cancel_requested'):
+                running_work = job_root(app, running.id)
+                op_key = 'cover_credits_op_id' if running.payload.get('cover_only') else 'credits_op_id'
+                if running.payload.get(op_key):
+                    stale_video_ops.append(running.payload.get(op_key))
+                fail_job(running, running_work, running.payload.get('cancel_message') or '任务已被终止')
+                continue
             if is_dead:
                 running_work = job_root(app, running.id)
                 is_cover_stage = running.payload.get('status') == 'covering' or bool(running.payload.get('cover_only'))
@@ -2500,16 +2619,48 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                 row.payload = {**row.payload, 'status': 'covering' if cover_only else 'narrating', 'progress': 10,
                                'worker_lock': True, 'worker_slot': slot,
                                'lease_until': (datetime.now(timezone.utc) + timedelta(minutes=105 if framevideo or transition
-                                                                                    else 65 if scheme == 'lanshu' else 50)).isoformat()}
+                                                                                    else 65 if scheme in ('lanshu', 'flat') else 50)).isoformat()}
                 lease = row.payload['lease_until']
                 row.updated_at = now()
 
     def stage(status, progress):
+        stop_message = None
         with app.state.Session.begin() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             row = db.get(Record, key)
-            if row.payload.get('lease_until') == lease and row.payload['progress'] < progress:
+            if row.payload.get('cancel_requested'):
+                stop_message = row.payload.get('cancel_message') or '任务已被终止'
+            elif row.payload.get('lease_until') == lease and row.payload['progress'] < progress:
                 row.payload = {**row.payload, 'status': status, 'progress': progress}
+                row.updated_at = now()
+        if stop_message:
+            raise RenderError(stop_message)
+
+    cancel_state = {'at': 0.0}
+
+    def cancel_check():
+        if monotonic() - cancel_state['at'] < 3:
+            return None
+        cancel_state['at'] = monotonic()
+        with app.state.Session() as db:
+            row = db.get(Record, key)
+            if row is None or row.payload.get('lease_until') != lease:
+                return '生成任务已被更新或终止'
+            if row.payload.get('cancel_requested'):
+                return row.payload.get('cancel_message') or '任务已被终止'
+        return None
+
+    detail_state = {'at': 0.0, 'text': ''}
+
+    def write_detail(text):
+        if not text or text == detail_state['text'] or monotonic() - detail_state['at'] < 8:
+            return
+        detail_state.update(at=monotonic(), text=text)
+        with app.state.Session.begin() as db:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            row = db.get(Record, key)
+            if row is not None and row.payload.get('lease_until') == lease:
+                row.payload = {**row.payload, 'render_detail': text}
                 row.updated_at = now()
 
     def checkpoint(phase, state, task_id):
@@ -2568,6 +2719,8 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
         _ACTIVE_JOBS[key] = lease
     error = None
     cover_error = None
+    _JOB_CONTEXT.cancel_check = cancel_check
+    _JOB_CONTEXT.detail = write_detail
     try:
         if not cover_only:
             orch_path = work / 'script_orchestration.json'
@@ -2690,6 +2843,8 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
         LOG.warning('Pixel media task %s failed (%s)', key, type(exc).__name__)
         error = '视频生成遇到错误，请检查运行环境后重试'
     finally:
+        _JOB_CONTEXT.cancel_check = None
+        _JOB_CONTEXT.detail = None
         with _ACTIVE_STATE_LOCK:
             if _ACTIVE_JOBS.get(key) == lease:
                 _ACTIVE_JOBS.pop(key, None)
@@ -2701,6 +2856,8 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
         row = db.get(Record, key)
         if row.payload.get('lease_until') != lease:
             return True
+        if row.payload.get('cancel_requested'):
+            error = row.payload.get('cancel_message') or '任务已被终止'
         req_u_end = db.get(User, row.payload.get('requested_by'))
         end_frame_cfg, _, end_frame_source = effective_chanjing_settings(
             db, req_u_end, app.state.secrets, agent=agent,
@@ -2719,7 +2876,10 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
             error = '生成期间稿件版本、权限或配置已变化，请重新提交'
         elif row.payload.get('reference_digest') and not matching_reference(app, db, row):
             error = '个人参考音频已删除或更换，请重新提交'
+        if row.payload.get('cancel_requested'):
+            error = row.payload.get('cancel_message') or '任务已被终止'
         if error:
+            row.payload = {k: v for k, v in row.payload.items() if k not in ('render_detail', 'cancel_requested', 'cancel_message', 'cancel_by')}
             fail_job(row, work, error)
         else:
             render_meta = {}
@@ -2760,6 +2920,7 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                                'cover_source': None if cover_error else 'image_api'}
             elif extra_meta:
                 row.payload = {**row.payload, **extra_meta}
+            row.payload = {k: v for k, v in row.payload.items() if k != 'render_detail'}
             finish(row, 'ready')
     if credits_svc is not None and active_credits_op_id:
         credits_svc.settle_by_op_id(

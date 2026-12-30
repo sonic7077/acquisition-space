@@ -61,6 +61,20 @@ type PixelJob = {
   queue_lane?: "cloud" | "local";
   queue_running?: number | null;
   queue_capacity?: number | null;
+  queue_waiting_ahead?: number | null;
+  queue_blocker?: {
+    id: string;
+    status?: string;
+    progress?: number;
+    detail?: string;
+    mine?: boolean;
+    owner_name?: string;
+    title?: string;
+  } | null;
+  queue_can_cancel_blocker?: boolean;
+  can_cancel?: boolean;
+  render_detail?: string;
+  cancel_requested?: boolean;
 };
 type Variant = { id: string; name: string; description: string; available?: boolean; demo_url?: string; aspect?: string };
 type Scheme = {
@@ -271,17 +285,24 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const progressStage = (() => {
     if (!job || !(job.status in stage)) return undefined;
     if (job.status === "queued") {
-      const ahead = typeof job.queue_ahead === "number" ? job.queue_ahead : null;
-      const pos = typeof job.queue_position === "number" ? job.queue_position : null;
-      if (ahead !== null && ahead > 0) {
-        return `排队中 · 前方还有 ${ahead} 个任务`;
+      const waiting = typeof job.queue_waiting_ahead === "number"
+        ? job.queue_waiting_ahead
+        : (typeof job.queue_position === "number" ? Math.max(0, job.queue_position - 1) : 0);
+      const blocker = job.queue_blocker;
+      const blockerText = blocker
+        ? `当前渲染中的任务进度 ${Math.max(0, Math.min(100, Math.round(blocker.progress ?? 0)))}%`
+        : "";
+      if (waiting > 0) {
+        return `排队中 · 前面还有 ${waiting} 个排队任务${blockerText ? `（${blockerText}）` : ""}`;
       }
-      if (pos !== null && pos > 1) {
-        return `排队中 · 前方还有 ${pos - 1} 个任务`;
+      if (blocker) {
+        return `排队第 1 位 · 等待当前渲染任务完成（对方进度 ${Math.max(0, Math.min(100, Math.round(blocker.progress ?? 0)))}%）`;
       }
       return "排队中 · 即将开始";
     }
-    return stage[job.status as keyof typeof stage];
+    if (job.cancel_requested) return "正在终止任务";
+    const base = stage[job.status as keyof typeof stage];
+    return job.render_detail ? `${base}（${job.render_detail}）` : base;
   })();
 
   const schemes = config?.schemes ?? fallbackSchemes;
@@ -638,6 +659,26 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     setBusy(true);
     try {
       setJob(await post(`/assets/pixel/${job.id}/recover`, {}) as PixelJob);
+    } catch (failure) {
+      setError(getError(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancelJob(targetId: string, confirmText: string) {
+    if (busy || !window.confirm(confirmText)) return;
+    setError("");
+    setBusy(true);
+    try {
+      const result = await post(`/assets/pixel/${targetId}/cancel`, {}) as PixelJob;
+      if (job && targetId === job.id) {
+        setJob(result);
+      } else {
+        const refreshed = await api<JobState>(query);
+        setJob(refreshed.job);
+        setPrevious(refreshed.previous);
+      }
     } catch (failure) {
       setError(getError(failure));
     } finally {
@@ -1375,8 +1416,12 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     />}
     {job && progressStage && (() => {
       const percent = Math.max(0, Math.min(100, Math.round(job.progress ?? 0)));
+      const blocker = job.status === "queued" ? job.queue_blocker : null;
       const laneHint = job.status === "queued" && typeof job.queue_position === "number"
-        ? `${job.queue_lane === "cloud" ? `云端数字人通道（${job.queue_capacity ?? 5} 并发）` : "本机渲染通道"} · 当前排第 ${job.queue_position} 位${typeof job.queue_running === "number" && job.queue_running > 0 ? `（${job.queue_running} 个任务执行中）` : ""}`
+        ? `${job.queue_lane === "cloud" ? `云端数字人通道（${job.queue_capacity ?? 5} 并发）` : "本机渲染通道（同一时间渲染 1 个任务）"} · 排队第 ${job.queue_position} 位${typeof job.queue_running === "number" && job.queue_running > 0 ? ` · ${job.queue_running} 个任务渲染中` : ""}`
+        : "";
+      const blockerOwner = blocker && (blocker.owner_name || blocker.title)
+        ? `占用任务：${blocker.owner_name || "未知用户"}${blocker.title ? `「${blocker.title}」` : ""} · ${Math.round(blocker.progress ?? 0)}%${blocker.detail ? ` · ${blocker.detail}` : ""}`
         : "";
       return <div className="pixel-media-progress">
         <div className="pixel-media-progress-head">
@@ -1385,6 +1430,17 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         </div>
         <progress max={100} value={percent} aria-label="视频生成进度" aria-valuetext={`${progressStage} ${percent}%`} />
         {laneHint && <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{laneHint}</p>}
+        {blockerOwner && <p className="muted" style={{ marginTop: 4, fontSize: 12 }}>{blockerOwner}</p>}
+        {(job.can_cancel || (blocker && job.queue_can_cancel_blocker && !blocker.mine)) && <div className="button-row" style={{ marginTop: 8, justifyContent: "flex-end" }}>
+          {blocker && job.queue_can_cancel_blocker && !blocker.mine && <button type="button" className="danger" disabled={busy}
+            onClick={() => void cancelJob(blocker.id, `确定终止正在占用渲染通道的任务${blocker.title ? `「${blocker.title}」` : ""}吗？对方需要重新提交生成。`)}>
+            终止占用任务
+          </button>}
+          {job.can_cancel && !job.cancel_requested && <button type="button" disabled={busy}
+            onClick={() => void cancelJob(job.id, job.status === "queued" ? "确定取消排队吗？" : "确定终止当前生成任务吗？已生成的进度不会保留。")}>
+            {job.status === "queued" ? "取消排队" : "终止任务"}
+          </button>}
+        </div>}
       </div>;
     })()}
     {preview && <div className="pixel-media-result">
