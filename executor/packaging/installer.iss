@@ -21,6 +21,7 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
+RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -47,3 +48,84 @@ Filename: "{app}\AcquisitionAgent.exe"; Description: "启动获客空间本机�
 [UninstallRun]
 ; Full cleanup of BOTH GUI app and any legacy CLI scheduled task, state dir, and user env vars (never touches ~/.vcat)
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\uninstall_cleanup.ps1"""; Flags: runhidden waituntilterminated
+
+[Code]
+function IsFileLockedForWrite(const FilePath: String): Boolean;
+var
+  Stream: TFileStream;
+begin
+  Result := False;
+  if not FileExists(FilePath) then
+    Exit;
+  try
+    Stream := TFileStream.Create(FilePath, fmOpenReadWrite);
+    Stream.Free;
+  except
+    Result := True;
+  end;
+end;
+
+function StopRunningAgentAndWait(const TargetExe: String): Boolean;
+var
+  ResultCode: Integer;
+  Attempt: Integer;
+  StillRunning: Boolean;
+begin
+  Result := True;
+  StillRunning := False;
+
+  { Proactively stop any running AcquisitionAgent.exe (and child processes) before Inno Setup
+    runs Restart Manager / file replacement, because the pystray tray app does not respond to
+    WM_CLOSE / Restart Manager shutdown signals. }
+  for Attempt := 1 to 20 do
+  begin
+    ResultCode := -1;
+    if Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM AcquisitionAgent.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    begin
+      { taskkill exit code 128 = process not found; 0 = terminated successfully }
+      StillRunning := (ResultCode <> 128);
+      if (ResultCode = 128) and (not IsFileLockedForWrite(TargetExe)) then
+      begin
+        Result := True;
+        Exit;
+      end;
+    end
+    else
+    begin
+      { Fallback if taskkill invocation itself failed: rely on file-lock check }
+      if not IsFileLockedForWrite(TargetExe) then
+      begin
+        Result := True;
+        Exit;
+      end;
+    end;
+    Sleep(250);
+  end;
+
+  if IsFileLockedForWrite(TargetExe) or StillRunning then
+    Result := False;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  TargetExe: String;
+begin
+  Result := '';
+  TargetExe := AddBackslash(ExpandConstant('{app}')) + 'AcquisitionAgent.exe';
+  if not StopRunningAgentAndWait(TargetExe) then
+  begin
+    Result :=
+      '无法自动关闭正在运行的「获客空间本机执行端」(AcquisitionAgent.exe)，或目标文件仍被占用：' + #13#10 +
+      TargetExe + #13#10#13#10 +
+      '请先在右下角系统托盘右键退出「获客空间执行端」，或在任务管理器中结束所有 AcquisitionAgent.exe 进程（如被杀毒软件锁定请暂时放行），然后再重新运行安装程序。';
+  end;
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  TargetExe: String;
+begin
+  TargetExe := AddBackslash(ExpandConstant('{app}')) + 'AcquisitionAgent.exe';
+  StopRunningAgentAndWait(TargetExe);
+  Result := True;
+end;

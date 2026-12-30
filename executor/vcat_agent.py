@@ -1064,6 +1064,7 @@ def build_detached_uninstall_script(
     *,
     os_platform: str | None = None,
     delay_sec: float = 1.5,
+    app_dir: Path | str | None = None,
 ) -> tuple[str, str]:
     """Build a standalone detached uninstall script that cleans BOTH gui_app and legacy CLI installs.
 
@@ -1075,24 +1076,65 @@ def build_detached_uninstall_script(
 
     if plat.startswith("win"):
         q_state = str(safe_state).replace("'", "''")
+        detected_app_dir = ""
+        if app_dir is not None and str(app_dir).strip():
+            detected_app_dir = str(app_dir).strip()
+        elif getattr(sys, "frozen", False) and platform.system().strip().lower().startswith("win"):
+            try:
+                detected_app_dir = str(Path(sys.executable).resolve().parent)
+            except Exception:
+                detected_app_dir = ""
+        q_detected_app_dir = detected_app_dir.replace("'", "''")
         script = f"""$ErrorActionPreference = "SilentlyContinue"
 Start-Sleep -Seconds {int(round(delay))}
 $StateDir = '{q_state}'
-$AppDir = Join-Path $env:LOCALAPPDATA "AcquisitionAgent"
+$DetectedAppDir = '{q_detected_app_dir}'
+$DefaultAppDir = Join-Path $env:LOCALAPPDATA "AcquisitionAgent"
 
 Unregister-ScheduledTask -TaskName "AcquisitionVcatAgent" -Confirm:$false -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "AcquisitionAgent" -ErrorAction SilentlyContinue
 Remove-Item -Path "HKCU:\\Software\\Classes\\acq-vcat-agent" -Recurse -Force -ErrorAction SilentlyContinue
 
+& "$env:SystemRoot\\System32\\taskkill.exe" /F /IM AcquisitionAgent.exe /T 2>$null | Out-Null
 Get-Process -Name "AcquisitionAgent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%vcat_agent.py%' OR CommandLine LIKE '%start-agent.cmd%'" -ErrorAction SilentlyContinue | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
 Start-Sleep -Seconds 1
 
-$Unins = Join-Path $AppDir "unins000.exe"
-if (Test-Path $Unins) {{
-  Start-Process -FilePath $Unins -ArgumentList "/VERYSILENT /NORESTART /SUPPRESSMSGBOXES" -Wait -ErrorAction SilentlyContinue
+$AppDirs = New-Object System.Collections.Generic.List[string]
+foreach ($regPath in @(
+  "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{8E9F4A5C-2A1D-4E53-9B93-3B61C632E8F1}}_is1",
+  "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{{8E9F4A5C-2A1D-4E53-9B93-3B61C632E8F1}}_is1"
+)) {{
+  $props = Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue
+  if ($props -and $props.InstallLocation) {{
+    $loc = ($props.InstallLocation.ToString().Trim().Trim('"').TrimEnd('\\'))
+    if ($loc) {{ $AppDirs.Add($loc) }}
+  }}
+  if ($props -and $props.UninstallString) {{
+    $uninsRaw = ($props.UninstallString.ToString().Trim().Trim('"'))
+    if ($uninsRaw) {{
+      $uninsDir = Split-Path -Parent $uninsRaw
+      if ($uninsDir) {{ $AppDirs.Add($uninsDir.TrimEnd('\\')) }}
+    }}
+  }}
 }}
-if (Test-Path $AppDir) {{ Remove-Item -Path $AppDir -Recurse -Force -ErrorAction SilentlyContinue }}
+if ($DetectedAppDir) {{ $AppDirs.Add($DetectedAppDir.Trim().Trim('"').TrimEnd('\\')) }}
+if ($DefaultAppDir) {{ $AppDirs.Add($DefaultAppDir.TrimEnd('\\')) }}
+
+$SeenDirs = @{{}}
+foreach ($dir in $AppDirs) {{
+  if (-not $dir) {{ continue }}
+  $key = $dir.ToLowerInvariant()
+  if ($SeenDirs.ContainsKey($key)) {{ continue }}
+  $SeenDirs[$key] = $true
+  $Unins = Join-Path $dir "unins000.exe"
+  if (Test-Path $Unins) {{
+    Start-Process -FilePath $Unins -ArgumentList "/VERYSILENT /NORESTART /SUPPRESSMSGBOXES" -Wait -ErrorAction SilentlyContinue
+  }}
+  if ((Test-Path $dir) -and ((Split-Path -Leaf $dir) -ieq "AcquisitionAgent")) {{
+    Remove-Item -Path $dir -Recurse -Force -ErrorAction SilentlyContinue
+  }}
+}}
 if ($StateDir -and (Test-Path $StateDir)) {{ Remove-Item -Path $StateDir -Recurse -Force -ErrorAction SilentlyContinue }}
 
 foreach ($k in @("ACQ_VCAT_AGENT_HOME", "ACQ_VCAT_AGENT_BIN", "ACQ_VCAT_AGENT_PYTHON", "VCAT_SERVER_URL")) {{
