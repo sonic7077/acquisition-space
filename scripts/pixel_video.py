@@ -22,12 +22,24 @@ import wave
 from PIL import Image, ImageDraw
 
 if __package__:
-    from .jaycen_bridge import jaycen_ready, render_jaycen_scene_lo
+    from .jaycen_bridge import (
+        apply_jaycen_hi,
+        jaycen_ready,
+        render_jaycen_frame,
+        render_jaycen_scene_lo,
+        run_jaycen_qa_check,
+    )
     from .video_schemes import normalize_aspect_ratio, render_options, split_emphasis_terms
     from .video_story import _enrich_beat, prepare_storyboard
     from .video_validation import verify_render
 else:
-    from jaycen_bridge import jaycen_ready, render_jaycen_scene_lo
+    from jaycen_bridge import (
+        apply_jaycen_hi,
+        jaycen_ready,
+        render_jaycen_frame,
+        render_jaycen_scene_lo,
+        run_jaycen_qa_check,
+    )
     from video_schemes import normalize_aspect_ratio, render_options, split_emphasis_terms
     from video_story import _enrich_beat, prepare_storyboard
     from video_validation import verify_render
@@ -847,12 +859,17 @@ def _draw_gold_namecard(px, canvas, persona: dict | None, t: float) -> int:
     return x1
 
 
-def draw_variant_chrome(px, canvas, variant, accent, part, parts, t, beat_start, trigger, focus, head_img, persona=None):
+def draw_variant_chrome(px, canvas, variant, accent, part, parts, t, beat_start, trigger, focus, head_img, persona=None, *, jaycen_v5=False):
     """Draw clean variant-distinct HUD chrome + persistent top-left gold boss namecard (zero scanlines, zero overlap)."""
     draw = ImageDraw.Draw(canvas)
     landscape = px.W > px.H
     namecard_right = _draw_gold_namecard(px, canvas, persona, t)
     has_card = namecard_right > 0
+
+    # Jaycen v5 16:9 rule: NO forbidden top-right STAGE/SCORE/LV badges or intrusive full-width top bars!
+    # Keep only the persistent top-left gold boss namecard (and collapsing chapter chip drawn by Video.frame).
+    if landscape and jaycen_v5:
+        return
 
     if variant == 'console':
         if landscape:
@@ -993,6 +1010,8 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
             finally:
                 px.LW, px.LH = orig_dims
 
+        last_jc = [None]
+
         def low(t):
             nonlocal progress
             next_progress = int((20 + 68 * t / max(0.1, duration)) // 5) * 5
@@ -1000,7 +1019,7 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                 progress = next_progress
                 print(f'PROGRESS {progress}', flush=True)
 
-            # Journey uses real official SideScroll scrolling world!
+            # Journey uses real official SideScroll scrolling world when Jaycen v5 is unavailable
             if sidescroll is not None:
                 orig_dims = (px.LW, px.LH)
                 px.LW, px.LH = 480, 270
@@ -1013,16 +1032,19 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                     px.LW, px.LH = orig_dims
                 return _tint_and_fit_bg(px, raw_frame, variant, palette)
 
-            # Upgraded 16:9 path: harness Jaycen v5.0 (hongguo_kit / scene_kit / chart_kit / motion_kit / film_kit)
+            # True Jaycen v5 2-pass path for 16:9 (diegetic props + 1080p direct text + 2x punch_crop)
             if landscape and jaycen_ready():
-                jc_img = render_jaycen_scene_lo(
+                bundle = render_jaycen_frame(
                     variant, layout, scene_bg, t, start, end, trigger, beat, accent,
                     part=index, parts=len(enriched_beats),
+                    title=title, persona=persona, outro_line=effective_outro,
                 )
-                if jc_img is not None:
+                if bundle is not None:
                     JAYCEN_FRAME_STATS['jaycen'] += 1
-                    return jc_img
+                    last_jc[0] = (t, bundle)
+                    return bundle['lo']
                 JAYCEN_FRAME_STATS['fallback'] += 1
+            last_jc[0] = None
 
             image = background.copy()
             draw_lo = ImageDraw.Draw(image)
@@ -1084,6 +1106,25 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
             cx = px.W // 2
             if t >= trigger:
                 px.sfx_at(trigger, sound)
+
+            # True Jaycen v5 16:9 high pass: crisp 1080p diegetic text + FK big_label + boss gold namecard only!
+            # ZERO floating legacy black PPT boxes and ZERO forbidden STAGE/SCORE corner badges.
+            if landscape and jaycen_ready():
+                cached = last_jc[0]
+                bundle = cached[1] if (cached is not None and abs(cached[0] - t) < 1e-4) else None
+                if bundle is None:
+                    bundle = render_jaycen_frame(
+                        variant, layout, scene_bg, t, start, end, trigger, beat, accent,
+                        part=index, parts=len(enriched_beats),
+                        title=title, persona=persona, outro_line=effective_outro,
+                    )
+                if bundle is not None:
+                    apply_jaycen_hi(canvas, bundle, t)
+                    draw_variant_chrome(
+                        px, canvas, variant, accent, index, len(enriched_beats),
+                        t, start, trigger, focus, head_img, persona=persona, jaycen_v5=True,
+                    )
+                    return
 
             if landscape:
                 if layout == 'hero':
@@ -1586,8 +1627,9 @@ def render(manifest_path: Path, skill_dir: Path):
         outro_line=spec.get('outro_line', ''),
     )
     cuts = [beat['start'] for beat in beats[1:]]
-    sub_size = (46 if options.get('large_captions') else 38) if landscape else (40 if options.get('large_captions') else 34)
-    sub_y = (px.H - 76) if landscape else 1188
+    jc_active = landscape and jaycen_ready()
+    sub_size = (60 if options.get('large_captions') else 50) if jc_active else ((46 if options.get('large_captions') else 38) if landscape else (40 if options.get('large_captions') else 34))
+    sub_y = (px.H - 70) if landscape else 1188
     sub_max_w = px.W - (220 if landscape else 72)
     output = directory / 'video.mp4'
     video = px.Video(
@@ -1601,12 +1643,30 @@ def render(manifest_path: Path, skill_dir: Path):
         bgm=options.get('music', True),
         bgm_vol=.40,
         use_vignette=False,
+        jaycen_v5_chrome=jc_active,
+        hard_cut=(jc_active and variant == 'arcade'),
+        sfx_beats=beats if jc_active else None,
+        sfx_variant=variant,
+        chapter_accent=PALETTES[palette][3],
     )
     video.sub_y, video.sub_size, video.sub_max_w = sub_y, sub_size, sub_max_w
     for _k in JAYCEN_FRAME_STATS:
         JAYCEN_FRAME_STATS[_k] = 0
     video.render()
     _write_jaycen_coverage(directory)
+    if jc_active:
+        qa_report = run_jaycen_qa_check(
+            output, duration, ffmpeg_bin=px.find_ffmpeg(), jaycen_stats=JAYCEN_FRAME_STATS,
+        )
+        meta_path = directory / 'pixel-render.json'
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding='utf-8'))
+            except Exception:
+                meta = {}
+            meta['qa'] = qa_report
+            meta['pixel_engine'] = 'jaycen-v5-full'
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
     print('PROGRESS 95', flush=True)
     verify_render(directory, 'pixel', duration, covers=not spec.get('external_covers'), aspect_ratio=aspect_ratio)
     print('PROGRESS 100', flush=True)

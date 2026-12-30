@@ -529,15 +529,36 @@ def direct_storyboard(
         if directive_rules else ''
     )
 
-    style_context = (
-        f'像素风讲解 ({variant}, 画幅 {aspect_ratio}) —— 像复古游戏通关一样用视觉隐喻讲解，'
-        '善用横版闯关(journey)、双卡对比(compare)、像素柱状图(bars)、全屏黑板推导(chalk)、'
-        '滚动数字(number)、公式拼块(formula)、双人对话气泡(dialogue)、避坑警告(warning)、奖杯总结(summary)。'
-        if scheme == 'pixel'
-        else f'蓝书动态信息图讲解 ({variant}, 16:9) —— 像高质量知识科普大片一样用结构化信息图驱动每一拍，'
-        '善用数据柱状图(bars)、对比双栏(compare)、账单/清单小票(receipt)、公式拆解(formula)、'
-        '大字跳动数字(number)、分步拆解(steps)、黑板/逻辑流(chalk)、红章避坑(warning)、总结收尾(summary)。'
-    )
+    if scheme == 'pixel':
+        if variant == 'console':
+            style_context = (
+                f'像素科技数据台 ({variant}, 画幅 {aspect_ratio}, Jaycen v3 chart_kit 真实数据驱动) —— '
+                '所有图表必须严格由口播中的真实数字驱动（严禁编造无依据数字）：出现 2 个以上数字优先 bars（填真实 value/max/value_text 驱动横/竖柱图）；'
+                '出现核心金额/百分比/年限指标用 number（填真实 metric 驱动仪表盘/环形图/滚动数字）；有计算或规则推导用 formula（驱动等式条）；'
+                '有核对条款用 steps 或 receipt；有风险误区用 warning（红框预警）。禁止把「一条/一次/两件事」等量词当 number 指标！'
+            )
+        elif variant == 'quest':
+            style_context = (
+                f'像素夜市账房与冒险图鉴 ({variant}, 画幅 {aspect_ratio}, Jaycen v2/v3 film_kit 知识装置) —— '
+                '由夜市左椅侧脸主角与右椅黑团配合知识装置讲透规则：双方案抉择用 compare（A/B 选项手型点选 + 划叉）；'
+                '避坑红线用 warning（红章警示弹窗）；分步与核对用 steps / receipt（任务清单 + 解锁保险柜）；'
+                '规则与流程用 formula / chalk（隐藏规则翻牌 + 三问卡）；长周期规划用 journey（时间账日历 + 解锁层匾额）；'
+                '关键数字用 bars / number（顶部资源条 + 纸面图表）；结尾用 summary（概念金句收藏卡）。'
+            )
+        else:
+            style_context = (
+                f'像素红果夜城表演舞台 ({variant}, 画幅 {aspect_ratio}, Jaycen v5 hongguo_kit 表演优先) —— '
+                '坚持「字落实物、表演优先、镜头固定、全片硬切、长镜 2× 特写」：文字直接刻在木牌/立牌/单据/铁牌/街铺招牌上，严禁长段落堆字；'
+                '每拍 headline 控制 6–12 字精练短句；善用红绿双立牌 PK(compare)、砸落大铜钱数字铁牌(number)、红章避坑牌(warning)、'
+                '柜台落槽步骤纸单(steps)、账房单据盖章(receipt)、三联小窗推导(chalk)、夜城街铺闯关(journey)、双人问答剧场(dialogue)。'
+                '禁止把「一条/一次/一种」等量词误判为 number 拍！'
+            )
+    else:
+        style_context = (
+            f'蓝书动态信息图讲解 ({variant}, 16:9) —— 像高质量知识科普大片一样用结构化信息图驱动每一拍，'
+            '善用数据柱状图(bars)、对比双栏(compare)、账单/清单小票(receipt)、公式拆解(formula)、'
+            '大字跳动数字(number)、分步拆解(steps)、黑板/逻辑流(chalk)、红章避坑(warning)、总结收尾(summary)。'
+        )
 
     caption_rows = [
         {'idx': i, 'start': round(float(c[0]), 2), 'end': round(float(c[1]), 2), 'text': str(c[2])}

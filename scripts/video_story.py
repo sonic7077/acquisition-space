@@ -24,16 +24,24 @@ MOTIFS = {
     'map': r'路线|路径|下一步|流程|顺序|方向|选择|入口|出口|方案|策略|攻略|规划',
     'light': r'想法|发现|学习|理解|记住|注意|原理|解释|问题|重点',
 }
-QUANTITY_UNIT = r'(?:个百分点|[万亿千]元|小时|分钟|个月|[%％万亿千元岁年天倍人件条项步次])'
+# Quantitative metric units (money, age, percent, time, scale) vs small rhetorical quantifiers (条/次/件/种/步/项/个/份)
+METRIC_UNIT = r'(?:个百分点|万元|亿元|千元|万块|千块|个月|小时|分钟|[%％万亿千元块岁年天倍])'
+LARGE_COUNT_UNIT = r'(?:人|件|条|项|步|次|份|种|家)'
+QUANTITY_UNIT = rf'(?:{METRIC_UNIT}|[人件条项步次])'
 KINDS = {
     'compare': r'对比|比较|区别|差别|相比|两种|一个是|还是|不同|一边|而是|而非|不如',
     'steps': r'首先|第一|第二|第三|第四|第五|其次|再看|再对照|下一步|先.{1,12}[，、]?再|步骤|依次|流程|做[一二两三四五\d]+件事|[一二两三四五\d]+种结论|第[一二三四五六七八九十\d]+[步点条项种]',
     'warning': r'别忘|别误|一定要|注意|陷阱|误区|避免|不能|并不|不要|千万|风险|避坑|限制|免责|拒赔|警惕',
-    'number': rf'(?:\d+(?:\.\d+)?|[零一二两三四五六七八九十百千万亿]+)\s*{QUANTITY_UNIT}',
+    'number': rf'(?:百分之[一二两三四五六七八九十百\d.]+|(?:\d+(?:\.\d+)?|[零一二两三四五六七八九十百千万亿]+)\s*{METRIC_UNIT}|(?:\d{{2,}}|[四五六七八九十百千万亿][零一二两三四五六七八九十百千万亿]*)\s*{LARGE_COUNT_UNIT})',
 }
 NUMBER_RE = re.compile(
-    r'(\d+(?:[.,]\d+)?)\s*(个百分点|万元|亿元|千元|万|亿|元|%|％|倍|个月|天|月|年|岁|次|项|条|步|件|小时|分钟)'
+    r'(\d+(?:[.,]\d+)?)\s*(个百分点|万元|亿元|千元|万块|千块|万|亿|元|块|%|％|倍|个月|天|月|年|岁|小时|分钟|次|项|条|步|件|人|份)'
 )
+CN_METRIC_RE = re.compile(
+    r'(?:百分之([一二两三四五六七八九十百\d.]+)|([一二两三四五六七八九十百千万亿]+)\s*(个百分点|万元|亿元|千元|万块|千块|万|亿|元|块|倍|个月|天|年|岁|小时|分钟))'
+)
+RHETORICAL_QUANTIFIER_UNITS = {'次', '项', '条', '步', '件', '人', '份', '种', '个'}
+RHETORICAL_ORDINAL_PREFIX_RE = re.compile(r'第\s*$')
 FORMULA_RE = re.compile(r'等于|减去|加上|除以|乘以|公式|计算|缺口|占比|换算|取决于|本质上就是')
 JOURNEY_RE = re.compile(r'从.+到|一步步|阶段|成长|过程|路径|规划|长远|未来|升级|闯关|突破|历程')
 DIALOGUE_RE = re.compile(r'有人问|很多人问|客户问|经常被问|你可能会想|不少朋友|大家常问|为什么.+呢|真的吗')
@@ -357,14 +365,113 @@ def cue_time(group, offset, cue):
     return group[-1][0]
 
 
+def _parse_cn_numeral(token: str) -> float | None:
+    """Convert common spoken Chinese numerals (e.g. 十九, 六百, 五十, 两千, 一万三) to numeric values."""
+    s = str(token or '').strip()
+    if not s:
+        return None
+    try:
+        return float(s.replace(',', ''))
+    except ValueError:
+        pass
+    digits = {'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+    units = {'十': 10, '百': 100, '千': 1000, '万': 10000, '亿': 100000000}
+    total = 0
+    section = 0
+    cur = 0
+    for ch in s:
+        if ch in digits:
+            cur = digits[ch]
+        elif ch in units:
+            u = units[ch]
+            if u >= 10000:
+                section = (section + (cur or (1 if section == 0 else 0))) * u
+                total += section
+                section = 0
+                cur = 0
+            else:
+                if cur == 0 and u == 10 and section == 0 and total == 0:
+                    cur = 1
+                section += cur * u
+                cur = 0
+        else:
+            return None
+    val = total + section + cur
+    return float(val) if val > 0 else None
+
+
+def _find_real_metrics(text: str) -> list[dict]:
+    """Find genuine quantitative metrics (Arabic or Chinese numerals), filtering out rhetorical quantifiers like 一条/一次/两件事."""
+    found: list[dict] = []
+    occupied: list[tuple[int, int]] = []
+
+    def _overlaps(s: int, e: int) -> bool:
+        return any(not (e <= os_ or s >= oe) for os_, oe in occupied)
+
+    for m in NUMBER_RE.finditer(text):
+        s, e = m.start(), m.end()
+        unit = m.group(2)
+        try:
+            val = float(m.group(1).replace(',', ''))
+        except ValueError:
+            continue
+        # Reject ordinals (第1条) and small rhetorical quantifiers (1条/2次/3步/1件)
+        if RHETORICAL_ORDINAL_PREFIX_RE.search(text[max(0, s - 2):s]):
+            continue
+        if unit in RHETORICAL_QUANTIFIER_UNITS and val <= 5:
+            continue
+        if unit == '年' and val <= 1 and re.search(r'[这那每]$', text[max(0, s - 1):s]):
+            continue
+        num_val: int | float = int(val) if val.is_integer() else val
+        occupied.append((s, e))
+        found.append({
+            'start': s,
+            'end': e,
+            'value': num_val,
+            'unit': unit,
+            'display': m.group(0).strip(),
+        })
+
+    for m in CN_METRIC_RE.finditer(text):
+        s, e = m.start(), m.end()
+        if _overlaps(s, e):
+            continue
+        if RHETORICAL_ORDINAL_PREFIX_RE.search(text[max(0, s - 2):s]):
+            continue
+        if m.group(1):
+            val = _parse_cn_numeral(m.group(1))
+            unit = '%'
+        else:
+            raw_tok, unit = m.group(2), m.group(3)
+            val = _parse_cn_numeral(raw_tok)
+            # Ignore generic time/rhetorical phrases like 一年/一天/一岁/一个月 when preceded by 每/这/那/有/过
+            if val is not None and val <= 1 and unit in ('年', '天', '个月') and re.search(r'[这那每过]$', text[max(0, s - 1):s]):
+                continue
+        if val is None or val <= 0:
+            continue
+        num_val = int(val) if float(val).is_integer() else round(val, 2)
+        occupied.append((s, e))
+        disp = f'{num_val}{unit}'
+        found.append({
+            'start': s,
+            'end': e,
+            'value': num_val,
+            'unit': unit,
+            'display': disp,
+        })
+
+    found.sort(key=lambda item: item['start'])
+    return found
+
+
 def _pick_keywords(text: str, cue: str, *, limit: int = 3) -> list[str]:
     found: list[str] = []
     if cue and cue in text and len(cue) >= 2:
         found.append(cue)
-    for m in NUMBER_RE.finditer(text):
-        tok = m.group(0).strip()
-        if tok and tok not in found:
-            found.append(tok)
+    for item in _find_real_metrics(text):
+        raw_tok = text[item['start']:item['end']].strip()
+        if raw_tok and raw_tok not in found:
+            found.append(raw_tok)
     for pattern in MOTIFS.values():
         for m in re.finditer(pattern, text):
             tok = m.group(0).strip()
@@ -380,15 +487,15 @@ def _pick_layout(text: str, kind: str, index: int, total: int, prev_layout: str)
         return 'hero'
     if kind == 'close':
         return 'summary'
-    nums = list(NUMBER_RE.finditer(text))
-    if len(nums) >= 2:
+    if FORMULA_RE.search(text) and prev_layout != 'formula':
+        return 'formula'
+    real_nums = _find_real_metrics(text)
+    if len(real_nums) >= 2:
         return 'bars'
-    if kind == 'number':
+    if kind == 'number' and real_nums:
         return 'number'
     if kind == 'warning':
         return 'warning'
-    if FORMULA_RE.search(text) and prev_layout != 'formula':
-        return 'formula'
     if kind == 'compare':
         return 'dialogue' if (DIALOGUE_RE.search(text) and prev_layout == 'compare') else 'compare'
     if kind == 'steps':
@@ -409,30 +516,38 @@ def _pick_layout(text: str, kind: str, index: int, total: int, prev_layout: str)
 
 
 def _extract_compare(text: str, label: str) -> dict:
-    pivot = re.search(r'(?:对比|比较|相比|而是|而非|还是|不如|但是|不过|反过来|和(?=.{2,}))', text)
-    if pivot:
-        left_clauses = _extract_clauses(text[:pivot.start()])
-        right_clauses = _extract_clauses(text[pivot.end():])
-        left_body = (left_clauses[-1] if left_clauses else '常规认知')[:22]
+    clauses = _extract_clauses(text)
+    # Handle leading "相比A，B..." structure so A goes on LEFT (mistake) and B goes on RIGHT (solution)!
+    lead_m = re.match(r'^\s*(?:相比之下|相比|对比|与其|比起)\s*([^，。！？；：]+)[，。！？；：]+(.+)$', text)
+    if lead_m:
+        left_body = lead_m.group(1).strip()[:22]
+        right_clauses = _extract_clauses(lead_m.group(2))
         right_body = (right_clauses[0] if right_clauses else label)[:22]
+        verdict = (right_clauses[1] if len(right_clauses) > 1 else right_body)[:14]
     else:
-        clauses = _extract_clauses(text)
-        left_body = (clauses[0] if clauses else '常见做法')[:22]
-        right_body = (clauses[1] if len(clauses) > 1 else '核心关键点')[:22]
+        pivot = re.search(r'(?:对比|比较|相比|而是|而非|还是|不如|但是|不过|反过来|和(?=.{2,}))', text)
+        if pivot and pivot.start() >= 3:
+            left_clauses = _extract_clauses(text[:pivot.start()])
+            right_clauses = _extract_clauses(text[pivot.end():])
+            left_body = (left_clauses[-1] if left_clauses else '常规认知')[:22]
+            right_body = (right_clauses[0] if right_clauses else label)[:22]
+        else:
+            left_body = (clauses[0] if clauses else '常见做法')[:22]
+            right_body = (clauses[1] if len(clauses) > 1 else '核心关键点')[:22]
+        verdict = (clauses[-1] if len(clauses) >= 3 else label)[:14]
     # Prevent duplicate left/right copy in VS cards
     if left_body == right_body or (len(left_body) >= 6 and (left_body[:6] == right_body[:6])):
-        clauses = _extract_clauses(text)
         if len(clauses) >= 2:
             left_body = clauses[0][:22]
             right_body = clauses[-1][:22]
         else:
             right_body = '按条款与实际核对'
     return {
-        'left_title': '常见情况',
+        'left_title': '常见误区',
         'left_body': left_body,
-        'right_title': '关键做法',
+        'right_title': '正确做法',
         'right_body': right_body,
-        'verdict': label[:14],
+        'verdict': verdict,
     }
 
 
@@ -511,45 +626,53 @@ def _extract_steps(text: str, label: str, *, start_num: int = 1, group_rows: lis
 
 
 def _extract_metric(text: str, cue: str, label: str) -> dict:
-    m = NUMBER_RE.search(text)
-    if m:
-        raw_num = m.group(1).replace(',', '')
-        try:
-            val: int | float = float(raw_num)
-            if val.is_integer():
-                val = int(val)
-        except ValueError:
-            val = 100
+    metrics = _find_real_metrics(text)
+    if metrics:
+        first = metrics[0]
         return {
-            'value': val,
+            'value': first['value'],
             'prefix': '',
-            'unit': m.group(2),
-            'display': m.group(0).strip(),
+            'unit': first['unit'],
+            'display': first['display'],
             'caption': label[:18],
         }
-    return {'value': 3, 'prefix': '', 'unit': '', 'display': cue[:12] or label[:10], 'caption': label[:18]}
+    return {'value': 0, 'prefix': '', 'unit': '', 'display': label[:10] or cue[:10], 'caption': label[:18]}
+
+
+def _clean_bar_label(prefix: str, unit: str, idx: int) -> str:
+    """Extract a crisp 2-6 char label immediately preceding a numeric metric."""
+    seg = re.split(r'[，。！？；：、,.!?;:\s]+', prefix)[-1].strip()
+    seg = re.sub(r'^(?:很多人|结果|但是|不过|其实|还有|另外|而且|甚至|以后|之后|只看|只要|直接|更要|大概|大约|最高|最低|保费|价格|涨到|交到|要交|需要)+', '', seg)
+    seg = re.sub(r'(?:只要|直接涨到|直接|涨到|更要|要交|交到|最多|最高|最少|大概|大约|大约是|约为|达到|是|要)$', '', seg).strip()
+    if not seg or len(seg) < 2:
+        # Look one phrase earlier if stripped completely (e.g. "五十岁以后更要[1300元]")
+        parts = [p.strip() for p in re.split(r'[，。！？；：、]+', prefix) if p.strip()]
+        if parts:
+            tail = re.sub(r'^(?:很多人|结果|但是|不过|其实|只看)', '', parts[-1])
+            tail = re.sub(r'(?:直接涨到|更要|要交|涨到|只要|大概|最高)$', '', tail).strip()
+            seg = tail[-6:] if tail else f'指标{idx + 1}'
+        else:
+            seg = f'指标{idx + 1}'
+    return seg[:6]
 
 
 def _extract_bars(text: str, label: str) -> list[dict]:
-    nums = list(NUMBER_RE.finditer(text))
+    metrics = _find_real_metrics(text)
+    # Prefer same-family monetary metrics when >=2 monetary values exist so age (50岁) doesn't pollute a RMB bar chart!
+    money_units = {'元', '块', '万元', '亿元', '千元', '万块', '千块', '万', '亿'}
+    money_metrics = [m for m in metrics if m['unit'] in money_units]
+    chosen = money_metrics if len(money_metrics) >= 2 else metrics
     rows: list[dict] = []
-    if len(nums) >= 2:
-        vals: list[float] = []
-        for m in nums[:4]:
-            try:
-                v = max(1.0, float(m.group(1).replace(',', '')))
-            except ValueError:
-                v = 50.0
-            vals.append(v)
+    if len(chosen) >= 2:
+        vals = [max(1.0, float(m['value'])) for m in chosen[:4]]
         mx = max(vals) or 100.0
-        for idx, (m, v) in enumerate(zip(nums[:4], vals)):
-            before = _extract_clauses(text[max(0, m.start() - 14):m.start()])
-            row_label = (before[-1][-8:] if before else f'指标 {idx + 1}')
+        for idx, (m, v) in enumerate(zip(chosen[:4], vals)):
+            row_label = _clean_bar_label(text[max(0, m['start'] - 16):m['start']], m['unit'], idx)
             rows.append({
                 'label': row_label,
                 'value': round(v, 2),
                 'max': round(mx * 1.15, 2),
-                'value_text': m.group(0).strip(),
+                'value_text': m['display'],
                 'tone': 'accent' if v == mx else ('ok' if idx == 1 else 'default'),
             })
         return rows

@@ -202,3 +202,148 @@ def test_flat_v2_compact_acts_sanitizer_and_safe_closeup_cameras():
     nb_wide = plan["shots"][4]
     assert nb_wide["overlays"][0]["kind"] == "huazi"
     assert nb_wide["overlays"][0]["x"] < 550
+
+
+def test_jaycen_v5_all_variants_all_12_layouts_zero_fallback_and_2x_punch():
+    """Verify all 3 pixel variants x all 12 layouts render cleanly with zero fallback (incl. arcade/warning stamp_mark)
+    and that arcade triggers 2x punch_crop closeup on long beats."""
+    from PIL import Image
+    from scripts import pixel_video
+
+    sample_beat = {
+        "start": 0.0,
+        "end": 6.5,
+        "cue_at": 1.8,
+        "headline": "结节投保核心核对",
+        "label": "结节投保核对",
+        "subline": "先看分级再核对条款免责",
+        "stamp": "避坑",
+        "callout": "千万别漏看除外责任条款",
+        "text": "月缴十九块保额六百万，先看结节分级再对照条款免责。",
+        "keywords": ["结节", "免责"],
+        "compare": {
+            "left_title": "盲目买低价",
+            "left_body": "只看首月19块忽略续保条款",
+            "right_title": "按分级核保",
+            "right_body": "对照体检分级看清保证续保",
+            "verdict": "条款比首月价更关键",
+        },
+        "bars": [
+            {"label": "首月保费", "value": 19, "max": 120, "value_text": "19块", "tone": "default"},
+            {"label": "全年保费", "value": 280, "max": 320, "value_text": "280元", "tone": "accent"},
+            {"label": "五十岁后", "value": 1300, "max": 1500, "value_text": "1300元", "tone": "warn"},
+        ],
+        "metric": {"value": 19, "prefix": "", "unit": "块", "display": "19块", "caption": "首月吸引价"},
+        "formula": {
+            "parts": [
+                {"text": "体检分级", "role": "term", "sub": "前提"},
+                {"text": "+", "role": "op", "sub": ""},
+                {"text": "条款免责", "role": "term", "sub": "核对"},
+                {"text": "=", "role": "res", "sub": "稳妥投保"},
+            ]
+        },
+        "steps": [
+            {"num": 1, "title": "查报告", "detail": "翻出近两年超声与复查单", "at": 0.4},
+            {"num": 2, "title": "核健告", "detail": "逐条如实对照健康告知", "at": 1.8},
+            {"num": 3, "title": "看续保", "detail": "确认保证续保年限与除外", "at": 3.4},
+        ],
+        "receipt": {
+            "header": "核对清单",
+            "rows": [
+                {"k": "结节分级", "v": "1-2级优先"},
+                {"k": "保证续保", "v": "写进合同"},
+                {"k": "院外特药", "v": "清单核对"},
+            ],
+            "total": "逐项核清再下单",
+        },
+        "flow": ["看体检分级", "查健康告知", "核免责续保"],
+        "landmarks": ["体检整理", "智能核保", "稳妥承保"],
+        "dialogue": [
+            {"speaker": "client", "text": "查出结节还能买吗？"},
+            {"speaker": "host", "text": "先看超声分级和条款"},
+        ],
+        "takeaways": ["先看结节分级", "核清保证续保", "别只盯首月价"],
+    }
+
+    layouts = (
+        "hero", "compare", "bars", "number", "formula", "steps",
+        "receipt", "warning", "chalk", "journey", "dialogue", "summary",
+    )
+    persona = {"name": "张总", "role": "家庭保障顾问"}
+
+    for variant in ("arcade", "console", "quest"):
+        for layout in layouts:
+            bundle = jaycen_bridge.render_jaycen_frame(
+                variant, layout, "city", 2.2, 0.0, 6.5, 1.8, sample_beat, (255, 190, 60),
+                part=1, parts=6, title="查出结节还能买，月缴十九块", persona=persona,
+            )
+            assert bundle is not None, f"{variant}/{layout} unexpectedly fell back!"
+            assert bundle["lo"].size == (480, 270)
+            hi = bundle["lo"].resize((1920, 1080), Image.Resampling.NEAREST)
+            jaycen_bridge.apply_jaycen_hi(hi, bundle, 2.2)
+
+    # Verify arcade 2x punch_crop activates on long beats during closeup window and stays wide outside
+    wide_b = jaycen_bridge.render_jaycen_frame(
+        "arcade", "warning", "chasm", 1.0, 0.0, 6.5, 1.8, sample_beat, (255, 190, 60), part=1, parts=6,
+    )
+    punch_b = jaycen_bridge.render_jaycen_frame(
+        "arcade", "warning", "chasm", 3.5, 0.0, 6.5, 1.8, sample_beat, (255, 190, 60), part=1, parts=6,
+    )
+    assert wide_b is not None and wide_b["punched"] is False
+    assert punch_b is not None and punch_b["punched"] is True
+
+    # Verify Jaycen v5 collapsing chapter chip collapses cleanly after 1.6s hold
+    from pathlib import Path
+    px = pixel_video.load_engine(Path(__file__).resolve().parents[2], aspect_ratio="16:9")
+    chaps = [(0.0, "开场"), (6.0, "核心规则"), (12.0, "避坑总结")]
+    bar_open = Image.new("RGBA", (1920, 1080), (0, 0, 0, 0))
+    px.chapter_bar_v5(bar_open, 0.8, chaps, duration=18.0)
+    bar_collapsed = Image.new("RGBA", (1920, 1080), (0, 0, 0, 0))
+    px.chapter_bar_v5(bar_collapsed, 2.4, chaps, duration=18.0)
+    # Full bar paints dark strip near left edge (x=80, y=24); collapsed chip leaves x=80, y=24 transparent!
+    assert bar_open.getpixel((80, 24))[3] >= 180
+    assert bar_collapsed.getpixel((80, 24))[3] == 0
+    # Center chip (x=960, y=24) stays solid in collapsed state!
+    assert bar_collapsed.getpixel((960, 24))[3] >= 180
+
+
+def test_video_story_rejects_rhetorical_quantifiers_and_parses_cn_metrics():
+    from scripts import video_story
+
+    # Rhetorical small quantifiers must NOT trigger number kind or fake metric extraction
+    for phrase in ("这一条专门给你讲清楚", "查出一次就别慌张", "今天记住两件事", "按以下三步核对条款"):
+        kind, *_ = video_story.describe(phrase)
+        assert kind != "number", f"Rhetorical phrase falsely classified as number: {phrase}"
+        assert video_story._find_real_metrics(phrase) == [], f"Unexpected metric from: {phrase}"
+
+    # Genuine Chinese & Arabic metrics must extract accurately
+    m1 = video_story._find_real_metrics("查出结节还能买，一个月只要十九块，保额最高六百万")
+    displays = [m["display"] for m in m1]
+    assert "19块" in displays
+    assert "600万" in displays
+    m2 = video_story._find_real_metrics("过了五十岁，一年要交一千三百元，续保二十年")
+    displays2 = [m["display"] for m in m2]
+    assert "50岁" in displays2
+    assert "1300元" in displays2
+    assert "20年" in displays2
+
+
+def test_jaycen_15_tone_sfx_track_audible_and_arcade_cuts_silent():
+    import numpy as np
+
+    beats = [
+        {"start": 0.0, "end": 4.0, "cue_at": 1.2, "layout": "hero"},
+        {"start": 4.0, "end": 10.0, "cue_at": 5.5, "layout": "warning"},
+        {"start": 10.0, "end": 15.0, "cue_at": 11.5, "layout": "number"},
+    ]
+    cuts = [4.0, 10.0]
+    arc_sfx = jaycen_bridge.build_jaycen_sfx_track(beats, 15.0, variant="arcade", cuts=cuts)
+    qst_sfx = jaycen_bridge.build_jaycen_sfx_track(beats, 15.0, variant="quest", cuts=cuts)
+    assert float(np.max(np.abs(arc_sfx))) >= 0.25
+    assert float(np.max(np.abs(qst_sfx))) >= 0.25
+    # Verify arcade has zero cut-whoosh right before cut at 4.0s (window 3.92..4.02s)
+    i0, i1 = int(3.92 * 44100), int(4.02 * 44100)
+    arc_cut_rms = float(np.sqrt(np.mean(arc_sfx[i0:i1] ** 2)))
+    qst_cut_rms = float(np.sqrt(np.mean(qst_sfx[i0:i1] ** 2)))
+    assert arc_cut_rms < 0.002, f"Expected silent arcade cut, got rms={arc_cut_rms:.4f}"
+    assert qst_cut_rms > 0.005, f"Expected subtle quest cut whoosh, got rms={qst_cut_rms:.4f}"

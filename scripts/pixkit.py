@@ -624,6 +624,60 @@ def chapter_bar(hi, t, chapters, start=None, end=None):
     put(hi, bar, W / 2, 22, a)
 
 
+def chapter_bar_v5(hi, t, chapters, start=None, end=None, accent=GOLD, hold=1.6, duration=None):
+    """Jaycen v5 收起式章节条：切章后亮完整顶栏 hold=1.6s，随后在 0.28s 内收成居中当前章 chip + 顶部 3px 章节色细线。"""
+    start = chapters[0][0] if start is None else start
+    if t < start or not chapters:
+        return
+    a = ease_out(prog(t, start, 0.3)) * (1 - prog(t, end, 0.35) if end else 1)
+    if a <= 0.01:
+        return
+    cur = max([i for i, (ct, _) in enumerate(chapters) if t >= ct] or [0])
+    chap_t0 = float(chapters[cur][0])
+    dt = max(0.0, t - chap_t0)
+    collapse = ease_out(prog(dt, hold, 0.28))
+
+    # Top 3px chapter-accent hairline always subtly tracks progress once collapsed
+    if collapse > 0.05:
+        line_lay = Image.new("RGBA", (W, 4), (0, 0, 0, 0))
+        ld = ImageDraw.Draw(line_lay)
+        ld.rectangle([0, 0, W, 2], fill=(16, 22, 32, int(185 * collapse * a)))
+        frac = clamp(t / max(0.1, float(duration or end or 1.0)))
+        ld.rectangle([0, 0, max(6, int(W * frac)), 2], fill=tuple(accent) + (int(240 * collapse * a),))
+        hi.alpha_composite(line_lay, (0, 0))
+
+    # Full chapter bar fades out smoothly during collapse
+    full_alpha = a * (1.0 - collapse)
+    if full_alpha > 0.02:
+        bar = Image.new("RGBA", (W, 48), (6, 10, 16, 224))
+        seg = W // len(chapters)
+        d = ImageDraw.Draw(bar)
+        d.line([(0, 47), (W, 47)], fill=tuple(accent) + (90,))
+        for i, (_, name) in enumerate(chapters):
+            on = i == cur
+            if on:
+                d.rectangle([i * seg + 14, 42, (i + 1) * seg - 14, 46], fill=tuple(accent) + (255,))
+            im = txt(name, 26, (252, 248, 238) if on else (136, 146, 160), stroke=0)
+            bar.alpha_composite(im, (i * seg + (seg - im.width) // 2, (42 - im.height) // 2))
+            if i > 0:
+                d.line([(i * seg, 13), (i * seg, 33)], fill=(68, 78, 92, 160))
+        put(hi, bar, W / 2, 24, full_alpha)
+
+    # Compact centered active-chapter pill chip fades in as full bar collapses
+    chip_alpha = a * collapse
+    if chip_alpha > 0.02:
+        cur_name = f"{cur + 1:02d} · {chapters[cur][1]}"
+        im = txt(cur_name, 22, (255, 232, 152), stroke=0)
+        cw = min(560, max(168, im.width + 44))
+        ch = 34
+        chip = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        cd = ImageDraw.Draw(chip)
+        cd.rounded_rectangle([0, 0, cw - 1, ch - 1], radius=10, fill=(10, 16, 26, 212),
+                             outline=tuple(accent) + (225,), width=2)
+        chip.alpha_composite(im, ((cw - im.width) // 2, (ch - im.height) // 2 - 1))
+        put(hi, chip, W / 2, 24, chip_alpha)
+
+
 def draw_caption(hi, t, captions, size=50, y=None):
     """底部字幕：白字黑描边，{关键词} 橙色。"""
     for s0, e0, text in captions:
@@ -1288,13 +1342,19 @@ class Video:
     """scenes=[(开始秒, 结束秒, lo函数(t)->低分辨率图, hi函数(hi, t))]"""
 
     def __init__(self, scenes, duration, captions, voice, out, chapters=(), chapter_start=None, cuts=None,
-                 extra_sfx=None, bgm=True, bgm_vol=1.0, caption_until=None, use_vignette=False):
+                 extra_sfx=None, bgm=True, bgm_vol=1.0, caption_until=None, use_vignette=False,
+                 jaycen_v5_chrome=False, hard_cut=False, sfx_beats=None, sfx_variant="", chapter_accent=GOLD):
         self.scenes, self.duration, self.captions, self.voice, self.out = scenes, duration, captions, voice, out
         self.chapters, self.chapter_start = list(chapters), chapter_start
         self.cuts = cuts if cuts is not None else [s[0] for s in scenes[1:]]
         self.extra_sfx, self.bgm, self.bgm_vol = extra_sfx, bgm, bgm_vol
         self.caption_until = caption_until or duration
         self.use_vignette = use_vignette
+        self.jaycen_v5_chrome = bool(jaycen_v5_chrome)
+        self.hard_cut = bool(hard_cut)
+        self.sfx_beats = list(sfx_beats) if sfx_beats else None
+        self.sfx_variant = str(sfx_variant or "")
+        self.chapter_accent = chapter_accent or GOLD
         self.black = Image.new("RGBA", (W, H), (0, 0, 0, 255))
 
     def frame(self, t):
@@ -1310,11 +1370,17 @@ class Video:
         if hi is None:
             hi = self.black.copy()
         if self.chapters:
-            chapter_bar(hi, t, self.chapters, self.chapter_start, self.caption_until)
+            if self.jaycen_v5_chrome:
+                chapter_bar_v5(hi, t, self.chapters, self.chapter_start, self.caption_until,
+                               accent=self.chapter_accent, hold=1.6, duration=self.duration)
+            else:
+                chapter_bar(hi, t, self.chapters, self.chapter_start, self.caption_until)
         if t < self.caption_until:
-            draw_caption(hi, t, self.captions)
-        dark = max([clamp(1 - abs(t - c) / 0.1) for c in self.cuts] +
-                   [1 - prog(t, 0, 0.3), prog(t, self.duration - 0.5, 0.5)])
+            draw_caption(hi, t, self.captions, size=getattr(self, "sub_size", 50), y=getattr(self, "sub_y", None))
+        fade_terms = [1 - prog(t, 0, 0.25 if self.hard_cut else 0.3), prog(t, self.duration - 0.5, 0.5)]
+        if not self.hard_cut:
+            fade_terms.extend(clamp(1 - abs(t - c) / 0.1) for c in self.cuts)
+        dark = max(fade_terms)
         if dark > 0.01:
             hi = Image.blend(hi, self.black, dark)
         return hi.convert("RGB")
@@ -1371,6 +1437,9 @@ class Video:
                         self.duration,
                         ffmpeg_bin=ff,
                         enable_bgm=bool(self.bgm),
+                        beats=self.sfx_beats,
+                        variant=self.sfx_variant or "arcade",
+                        cuts=self.cuts,
                     )
                 except Exception:
                     used_jaycen_audio = False
