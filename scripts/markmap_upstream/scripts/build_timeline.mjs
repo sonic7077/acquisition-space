@@ -226,17 +226,17 @@ function numRingPaths(cx, cy, seed) {
 
 // 大括号归类：沿着若干张卡片的外侧画一个手绘花括号（默认贴右边；side=left 贴左边）
 // 几何：xa=括号两臂端点；xs=脊线；xt=中间尖角（朝着文字标签）
-function braceGeom(rect, side) {
+function braceGeom(rect, side, dx = 0) {
   const dir = side === 'left' ? -1 : 1;
-  const xa = dir > 0 ? rect.x + rect.w + 9 : rect.x - 9;
+  const xa = (dir > 0 ? rect.x + rect.w + 9 : rect.x - 9) + dx;
   const xs = xa + dir * 9;
   const xt = xs + dir * 9;
   const y0 = rect.y + 2, y1 = rect.y + rect.h - 2, ym = (y0 + y1) / 2;
   return { dir, xa, xs, xt, y0, y1, ym };
 }
-function bracePath(rect, side, seed) {
+function bracePath(rect, side, seed, dx = 0) {
   const rnd = mulberry32(seed);
-  const { dir, xa, xs, xt, y0, y1, ym } = braceGeom(rect, side);
+  const { dir, xa, xs, xt, y0, y1, ym } = braceGeom(rect, side, dx);
   const R = Math.min(11, (y1 - y0) / 6);
   const cubic = (p0, c1, c2, p1, n) => {
     const out = [];
@@ -406,21 +406,31 @@ let strokes = sb.strokes.map((s, i) => {
     base.paths = numRingPaths(cx, cy, seed);
     base.width = s.width || 2.8;
     base.text = String(s.digit); base.x = r2(cx); base.y = r2(cy); base.size = s.size || 17.5; base.rotate = 0;
+    base.extraBox = expandBox(pathsBBox(base.paths), 4);
   } else if (s.kind === 'label') {
     const size = s.size || 20;
-    let x, y;
-    if (s.place === 'below') { x = rect.x + 4; y = rect.y + rect.h + 34; }
-    else { x = rect.x + rect.w + 22; y = rect.y + rect.h / 2 + 7; }   // right（默认）：与卡片文字基线对齐
+    const est = Math.ceil(s.text.length * size * 1.04);
+    const dx = s.dx ?? 0, dy = s.dy ?? 0;
+    let x, y, anchor = 'start';
+    if (s.place === 'below') { x = rect.x + 4 + dx; y = rect.y + rect.h + 34 + dy; }
+    else if (s.place === 'above') { x = rect.x + 4 + dx; y = rect.y - 12 + dy; }
+    else if (s.place === 'left') { x = rect.x - 22 + dx; y = rect.y + rect.h / 2 + 7 + dy; anchor = 'end'; }
+    else { x = rect.x + rect.w + 22 + dx; y = rect.y + rect.h / 2 + 7 + dy; }   // right（默认）：与卡片文字基线对齐
     base.text = s.text; base.x = r2(x); base.y = r2(y); base.size = size;
     base.rotate = s.rotate ?? -2;
-    base.textAnchor = 'start';
-    const est = Math.ceil(s.text.length * size * 1.04);
-    base.extraBox = { x: x - 2, y: y - size * 1.05, w: est + 6, h: size * 1.4 };
+    base.textAnchor = anchor;
+    base.extraBox = {
+      x: anchor === 'end' ? x - est - 4 : x - 2,
+      y: y - size * 1.05,
+      w: est + 6,
+      h: size * 1.4,
+    };
   } else if (s.kind === 'brace') {
     const side = s.side || 'right';
-    const g = braceGeom(rect, side);
+    const bdx = s.dx ?? 0;
+    const g = braceGeom(rect, side, bdx);
     base.side = side;
-    base.paths = bracePath(rect, side, seed);
+    base.paths = bracePath(rect, side, seed, bdx);
     base.width = s.width || 3.0;
     base.extraBox = expandBox(pathsBBox(base.paths), 4);
     if (s.text) {

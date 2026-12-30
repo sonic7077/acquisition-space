@@ -244,3 +244,126 @@ def test_markmap_storyboard_aligns_unequal_audio_chapters_and_uses_rich_primitiv
         assert t1 < next_shot_t, f'stroke {i} crossed next shot: {t1} >= {next_shot_t}'
         if i + 1 < len(ordered):
             assert ordered[i + 1]['at']['t'] >= t1, f'stroke {i} overlapped next stroke'
+
+
+def test_whisper_forced_alignment_snaps_drifted_captions_with_homophones():
+    from scripts.markmap_runtime import align_cues_with_whisper_words
+
+    # Linearly drifted TTS cues (way off from actual speech!)
+    drifted_cues = [
+        {'start': 0.0, 'end': 8.0, 'text': '今天拿大黄蜂18号全能版举例，'},
+        {'start': 8.0, 'end': 16.0, 'text': '用白血病把八笔钱算清楚。'},
+        {'start': 16.0, 'end': 24.0, 'text': '先说方案，孩子0岁投保，保额50万。'},
+    ]
+    # Real Whisper word timestamps (with homophones 大皇峰 / 白雪病 / 凌碎)
+    whisper_words = [
+        [5.0, 5.5, '今天'], [5.5, 5.8, '拿'], [5.8, 6.4, '大皇峰'], [6.4, 6.9, '18号'],
+        [6.9, 7.3, '全能'], [7.3, 7.6, '举例'],
+        [7.7, 8.0, '用'], [8.0, 8.6, '白雪病'], [8.6, 9.0, '把八笔'], [9.0, 9.9, '算清楚'],
+        [10.0, 10.7, '先说方案'], [10.7, 11.4, '孩子凌碎'], [11.4, 12.1, '投保'],
+        [12.1, 13.1, '保额50万'],
+    ]
+    aligned, ok = align_cues_with_whisper_words(drifted_cues, whisper_words, audio_dur=14.0)
+    assert ok is True
+    # Cue 1 ("用白血病...") must snap near ~7.7-9.9s (NOT 8.0-16.0s!)
+    assert 7.2 <= aligned[1]['start'] <= 8.2
+    assert 9.4 <= aligned[1]['end'] <= 10.2
+    # Cue 2 ("先说方案...") must snap near ~10.0-13.1s (NOT 16.0-24.0s!)
+    assert 9.8 <= aligned[2]['start'] <= 10.4
+    assert 12.7 <= aligned[2]['end'] <= 13.5
+
+
+def test_wing_aware_2d_collision_solver_and_zero_truncation_and_no_orphan_nums():
+    from scripts.markmap_runtime import (
+        _complete_short_phrase,
+        _outer_stroke_box,
+        _rects_overlap,
+        _sanitize_and_solve_storyboard,
+    )
+
+    # 1. Zero mid-word truncation
+    assert _complete_short_phrase('特定疾病移植金', max_len=5) == ''
+    assert _complete_short_phrase('这笔不只针对白血病', max_len=5) == ''
+    assert _complete_short_phrase('最高108%，给付54万', max_len=6) == '最高108%'
+    assert _complete_short_phrase('疾病关爱金', max_len=7) == '疾病关爱金'
+
+    # 2. Realistic two-sided layout: root at x=600, right wing at x=800..1150, left wing at x=100..450
+    layout = {
+        'bounds': {'x': 80, 'y': 0, 'w': 1150, 'h': 320},
+        'nodes': [
+            {'i': 0, 'text': '少儿重疾理赔总额', 'depth': 0, 'parent': -1, 'children': [1, 7],
+             'cardRect': {'x': 560, 'y': 140, 'w': 150, 'h': 32}},
+            # Right wing branch
+            {'i': 1, 'text': '二、逐笔拆解', 'depth': 1, 'parent': 0, 'children': [2, 5],
+             'cardRect': {'x': 770, 'y': 60, 'w': 120, 'h': 32}},
+            {'i': 2, 'text': '疾病关爱金', 'depth': 2, 'parent': 1, 'children': [3, 4],
+             'cardRect': {'x': 940, 'y': 20, 'w': 100, 'h': 32}},
+            {'i': 3, 'text': '定额50%，给付25万', 'depth': 3, 'parent': 2, 'children': [],
+             'cardRect': {'x': 1090, 'y': 4, 'w': 160, 'h': 32}},
+            {'i': 4, 'text': '须在30岁前符合条件', 'depth': 3, 'parent': 2, 'children': [],
+             'cardRect': {'x': 1090, 'y': 42, 'w': 165, 'h': 32}},
+            {'i': 5, 'text': '重度恶性肿瘤拓展金', 'depth': 2, 'parent': 1, 'children': [6],
+             'cardRect': {'x': 940, 'y': 95, 'w': 155, 'h': 32}},
+            {'i': 6, 'text': '仍须符合合同条款', 'depth': 3, 'parent': 5, 'children': [],
+             'cardRect': {'x': 1140, 'y': 95, 'w': 145, 'h': 32}},
+            # Left wing branch (leaves on far left x=90..260, parent to their RIGHT at x=330..460!)
+            {'i': 7, 'text': '五、同口径对照', 'depth': 1, 'parent': 0, 'children': [8],
+             'cardRect': {'x': 350, 'y': 220, 'w': 130, 'h': 32}},
+            {'i': 8, 'text': '保费横向排序', 'depth': 2, 'parent': 7, 'children': [9, 10],
+             'cardRect': {'x': 270, 'y': 220, 'w': 120, 'h': 32}},
+            {'i': 9, 'text': '青云卫为本组最高', 'depth': 3, 'parent': 8, 'children': [],
+             'cardRect': {'x': 60, 'y': 200, 'w': 150, 'h': 32}},
+            {'i': 10, 'text': '两款大黄蜂不限白血病', 'depth': 3, 'parent': 8, 'children': [],
+             'cardRect': {'x': 40, 'y': 238, 'w': 170, 'h': 32}},
+        ],
+    }
+    timing = {
+        'sr': 48000, 'total': 20.0,
+        'sentences': [{'i': 0, 'text': '测试讲解', 'start': 0.0, 'end': 20.0,
+                       'clauses': [{'text': '测试讲解', 'start': 0.0, 'end': 20.0, 'dur': 20.0}]}],
+    }
+    raw_sb = {
+        'shots': [
+            {'at': {'t': 0.0}, 'fit': 'all', 'dur': 0.0},
+            {'at': {'t': 1.0}, 'fit': [1, 2, 3, 4, 5, 6], 'dur': 0.8},
+            {'at': {'t': 10.0}, 'fit': [7, 8, 9, 10], 'dur': 0.8},
+        ],
+        'strokes': [
+            # Duplicate '疾病关爱金' label + brace on exact same right margin
+            {'kind': 'label', 'targets': [4], 'text': '疾病关爱金', 'place': 'right', 'at': {'t': 2.0}},
+            {'kind': 'brace', 'targets': [3, 4], 'side': 'right', 'text': '疾病关爱金', 'at': {'t': 4.0}},
+            # Orphan ③ without ①②
+            {'kind': 'num', 'targets': [6], 'digit': '3', 'at': {'t': 6.0}},
+            # Left-wing stickies erroneously placed 'right' (would smash onto parent node 8!) + stacked vertically!
+            {'kind': 'sticky', 'targets': [9], 'text': '保费最高', 'place': 'right', 'at': {'t': 11.5}},
+            {'kind': 'sticky', 'targets': [10], 'text': '不限白血病', 'place': 'right', 'at': {'t': 14.0}},
+        ],
+    }
+    solved = _sanitize_and_solve_storyboard(raw_sb, layout, timing)
+    strokes = solved['strokes']
+
+    # Orphan ③ MUST be eliminated
+    assert not any(s['kind'] == 'num' for s in strokes), f'orphan num survived: {strokes}'
+
+    # Duplicate '疾病关爱金' outer text MUST appear at most once
+    outer_guanai = [s for s in strokes if s['kind'] in ('label', 'brace', 'sticky') and s.get('text') == '疾病关爱金']
+    assert len(outer_guanai) <= 1, f'duplicate outer text survived: {outer_guanai}'
+
+    # Left-wing sticky MUST flip to 'left' (never 'right' over parent node 8!)
+    left_stickies = [s for s in strokes if s['kind'] == 'sticky' and s['targets'][0] in (9, 10)]
+    for ls in left_stickies:
+        assert ls.get('place') != 'right', f'left-wing sticky was not flipped away from parent: {ls}'
+
+    # ALL surviving outer annotations MUST have ZERO 2D overlap with ANY card AND ZERO overlap with each other
+    outer_boxes = []
+    card_boxes = [(n['cardRect']['x'], n['cardRect']['y'], n['cardRect']['w'], n['cardRect']['h']) for n in layout['nodes']]
+    for s in strokes:
+        if s['kind'] in ('mark', 'num', 'label', 'brace', 'sticky'):
+            box = _outer_stroke_box(s, layout['nodes'])
+            assert box is not None
+            for cb in card_boxes:
+                assert not _rects_overlap(box, cb, pad=2.0), f'outer stroke {s} overlaps card {cb}'
+            for ob in outer_boxes:
+                assert not _rects_overlap(box, ob, pad=3.0), f'outer stroke {s} overlaps another outer stroke {ob}'
+            outer_boxes.append(box)
+

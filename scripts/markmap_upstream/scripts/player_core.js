@@ -351,8 +351,7 @@
 
       if (s.kind === 'label') {
         const pe = easeInOutSine(p);
-        rec.text.style.opacity = vis ? '1' : '0';
-        rec.clipRect.setAttribute('width', Math.max(0, rec.textW * pe + 3));
+        setPathText(rec, s, pe, vis);
         continue;
       }
 
@@ -418,7 +417,8 @@
       }
     } else if (s.kind === 'label') {
       const pe = easeInOutSine(clamp((t - s.t0) / (s.t1 - s.t0)));
-      pt = [s.x + active.textW * pe, s.y - s.size * 0.28];
+      const xLeft = s.textAnchor === 'end' ? s.x - active.textW : s.x;
+      pt = [xLeft + active.textW * pe, s.y - s.size * 0.28];
       if (t < s.t0 || alpha < 1) {
         const lead = 1 - clamp((t - (s.t0 - 0.30)) / 0.30);
         alpha = clamp((t - (s.t0 - 0.30)) / 0.14);

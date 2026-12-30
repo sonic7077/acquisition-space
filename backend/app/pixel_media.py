@@ -51,6 +51,7 @@ from .video_director import (
     build_owner_outro_line,
     direct_flat_storyboard,
     direct_markmap_outline,
+    direct_markmap_storyboard,
     direct_storyboard,
     extract_owner_persona,
     llm_director_ready,
@@ -82,9 +83,11 @@ OUTPUTS = {
 CALIBRATION_ARTIFACTS = (
     'narration.wav',
     'captions.json',
+    'whisper_words.json',
     'storyboard.json',
     'flat_plan.json',
     'markmap_outline.md',
+    'markmap_storyboard_plan.json',
     'custom_beats.js',
     'script_orchestration.json',
 )
@@ -186,6 +189,7 @@ def _link_or_copy(src: Path, dst: Path) -> None:
 
 def _copy_previous_plan(source_work: Path, target_work: Path) -> None:
     for fname, dst_name in (
+        ('markmap_storyboard_plan.json', 'calibration_prev_plan.json'),
         ('flat_plan.json', 'calibration_prev_plan.json'),
         ('storyboard.json', 'calibration_prev_plan.json'),
         ('markmap_outline.md', 'calibration_prev_plan.md'),
@@ -194,9 +198,16 @@ def _copy_previous_plan(source_work: Path, target_work: Path) -> None:
         if src.is_file():
             try:
                 shutil.copy2(src, target_work / dst_name)
-                return
+                break
             except OSError:
                 pass
+    # Also preserve whisper_words.json when reusing audio so calibration skips re-running Whisper!
+    ww = source_work / 'whisper_words.json'
+    if ww.is_file():
+        try:
+            shutil.copy2(ww, target_work / 'whisper_words.json')
+        except OSError:
+            pass
 
 
 def _load_calibration_previous_plan(work: Path) -> dict | str | None:
@@ -759,8 +770,8 @@ def register(app, get_db, current, audit):
         )
         chanjing_audio_enabled = bool(chanjing_audio_source != 'none' and chanjing_audio_creds)
         any_audio_enabled = minimax_enabled or chanjing_audio_enabled
-        pixel_env_ok = render_ready()
-        jaycen_env_ok = jaycen_pixel_ready()
+        pixel_env_ok = jaycen_pixel_ready()
+        jaycen_env_ok = pixel_env_ok
         lanshu_env_ok = lanshu_runtime_ready()
         markmap_env_ok = markmap_runtime_ready()
         flat_env_ok = flat_runtime_ready()
@@ -1195,8 +1206,8 @@ def register(app, get_db, current, audit):
             raise HTTPException(409, MARKMAP_UNAVAILABLE)
         if scheme == 'flat' and (not saved.get('enabled') or not flat_runtime_ready()):
             raise HTTPException(409, FLAT_UNAVAILABLE)
-        if scheme == 'pixel' and (not saved.get('enabled') or not render_ready()):
-            raise HTTPException(409, '请管理员启用视频生成并检查运行环境')
+        if scheme == 'pixel' and (not saved.get('enabled') or not jaycen_pixel_ready()):
+            raise HTTPException(409, '像素风 Jaycen v5 完整运行环境未就绪（严禁降级渲染），请管理员检查运行环境')
         body = (draft.payload.get('body') or '').strip()
         if not body or len(body) > MAX_SHORT_VIDEO_BODY_CHARS:
             raise HTTPException(422, f'请输入 1 至 {MAX_SHORT_VIDEO_BODY_CHARS} 字的短视频正文')
@@ -1522,8 +1533,8 @@ def register(app, get_db, current, audit):
             raise HTTPException(409, MARKMAP_UNAVAILABLE)
         if target_scheme == 'flat' and (not saved.get('enabled') or not flat_runtime_ready()):
             raise HTTPException(409, FLAT_UNAVAILABLE)
-        if target_scheme == 'pixel' and (not saved.get('enabled') or not render_ready()):
-            raise HTTPException(409, '请管理员启用视频生成并检查运行环境')
+        if target_scheme == 'pixel' and (not saved.get('enabled') or not jaycen_pixel_ready()):
+            raise HTTPException(409, '像素风 Jaycen v5 完整运行环境未就绪（严禁降级渲染），请管理员检查运行环境')
 
         source_has_audio = _saved_narration_valid(source_work)
         effective_keep_audio = bool(data.keep_audio and source_has_audio and not framevideo)
@@ -2651,6 +2662,39 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
                     )
                     if mm_outline:
                         outline_path.write_text(mm_outline, encoding='utf-8')
+                sb_plan_path = work / 'markmap_storyboard_plan.json'
+                if not (resuming and sb_plan_path.is_file()) and llm_director_ready(app):
+                    try:
+                        from scripts.markmap_runtime import prepare_markmap_stage
+                        detail_cb = getattr(_JOB_CONTEXT, 'detail', None)
+                        if detail_cb:
+                            detail_cb('正在执行离线语音句级对齐与导图坐标测量…')
+                        mm_layout, mm_timing, _ = prepare_markmap_stage(
+                            work,
+                            title=payload.get('title') or '',
+                            body=payload.get('body') or '',
+                            captions=captions,
+                        )
+                        stage('rendering', 42)
+                        if detail_cb:
+                            detail_cb('AI 导演正在按对齐时间轴编排思维导图镜头与手绘笔迹…')
+                        mm_sb = direct_markmap_storyboard(
+                            app,
+                            layout=mm_layout,
+                            timing=mm_timing,
+                            title=payload.get('title') or '',
+                            body=payload.get('body') or '',
+                            prompt=payload.get('prompt', ''),
+                            owner_persona=payload.get('owner_persona'),
+                            calibration_context=calibration_context,
+                        )
+                        if mm_sb:
+                            sb_plan_path.write_text(json.dumps(mm_sb, ensure_ascii=False), encoding='utf-8')
+                    except Exception as mm_exc:
+                        LOG.warning(
+                            'Markmap AI storyboard director fallback for %s (%s): %s',
+                            work.name, type(mm_exc).__name__, str(mm_exc)[:180],
+                        )
             elif payload.get('scheme') == 'flat':
                 flat_plan_path = work / 'flat_plan.json'
                 if not (resuming and flat_plan_path.is_file()):
@@ -2995,7 +3039,9 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
         )
         agent = framevideo and row.payload.get('variant') == 'agent'
         ready = saved.get('enabled') and not recovering and not framevideo and (
-            lanshu_runtime_ready() if scheme == 'lanshu' else render_ready())
+            lanshu_runtime_ready() if scheme == 'lanshu'
+            else (jaycen_pixel_ready() if scheme == 'pixel' else render_ready())
+        )
         chanjing_cred_source = 'none'
         job_requester = db.get(User, row.payload.get('requested_by'))
         if (framevideo or transition) and not cover_only:

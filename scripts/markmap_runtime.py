@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from difflib import SequenceMatcher
+import importlib.util
 import json
 import math
 import os
@@ -10,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import wave
 
 if __package__:
@@ -358,13 +361,210 @@ def build_default_outline(title: str, body: str, captions: list) -> str:
     return sanitize_outline_md("\n".join(md_lines), fallback_title=root)
 
 
+def _find_cached_whisper_model() -> Path | None:
+    cache_dirs: list[Path] = []
+    if os.environ.get("HF_HOME"):
+        cache_dirs.append(Path(os.environ["HF_HOME"]).expanduser() / "hub")
+    base = managed_runtime_base()
+    if base:
+        cache_dirs.append(base / "hf-cache" / "hub")
+    cache_dirs.append(Path.home() / ".cache/huggingface/hub")
+    for cache in cache_dirs:
+        if not cache.is_dir():
+            continue
+        for size in ("small", "base", "medium"):
+            for p in sorted(cache.glob(f"models--Systran--faster-whisper-{size}/snapshots/*")):
+                if (p / "model.bin").is_file() and (p / "config.json").is_file():
+                    return p
+    return None
+
+
+def _offline_whisper_words(
+    narration_wav: Path,
+    audio_dur: float,
+    *,
+    work_dir: Path | None = None,
+    initial_prompt: str = "",
+) -> list[list] | None:
+    """Run local faster-whisper (numpy PCM via transcribe.py) with work-dir caching."""
+    cache_file = (work_dir / "whisper_words.json") if work_dir is not None else None
+    if cache_file is not None and cache_file.is_file():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(cached, list) and cached:
+                return cached
+        except (OSError, ValueError):
+            pass
+    if importlib.util.find_spec("faster_whisper") is None:
+        return None
+    transcribe = Path(__file__).resolve().parent / "transcribe.py"
+    if not transcribe.is_file():
+        return None
+    model = _find_cached_whisper_model()
+    if model is None:
+        return None
+    try:
+        # beam_size=1 runs ~4x faster on 3-5 min audio while keeping <0.1s word timestamp accuracy
+        beam = "1" if audio_dur >= 45.0 else "2"
+        with TemporaryDirectory(prefix="markmap-whisper-", dir=str(work_dir or narration_wav.parent)) as temp:
+            cmd = [
+                sys.executable, str(transcribe), str(narration_wav), temp,
+                "--model", str(model), "--beam-size", beam,
+            ]
+            if initial_prompt:
+                cmd.extend(["--prompt", initial_prompt[:220]])
+            subprocess.run(
+                cmd,
+                env={**os.environ, "HF_HUB_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1"},
+                check=True,
+                capture_output=True,
+                timeout=max(180, min(420, int(audio_dur * 3.5))),
+            )
+            words = json.loads((Path(temp) / "words.json").read_text(encoding="utf-8"))
+        if isinstance(words, list) and words:
+            if cache_file is not None:
+                try:
+                    cache_file.write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
+                except OSError:
+                    pass
+            return words
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def align_cues_with_whisper_words(
+    cues: list[dict],
+    whisper_words: list[list],
+    audio_dur: float,
+) -> tuple[list[dict], bool]:
+    """Force-align ground-truth script cues to real spoken Whisper word timestamps via exact-char anchor interpolation."""
+    if not cues or not whisper_words or audio_dur <= 0.3:
+        return cues, False
+
+    def _norm_chars(text: str) -> list[str]:
+        return [ch.lower() for ch in str(text or "") if ch.isalnum()]
+
+    heard_chars: list[str] = []
+    heard_starts: list[float] = []
+    heard_ends: list[float] = []
+    for item in whisper_words:
+        if not isinstance(item, (list, tuple)) or len(item) < 3:
+            continue
+        try:
+            ws = max(0.0, min(audio_dur, float(item[0])))
+            we = max(ws, min(audio_dur, float(item[1])))
+        except (TypeError, ValueError):
+            continue
+        chs = _norm_chars(str(item[2]))
+        if not chs:
+            continue
+        span = max(0.02, we - ws)
+        for i_c, ch in enumerate(chs):
+            cs = ws + span * (i_c / len(chs))
+            ce = ws + span * ((i_c + 1) / len(chs))
+            heard_chars.append(ch)
+            heard_starts.append(cs)
+            heard_ends.append(ce)
+
+    if len(heard_chars) < 6:
+        return cues, False
+
+    script_chars: list[str] = []
+    cue_spans: list[tuple[int, int]] = []
+    for cue in cues:
+        a = len(script_chars)
+        script_chars.extend(_norm_chars(cue.get("text", "")))
+        b = len(script_chars)
+        cue_spans.append((a, b))
+
+    n_script = len(script_chars)
+    if n_script < 6:
+        return cues, False
+
+    matcher = SequenceMatcher(None, script_chars, heard_chars, autojunk=False)
+    anchors_s: list[int] = []
+    anchors_ts: list[float] = []
+    anchors_te: list[float] = []
+    matched = 0
+    for block in matcher.get_matching_blocks():
+        if block.size <= 0:
+            continue
+        for k in range(block.size):
+            si = block.a + k
+            hi = block.b + k
+            anchors_s.append(si)
+            anchors_ts.append(heard_starts[hi])
+            anchors_te.append(heard_ends[hi])
+            matched += 1
+
+    ratio = matched / max(1, n_script)
+    if matched < min(10, n_script // 2) or ratio < 0.32:
+        return cues, False
+
+    # Interpolate start/end timestamps for every script character monotonically
+    char_start = [0.0] * n_script
+    char_end = [0.0] * n_script
+    first_t = max(0.0, heard_starts[0])
+    last_t = min(audio_dur, max(heard_ends[-1], first_t + 0.1))
+
+    # Build boundary anchors including virtual start (0) and end (n_script-1)
+    pts_idx = list(anchors_s)
+    pts_ts = list(anchors_ts)
+    pts_te = list(anchors_te)
+    if pts_idx[0] > 0:
+        pts_idx.insert(0, 0)
+        pts_ts.insert(0, min(first_t, pts_ts[0]))
+        pts_te.insert(0, min(first_t + 0.05, pts_te[0]))
+    if pts_idx[-1] < n_script - 1:
+        pts_idx.append(n_script - 1)
+        pts_ts.append(max(pts_ts[-1], last_t - 0.05))
+        pts_te.append(max(pts_te[-1], last_t))
+
+    seg_p = 0
+    for si in range(n_script):
+        while seg_p + 1 < len(pts_idx) and pts_idx[seg_p + 1] < si:
+            seg_p += 1
+        i0 = pts_idx[seg_p]
+        if si == i0 or seg_p + 1 >= len(pts_idx):
+            ts = pts_ts[seg_p]
+            te = pts_te[seg_p]
+        else:
+            i1 = pts_idx[seg_p + 1]
+            frac = (si - i0) / max(1, i1 - i0)
+            ts = pts_ts[seg_p] + frac * (pts_ts[seg_p + 1] - pts_ts[seg_p])
+            te = pts_te[seg_p] + frac * (pts_te[seg_p + 1] - pts_te[seg_p])
+        char_start[si] = max(0.0, min(audio_dur, ts))
+        char_end[si] = max(char_start[si], min(audio_dur, te))
+
+    aligned: list[dict] = []
+    prev_end = 0.0
+    for idx, (cue, (a, b)) in enumerate(zip(cues, cue_spans)):
+        if b > a:
+            st = char_start[a]
+            ed = char_end[b - 1]
+        else:
+            st = prev_end
+            ed = min(audio_dur, prev_end + max(0.15, float(cue.get("end", 0.2)) - float(cue.get("start", 0.0))))
+        st = max(prev_end, min(audio_dur - 0.08, st))
+        ed = max(st + 0.10, min(audio_dur, ed))
+        if idx == len(cues) - 1:
+            ed = max(ed, min(audio_dur, last_t))
+        aligned.append({"start": round(st, 3), "end": round(ed, 3), "text": cue["text"]})
+        prev_end = ed
+    return aligned, True
+
+
 def captions_to_timing(
     captions: list,
     narration_wav: Path,
     video_dir: Path,
     audio_dir: Path,
+    *,
+    work_dir: Path | None = None,
+    use_whisper: bool | None = None,
 ) -> dict:
-    """Convert existing narration.wav + captions.json into markmap's 48k mono demo_tts.wav, script.json & timing.json."""
+    """Convert narration.wav + captions.json into 48k mono demo_tts.wav, script.json & Whisper-aligned timing.json."""
     video_dir.mkdir(parents=True, exist_ok=True)
     audio_dir.mkdir(parents=True, exist_ok=True)
     out_wav = audio_dir / "demo_tts.wav"
@@ -441,6 +641,27 @@ def captions_to_timing(
             refined_cues.append({"start": round(cur_t, 3), "end": max(round(cur_t + 0.08, 3), nxt_t), "text": part})
             cur_t = nxt_t
 
+    # Run offline Whisper forced alignment so subtitles, shots, and strokes lock tightly to true voice timing!
+    should_align = (
+        use_whisper
+        if use_whisper is not None
+        else (audio_dur >= 1.2 and not os.environ.get("PYTEST_CURRENT_TEST"))
+    )
+    timing_source = "measured_narration_segments"
+    if should_align:
+        prompt_hint = "".join(c["text"] for c in refined_cues[:8])[:200]
+        whisper_words = _offline_whisper_words(
+            out_wav,
+            audio_dur,
+            work_dir=work_dir or video_dir.parent.parent,
+            initial_prompt=prompt_hint,
+        )
+        if whisper_words:
+            aligned_cues, ok = align_cues_with_whisper_words(refined_cues, whisper_words, audio_dur)
+            if ok:
+                refined_cues = aligned_cues
+                timing_source = "offline_word_alignment"
+
     sentences: list[list[dict]] = []
     cur_sent: list[dict] = []
     for c in refined_cues:
@@ -476,7 +697,13 @@ def captions_to_timing(
 
     total = round(max(audio_dur, t_out[-1]["end"] if t_out else 1.0), 3)
     script_data = {"voice": "统一配音", "audio": "../assets/audio/demo_tts.wav", "sentences": s_out}
-    timing_data = {"sr": 48000, "total": total, "audio": "assets/audio/demo_tts.wav", "sentences": t_out}
+    timing_data = {
+        "sr": 48000,
+        "total": total,
+        "audio": "assets/audio/demo_tts.wav",
+        "timing_source": timing_source,
+        "sentences": t_out,
+    }
     (video_dir / "script.json").write_text(json.dumps(script_data, ensure_ascii=False, indent=1), encoding="utf-8")
     (video_dir / "timing.json").write_text(json.dumps(timing_data, ensure_ascii=False, indent=1), encoding="utf-8")
     return timing_data
@@ -560,6 +787,172 @@ def _estimate_stroke_dur(stroke: dict) -> float:
     return 0.9
 
 
+def _node_rect(node: dict) -> tuple[float, float, float, float] | None:
+    r = node.get("cardRect") or node.get("textRect")
+    if not isinstance(r, dict):
+        return None
+    try:
+        return (float(r["x"]), float(r["y"]), float(r["w"]), float(r["h"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _union_rects(rects: list[tuple[float, float, float, float]]) -> tuple[float, float, float, float] | None:
+    if not rects:
+        return None
+    x0 = min(r[0] for r in rects)
+    y0 = min(r[1] for r in rects)
+    x1 = max(r[0] + r[2] for r in rects)
+    y1 = max(r[1] + r[3] for r in rects)
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def _rects_overlap(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+    pad: float = 3.0,
+) -> bool:
+    return not (
+        a[0] + a[2] + pad <= b[0]
+        or b[0] + b[2] + pad <= a[0]
+        or a[1] + a[3] + pad <= b[1]
+        or b[1] + b[3] + pad <= a[1]
+    )
+
+
+def _node_wing(nodes: list[dict], nid: int) -> str:
+    """Return 'root', 'left', or 'right' relative to root card center (critical for layout: two-sided)."""
+    if not nodes or nid <= 0 or nid >= len(nodes):
+        return "root"
+    root_r = _node_rect(nodes[0])
+    cur_r = _node_rect(nodes[nid])
+    if root_r is not None and cur_r is not None:
+        root_cx = root_r[0] + root_r[2] * 0.5
+        cur_cx = cur_r[0] + cur_r[2] * 0.5
+        if cur_cx < root_cx - 10.0:
+            return "left"
+        return "right"
+    return "right"
+
+
+def _outer_stroke_box(
+    st: dict,
+    nodes: list[dict],
+) -> tuple[float, float, float, float] | None:
+    """Compute world-space bounding box matching build_timeline.mjs for outer strokes."""
+    kind = st.get("kind")
+    targets = st.get("targets") or []
+    t_rects = [r for r in (_node_rect(nodes[t]) for t in targets if 0 <= t < len(nodes)) if r is not None]
+    rect = _union_rects(t_rects)
+    if rect is None:
+        return None
+    rx, ry, rw, rh = rect
+    if kind == "mark":
+        shape = st.get("shape") or "cross"
+        size = float(st.get("size") or (10.5 if shape == "star" else 9.5))
+        dx = float(st["dx"]) if st.get("dx") is not None else 10.0
+        dy = float(st["dy"]) if st.get("dy") is not None else 2.0
+        cx = rx + rw + dx
+        cy = ry + dy
+        rad = size + 3.0
+        return (cx - rad, cy - rad, rad * 2.0, rad * 2.0)
+    if kind == "num":
+        dx = float(st["dx"]) if st.get("dx") is not None else 11.0
+        dy = float(st["dy"]) if st.get("dy") is not None else 0.0
+        cx = rx + rw + dx
+        cy = ry + dy
+        rad = 15.0
+        return (cx - rad, cy - rad, rad * 2.0, rad * 2.0)
+    if kind == "label":
+        txt = str(st.get("text") or "")
+        size = float(st.get("size") or 20.0)
+        est = math.ceil(len(txt) * size * 1.04)
+        dx = float(st.get("dx") or 0.0)
+        dy = float(st.get("dy") or 0.0)
+        place = st.get("place") or "right"
+        if place == "below":
+            x, y, anchor = rx + 4.0 + dx, ry + rh + 34.0 + dy, "start"
+        elif place == "above":
+            x, y, anchor = rx + 4.0 + dx, ry - 12.0 + dy, "start"
+        elif place == "left":
+            x, y, anchor = rx - 22.0 + dx, ry + rh * 0.5 + 7.0 + dy, "end"
+        else:
+            x, y, anchor = rx + rw + 22.0 + dx, ry + rh * 0.5 + 7.0 + dy, "start"
+        bx = (x - est - 4.0) if anchor == "end" else (x - 2.0)
+        return (bx, y - size * 1.05, est + 6.0, size * 1.4)
+    if kind == "brace":
+        side = st.get("side") or "right"
+        d = -1.0 if side == "left" else 1.0
+        bdx = float(st.get("dx") or 0.0)
+        xa = (rx + rw + 9.0 if d > 0 else rx - 9.0) + bdx
+        xt = xa + d * 18.0
+        b_box = (min(xa, xt) - 4.0, ry, abs(xt - xa) + 8.0, rh)
+        txt = str(st.get("text") or "")
+        if txt:
+            size = float(st.get("size") or 20.0)
+            est = math.ceil(len(txt) * size * 1.05) + 6.0
+            tx = xt + d * 8.0
+            ty = ry + rh * 0.5 + size * 0.36
+            tb = (tx - 2.0 if d > 0 else tx - est, ty - size * 1.05, est, size * 1.4)
+            return _union_rects([b_box, tb])
+        return b_box
+    if kind == "sticky":
+        txt = str(st.get("text") or "")
+        size = float(st.get("size") or 22.0)
+        max_chars = int(st.get("maxChars") or 8)
+        lines: list[str] = []
+        for ln in txt.split("\n"):
+            for i_s in range(0, max(1, len(ln)), max_chars):
+                part = ln[i_s : i_s + max_chars]
+                if part:
+                    lines.append(part)
+        if not lines:
+            lines = ["重点"]
+        pad_x, pad_y = 14.0, 11.0
+        line_h = round(size * 1.36)
+        max_len = max(len(ln) for ln in lines)
+        w = round(max_len * size * 1.04 + pad_x * 2.0)
+        h = round(pad_y * 2.0 + len(lines) * line_h)
+        place = st.get("place") or "right"
+        gap = float(st["gap"]) if st.get("gap") is not None else 24.0
+        dx = float(st.get("dx") or 0.0)
+        dy = float(st.get("dy") or 0.0)
+        cx, cy = rx + rw * 0.5, ry + rh * 0.5
+        if place == "below":
+            bx, by = cx - w * 0.5 + dx, ry + rh + gap + dy
+            tail_box = (cx + dx - 10.0, ry + rh + 6.0 + dy, 20.0, gap)
+        elif place == "above":
+            bx, by = cx - w * 0.5 + dx, ry - h - gap + dy
+            tail_box = (cx + dx - 10.0, ry - gap + dy, 20.0, gap)
+        elif place == "left":
+            bx, by = rx - w - gap + dx, cy - h * 0.5 + dy
+            tail_box = (rx - gap + dx, cy + dy - 10.0, gap, 20.0)
+        else:
+            bx, by = rx + rw + gap + dx, cy - h * 0.5 + dy
+            tail_box = (rx + rw + 6.0 + dx, cy + dy - 10.0, gap, 20.0)
+        return _union_rects([(bx - 4.0, by - 4.0, w + 8.0, h + 8.0), tail_box])
+    return None
+
+
+def _downgrade_to_internal_stroke(st: dict, nodes: list[dict], prefer: str = "underline") -> dict:
+    """Convert a colliding outer annotation into a clean card-internal keyword underline/highlight."""
+    nid = int((st.get("targets") or [0])[0])
+    ntxt = str(nodes[nid].get("text") or "") if 0 <= nid < len(nodes) else ""
+    kw = _pick_kw(ntxt)
+    out = {
+        "kind": prefer,
+        "targets": [nid],
+        "at": st.get("at") or {"t": 0.5},
+        "seed": st.get("seed", 101),
+        "_t0": st.get("_t0", 0.5),
+    }
+    if kw and kw in ntxt:
+        out["kw"] = kw
+    if st.get("dur") is not None:
+        out["dur"] = st["dur"]
+    return out
+
+
 def _sanitize_and_solve_storyboard(
     raw_sb: dict,
     layout: dict,
@@ -568,11 +961,12 @@ def _sanitize_and_solve_storyboard(
     owner_persona: dict | None = None,
     prompt: str = "",
 ) -> dict:
-    """Validate every node index, `kw` substring, and resolve overlaps/cross-shot collisions so warnings == 0."""
+    """Validate every node index, `kw`, wing direction, 2D spatial collisions, contiguous `num`, and zero-drift timing."""
     nodes = layout.get("nodes") or []
     n_nodes = len(nodes)
     total = float(timing.get("total") or 6.0)
     opts = render_options(prompt)
+    has_geometry = any(_node_rect(n) is not None for n in nodes)
 
     # 1. Sanitize shots
     raw_shots = raw_sb.get("shots") if isinstance(raw_sb.get("shots"), list) else []
@@ -590,7 +984,7 @@ def _sanitize_and_solve_storyboard(
             fit = valid_fit
         at = sh.get("at") if isinstance(sh.get("at"), dict) else {"t": 0.0}
         t_val = 0.0 if idx == 0 else _anchor_seconds(at, timing)
-        dur = 0.0 if idx == 0 else max(0.45, min(1.4, float(sh.get("dur") or 0.95)))
+        dur = 0.0 if idx == 0 else max(0.45, min(1.35, float(sh.get("dur") or 0.9)))
         shots.append({"at": {"t": round(t_val, 3)}, "fit": fit, "dur": round(dur, 2), "_t": t_val})
 
     if not shots:
@@ -599,12 +993,10 @@ def _sanitize_and_solve_storyboard(
         shots[0]["at"] = {"t": 0.0}
         shots[0]["dur"] = 0.0
         shots[0]["_t"] = 0.0
-    # Ensure strictly increasing shot timestamps with >= 1.2s spacing
     dedup_shots = [shots[0]]
     for sh in sorted(shots[1:], key=lambda x: x["_t"]):
         if sh["_t"] >= dedup_shots[-1]["_t"] + 1.15 and sh["_t"] < total - 0.35:
             dedup_shots.append(sh)
-    # Ensure ending panoramic return if duration >= 4.5s and last shot isn't already panorama
     if total >= 4.5 and dedup_shots[-1]["fit"] != "all":
         end_t = max(dedup_shots[-1]["_t"] + 1.1, total - 1.35)
         if end_t < total - 0.25:
@@ -614,29 +1006,65 @@ def _sanitize_and_solve_storyboard(
     # 2. Validate strokes against real DOM layout & timing
     VALID_KINDS = {"circle", "underline", "highlight", "mark", "num", "label", "brace", "arrow", "strike", "sticky"}
     KW_KINDS = {"circle", "underline", "highlight", "strike"}
+    OUTER_KINDS = {"mark", "num", "label", "brace", "sticky"}
     raw_strokes = raw_sb.get("strokes") if isinstance(raw_sb.get("strokes"), list) else []
     cleaned_strokes: list[dict] = []
     for idx, st in enumerate(raw_strokes):
         if not isinstance(st, dict):
             continue
-        kind = str(st.get("kind") or "").strip()
+        kind = str(st.get("kind") or st.get("type") or "").strip()
+        if kind in ("mark_star", "star"):
+            kind, item_shape = "mark", "star"
+        elif kind in ("mark_check", "check"):
+            kind, item_shape = "mark", "check"
+        elif kind in ("mark_cross", "cross"):
+            kind, item_shape = "mark", "cross"
+        else:
+            item_shape = None
         if kind not in VALID_KINDS:
             continue
         item = dict(st)
+        item["kind"] = kind
+        if item_shape and not item.get("shape"):
+            item["shape"] = item_shape
         if kind == "arrow":
-            fr, to = item.get("from"), item.get("to")
-            if not (isinstance(fr, int) and isinstance(to, int) and 0 < fr < n_nodes and 0 < to < n_nodes and fr != to):
+            fr = item.get("from") if item.get("from") is not None else item.get("from_node")
+            to = item.get("to") if item.get("to") is not None else item.get("to_node")
+            try:
+                fr_i, to_i = int(fr), int(to)
+            except (TypeError, ValueError):
                 continue
+            if not (0 < fr_i < n_nodes and 0 < to_i < n_nodes and fr_i != to_i):
+                continue
+            item["from"], item["to"] = fr_i, to_i
             item.pop("targets", None)
             item.pop("kw", None)
         else:
-            targets = item.get("targets")
-            if not isinstance(targets, list):
+            raw_targets = item.get("targets")
+            if raw_targets is None:
+                for alias in ("target", "nodes", "node", "node_id", "id", "i"):
+                    if item.get(alias) is not None:
+                        raw_targets = item.get(alias)
+                        break
+            if isinstance(raw_targets, (int, float)):
+                raw_targets = [int(raw_targets)]
+            elif isinstance(raw_targets, str) and raw_targets.strip().isdigit():
+                raw_targets = [int(raw_targets.strip())]
+            if not isinstance(raw_targets, list):
                 continue
-            valid_t = [int(x) for x in targets if isinstance(x, int) and 0 <= x < n_nodes]
+            valid_t: list[int] = []
+            for x in raw_targets:
+                try:
+                    xi = int(x)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= xi < n_nodes:
+                    valid_t.append(xi)
             if not valid_t:
                 continue
-            item["targets"] = valid_t if kind == "brace" else [valid_t[0]]
+            item["targets"] = sorted(set(valid_t)) if kind == "brace" else [valid_t[0]]
+            if kind == "brace" and len(item["targets"]) < 2:
+                continue
             if kind in KW_KINDS and item.get("kw"):
                 kw_str = str(item["kw"]).strip()
                 node_txt = str(nodes[item["targets"][0]].get("text") or "")
@@ -650,14 +1078,24 @@ def _sanitize_and_solve_storyboard(
             if item.get("shape") not in ("cross", "check", "star"):
                 item["shape"] = "check"
         elif kind == "num":
-            item["digit"] = str(item.get("digit") or "1")[:2]
+            raw_dig = item.get("digit") if item.get("digit") is not None else (item.get("num") or item.get("number") or item.get("value"))
+            d_str = re.sub(r"[^\d]", "", str(raw_dig or ""))
+            if not d_str or int(d_str) < 1 or int(d_str) > 9:
+                continue
+            item["digit"] = d_str
         elif kind in ("label", "sticky"):
-            txt = _strip_inline_markdown(item.get("text") or "")[:14]
+            txt = _strip_inline_markdown(item.get("text") or "")
             if not txt:
+                continue
+            if len(txt) > 14:
                 continue
             item["text"] = txt
         elif kind == "brace" and item.get("text"):
-            item["text"] = _strip_inline_markdown(item.get("text") or "")[:8]
+            txt = _strip_inline_markdown(item.get("text") or "")
+            if len(txt) > 8:
+                item.pop("text", None)
+            elif txt:
+                item["text"] = txt
 
         at = item.get("at") if isinstance(item.get("at"), dict) else {"t": 0.5}
         t0 = _anchor_seconds(at, timing)
@@ -666,24 +1104,246 @@ def _sanitize_and_solve_storyboard(
         item["_t0"] = t0
         cleaned_strokes.append(item)
 
-    # 3. Resolve overlap & cross-shot collisions deterministically (guarantee 0 WARN!)
     cleaned_strokes.sort(key=lambda x: x["_t0"])
+
+    # 2b. Enforce contiguous `num` (① ② ③...) per parent — zero orphan ② or ③!
+    nums_by_parent: dict[int, list[dict]] = {}
+    for st in cleaned_strokes:
+        if st["kind"] == "num":
+            nid = st["targets"][0]
+            par = int(nodes[nid].get("parent", -1))
+            nums_by_parent.setdefault(par, []).append(st)
+    valid_num_parents: set[int] = set()
+    invalid_num_ids: set[int] = set()
+    for par, items in nums_by_parent.items():
+        seen_nids: set[int] = set()
+        seen_digits: set[int] = set()
+        kept: list[dict] = []
+        for it in items:
+            nid = it["targets"][0]
+            d = int(it["digit"])
+            if nid in seen_nids or d in seen_digits:
+                invalid_num_ids.add(id(it))
+                continue
+            seen_nids.add(nid)
+            seen_digits.add(d)
+            kept.append(it)
+        expected = set(range(1, len(kept) + 1))
+        if len(kept) >= 2 and seen_digits == expected:
+            valid_num_parents.add(par)
+        else:
+            for it in kept:
+                invalid_num_ids.add(id(it))
+
+    normalized_strokes: list[dict] = []
+    for st in cleaned_strokes:
+        if st["kind"] == "num" and id(st) in invalid_num_ids:
+            normalized_strokes.append(_downgrade_to_internal_stroke(st, nodes, prefer="underline"))
+            continue
+        # Never place a `brace` on the exact same parent group that already has ①②③ `num` markers
+        if st["kind"] == "brace":
+            b_parents = {int(nodes[t].get("parent", -1)) for t in st["targets"]}
+            if b_parents & valid_num_parents:
+                continue
+        normalized_strokes.append(st)
+
+    # 2c. Wing-aware placement + true 2D spatial bounding-box collision solver (0 overlaps, 0 covered cards!)
+    all_card_boxes: list[tuple[int, tuple[float, float, float, float]]] = []
+    for n in nodes:
+        nr = _node_rect(n)
+        if nr is not None:
+            all_card_boxes.append((int(n["i"]), nr))
+    placed_outer_boxes: list[tuple[float, float, float, float]] = []
+    used_outer_text_by_parent: set[tuple[int, str]] = set()
+    used_outer_node: set[int] = set()
+
+    def _box_is_clear(box: tuple[float, float, float, float]) -> bool:
+        for _, cbox in all_card_boxes:
+            if _rects_overlap(box, cbox, pad=2.5):
+                return False
+        for obox in placed_outer_boxes:
+            if _rects_overlap(box, obox, pad=4.0):
+                return False
+        return True
+
+    spatially_solved: list[dict] = []
+    for st in normalized_strokes:
+        kind = st["kind"]
+        if kind not in OUTER_KINDS:
+            spatially_solved.append(st)
+            continue
+
+        targets = st["targets"]
+        primary_nid = targets[0]
+        par_id = int(nodes[primary_nid].get("parent", -1))
+        wing = _node_wing(nodes, primary_nid)
+        outer_side = "left" if wing == "left" else "right"
+        is_leaf = not (nodes[primary_nid].get("children") or [])
+
+        # Deduplicate repeated outer text under the same parent (prevents double '疾病关爱金'!)
+        outer_txt = str(st.get("text") or "").strip()
+        if outer_txt and kind in ("brace", "label", "sticky"):
+            norm_key = (par_id, re.sub(r"\s+", "", outer_txt))
+            if norm_key in used_outer_text_by_parent:
+                spatially_solved.append(_downgrade_to_internal_stroke(st, nodes, prefer="highlight"))
+                continue
+
+        # On a single node, never stack two outer markers (e.g. star + num, or label + sticky)
+        if kind != "brace" and primary_nid in used_outer_node:
+            spatially_solved.append(_downgrade_to_internal_stroke(st, nodes, prefer="underline"))
+            continue
+
+        # Always align outer orientation to true wing direction so left-wing annotations never invade parent cards!
+        if kind == "brace":
+            st["side"] = outer_side
+        elif kind in ("sticky", "label"):
+            cur_place = st.get("place") or outer_side
+            if wing == "left" and cur_place == "right":
+                st["place"] = "left"
+            elif wing == "right" and cur_place == "left":
+                st["place"] = "right"
+            elif not is_leaf and cur_place in ("left", "right"):
+                st["place"] = "below"
+        elif kind in ("mark", "num"):
+            nr = _node_rect(nodes[primary_nid])
+            if nr is not None:
+                card_w = nr[2]
+                if wing == "left":
+                    st["dx"] = round(-(card_w + (11.0 if kind == "num" else 10.0)), 1)
+                else:
+                    st["dx"] = 11.0 if kind == "num" else 10.0
+
+        if not has_geometry:
+            if outer_txt and kind in ("brace", "label", "sticky"):
+                used_outer_text_by_parent.add((par_id, re.sub(r"\s+", "", outer_txt)))
+            if kind != "brace":
+                used_outer_node.add(primary_nid)
+            spatially_solved.append(st)
+            continue
+
+        # Build ordered collision-free candidate variants for this outer annotation
+        candidates: list[dict] = []
+        if kind == "brace":
+            step = -14.0 if outer_side == "left" else 14.0
+            for mult in (0, 1, 2):
+                cand = dict(st)
+                cand["side"] = outer_side
+                if mult > 0:
+                    cand["dx"] = round(step * mult, 1)
+                candidates.append(cand)
+        elif kind in ("sticky", "label"):
+            places = ([outer_side, "below", "above"] if is_leaf else ["below", "above", outer_side])
+            for pl in places:
+                cand = dict(st)
+                cand["place"] = pl
+                cand.pop("dx", None)
+                cand.pop("dy", None)
+                candidates.append(cand)
+            # Also try small vertical nudge on outer side in case an adjacent sibling's label is right next door
+            for dy_off in (-16.0, 16.0):
+                cand = dict(st)
+                cand["place"] = outer_side
+                cand["dy"] = dy_off
+                candidates.append(cand)
+        elif kind in ("mark", "num"):
+            nr = _node_rect(nodes[primary_nid])
+            assert nr is not None
+            base_dx = -(nr[2] + (12.0 if kind == "num" else 11.0)) if wing == "left" else (12.0 if kind == "num" else 11.0)
+            # Also compute outward alignment past sibling group's widest edge so short siblings don't collide with tall ones
+            sib_rects = [
+                _node_rect(nodes[int(cid)])
+                for cid in (nodes[par_id].get("children") or [])
+                if 0 <= par_id < n_nodes and 0 <= int(cid) < n_nodes
+            ]
+            sib_rects = [r for r in sib_rects if r is not None]
+            ext_dx = base_dx
+            if sib_rects:
+                if wing == "left":
+                    min_x = min(r[0] for r in sib_rects)
+                    ext_dx = min(base_dx, (min_x - 13.0) - (nr[0] + nr[2]))
+                else:
+                    max_x = max(r[0] + r[2] for r in sib_rects)
+                    ext_dx = max(base_dx, (max_x + 13.0) - (nr[0] + nr[2]))
+            for dx_try, dy_try in (
+                (base_dx, 2.0 if kind == "mark" else 0.0),
+                (base_dx, nr[3] * 0.5),
+                (ext_dx, nr[3] * 0.5),
+                (ext_dx + (-12.0 if wing == "left" else 12.0), nr[3] * 0.5),
+            ):
+                cand = dict(st)
+                cand["dx"] = round(dx_try, 1)
+                cand["dy"] = round(dy_try, 1)
+                candidates.append(cand)
+
+        accepted: dict | None = None
+        accepted_box: tuple[float, float, float, float] | None = None
+        for cand in candidates:
+            box = _outer_stroke_box(cand, nodes)
+            if box is not None and _box_is_clear(box):
+                accepted = cand
+                accepted_box = box
+                break
+
+        if accepted is not None and accepted_box is not None:
+            placed_outer_boxes.append(accepted_box)
+            if outer_txt and kind in ("brace", "label", "sticky"):
+                used_outer_text_by_parent.add((par_id, re.sub(r"\s+", "", outer_txt)))
+            if kind != "brace":
+                used_outer_node.add(primary_nid)
+            spatially_solved.append(accepted)
+        else:
+            # No collision-free outer spot: cleanly downgrade to card-internal highlight/underline (ZERO overlap!)
+            prefer = "highlight" if kind in ("sticky", "brace") else "underline"
+            spatially_solved.append(_downgrade_to_internal_stroke(st, nodes, prefer=prefer))
+
+    # Re-verify `num` contiguity in case a colliding `num` was downgraded above
+    post_nums_by_par: dict[int, list[dict]] = {}
+    for st in spatially_solved:
+        if st["kind"] == "num":
+            par = int(nodes[st["targets"][0]].get("parent", -1))
+            post_nums_by_par.setdefault(par, []).append(st)
+    bad_post_nums: set[int] = set()
+    for par, items in post_nums_by_par.items():
+        digs = {int(it["digit"]) for it in items}
+        if len(items) < 2 or digs != set(range(1, len(items) + 1)):
+            for it in items:
+                bad_post_nums.add(id(it))
+    if bad_post_nums:
+        spatially_solved = [
+            (_downgrade_to_internal_stroke(st, nodes, prefer="underline") if id(st) in bad_post_nums else st)
+            for st in spatially_solved
+        ]
+
+    # 3. Anti-drift temporal collision & cross-shot solver (guarantee 0 WARN AND < 0.85s max drift!)
+    spatially_solved.sort(key=lambda x: x["_t0"])
     final_strokes: list[dict] = []
     prev_end = 0.0
-    for st in cleaned_strokes:
-        t0 = max(st["_t0"], prev_end + 0.08)
-        # Find active shot for t0
+    for st in spatially_solved:
+        orig_t0 = float(st["_t0"])
+        t0 = orig_t0
+        if t0 < prev_end + 0.06:
+            # Try mildly compressing previous stroke's duration before pushing current stroke behind audio
+            if final_strokes:
+                prev_st = final_strokes[-1]
+                prev_t0 = float(prev_st["at"]["t"])
+                target_prev_dur = round(orig_t0 - prev_t0 - 0.06, 2)
+                if target_prev_dur >= 0.34:
+                    prev_st["dur"] = target_prev_dur
+                    prev_end = prev_t0 + target_prev_dur
+                    t0 = orig_t0
+            if t0 < prev_end + 0.06:
+                t0 = prev_end + 0.06
+        # Never snowball more than 0.85s behind its true spoken timestamp!
+        if t0 - orig_t0 > 0.85:
+            continue
         shot_idx = 0
         for si, sh in enumerate(shots):
             if sh["_t"] <= t0:
                 shot_idx = si
         next_shot_t = shots[shot_idx + 1]["_t"] if shot_idx + 1 < len(shots) else (total + 0.85)
-        # Leave comfortable margin before next camera cut
         avail = next_shot_t - t0 - 0.12
         est_dur = _estimate_stroke_dur(st)
-        # Cap stroke duration safely inside the shot window (never cross next_shot_t!)
-        if avail < 0.38:
-            # Skip this stroke rather than causing a cross-shot warning
+        if avail < 0.36:
             continue
         safe_dur = round(min(est_dur, max(0.32, avail - 0.05)), 2)
         st["at"] = {"t": round(t0, 3)}
@@ -865,34 +1525,42 @@ def _align_groups_to_clauses(
     return aligned
 
 
-def _short_semantic_tag(text: str, *, fallback: str = "重点", max_len: int = 6) -> str:
-    """Extract a crisp 2-6 char contextual label/sticky phrase from real node or clause text."""
+def _complete_short_phrase(text: str, *, max_len: int = 8) -> str:
+    """Return ONLY a complete semantic short phrase (2..max_len chars). NEVER hard-slice mid-word!"""
     s = _strip_inline_markdown(text)
     s = re.sub(r"^[一二三四五六七八九十\d]+[、.．:：\s]+", "", s).strip()
+    s = s.strip("，,。！？!?;；：:、—-（）()\"“”'‘’ ")
     if not s:
-        return fallback
-    for sep in ("：", ":", "，", ",", "；", ";", "、", "—", " "):
-        if sep in s:
-            parts = [p.strip() for p in s.split(sep) if 2 <= len(p.strip()) <= max_len]
-            if parts:
-                return parts[0][:max_len]
+        return ""
     if 2 <= len(s) <= max_len:
         return s
-    return s[:max_len]
+    # Prefer a complete sub-clause split at natural punctuation
+    for sep in ("：", ":", "，", ",", "；", ";", "、", "—", " "):
+        if sep in s:
+            parts = [p.strip("，,。！？!?;；：:、 ") for p in s.split(sep)]
+            complete = [p for p in parts if 2 <= len(p) <= max_len]
+            if complete:
+                # Prefer a clause containing a concrete number/unit if available
+                with_num = [p for p in complete if re.search(r"\d", p)]
+                return with_num[0] if with_num else complete[0]
+    # Otherwise extract a complete numeric+unit phrase (e.g. '最高108%', '额外80%', '50万保额', '30岁前')
+    m_num = re.search(
+        r"(?:最高|最低|定额|额外|合计|保额|给付|上限|保费|分)?\d+(?:\.\d+)?\s*(?:万|亿|元|块|天|年|岁前?|周岁|倍|%|成|层|步|项|种|笔)",
+        s,
+    )
+    if m_num and 2 <= len(m_num.group(0)) <= max_len:
+        return m_num.group(0)
+    # Never slice a longer phrase into half-cut gibberish like '特定疾病移' or '这笔不只针'
+    return ""
 
 
 def _pick_contextual_sticky(node_text: str, clause_text: str, is_last_chapter: bool) -> str:
-    """Produce a concrete, content-grounded sticky note instead of generic '关键点'."""
+    """Produce a complete, content-grounded sticky note; returns '' if no clean short phrase fits."""
     for src in (node_text, clause_text):
-        m_num = re.search(r"\d+(?:\.\d+)?\s*(?:万|亿|元|块|天|年|岁|倍|%|成|层|步|项|种)", str(src or ""))
-        if m_num:
-            phrase = _short_semantic_tag(str(src), fallback=m_num.group(0), max_len=6)
-            if len(phrase) >= 2:
-                return phrase
-    tag = _short_semantic_tag(node_text, fallback="", max_len=6)
-    if len(tag) >= 2:
-        return tag
-    return _short_semantic_tag(clause_text, fallback="核心结论" if is_last_chapter else "记住这句", max_len=6)
+        phrase = _complete_short_phrase(str(src or ""), max_len=8)
+        if len(phrase) >= 2:
+            return phrase
+    return "记住结论" if is_last_chapter else ""
 
 
 def build_storyboard_from_layout(
@@ -907,7 +1575,10 @@ def build_storyboard_from_layout(
     nodes = layout.get("nodes") or []
     total = float(timing.get("total") or 6.0)
     if ai_plan and isinstance(ai_plan.get("shots"), list) and ai_plan["shots"]:
-        return _sanitize_and_solve_storyboard(ai_plan, layout, timing, owner_persona=owner_persona, prompt=prompt)
+        solved_ai = _sanitize_and_solve_storyboard(ai_plan, layout, timing, owner_persona=owner_persona, prompt=prompt)
+        min_expected = 2 if total >= 6.0 and len(nodes) >= 4 else 0
+        if len(solved_ai.get("strokes") or []) >= min_expected:
+            return solved_ai
 
     chapters = [n["i"] for n in nodes if n.get("depth") == 1]
     if not chapters and len(nodes) > 1:
@@ -1059,24 +1730,25 @@ def build_storyboard_from_layout(
             kw = _pick_kw(ntxt)
             par_id = int(nodes[best_nid].get("parent", -1))
             sibs = siblings_by_parent.get(par_id, [])
+            wing = _node_wing(nodes, best_nid)
+            outer_side = "left" if wing == "left" else "right"
 
             # Choose semantically fitting stroke from ALL 10 primitives, never repeating last_kind consecutively
             stroke: dict | None = None
 
-            # 1) Numbered sequence ① ② ③ for 3+ sibling points under one group (exact child index, never duplicated)
+            # 1) Numbered sequence ① ② ③ strictly in contiguous order starting from ① (never orphan ②/③!)
             used_digits = numbered_digits_by_parent.get(par_id, set())
+            next_needed_digit = len(used_digits) + 1
             if (
                 len(sibs) >= 3
-                and best_nid in sibs[:3]
+                and next_needed_digit <= 3
+                and best_nid == sibs[next_needed_digit - 1]
                 and best_nid not in numbered_nodes
-                and (sibs.index(best_nid) + 1) not in used_digits
-                and (slot_i > 0 or c_pos % 2 == 1)
                 and last_kind != "num"
             ):
-                digit = sibs.index(best_nid) + 1
                 numbered_nodes.add(best_nid)
-                numbered_digits_by_parent.setdefault(par_id, set()).add(digit)
-                stroke = {"kind": "num", "targets": [best_nid], "digit": str(digit), "at": {"t": round(at_t, 3)}}
+                numbered_digits_by_parent.setdefault(par_id, set()).add(next_needed_digit)
+                stroke = {"kind": "num", "targets": [best_nid], "digit": str(next_needed_digit), "at": {"t": round(at_t, 3)}}
             # 2) Strike-through for explicit misconceptions
             elif strike_re.search(combined_txt) and last_kind != "strike":
                 stroke = {"kind": "strike", "targets": [best_nid], **({"kw": kw} if kw else {}), "at": {"t": round(at_t, 3)}}
@@ -1095,25 +1767,27 @@ def build_storyboard_from_layout(
             ):
                 arrows_used += 1
                 stroke = {"kind": "arrow", "from": prev_nid, "to": best_nid, "at": {"t": round(at_t, 3)}}
-            # 5) Brace grouping 2-3 sibling cards with REAL parent-derived summary text
+            # 5) Brace grouping 2-3 sibling cards (only if no `num` on this parent & complete phrase exists!)
             elif (
                 braces_used < brace_budget
                 and len(sibs) >= 2
+                and not numbered_digits_by_parent.get(par_id)
                 and slot_i >= 1
                 and slot_i == len(anchor_slots) - 1
                 and last_kind != "brace"
             ):
-                braces_used += 1
                 par_txt = str(nodes[par_id].get("text") or "") if 0 <= par_id < len(nodes) else ""
-                brace_lbl = _short_semantic_tag(par_txt, fallback=_short_semantic_tag(ntxt, fallback="同组要点", max_len=5), max_len=5)
-                stroke = {
-                    "kind": "brace",
-                    "targets": sorted(sibs[:min(3, len(sibs))]),
-                    "side": "right",
-                    "text": brace_lbl,
-                    "size": 19,
-                    "at": {"t": round(at_t, 3)},
-                }
+                brace_lbl = _complete_short_phrase(par_txt, max_len=7) or _complete_short_phrase(ntxt, max_len=7)
+                if brace_lbl:
+                    braces_used += 1
+                    stroke = {
+                        "kind": "brace",
+                        "targets": sorted(sibs[:min(3, len(sibs))]),
+                        "side": outer_side,
+                        "text": brace_lbl,
+                        "size": 19,
+                        "at": {"t": round(at_t, 3)},
+                    }
             # 6) Red keyword circle for concrete digits / core concepts (kept disciplined per SKILL.md)
             elif circles_used < circle_budget and re.search(r"\d", ntxt) and last_kind != "circle":
                 circles_used += 1
@@ -1124,38 +1798,39 @@ def build_storyboard_from_layout(
             # 8) Green check ✓ for positive recommendations
             elif pos_re.search(combined_txt) and last_kind != "mark_check":
                 stroke = {"kind": "mark", "shape": "check", "targets": [best_nid], "at": {"t": round(at_t, 3)}}
-            # 9) Contextual sticky note on chapter climax / final takeaway
+            # 9) Contextual sticky note on chapter climax / final takeaway (only complete phrase!)
             elif stickies_used < sticky_budget and (slot_i == len(anchor_slots) - 1 or is_last_ch) and last_kind != "sticky":
-                stickies_used += 1
                 sticky_txt = _pick_contextual_sticky(ntxt, cl_txt, is_last_ch)
-                stroke = {
-                    "kind": "sticky",
-                    "targets": [best_nid],
-                    "text": sticky_txt,
-                    "place": "right",
-                    "size": 20,
-                    "at": {"t": round(at_t, 3)},
-                }
-            # 10) Handwritten red label annotation for concise emphasis
+                if sticky_txt:
+                    stickies_used += 1
+                    stroke = {
+                        "kind": "sticky",
+                        "targets": [best_nid],
+                        "text": sticky_txt,
+                        "place": outer_side,
+                        "size": 20,
+                        "at": {"t": round(at_t, 3)},
+                    }
+            # 10) Handwritten red label annotation for concise complete emphasis (never mid-word truncated!)
             elif labels_used < label_budget and slot_i % 3 == 2 and last_kind != "label":
-                labels_used += 1
-                lbl_txt = _short_semantic_tag(cl_txt or ntxt, fallback="关键点", max_len=5)
-                stroke = {
-                    "kind": "label",
-                    "targets": [best_nid],
-                    "text": lbl_txt,
-                    "place": "right",
-                    "size": 19,
-                    "at": {"t": round(at_t, 3)},
-                }
-            else:
+                lbl_txt = _complete_short_phrase(ntxt, max_len=7) or _complete_short_phrase(cl_txt, max_len=7)
+                if lbl_txt:
+                    labels_used += 1
+                    stroke = {
+                        "kind": "label",
+                        "targets": [best_nid],
+                        "text": lbl_txt,
+                        "place": outer_side,
+                        "size": 19,
+                        "at": {"t": round(at_t, 3)},
+                    }
+            if stroke is None:
                 # Cycle cleanly across underline / highlight / circle / star / check so actions never stagnate
                 palette_cycle = [
                     "underline",
                     "highlight",
                     "circle" if circles_used < circle_budget else "mark_star",
                     "mark_check",
-                    "label" if labels_used < label_budget else "underline",
                 ]
                 chosen = next((k for k in palette_cycle if k != last_kind), "underline")
                 if chosen == "circle":
@@ -1167,16 +1842,6 @@ def build_storyboard_from_layout(
                     stroke = {"kind": "mark", "shape": "star", "targets": [best_nid], "at": {"t": round(at_t, 3)}}
                 elif chosen == "mark_check":
                     stroke = {"kind": "mark", "shape": "check", "targets": [best_nid], "at": {"t": round(at_t, 3)}}
-                elif chosen == "label":
-                    labels_used += 1
-                    stroke = {
-                        "kind": "label",
-                        "targets": [best_nid],
-                        "text": _short_semantic_tag(ntxt, fallback="划重点", max_len=5),
-                        "place": "right",
-                        "size": 19,
-                        "at": {"t": round(at_t, 3)},
-                    }
                 else:
                     stroke = {"kind": "underline", "targets": [best_nid], **({"kw": kw} if kw else {}), "at": {"t": round(at_t, 3)}}
 
@@ -1273,6 +1938,94 @@ def build_storyboard_from_layout(
     )
 
 
+def prepare_markmap_stage(
+    work: Path,
+    *,
+    title: str,
+    body: str,
+    captions: list,
+    use_whisper: bool | None = None,
+) -> tuple[dict, dict, str]:
+    """Run timing (with Whisper alignment) + @markmap/cli + measure.mjs so AI Director can author storyboard.json."""
+    settings = runtime_settings()
+    if not settings:
+        raise RuntimeError("思维导图视频运行环境未就绪，请等待系统自动补齐或检查 Markmap 运行环境")
+    rt_root, node_cli, browser_path, markmap_bin = settings
+
+    work = Path(work).resolve()
+    narration_wav = work / "narration.wav"
+    if not narration_wav.is_file():
+        raise RuntimeError("缺少配音文件 narration.wav")
+
+    proj = work / "markmap-project"
+    shutil.rmtree(proj, ignore_errors=True)
+    tools_dir = proj / "tools"
+    video_dir = proj / "video"
+    dist_dir = proj / "dist"
+    audio_dir = proj / "assets" / "audio"
+    for d in (tools_dir, video_dir, dist_dir, audio_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    for src_file in (SOURCES / "scripts").iterdir():
+        if src_file.is_file():
+            shutil.copy2(src_file, tools_dir / src_file.name)
+    shutil.copy2(SOURCES / "scripts" / "player_core.js", video_dir / "player_core.js")
+    nm_link = tools_dir / "node_modules"
+    if nm_link.exists() or nm_link.is_symlink():
+        nm_link.unlink()
+    os.symlink(rt_root / "node_modules", nm_link)
+
+    timing = captions_to_timing(captions, narration_wav, video_dir, audio_dir, work_dir=work, use_whisper=use_whisper)
+
+    font_css = _build_local_font_css()
+    if font_css:
+        (video_dir / "fonts.css").write_text(font_css, encoding="utf-8")
+
+    outline_file = work / "markmap_outline.md"
+    if outline_file.is_file() and outline_file.read_text(encoding="utf-8").strip():
+        outline_md = sanitize_outline_md(outline_file.read_text(encoding="utf-8"), fallback_title=title or "")
+        outline_source = "ai_markmap_outline"
+    else:
+        outline_md = build_default_outline(title or "", body or "", captions)
+        outline_source = "rule_markmap_outline"
+    (proj / "outline.md").write_text(outline_md, encoding="utf-8")
+
+    ffmpeg_path = find_tool("ffmpeg")
+    ffprobe_path = find_tool("ffprobe")
+    if not ffmpeg_path or not ffprobe_path:
+        raise RuntimeError("缺少 FFmpeg 或 FFprobe 运行环境")
+
+    env = {
+        **safe_environment(),
+        "MARKMAP_BROWSER_PATH": str(browser_path),
+        "MARKMAP_FFMPEG_PATH": str(ffmpeg_path),
+        "MARKMAP_FFPROBE_PATH": str(ffprobe_path),
+    }
+
+    markmap_cmd = [*node_cli, str(markmap_bin), str(proj / "outline.md"), "-o", str(dist_dir / "mindmap.html"), "--no-open"]
+    mm_res = subprocess.run(markmap_cmd, cwd=tools_dir, env=env, capture_output=True, text=True, timeout=90)
+    if mm_res.returncode != 0 or not (dist_dir / "mindmap.html").is_file():
+        raise RuntimeError(f"Markmap HTML 生成失败：{(mm_res.stderr or mm_res.stdout).strip()[-400:]}")
+
+    meas_res = subprocess.run([*node_cli, "measure.mjs"], cwd=tools_dir, env=env, capture_output=True, text=True, timeout=90)
+    if meas_res.returncode != 0 or not (video_dir / "layout.json").is_file():
+        if outline_source == "ai_markmap_outline":
+            outline_md = build_default_outline(title or "", body or "", captions)
+            outline_source = "rule_markmap_outline_fallback"
+            (proj / "outline.md").write_text(outline_md, encoding="utf-8")
+            subprocess.run(markmap_cmd, cwd=tools_dir, env=env, check=True, capture_output=True, text=True, timeout=90)
+            meas_res = subprocess.run([*node_cli, "measure.mjs"], cwd=tools_dir, env=env, capture_output=True, text=True, timeout=90)
+        if meas_res.returncode != 0 or not (video_dir / "layout.json").is_file():
+            raise RuntimeError(f"Markmap 节点测量失败：{(meas_res.stderr or meas_res.stdout).strip()[-400:]}")
+
+    layout = json.loads((video_dir / "layout.json").read_text(encoding="utf-8"))
+    (video_dir / "stage_meta.json").write_text(
+        json.dumps({"outline_source": outline_source, "timing_source": timing.get("timing_source")}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return layout, timing, outline_source
+
+
 def render_markmap(manifest_path: Path, *, progress_cb=None) -> dict:
     """Render a complete 1920x1080@30fps Markmap Explainer MP4 inside `manifest_path.parent`."""
     settings = runtime_settings()
@@ -1290,47 +2043,15 @@ def render_markmap(manifest_path: Path, *, progress_cb=None) -> dict:
     captions = json.loads(captions_path.read_text(encoding="utf-8")) if captions_path.is_file() else []
 
     proj = work / "markmap-project"
-    shutil.rmtree(proj, ignore_errors=True)
     tools_dir = proj / "tools"
     video_dir = proj / "video"
     dist_dir = proj / "dist"
     audio_dir = proj / "assets" / "audio"
-    for d in (tools_dir, video_dir, dist_dir, audio_dir):
-        d.mkdir(parents=True, exist_ok=True)
-
-    # Copy lightweight upstream scripts and symlink pre-installed node_modules
-    for src_file in (SOURCES / "scripts").iterdir():
-        if src_file.is_file():
-            shutil.copy2(src_file, tools_dir / src_file.name)
-    shutil.copy2(SOURCES / "scripts" / "player_core.js", video_dir / "player_core.js")
-    nm_link = tools_dir / "node_modules"
-    if nm_link.exists() or nm_link.is_symlink():
-        nm_link.unlink()
-    os.symlink(rt_root / "node_modules", nm_link)
 
     def _emit(pct: int) -> None:
         print(f"PROGRESS {pct}", flush=True)
         if progress_cb:
             progress_cb(pct)
-
-    _emit(8)
-    # 1. Convert narration + captions -> 48k mono wav + script.json + timing.json
-    timing = captions_to_timing(captions, narration_wav, video_dir, audio_dir)
-
-    # 2. Write local font CSS so Linux renders identical crisp Chinese + handwriting typography
-    font_css = _build_local_font_css()
-    if font_css:
-        (video_dir / "fonts.css").write_text(font_css, encoding="utf-8")
-
-    # 3. Prepare outline.md (from LLM director if present, else deterministic builder)
-    outline_file = work / "markmap_outline.md"
-    if outline_file.is_file() and outline_file.read_text(encoding="utf-8").strip():
-        outline_md = sanitize_outline_md(outline_file.read_text(encoding="utf-8"), fallback_title=spec.get("title") or "")
-        outline_source = "ai_markmap_outline"
-    else:
-        outline_md = build_default_outline(spec.get("title") or "", spec.get("body") or "", captions)
-        outline_source = "rule_markmap_outline"
-    (proj / "outline.md").write_text(outline_md, encoding="utf-8")
 
     ffmpeg_path = find_tool("ffmpeg")
     ffprobe_path = find_tool("ffprobe")
@@ -1344,38 +2065,45 @@ def render_markmap(manifest_path: Path, *, progress_cb=None) -> dict:
         "MARKMAP_FFPROBE_PATH": str(ffprobe_path),
     }
 
-    _emit(15)
-    # 4. Build offline markmap HTML via @markmap/cli
-    markmap_cmd = [*node_cli, str(markmap_bin), str(proj / "outline.md"), "-o", str(dist_dir / "mindmap.html"), "--no-open"]
-    mm_res = subprocess.run(markmap_cmd, cwd=tools_dir, env=env, capture_output=True, text=True, timeout=90)
-    if mm_res.returncode != 0 or not (dist_dir / "mindmap.html").is_file():
-        raise RuntimeError(f"Markmap HTML 生成失败：{(mm_res.stderr or mm_res.stdout).strip()[-400:]}")
-
-    _emit(22)
-    # 5. Measure exact DOM card & per-glyph bounding boxes via Playwright
-    meas_res = subprocess.run([*node_cli, "measure.mjs"], cwd=tools_dir, env=env, capture_output=True, text=True, timeout=90)
-    if meas_res.returncode != 0 or not (video_dir / "layout.json").is_file():
-        # If AI outline had an unusual character causing TEXT DIFF, fall back cleanly to deterministic outline once!
-        if outline_source == "ai_markmap_outline":
-            outline_md = build_default_outline(spec.get("title") or "", spec.get("body") or "", captions)
-            outline_source = "rule_markmap_outline_fallback"
-            (proj / "outline.md").write_text(outline_md, encoding="utf-8")
-            subprocess.run(markmap_cmd, cwd=tools_dir, env=env, check=True, capture_output=True, text=True, timeout=90)
-            meas_res = subprocess.run([*node_cli, "measure.mjs"], cwd=tools_dir, env=env, capture_output=True, text=True, timeout=90)
-        if meas_res.returncode != 0 or not (video_dir / "layout.json").is_file():
-            raise RuntimeError(f"Markmap 节点测量失败：{(meas_res.stderr or meas_res.stdout).strip()[-400:]}")
-
-    layout = json.loads((video_dir / "layout.json").read_text(encoding="utf-8"))
+    # Reuse already-prepared stage (from pixel_media.py AI storyboard step) if intact; otherwise build fresh
+    reused_stage = (
+        (video_dir / "layout.json").is_file()
+        and (video_dir / "timing.json").is_file()
+        and (dist_dir / "mindmap.html").is_file()
+        and (audio_dir / "demo_tts.wav").is_file()
+    )
+    if reused_stage:
+        _emit(22)
+        layout = json.loads((video_dir / "layout.json").read_text(encoding="utf-8"))
+        timing = json.loads((video_dir / "timing.json").read_text(encoding="utf-8"))
+        stage_meta = {}
+        if (video_dir / "stage_meta.json").is_file():
+            try:
+                stage_meta = json.loads((video_dir / "stage_meta.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                stage_meta = {}
+        outline_source = str(stage_meta.get("outline_source") or "ai_markmap_outline")
+    else:
+        _emit(10)
+        layout, timing, outline_source = prepare_markmap_stage(
+            work,
+            title=spec.get("title") or "",
+            body=spec.get("body") or "",
+            captions=captions,
+        )
+        _emit(22)
 
     _emit(28)
-    # 6. Author storyboard.json (optional AI plan validated & collision-solved against real layout/timing)
+    # 6. Author storyboard.json (AI storyboard plan validated & 2D-collision-solved against real layout/timing)
     ai_plan = None
+    storyboard_source = outline_source
     ai_plan_path = work / "markmap_storyboard_plan.json"
     if ai_plan_path.is_file():
         try:
             parsed_plan = json.loads(ai_plan_path.read_text(encoding="utf-8"))
-            if isinstance(parsed_plan, dict):
+            if isinstance(parsed_plan, dict) and isinstance(parsed_plan.get("shots"), list) and parsed_plan["shots"]:
                 ai_plan = parsed_plan
+                storyboard_source = "ai_markmap_storyboard"
         except (OSError, ValueError):
             ai_plan = None
     storyboard = build_storyboard_from_layout(
@@ -1386,6 +2114,8 @@ def render_markmap(manifest_path: Path, *, progress_cb=None) -> dict:
         prompt=spec.get("prompt") or "",
     )
     (video_dir / "storyboard.json").write_text(json.dumps(storyboard, ensure_ascii=False, indent=2), encoding="utf-8")
+    # Persist final solved storyboard in work dir so future Video Calibration rounds inspect the EXACT rendered plan
+    (work / "markmap_storyboard_plan.json").write_text(json.dumps(storyboard, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # 7. Build timeline.json -> player.html -> mix.wav
     tl_res = subprocess.run([*node_cli, "build_timeline.mjs"], cwd=tools_dir, env=env, capture_output=True, text=True, timeout=60)
@@ -1504,7 +2234,9 @@ def render_markmap(manifest_path: Path, *, progress_cb=None) -> dict:
     meta = {
         "lanshu_engine": "markmap",
         "markmap_cli": MARKMAP_CLI_VERSION,
-        "storyboard_source": outline_source,
+        "storyboard_source": storyboard_source,
+        "outline_source": outline_source,
+        "timing": timing.get("timing_source") or "measured_narration_segments",
         "resolution": "1920x1080",
         "aspect_ratio": "16:9",
         "fps": FPS,

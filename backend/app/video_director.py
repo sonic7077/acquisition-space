@@ -528,9 +528,16 @@ def direct_storyboard(
     calibration_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate a rich official-grade visual storyboard via LLM with deterministic fallback."""
-    baseline = plan_storyboard(title, body, captions, prompt=prompt)
+    is_pixel = scheme == 'pixel'
+    baseline = plan_storyboard(title, body, captions, prompt=prompt, pixel_v5=is_pixel)
     if owner_persona:
         baseline['persona'] = dict(owner_persona)
+    if is_pixel:
+        from scripts.jaycen_bridge import preflight_pixel_storyboard
+        baseline = preflight_pixel_storyboard(
+            baseline, captions, float(baseline.get('duration') or 3.0),
+            variant=variant, title=title, body=body, prompt=prompt,
+        )
     if not llm_director_ready(app):
         return baseline
 
@@ -563,25 +570,27 @@ def direct_storyboard(
     if scheme == 'pixel':
         if variant == 'console':
             style_context = (
-                f'像素科技数据台 ({variant}, 画幅 {aspect_ratio}, Jaycen v3 chart_kit 真实数据驱动) —— '
-                '所有图表必须严格由口播中的真实数字驱动（严禁编造无依据数字）：出现 2 个以上数字优先 bars（填真实 value/max/value_text 驱动横/竖柱图）；'
-                '出现核心金额/百分比/年限指标用 number（填真实 metric 驱动仪表盘/环形图/滚动数字）；有计算或规则推导用 formula（驱动等式条）；'
-                '有核对条款用 steps 或 receipt；有风险误区用 warning（红框预警）。禁止把「一条/一次/两件事」等量词当 number 指标！'
+                f'像素科技数据台 ({variant}, 画幅 {aspect_ratio}, Jaycen v5 表演优先 + chart_kit 真实数据驱动) —— '
+                '彻底杜绝静态 PPT 幻灯片！必须在 trading/boardroom/city/desk/phone/paper_cool 等场景皮肤之间轮换（严禁连续两镜同场景），'
+                '所有图表严格由口播中的真实数字驱动（严禁编造无依据数字）：出现 2 个以上数字优先 bars；'
+                '出现核心金额/百分比/年限指标用 number（仪表盘+跳动数字）；计算推导用 formula；'
+                '单条拆解/核对用 steps / receipt（严禁把 4 条以上长列举硬塞进 1 个超长静态镜）；风险误区用 warning（红框预警+红章）。'
+                '禁止把「一条/一次/两件事」等量词当 number 指标！'
             )
         elif variant == 'quest':
             style_context = (
-                f'像素夜市账房与冒险图鉴 ({variant}, 画幅 {aspect_ratio}, Jaycen v2/v3 film_kit 知识装置) —— '
-                '由夜市左椅侧脸主角与右椅黑团配合知识装置讲透规则：双方案抉择用 compare（A/B 选项手型点选 + 划叉）；'
-                '避坑红线用 warning（红章警示弹窗）；分步与核对用 steps / receipt（任务清单 + 解锁保险柜）；'
-                '规则与流程用 formula / chalk（隐藏规则翻牌 + 三问卡）；长周期规划用 journey（时间账日历 + 解锁层匾额）；'
-                '关键数字用 bars / number（顶部资源条 + 纸面图表）；结尾用 summary（概念金句收藏卡）。'
+                f'像素夜市账房与冒险图鉴 ({variant}, 画幅 {aspect_ratio}, Jaycen v5 表演优先 + film_kit/character_kit 实景演出) —— '
+                '彻底杜绝「纯深蓝方框摆字」PPT 感！开场/避坑/问答/收尾用夜市左椅主角+右椅黑团演对手戏，中段在 '
+                'hongguo_night / interior / desk / paper_cream / paper_kraft / city / boardroom 等场景皮肤间轮换（严禁连续两镜同背景），'
+                '每镜必有人物表演（nod/shake/point/jump/stepback/wave）+ 反应气泡（!/?/x）+ 实物道具动作（砸金币/盖红章/开保险柜/翻牌/升木牌/2×特写）！'
+                '严禁把「八笔赔付/五项要点」塞进一个 30-80 秒静态清单镜，必须拆成多镜逐项演出来！'
             )
         else:
             style_context = (
                 f'像素红果夜城表演舞台 ({variant}, 画幅 {aspect_ratio}, Jaycen v5 hongguo_kit 表演优先) —— '
-                '坚持「字落实物、表演优先、镜头固定、全片硬切、长镜 2× 特写」：文字直接刻在木牌/立牌/单据/铁牌/街铺招牌上，严禁长段落堆字；'
-                '每拍 headline 控制 6–12 字精练短句；善用红绿双立牌 PK(compare)、砸落大铜钱数字铁牌(number)、红章避坑牌(warning)、'
-                '柜台落槽步骤纸单(steps)、账房单据盖章(receipt)、三联小窗推导(chalk)、夜城街铺闯关(journey)、双人问答剧场(dialogue)。'
+                '坚持「字落实物、表演优先、镜头固定、全片硬切、长镜 2× 特写 + 第二拍动作」：文字直接刻在木牌/立牌/单据/铁牌/街铺招牌上，严禁长段落堆字与 PPT 卡片；'
+                '每拍 headline 控制 6–12 字完整短语；在 hongguo_night / interior / desk / city / paper_cream 等皮肤间轮换（严禁连续两镜同皮肤）；'
+                '善用红绿双立牌 PK(compare)、砸落大铜钱数字铁牌(number)、红章避坑牌(warning)、单步/双步纸单落槽(steps)、账房单据盖章(receipt)、三联小窗推导(chalk)、夜城街铺闯关(journey)、双人问答剧场(dialogue)。'
                 '禁止把「一条/一次/一种」等量词误判为 number 拍！'
             )
     else:
@@ -596,47 +605,79 @@ def direct_storyboard(
         for i, c in enumerate(captions, 1)
     ]
 
+    total_dur_sec = max(3.0, float(baseline.get('duration') or 3.0))
+    if is_pixel:
+        if total_dur_sec <= 15.0:
+            target_beats = max(2, min(4, int(round(total_dur_sec / 4.2))))
+        else:
+            target_beats = max(6, min(56, int(round(total_dur_sec / 5.5))))
+        pacing_rule = (
+            f'2. 【Jaycen v5 表演密度铁律 — 严禁降配成 PPT】：\n'
+            f'   - 全片总时长 {total_dur_sec:.1f} 秒，`beats` 必须完整覆盖 0 到 {total_dur_sec:.1f} 秒，并拆分为约 {target_beats} 镜（平均 **4.5–6.2 秒/镜**，单镜硬上限 **≤8.5 秒**）！\n'
+            f'   - **严禁**把 20–80 秒的长段落或 4 项以上的列举（如“八笔赔付”“六大责任”）塞进 1 个静态 `steps` 镜！凡超过 2–3 项的列举，必须按口播顺次拆成多镜（每镜只演 1–2 项，保留真实序号 `num: 1..8`，绝不截断后半段），每镜切换道具/数字/对比/警示与场景皮肤。\n'
+            f'   - **严禁连续 2 镜使用相同的 `stage_skin`**；30 秒以上视频至少使用 **4–6 套不同场景皮肤**（从 `hongguo_night / interior / night_street / desk / paper_cream / paper_cool / paper_kraft / trading / city / boardroom / phone` 中按语境挑选，夜市 `night_street` 主要用于开场、避坑/问答与收尾）。\n'
+            f'   - 每镜必须填表演调度字段：`stage_skin`（场景皮肤）、`action`（具体实物动作，如 `slam_coin`/`stamp_warn`/`flip_card`/`rise_signpost`/`open_vault`/`point_chart`/`shake_reject`/`compare_pk`/`walk_street`/`dialogue_qa`/`seal_policy`）、`actor_mood`（角色反应 `nod`/`shake`/`wave`/`point`/`stepback`/`jump`/`wallet`）、`second_beat`（4–10字完整短语，供 ≥5s 镜头中段触发第二拍闪星/特写）、`chapter_idx`（全片宏观章节 1–5，切勿填镜号）。\n'
+            f'   - 【数据零虚构铁律】：仅当该拍口播中真实出现 >= 2 个可比数值时才可使用 `layout="bars"`（数值与单位严格取自口播原句），仅当该拍真实出现核心数字时才可使用 `layout="number"`，严禁凭空编造比例或数据。\n'
+            f'   - 【完整短语零截断铁律】：`headline`（6–12字）、`subline`（8–18字）、`compare` 左右文案（各 ≤14字）、`steps[].detail`（8–18字）和 `chapters[].title`（4–8字）必须是**语义完整短句**，严禁半截断词、半截断数字（如 `拿大黄蜂1`、`3311.`、`698%只在白`）！\n'
+        )
+        json_schema_hint = (
+            '{"chapters":[{"title":"4-8字章名","start":0.0}],'
+            '"recap_points":[{"title":"6-10字","text":"18字内总结"}],'
+            '"beats":[{"start":0.0,"end":5.2,"chapter_idx":1,"layout":"hero","stage_skin":"night_street",'
+            '"action":"seal_policy","actor_mood":"wave","second_beat":"先算清这笔账","headline":"...","subline":"...",'
+            '"keywords":["原句词1","原句词2"],"cue":"原句词1","motif":"shield","stamp":"核心",'
+            '"scene_bg":"city","text":"该拍合并原字幕", ...对应layout结构字段}]}'
+        )
+    else:
+        target_beats = 10
+        pacing_rule = (
+            '2. `beats` 必须完整覆盖从 0 到视频总时长，按自然段落合并为 5–12 拍（每拍约 5–12 秒，切忌把 1 句话拆成 2 秒碎片拍）。\n'
+            '   【同段落与连续步骤统一化硬规则】：\n'
+            '   - 同一段落的连续描述必须合并在同 1 拍内，或保持完全相同的 `layout`、相同的 `scene_bg` 与统一节奏，严禁在同一段话讲到一半时突然切换风格！\n'
+            '   - 凡出现「第一步/第二步/第三步」「三件事」「五种结论」等连续列举步骤，必须合并展示完整步骤（layout="steps"），'
+            'steps 数组必须严格一一对应口播中的真实步骤数（口播只有 3 步就只写 3 步，严禁把同一步的细节子句拆成第4步/第5步/第8步），'
+            '严禁用「如果能/但是/因为」等连词作步骤 title，并且每步可填 `"at"` 秒数严格对齐该步开始播报的 `captions` 时间戳！\n'
+            '   - 【数据零虚构铁律】：仅当该拍口播中真实出现 >= 2 个可比数值时才可使用 `layout="bars"`（数值与单位必须严格取自口播原句），'
+            '仅当该拍真实出现核心数字时才可使用 `layout="number"`，严禁凭空编造 42%/74%/96% 等原文未出现的比例或数据！\n'
+            '   - 【标题与章节完整不截断】：`headline`（6–12字）与 `chapters[].title`（4–8字）必须是语义完整短语，严禁在句中半截截断或以「的/了/先/如果/是不是」结尾！\n'
+            '   - 只有在切换到下一个不同主题的段落时，再合理变化 `layout` 以保持整片节奏层次感。\n'
+        )
+        json_schema_hint = (
+            '{"chapters":[{"title":"4-10字章名","start":0.0}],'
+            '"recap_points":[{"title":"6-10字","text":"18字内总结"}],'
+            '"beats":[{"start":0.0,"end":4.5,"layout":"hero","headline":"...","subline":"...",'
+            '"keywords":["原句词1","原句词2"],"cue":"原句词1","motif":"shield","stamp":"核心",'
+            '"scene_bg":"city","text":"该拍合并原字幕", ...对应layout结构字段}]}'
+        )
+
     sys_prompt = (
-        '你是顶级知识短视频视觉导演（精通 pixel-explainer-video 与 lanshu 10套官方信息图套件）。\n'
-        '请通读口播稿、字幕精确时间戳与用户导演要求，输出高信息密度、节奏变化丰富、画面绝不单调的【结构化分镜 JSON】。\n'
+        '你是顶级知识短视频视觉导演（精通 Jaycen v5 表演优先像素金融科普片 与 信息图视觉导演套件）。\n'
+        '请通读口播稿、字幕精确时间戳与用户导演要求，输出高信息密度、节奏紧凑、表演鲜活、绝不退化成静态 PPT 的【结构化分镜 JSON】。\n'
         '严格要求：\n'
         '1. 仅输出纯 JSON 对象（禁止 markdown 代码围栏、禁止解释文字、禁止 tool_calls）。\n'
-        '2. `beats` 必须完整覆盖从 0 到视频总时长，按自然段落合并为 5–12 拍（每拍约 5–12 秒，切忌把 1 句话拆成 2 秒碎片拍）。\n'
-        '   【同段落与连续步骤统一化硬规则】：\n'
-        '   - 同一段落的连续描述必须合并在同 1 拍内，或保持完全相同的 `layout`、相同的 `scene_bg` 与统一节奏，严禁在同一段话讲到一半时突然切换风格！\n'
-        '   - 凡出现「第一步/第二步/第三步」「三件事」「五种结论」等连续列举步骤，必须合并展示完整步骤（layout="steps"），'
-        'steps 数组必须严格一一对应口播中的真实步骤数（口播只有 3 步就只写 3 步，严禁把同一步的细节子句拆成第4步/第5步/第8步），'
-        '严禁用「如果能/但是/因为」等连词作步骤 title，并且每步可填 `"at"` 秒数严格对齐该步开始播报的 `captions` 时间戳！\n'
-        '   - 【数据零虚构铁律】：仅当该拍口播中真实出现 >= 2 个可比数值时才可使用 `layout="bars"`（数值与单位必须严格取自口播原句），'
-        '仅当该拍真实出现核心数字时才可使用 `layout="number"`，严禁凭空编造 42%/74%/96% 等原文未出现的比例或数据！\n'
-        '   - 【标题与章节完整不截断】：`headline`（6–12字）与 `chapters[].title`（4–8字）必须是语义完整短语，严禁在句中半截截断或以「的/了/先/如果/是不是」结尾！\n'
-        '   - 只有在切换到下一个不同主题的段落时，再合理变化 `layout` 以保持整片节奏层次感。\n'
+        f'{pacing_rule}'
         '3. 每拍必须从真实文案中提炼具体视觉内容，严禁空泛占位词。可用 layout 及必填字段：\n'
         '   - hero: 开场主标题卡片（headline, subline, stamp）\n'
         '   - compare: 双栏强对比（compare: {left_title, left_body, right_title, right_body, verdict}）\n'
         '   - bars: 数据/维度柱状图（bars: [{label, value, max, value_text, tone("default"|"accent"|"warn"|"ok")}]，2-4条）\n'
         '   - number: 震撼数字指标（metric: {value(数字), prefix, unit, display, caption}）\n'
         '   - formula: 逻辑/计算公式（formula: {parts: [{text, role("term"|"op"|"res"), sub}]}，3-5项）\n'
-        '   - steps: 分步拆解（steps: [{title, detail}]，2-4步；每步 title 控制 3–6 字简明标签，detail 控制 8–20 字清晰动作句，避免长段落拥挤）\n'
+        '   - steps: 分步拆解（steps: [{num, title, detail, at}]，每镜 1-3 步；每步 title 控制 3–6 字简明标签，detail 控制 8–18 字清晰动作句，绝不堆字）\n'
         '   - receipt: 核对清单/费用小票（receipt: {header, rows:[{k, v}], total}）\n'
         '   - warning: 红色/高反差避坑警示（stamp, callout）\n'
-        '   - chalk: 黑板报/逻辑推导流（flow: ["要点1","要点2","要点3"]）\n'
+        '   - chalk: 逻辑推导流/三联小窗（flow: ["要点1","要点2","要点3"]）\n'
         '   - journey: 闯关路径/时间线里程碑（landmarks: ["节点1","节点2","节点3"], level_up: true）\n'
         '   - dialogue: 客户疑问 vs 专业解答双人对话（dialogue: [{speaker:"client",text},{speaker:"host",text}]）\n'
         '   - summary: 结尾金句与收获卡片（takeaways: ["要点1","要点2","要点3"]）\n'
         '4. 每拍的 `keywords` 必须是该拍口播 `text` 中原样出现过的 1–3 个核心词（用于精准逐字高亮与动效触发）。\n'
-        '5. `headline` 控制在 6–14 字，直击痛点/结论；`subline` 10–22 字；`stamp` 2–4 字短印章（如 避坑/核心/实测/对比/结论）。\n'
+        '5. `headline` 控制在 6–12 字，直击痛点/结论；`subline` 8–18 字；`stamp` 2–4 字短印章（如 避坑/核心/实测/对比/结论）。\n'
         '6. `scene_bg` 从 city/study/chalk/classroom/stage/street/live/hall/chasm/land/calendar 中选择最契合语境的场景。\n'
         '7. 严格遵循用户的导演/调整提示词（若用户要求某类图表、指定某段版式、重点词、节奏或配色倾向，必须逐条硬性落地）。\n'
-        '8. 若输入包含 `owner_persona`（来自《老板说明书》的名称与角色），左上角已由系统固定展示金色名片；结尾拍（summary）需自然承接片尾固定自我介绍（如“我是xxx，xxx”，严禁添加“欢迎前来咨询”或“欢迎咨询”等推销引导语）。\n'
+        '8. 若输入包含 `owner_persona`（来自《老板说明书》的名称与所属行业），左上角已由系统固定展示金色名片；结尾拍（summary）需自然承接片尾固定自我介绍（如“我是xxx，xxx”，严禁添加“欢迎前来咨询”或“欢迎咨询”等推销引导语）。\n'
         f'{hard_directive_block}'
         f'{calibration_block}'
         '输出 JSON 结构：\n'
-        '{"chapters":[{"title":"4-10字章名","start":0.0}],'
-        '"recap_points":[{"title":"6-10字","text":"18字内总结"}],'
-        '"beats":[{"start":0.0,"end":4.5,"layout":"hero","headline":"...","subline":"...",'
-        '"keywords":["原句词1","原句词2"],"cue":"原句词1","motif":"shield","stamp":"核心",'
-        '"scene_bg":"city","text":"该拍合并原字幕", ...对应layout结构字段}]}'
+        f'{json_schema_hint}'
     )
 
     user_data = {
@@ -646,9 +687,10 @@ def direct_storyboard(
         'variant': variant,
         'aspect_ratio': aspect_ratio,
         'quality': quality,
+        'target_beats': target_beats,
         'style_brief': style_context,
         'owner_persona': owner_persona,
-        'user_director_prompt': prompt or '无额外要求，按最契合口播内容的方式设计高信息密度视觉分镜。',
+        'user_director_prompt': prompt or '无额外要求，按最契合口播内容的方式设计高信息密度视觉分镜，严禁退化成静态 PPT。',
         'parsed_directives': parsed_directives,
         'total_duration': baseline['duration'],
         'body': body[:3000],
@@ -659,13 +701,15 @@ def direct_storyboard(
         ),
     }
 
+    req_max_tokens = max(4200, min(14000, target_beats * 240)) if is_pixel else 3600
+    req_timeout = (150 if quality == 'refined' else 130) if (is_pixel and total_dur_sec > 75.0) else (110 if quality == 'refined' else 90)
     raw = _call_director_llm(
         app,
         system_prompt=sys_prompt,
         user_payload=json.dumps(user_data, ensure_ascii=False),
-        max_tokens=3600,
+        max_tokens=req_max_tokens,
         temperature=0.35 if quality == 'refined' else 0.25,
-        timeout=110 if quality == 'refined' else 90,
+        timeout=req_timeout,
     )
     if not raw:
         return baseline
@@ -695,8 +739,14 @@ def direct_storyboard(
                 b.pop('metric', None)
 
     parsed['source'] = 'ai_refined_storyboard' if quality == 'refined' else 'ai_storyboard'
-    enriched = enrich_storyboard(parsed, title, body, captions, prompt=prompt)
+    enriched = enrich_storyboard(parsed, title, body, captions, prompt=prompt, pixel_v5=is_pixel)
     enriched['source'] = parsed['source']
+    if is_pixel:
+        from scripts.jaycen_bridge import preflight_pixel_storyboard
+        enriched = preflight_pixel_storyboard(
+            enriched, captions, float(enriched.get('duration') or total_dur_sec),
+            variant=variant, title=title, body=body, prompt=prompt,
+        )
     if owner_persona:
         enriched['persona'] = dict(owner_persona)
     return enriched
@@ -857,6 +907,144 @@ def direct_markmap_outline(
     if len(content_lines) < 5:
         return None
     return cleaned
+
+
+def direct_markmap_storyboard(
+    app: Any,
+    *,
+    layout: dict[str, Any],
+    timing: dict[str, Any],
+    title: str,
+    body: str,
+    prompt: str = '',
+    owner_persona: dict[str, str] | None = None,
+    calibration_context: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Use the system LLM director to author full-power Markmap storyboard.json from real layout.json + timing.json."""
+    if not llm_director_ready(app):
+        return None
+    from scripts.markmap_runtime import _node_wing
+
+    nodes = layout.get('nodes') or []
+    sentences = timing.get('sentences') or []
+    if len(nodes) < 3 or not sentences:
+        return None
+
+    nodes_view = [
+        {
+            'i': int(n['i']),
+            'depth': int(n.get('depth') or 0),
+            'parent': int(n.get('parent', -1)),
+            'wing': _node_wing(nodes, int(n['i'])),
+            'text': str(n.get('text') or ''),
+            'children': [int(c) for c in (n.get('children') or [])],
+        }
+        for n in nodes[:140]
+    ]
+    timing_view = [
+        {
+            's': int(s.get('i', idx)),
+            'start': round(float(s.get('start') or 0.0), 2),
+            'end': round(float(s.get('end') or 0.0), 2),
+            'clauses': [
+                {
+                    'c': ci,
+                    'start': round(float(cl.get('start') or 0.0), 2),
+                    'end': round(float(cl.get('end') or 0.0), 2),
+                    'text': str(cl.get('text') or ''),
+                }
+                for ci, cl in enumerate(s.get('clauses') or [])
+            ],
+        }
+        for idx, s in enumerate(sentences[:80])
+    ]
+    total_dur = round(float(timing.get('total') or 10.0), 2)
+    target_strokes = max(6, min(48, int(round(total_dur / 4.2))))
+    calibration_block = _build_calibration_prompt_block(calibration_context)
+
+    sys_prompt = (
+        '你是「markmap-explainer-video 思维导图手绘讲解」首席分镜导演。你拿到了 DOM 实测的 `nodes`（含真实编号 `i`、层级 `depth`、左右翼 `wing`、卡片全文 `text`）'
+        '以及经过语音对齐的精确口播分句时间轴 `timing`（句号 `s`、分句号 `c`、起止秒数 `start/end`）。\n'
+        '请严格按照口播顺序，为全片编排一份**音画严丝合缝、零遮挡重叠、零残字截断**的 `storyboard.json`。\n'
+        '硬性规范（必须逐条遵守）：\n'
+        '1. 仅输出纯 JSON 对象（不要 markdown 围栏、不要多余解释），格式严格如下：\n'
+        '   {\n'
+        '     "shots": [\n'
+        '       {"at":{"t":0},"fit":"all","dur":0},\n'
+        '       {"at":{"s":1,"c":0,"frac":0,"off":-0.25},"fit":[1,2,3,4],"dur":0.85},\n'
+        '       {"at":{"endMinus":1.5},"fit":"all","dur":1.1}\n'
+        '     ],\n'
+        '     "strokes": [\n'
+        '       {"kind":"circle","targets":[3],"kw":"50万","at":{"s":1,"c":0,"frac":0.2}},\n'
+        '       {"kind":"underline","targets":[4],"kw":"120%","at":{"s":1,"c":1,"frac":0.15}},\n'
+        '       {"kind":"highlight","targets":[5],"kw":"30岁前","at":{"s":2,"c":0,"frac":0.25}},\n'
+        '       {"kind":"strike","targets":[6],"kw":"确诊即赔","at":{"s":2,"c":1,"frac":0.2}},\n'
+        '       {"kind":"mark","shape":"check","targets":[7],"at":{"s":3,"c":0,"frac":0.15}},\n'
+        '       {"kind":"num","digit":"1","targets":[8],"at":{"s":4,"c":0,"frac":0.1}},\n'
+        '       {"kind":"brace","targets":[10,11],"side":"right","text":"定额给付","size":20,"at":{"s":5,"c":0,"frac":0.3}},\n'
+        '       {"kind":"sticky","targets":[12],"place":"left","text":"保费最低","size":20,"at":{"s":6,"c":0,"frac":0.2}},\n'
+        '       {"kind":"label","targets":[13],"place":"right","text":"不限病种","size":20,"at":{"s":7,"c":0,"frac":0.2}},\n'
+        '       {"kind":"arrow","from":14,"to":15,"at":{"s":8,"c":0,"frac":0.2}}\n'
+        '     ]\n'
+        '   }\n'
+        '   注意：除 `arrow` 用 `from`/`to` 外，其余所有 stroke 必须用整数数组 `"targets":[节点编号]`（不可写成 `target` 或 `node`）！\n'
+        '2. **镜头 `shots`（音画同频核心）**：\n'
+        '   - 第 1 镜固定为 `{"at":{"t":0},"fit":"all","dur":0}`（开场全景）。\n'
+        '   - 随后严格对照 `timing` 口播讲到哪一章/哪一个子分支时，提前 0.25s 切镜头聚焦该分支（`at:{"s":句号,"c":分句号,"frac":0,"off":-0.25}`）。\n'
+        '   - `fit` 数组只放**当前正在讲的子分支全部节点编号**（加上所属章节标题节点以便辨认上下文，单个镜头建议 4–14 个节点，切忌把 25+ 节点硬塞进一个镜头导致字太小或底部被字幕遮挡）。\n'
+        '   - 全片末尾加一镜全景收束：`{"at":{"endMinus":1.5},"fit":"all","dur":1.1}`。\n'
+        f'3. **笔迹 `strokes`（约 {target_strokes} 条，严格绑定口播时间点）**：\n'
+        '   - 每条笔迹的 `at` 必须用 `{"s":句号,"c":分句号,"frac":0.05~0.75}` 精准钉在口播正好念到该节点内容的分句上，严禁笔迹落后或超前于音频！\n'
+        '   - **首选卡片内关键词级标注 `kw`（零空间碰撞）**：`circle`、`underline`、`highlight`、`strike` 优先带 `"kw":"卡片原文中的2-6字连续子串"`（特别是金额/比例/年限/病种，如 `"120%"`、`"50万"`、`"18岁前"`）；`kw` 必须是目标节点 `text` 的精确子串。\n'
+        '   - **`circle` 克制使用**：全片大约每 3–4 句最多用 1 个 `circle`（重点圈核心数字/概念），其余用 `underline`、`highlight` 搭配。\n'
+        '   - **双向导图左右翼防遮挡铁律**：\n'
+        '     * `wing == "right"` 的叶子节点，外侧标注（`brace`/`sticky`/`label`）放 `"right"`；\n'
+        '     * `wing == "left"` 的叶子节点，外侧标注**必须放 `"left"`**（`brace` 写 `"side":"left"`，`sticky`/`label` 写 `"place":"left"`），严禁朝右弹出压住父节点和连线！\n'
+        '   - **零重叠与零重复铁律**：\n'
+        '     * 同一个节点绝不同时放两个外侧标注（如不能既有 `num` 又有 `mark` 或 `sticky`）；\n'
+        '     * 同一父节点下的兄弟组，若使用了 `num`（`①②③`），绝不再对同组加 `brace`；\n'
+        '     * `num`（`digit:"1","2","3"`）只能在 3 个及以上连续并列兄弟节点上**从 `"1"` 开始按顺序成套使用**，严禁孤立出现单独的 `"2"` 或 `"3"`！\n'
+        '     * `brace`（全片 2–5 个）、`sticky`（全片 2–4 个）、`label`（全片 2–4 个）保持克制疏朗，且绝不在相邻两行同时贴两张 `sticky` 以防上下重叠。\n'
+        '   - **文案完整严禁残字铁律**：\n'
+        '     * `brace.text`（2–6 字）、`label.text`（2–7 字）、`sticky.text`（2–10 字，超过 6 字用 `\\n` 分两行）必须是**语义完整的中文短语**（如 `"定额给付"`、`"不限病种"`、`"30岁前"`、`"含报销上限"`），**严禁把长词生切半截**（绝不出现 `"特定疾病移"`、`"这笔不只针"` 这类半截字），也不要照抄紧挨着的父节点标题！\n'
+        '4. 相邻笔迹之间留足绘制时间（每条约 0.5–1.3s），不要在镜头切换前 0.3s 内起笔。\n'
+        f'{calibration_block}'
+    )
+
+    user_payload = json.dumps(
+        {
+            'title': title,
+            'total_duration': total_dur,
+            'target_strokes': target_strokes,
+            'director_prompt': prompt or '音画高度同步，镜头紧跟口播聚焦当前讲解分支，卡片内关键词标注为主，外侧大括号/便签疏朗无遮挡、语义完整。',
+            'owner_persona': owner_persona,
+            'nodes': nodes_view,
+            'timing': timing_view,
+            **(
+                {'video_calibration': _compact_calibration_payload(calibration_context)}
+                if calibration_context else {}
+            ),
+        },
+        ensure_ascii=False,
+    )
+    raw = _call_director_llm(
+        app,
+        system_prompt=sys_prompt,
+        user_payload=user_payload,
+        max_tokens=4800,
+        temperature=0.25,
+        timeout=125,
+    )
+    if not raw:
+        return None
+    parsed = _extract_json_object(raw)
+    if not parsed:
+        LOG.warning('Markmap storyboard AI director returned unparseable JSON (len=%d)', len(raw))
+        return None
+    if not (isinstance(parsed.get('shots'), list) and len(parsed['shots']) >= 2 and isinstance(parsed.get('strokes'), list) and parsed['strokes']):
+        LOG.warning('Markmap storyboard AI director returned empty shots or strokes')
+        return None
+    return parsed
 
 
 def direct_flat_storyboard(
@@ -1178,6 +1366,12 @@ def _summarize_previous_plan(previous_plan: dict[str, Any] | str | None) -> Any:
     if isinstance(previous_plan, str):
         return previous_plan[:2600]
     if isinstance(previous_plan, dict):
+        if isinstance(previous_plan.get('strokes'), list) and isinstance(previous_plan.get('shots'), list):
+            return {
+                'type': 'markmap_storyboard',
+                'shots': previous_plan['shots'][:24],
+                'strokes': previous_plan['strokes'][:48],
+            }
         if isinstance(previous_plan.get('acts'), list):
             return {
                 'type': 'flat_acts',
