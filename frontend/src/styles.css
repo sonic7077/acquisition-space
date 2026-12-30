@@ -1235,6 +1235,46 @@ fieldset.field > legend {
   margin: 0;
   background: #fff;
   border-bottom: 1px solid #eef2f7;
+  flex-wrap: nowrap;
+  gap: 12px;
+}
+.modal > .modal-header > h2 {
+  min-width: 0;
+  flex: 1 1 auto;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.modal-header-right {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.modal-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+.modal-header-actions:empty {
+  display: none;
+}
+.modal-header-actions > button:not(.text-button):not(.icon-button) {
+  min-height: 34px;
+  height: 34px;
+  padding: 0 14px;
+  font-size: 13px;
+  box-sizing: border-box;
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .modal > .modal-header {
+    flex-wrap: wrap;
+  }
+  .modal-header-right {
+    width: 100%;
+  }
 }
 .modal > .modal-header .icon-button,
 .modal-header > .icon-button[aria-label="关闭"],

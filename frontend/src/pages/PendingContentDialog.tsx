@@ -49,6 +49,7 @@ export default function PendingContentDialog({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [headerActionsEl, setHeaderActionsEl] = useState<HTMLDivElement | null>(null);
   const referenceText = String(item.reference || "").trim();
   const hasReference = Boolean(referenceText);
   const [showCompare, setShowCompare] = useState(() => !item.publish_derivative && hasReference);
@@ -113,6 +114,7 @@ export default function PendingContentDialog({
     <Modal
       className={`modal-wide pending-content-modal${compareActive ? " is-comparing" : ""}`}
       title={item.title}
+      headerActionsRef={canReview ? setHeaderActionsEl : undefined}
       onClose={() => {
         if (!busy) onClose();
       }}
@@ -245,6 +247,7 @@ export default function PendingContentDialog({
                   setBusy={setBusy}
                   renderCopy={draftCopy}
                   onApproved={onClose}
+                  headerActionsTarget={headerActionsEl}
                 />
               ) : (
                 draftCopy(item)
@@ -267,6 +270,7 @@ export default function PendingContentDialog({
           setBusy={setBusy}
           renderCopy={draftCopy}
           onApproved={onClose}
+          headerActionsTarget={headerActionsEl}
         />
       ) : (
         draftCopy(item)

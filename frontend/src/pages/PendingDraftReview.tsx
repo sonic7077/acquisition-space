@@ -1,4 +1,5 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { api, patch, post, type Row } from "../api";
 import { Badge, Field, getError } from "../components/ui";
 import type { Ctx } from "../context";
@@ -13,21 +14,30 @@ const textFields = [
   ["publish_copy", "简述", 3],
 ] as const;
 
-export default function PendingDraftReview({ item, run, busy, setBusy, renderCopy, onApproved }: {
+export default function PendingDraftReview({ item, run, busy, setBusy, renderCopy, onApproved, headerActionsTarget }: {
   item: Row;
   run: Ctx["run"];
   busy: boolean;
   setBusy: (busy: boolean) => void;
   renderCopy: (draft: Row, body?: ReactNode) => ReactNode;
   onApproved?: () => void;
+  headerActionsTarget?: HTMLDivElement | null;
 }) {
   const path = `/drafts/${item.id}`;
+  const editFormId = useId();
+  const sectionRef = useRef<HTMLElement>(null);
   const [draft, setDraft] = useState<Row>();
   const [edit, setEdit] = useState<Row>();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [reload, setReload] = useState(0);
   const [approveWarnings, setApproveWarnings] = useState<UnifiedWarningItem[] | null>(null);
+
+  function startEdit(nextDraft: Row) {
+    setEdit(nextDraft);
+    const scrollHost = sectionRef.current?.closest(".pending-compare-body, .modal-body");
+    if (scrollHost) scrollHost.scrollTo({ top: 0, behavior: "smooth" });
+  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -101,10 +111,26 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
     () => api<Row>(`${path}/images/${image.id}?version=${draft.version}`, { method: "DELETE" }),
     "已从稿件移除配图",
   ) : undefined;
+  const reviewActions = draft ? (
+    edit ? (
+      <>
+        <button type="button" disabled={busy} onClick={() => setEdit(undefined)}>取消编辑</button>
+        <button type="submit" form={editFormId} className="primary" disabled={busy || copyTooLong}>保存新版本</button>
+      </>
+    ) : !approved && !draft.read_only ? (
+      <>
+        <button type="button" disabled={busy || loading} onClick={() => startEdit(draft)}>编辑稿件</button>
+        <button type="button" className="primary" disabled={busy || loading || isAnalysisOnly}
+          onClick={handleApproveClick}>批准通过</button>
+      </>
+    ) : null
+  ) : null;
+  const fallbackInlineActions = headerActionsTarget === undefined;
   return <>
-    {draft && draft.title !== item.title && <h3>{draft.title}</h3>}
-    {renderCopy(draft || item, <IllustratedBody draft={draft || item} busy={busy || loading} onRemove={removeImage} />)}
-    <section className="pending-review" aria-label="子稿审核">
+    {reviewActions && headerActionsTarget ? createPortal(reviewActions, headerActionsTarget) : null}
+    {draft && draft.title !== item.title && !edit && <h3>{draft.title}</h3>}
+    {!edit && renderCopy(draft || item, <IllustratedBody draft={draft || item} busy={busy || loading} onRemove={removeImage} />)}
+    <section ref={sectionRef} className="pending-review" aria-label="子稿审核">
     <div className="pending-review-heading"><h3>子稿审核</h3><Badge value={draft?.status || item.status} /></div>
     {loading && <p className="muted" role="status">正在读取规则体检…</p>}
     {draft?.return_reason && draft.status === "returned" && <p className="error-text">退回原因：{draft.return_reason}</p>}
@@ -116,7 +142,7 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
         setReload(attempt => attempt + 1);
       }}>重新读取稿件</button>
     </div>}
-    {draft && (edit ? <form onSubmit={save}>
+    {draft && (edit ? <form id={editFormId} onSubmit={save}>
       {textFields.map(([key, label, rows]) => <Field key={key} label={label}>
         {rows === 1 ? <input required={key === "title"} maxLength={2000} value={edit[key] ?? ""}
           onChange={event => setEdit({ ...edit, [key]: event.target.value })} /> :
@@ -132,15 +158,12 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
         title: edit.title, body: edit.body, cover: edit.cover ?? "",
         publish_copy: edit.publish_copy ?? "",
       }} />
-      <div className="modal-actions">
-        <button type="button" disabled={busy} onClick={() => setEdit(undefined)}>取消编辑</button>
-        <button type="submit" className="primary" disabled={busy || copyTooLong}>保存新版本</button>
-      </div>
+      {fallbackInlineActions && reviewActions && <div className="modal-actions">{reviewActions}</div>}
     </form> : <>
       {!!draft.sources?.length && <p className="muted">引用资料：{draft.sources.map((source: Row) => source.title).join("、")}</p>}
       <ReviewChecks
         checks={draft.checks}
-        onCleanFormat={!draft.read_only && !busy && !loading ? fields => setEdit({ ...draft, ...fields }) : undefined}
+        onCleanFormat={!draft.read_only && !busy && !loading ? fields => startEdit({ ...draft, ...fields }) : undefined}
         draftData={!draft.read_only && !busy && !loading ? {
           draft_id: draft.id,
           version: draft.version,
@@ -150,20 +173,16 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
           cover: draft.cover ?? "",
           publish_copy: draft.publish_copy ?? "",
         } : undefined}
-        onApplyAiSuggestion={!draft.read_only && !busy && !loading ? fields => setEdit({ ...draft, ...fields }) : undefined}
+        onApplyAiSuggestion={!draft.read_only && !busy && !loading ? fields => startEdit({ ...draft, ...fields }) : undefined}
       />
-      {!approved && !draft.read_only && <div className="modal-actions">
-        <button type="button" disabled={busy || loading} onClick={() => setEdit(draft)}>编辑稿件</button>
-        <button type="button" className="primary" disabled={busy || loading || isAnalysisOnly}
-          onClick={handleApproveClick}>批准通过</button>
-      </div>}
+      {fallbackInlineActions && reviewActions && <div className="modal-actions">{reviewActions}</div>}
       {approveWarnings && (
         <RuleWarningConfirmModal
           warnings={approveWarnings}
           busy={busy}
           onEdit={() => {
             setApproveWarnings(null);
-            setEdit(draft);
+            startEdit(draft);
           }}
           onConfirm={async () => {
             const res = await reviewAction(
