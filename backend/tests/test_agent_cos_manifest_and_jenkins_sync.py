@@ -254,3 +254,54 @@ def test_jenkins_agent_sync_triggers_actions_then_verifies_cos(tmp_path: Path) -
     written_meta = json.loads((data_dir / "agent-installers" / "workshop_cos_manifest.json").read_text(encoding="utf-8"))
     assert written_meta["source_hash"] == "cafebabe00112233"
     assert written_meta["installers"]["windows_x64"]["cos_object_key"] == "workshop-agent-installers/AcquisitionAgent-Windows-x64-Setup.exe"
+
+
+def test_find_or_trigger_actions_run_retries_once_on_cancelled() -> None:
+    commit = "d" * 40
+    dispatches: list[dict] = []
+    poll_seq = iter([
+        # Initial list: none
+        (200, {"workflow_runs": []}),
+        # After dispatch #1: found run 101
+        (200, {"workflow_runs": [{"id": 101, "head_sha": commit, "status": "queued", "created_at": "2099-01-01T00:00:00Z", "html_url": "https://gh/101"}]}),
+        # Poll run 101 -> cancelled
+        (200, {"id": 101, "status": "completed", "conclusion": "cancelled", "html_url": "https://gh/101"}),
+        # After dispatch #2: found run 102 (101 excluded)
+        (200, {"workflow_runs": [
+            {"id": 102, "head_sha": commit, "status": "in_progress", "created_at": "2099-01-01T00:00:01Z", "html_url": "https://gh/102"},
+            {"id": 101, "head_sha": commit, "status": "completed", "conclusion": "cancelled", "created_at": "2099-01-01T00:00:00Z", "html_url": "https://gh/101"},
+        ]}),
+        # Poll run 102 -> success
+        (200, {"id": 102, "status": "completed", "conclusion": "success", "html_url": "https://gh/102"}),
+    ])
+
+    def _fake_api(method: str, path: str, **kwargs):
+        if method == "POST":
+            dispatches.append({"path": path, "payload": kwargs.get("payload")})
+            return 204, {}
+        return next(poll_seq)
+
+    with (
+        patch.object(jenkins_agent_sync, "github_api_request", side_effect=_fake_api),
+        patch.object(jenkins_agent_sync.time, "sleep"),
+    ):
+        res = jenkins_agent_sync.find_or_trigger_actions_run(
+            gh_repo="sonic7077/acquisition-space",
+            workflow_file="build-agent-installers.yml",
+            branch="test",
+            commit=commit,
+            release_tag="agent-installers-test",
+            token="fake-token",
+            wait_timeout=300,
+            max_cancelled_retries=1,
+        )
+
+    assert res["id"] == 102
+    assert len(dispatches) == 2
+
+
+def test_main_prints_error_to_stdout_on_failure(capsys: pytest.CaptureFixture[str]) -> None:
+    with patch.object(jenkins_agent_sync, "run_agent_sync", side_effect=RuntimeError("boom-cos-timeout")):
+        with pytest.raises(RuntimeError, match="boom-cos-timeout"):
+            jenkins_agent_sync.main(["--commit", "e" * 40, "--repo-dir", "/tmp"])
+    assert "ERROR: boom-cos-timeout" in capsys.readouterr().out

@@ -342,14 +342,18 @@ def find_or_trigger_actions_run(
     release_tag: str,
     token: str,
     force_build: bool = False,
-    wait_timeout: int = 600,
+    wait_timeout: int = 900,
+    max_cancelled_retries: int = 1,
 ) -> dict[str, Any]:
     list_path = f"/repos/{gh_repo}/actions/workflows/{workflow_file}/runs?branch={quote(branch, safe='')}&per_page=15"
 
-    def _find_matching_run(*, created_after: str = "") -> dict[str, Any] | None:
+    def _find_matching_run(*, created_after: str = "", exclude_ids: set[int] | None = None) -> dict[str, Any] | None:
+        excluded = exclude_ids or set()
         _, data = github_api_request("GET", list_path, token=token)
         for run in (data.get("workflow_runs") or []):
             if not isinstance(run, dict):
+                continue
+            if int(run.get("id") or 0) in excluded:
                 continue
             if str(run.get("head_sha") or "").strip() != commit:
                 continue
@@ -363,43 +367,51 @@ def find_or_trigger_actions_run(
                 return run
         return None
 
-    run = None if force_build else _find_matching_run()
-    if run is None:
-        if not token:
-            raise RuntimeError("需要触发 GitHub Actions 构建，但服务器未配置 GitHub Token（/etc/acquisition-jenkins/github-actions.token）")
-        trigger_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        dispatch_path = f"/repos/{gh_repo}/actions/workflows/{workflow_file}/dispatches"
-        dispatch_payload: dict[str, Any] = {"ref": branch}
-        if release_tag:
-            dispatch_payload["inputs"] = {"release_tag": release_tag}
-        log(f"Triggering GitHub Actions {workflow_file} on branch={branch} release_tag={release_tag or 'default'} ...")
-        github_api_request("POST", dispatch_path, token=token, payload=dispatch_payload)
-        appear_deadline = time.monotonic() + 90
-        while time.monotonic() < appear_deadline:
-            time.sleep(5)
-            run = _find_matching_run(created_after=trigger_at) or _find_matching_run()
-            if run is not None:
-                break
-        if run is None:
-            raise RuntimeError(f"已触发 GitHub Actions ({workflow_file})，但 90 秒内未检索到 commit {commit[:12]} 的执行记录")
-
-    run_id = run["id"]
-    html_url = str(run.get("html_url") or "")
-    log(f"Tracking GitHub Actions run #{run_id} ({run.get('status')}): {html_url}")
+    excluded_run_ids: set[int] = set()
     deadline = time.monotonic() + max(60, int(wait_timeout))
-    while True:
-        _, detail = github_api_request("GET", f"/repos/{gh_repo}/actions/runs/{run_id}", token=token)
-        status = str(detail.get("status") or "")
-        conclusion = str(detail.get("conclusion") or "")
-        if status == "completed":
-            if conclusion == "success":
-                log(f"GitHub Actions run #{run_id} succeeded.")
-                return detail
-            raise RuntimeError(f"GitHub Actions run #{run_id} 失败 (conclusion={conclusion}): {html_url}")
-        if time.monotonic() >= deadline:
-            raise RuntimeError(f"等待 GitHub Actions run #{run_id} 超时 ({wait_timeout}s): {html_url}")
-        log(f"Waiting for GitHub Actions run #{run_id}: status={status} ...")
-        time.sleep(10)
+    for attempt in range(max(0, int(max_cancelled_retries)) + 1):
+        run = None if (force_build or attempt > 0) else _find_matching_run(exclude_ids=excluded_run_ids)
+        if run is None:
+            if not token:
+                raise RuntimeError("需要触发 GitHub Actions 构建，但服务器未配置 GitHub Token（/etc/acquisition-jenkins/github-actions.token）")
+            trigger_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            dispatch_path = f"/repos/{gh_repo}/actions/workflows/{workflow_file}/dispatches"
+            dispatch_payload: dict[str, Any] = {"ref": branch}
+            if release_tag:
+                dispatch_payload["inputs"] = {"release_tag": release_tag}
+            log(f"Triggering GitHub Actions {workflow_file} on branch={branch} release_tag={release_tag or 'default'} (attempt {attempt + 1}) ...")
+            github_api_request("POST", dispatch_path, token=token, payload=dispatch_payload)
+            appear_deadline = min(deadline, time.monotonic() + 90)
+            while time.monotonic() < appear_deadline:
+                time.sleep(5)
+                run = _find_matching_run(created_after=trigger_at, exclude_ids=excluded_run_ids) or _find_matching_run(exclude_ids=excluded_run_ids)
+                if run is not None:
+                    break
+            if run is None:
+                raise RuntimeError(f"已触发 GitHub Actions ({workflow_file})，但 90 秒内未检索到 commit {commit[:12]} 的执行记录")
+
+        run_id = int(run["id"])
+        excluded_run_ids.add(run_id)
+        html_url = str(run.get("html_url") or "")
+        log(f"Tracking GitHub Actions run #{run_id} ({run.get('status')}): {html_url}")
+        while True:
+            _, detail = github_api_request("GET", f"/repos/{gh_repo}/actions/runs/{run_id}", token=token)
+            status = str(detail.get("status") or "")
+            conclusion = str(detail.get("conclusion") or "")
+            if status == "completed":
+                if conclusion == "success":
+                    log(f"GitHub Actions run #{run_id} succeeded.")
+                    return detail
+                if conclusion == "cancelled" and attempt < max_cancelled_retries and time.monotonic() < deadline - 60:
+                    log(f"WARNING: GitHub Actions run #{run_id} was cancelled; retrying workflow dispatch ...")
+                    break
+                raise RuntimeError(f"GitHub Actions run #{run_id} 失败 (conclusion={conclusion}): {html_url}")
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"等待 GitHub Actions run #{run_id} 超时 ({wait_timeout}s): {html_url}")
+            log(f"Waiting for GitHub Actions run #{run_id}: status={status} ...")
+            time.sleep(10)
+
+    raise RuntimeError(f"GitHub Actions ({workflow_file}) 多次重试后仍未成功。")
 
 
 def write_server_cos_manifests(
@@ -562,7 +574,7 @@ def run_agent_sync(
     admin_auth_file: Path | None = None,
     server_url: str = "http://127.0.0.1:8787",
     owner: str = "acquisition-space:acquisition-space",
-    wait_timeout: int = 600,
+    wait_timeout: int = 900,
     force_build: bool = False,
     upgrade_online_nodes: bool = True,
     force_upgrade_nodes: bool = False,
@@ -646,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--admin-auth-file", default="/etc/acquisition-jenkins/admin-auth.env")
     parser.add_argument("--server-url", default="http://127.0.0.1:8787")
     parser.add_argument("--owner", default="acquisition-space:acquisition-space")
-    parser.add_argument("--wait-timeout", type=int, default=600)
+    parser.add_argument("--wait-timeout", type=int, default=900)
     parser.add_argument("--force-build", action="store_true")
     parser.add_argument("--skip-node-upgrade", action="store_true")
     parser.add_argument("--force-upgrade-nodes", action="store_true")
@@ -686,25 +698,29 @@ def main(argv: list[str] | None = None) -> int:
     if not commit:
         raise SystemExit("--commit is required")
 
-    run_agent_sync(
-        commit=commit,
-        branch=args.branch.strip(),
-        repo_dir=repo_dir,
-        cos_prefix=args.cos_prefix.strip(),
-        data_dir=Path(args.data_dir),
-        gh_repo=args.gh_repo.strip(),
-        workflow_file=args.workflow_file.strip(),
-        release_tag=args.release_tag.strip(),
-        cos_env_file=Path(args.cos_env_file) if args.cos_env_file else None,
-        github_token_file=Path(args.github_token_file) if args.github_token_file else None,
-        admin_auth_file=Path(args.admin_auth_file) if args.admin_auth_file else None,
-        server_url=args.server_url.strip(),
-        owner=args.owner.strip(),
-        wait_timeout=args.wait_timeout,
-        force_build=force_build,
-        upgrade_online_nodes=upgrade_online_nodes,
-        force_upgrade_nodes=force_upgrade_nodes,
-    )
+    try:
+        run_agent_sync(
+            commit=commit,
+            branch=args.branch.strip(),
+            repo_dir=repo_dir,
+            cos_prefix=args.cos_prefix.strip(),
+            data_dir=Path(args.data_dir),
+            gh_repo=args.gh_repo.strip(),
+            workflow_file=args.workflow_file.strip(),
+            release_tag=args.release_tag.strip(),
+            cos_env_file=Path(args.cos_env_file) if args.cos_env_file else None,
+            github_token_file=Path(args.github_token_file) if args.github_token_file else None,
+            admin_auth_file=Path(args.admin_auth_file) if args.admin_auth_file else None,
+            server_url=args.server_url.strip(),
+            owner=args.owner.strip(),
+            wait_timeout=args.wait_timeout,
+            force_build=force_build,
+            upgrade_online_nodes=upgrade_online_nodes,
+            force_upgrade_nodes=force_upgrade_nodes,
+        )
+    except Exception as exc:
+        log(f"ERROR: {exc}")
+        raise
     return 0
 
 
