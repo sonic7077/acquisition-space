@@ -5,7 +5,7 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from .db import Record, User, live_record
+from .db import PublishTarget, PublishedPost, Record, User, live_record
 from .integrations.kepu_caption import MAX_HASHTAGS, extract_source_hashtags
 from .integrations.transcript import (
     manual_transcript_key,
@@ -30,6 +30,54 @@ class GenerationInput(BaseModel):
 
 def approved(row):
     return row.payload.get('approved_version') == row.payload.get('version') and bool(row.payload.get('version'))
+
+
+def published_draft_markers(db, draft_ids: set[str]) -> tuple[set[str], set[tuple[str, int | None]]]:
+    """Return (published_draft_ids, published_versions) across publish targets, posts, and schedules."""
+    if not draft_ids:
+        return set(), set()
+    id_list = list(draft_ids)
+    published_versions: set[tuple[str, int | None]] = set()
+    published_draft_ids: set[str] = set()
+
+    for target in db.scalars(
+        select(PublishTarget).where(
+            PublishTarget.draft_id.in_(id_list),
+            PublishTarget.status == 'PUBLISHED',
+        )
+    ):
+        published_versions.add((target.draft_id, target.draft_version))
+
+    for post in db.scalars(
+        select(PublishedPost).where(PublishedPost.draft_id.in_(id_list))
+    ):
+        if post.draft_id:
+            published_draft_ids.add(post.draft_id)
+
+    for sched in db.scalars(select(Record).where(Record.kind == 'schedules')):
+        if not live_record(sched, 'schedules'):
+            continue
+        p = sched.payload or {}
+        if p.get('draft_id') in draft_ids and p.get('status') == 'published':
+            published_draft_ids.add(p['draft_id'])
+
+    return published_draft_ids, published_versions
+
+
+def parents_with_current_approved_children(approved_drafts: list[Record]) -> set[str]:
+    """Parent draft IDs that already have at least one approved derivative for their current version."""
+    approved_parent_versions = {
+        row.id: row.payload.get('version')
+        for row in approved_drafts
+        if not row.payload.get('publish_derivative')
+    }
+    return {
+        row.payload.get('parent_draft_id')
+        for row in approved_drafts
+        if row.payload.get('publish_derivative')
+        and row.payload.get('parent_draft_id') in approved_parent_versions
+        and row.payload.get('parent_version') == approved_parent_versions.get(row.payload.get('parent_draft_id'))
+    }
 
 
 def job_fields(job):
@@ -251,6 +299,9 @@ def draft_fields(
     material_cache=None,
     media_jobs=None,
     transcript_map=None,
+    published_draft_ids=None,
+    published_versions=None,
+    suppressed_parent_ids=None,
 ):
     fields = ('title', 'body', 'cover', 'publish_copy', 'skill', 'version', 'status',
               'approved_version', 'approved_at', 'parent_draft_id', 'parent_version',
@@ -259,9 +310,25 @@ def draft_fields(
     mjob = (media_jobs or {}).get((row.id, row.payload.get('version')))
     if mjob and not mjob.get('active') and status in ('complete', 'generated'):
         mjob = None
+    version = row.payload.get('version')
+    is_approved = approved(row)
+    is_published = bool(
+        (published_draft_ids and row.id in published_draft_ids)
+        or (published_versions and (row.id, version) in published_versions)
+    )
+    has_media = status in ('complete', 'generated')
+    suppressed_parent = bool(
+        not row.payload.get('publish_derivative')
+        and suppressed_parent_ids
+        and row.id in suppressed_parent_ids
+    )
+    needs_media = bool(is_approved and not is_published and not has_media and not suppressed_parent)
     return {**{key: row.payload.get(key) for key in fields}, 'id': row.id, 'ip_id': row.ip_id,
+            'updated_at': row.updated_at,
             'read_only': not can_record(db, user, row, write=True), 'media_status': status,
             'has_video': status == 'generated' or 'video' in types,
+            'is_published': is_published,
+            'needs_media': needs_media,
             'media_job': mjob,
             'origin_material': resolve_origin_material(db, user, row, draft_by_id, material_cache),
             'reference': resolve_reference_transcript(db, user, row, draft_by_id, material_cache, transcript_map)}
@@ -294,8 +361,15 @@ def register(app, get_db, current, audit, review_image_fields):
 
     @app.get('/api/assets/pending-content')
     def pending_content(user=Depends(current), db=Depends(get_db)):
-        drafts = [row for row in db.scalars(select(Record).where(Record.kind == 'drafts')
-                  .order_by(Record.created_at.desc())) if can_record(db, user, row)]
+        drafts = [
+            row for row in db.scalars(select(Record).where(Record.kind == 'drafts')
+            .order_by(Record.created_at.desc()))
+            if live_record(row, 'drafts') and can_record(db, user, row)
+        ]
+        approved_drafts = [row for row in drafts if approved(row)]
+        approved_ids = {row.id for row in approved_drafts}
+        published_draft_ids, published_versions = published_draft_markers(db, approved_ids)
+        suppressed_parent_ids = parents_with_current_approved_children(approved_drafts)
         media_types = {}
         for asset in db.scalars(select(Record).where(Record.kind == 'assets')):
             if live_record(asset, 'assets') and can_record(db, user, asset):
@@ -325,20 +399,52 @@ def register(app, get_db, current, audit, review_image_fields):
         draft_by_id = {row.id: row for row in drafts}
         material_cache = {}
         transcript_map = transcript_states(db)
-        parents = {
-            row.id: draft_fields(db, app, user, row, media_types, draft_by_id, material_cache, media_jobs, transcript_map)
-            for row in drafts if approved(row)
-        }
+
+        def build_item(row):
+            return draft_fields(
+                db,
+                app,
+                user,
+                row,
+                media_types,
+                draft_by_id,
+                material_cache,
+                media_jobs,
+                transcript_map,
+                published_draft_ids,
+                published_versions,
+                suppressed_parent_ids,
+            )
+
+        parents = {row.id: build_item(row) for row in approved_drafts}
+        for row in approved_drafts:
+            if row.payload.get('publish_derivative') and row.payload.get('skill') == 'tietu-writer':
+                parents[row.id]['review_images'] = review_image_fields(db, user, row)
+
         for row in drafts:
             if not row.payload.get('publish_derivative'):
                 continue
-            source = parents.get(row.payload.get('parent_draft_id'))
-            if source:
-                child = draft_fields(db, app, user, row, media_types, draft_by_id, material_cache, media_jobs, transcript_map)
-                if child['skill'] == 'tietu-writer':
+            parent_id = row.payload.get('parent_draft_id')
+            if not parent_id or parent_id == row.id:
+                continue
+            root_id = parent_id
+            visited = {row.id}
+            while root_id and root_id not in parents and root_id not in visited:
+                visited.add(root_id)
+                prow = draft_by_id.get(root_id)
+                if not prow or not prow.payload.get('publish_derivative'):
+                    break
+                root_id = prow.payload.get('parent_draft_id')
+            source = parents.get(root_id)
+            if source and root_id != row.id:
+                existing_node = parents.pop(row.id, None)
+                grandchildren = existing_node.pop('children', []) if existing_node is not None else []
+                child = existing_node if existing_node is not None else build_item(row)
+                if child['skill'] == 'tietu-writer' and 'review_images' not in child:
                     child['review_images'] = review_image_fields(db, user, row)
                 source.setdefault('children', []).append(child)
-                parents.pop(row.id, None)
+                if grandchildren:
+                    source['children'].extend(grandchildren)
         queued = {}
         for job in publication_jobs(db):
             if not can_record(db, user, job):
@@ -351,8 +457,40 @@ def register(app, get_db, current, audit, review_image_fields):
             # Completed results are represented by the independently visible draft.
             parent['jobs'] = [job_fields(job) for job in queued.get(parent['id'], {}).values()
                               if job.payload['status'] != 'completed']
-            parent.setdefault('children', [])
-        return sorted(parents.values(), key=lambda row: row['approved_at'] or '', reverse=True)
+            children = parent.setdefault('children', [])
+            children.sort(
+                key=lambda ch: (
+                    1 if ch.get('needs_media') else 0,
+                    1 if not (ch.get('approved_version') == ch.get('version') and ch.get('status') == 'approved') else 0,
+                    ch.get('approved_at') or ch.get('updated_at') or '',
+                ),
+                reverse=True,
+            )
+            approved_children = [
+                ch for ch in children
+                if ch.get('approved_version') == ch.get('version') and ch.get('status') == 'approved'
+            ]
+            latest_child_approved_at = max(
+                (ch.get('approved_at') or '' for ch in approved_children),
+                default='',
+            ) or None
+            activity_candidates = [
+                parent.get('approved_at') or '',
+                latest_child_approved_at or '',
+                *(ch.get('updated_at') or '' for ch in children),
+                *(job.get('created_at') or '' for job in parent['jobs']),
+            ]
+            parent['approved_children_count'] = len(approved_children)
+            parent['need_media_count'] = (1 if parent.get('needs_media') else 0) + sum(
+                1 for ch in children if ch.get('needs_media')
+            )
+            parent['latest_child_approved_at'] = latest_child_approved_at
+            parent['latest_activity_at'] = max(activity_candidates, default='') or parent.get('approved_at')
+        return sorted(
+            parents.values(),
+            key=lambda row: (row.get('latest_activity_at') or '', row.get('approved_at') or ''),
+            reverse=True,
+        )
 
     @app.post('/api/assets/pending-content/{key}/generate')
     def generate(key: str, data: GenerationInput, user=Depends(current), db=Depends(get_db)):

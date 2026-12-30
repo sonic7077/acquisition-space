@@ -184,12 +184,12 @@ export default function PendingContentDialog({
               <span>{compareActive ? "收起逐字稿对比" : "对照原始逐字稿"}</span>
             </button>
           )}
-          {item.publish_derivative && onTeleprompter && (
+          {onTeleprompter && (
             <button type="button" disabled={busy} onClick={onTeleprompter}>
               提词器
             </button>
           )}
-          {item.publish_derivative && onUpload && (
+          {onUpload && (
             <button type="button" className="primary" aria-haspopup="dialog" disabled={busy} onClick={onUpload}>
               {formatGenerateButtonLabel(item.skill)}
             </button>

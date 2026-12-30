@@ -9,7 +9,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, or_, select
 
 from .db import PublishTarget, PublishedPost, Record, live_record, now, resolve_live_material_draft_counts
-from .pending_publication import approved, draft_media_state
+from .pending_publication import (
+    approved,
+    draft_media_state,
+    parents_with_current_approved_children,
+    published_draft_markers,
+)
 from .permissions import has_feature
 from .security import can_access_owner, can_ip, can_record
 
@@ -58,29 +63,7 @@ def pending_publish_summary(db, app, user) -> dict[str, int]:
         return {'count': 0, 'need_media': 0, 'need_publish': 0}
 
     draft_ids = {row.id for row in drafts}
-    published_versions: set[tuple[str, int | None]] = set()
-    published_draft_ids: set[str] = set()
-
-    for target in db.scalars(
-        select(PublishTarget).where(
-            PublishTarget.draft_id.in_(list(draft_ids)),
-            PublishTarget.status == 'PUBLISHED',
-        )
-    ):
-        published_versions.add((target.draft_id, target.draft_version))
-
-    for post in db.scalars(
-        select(PublishedPost).where(PublishedPost.draft_id.in_(list(draft_ids)))
-    ):
-        if post.draft_id:
-            published_draft_ids.add(post.draft_id)
-
-    for sched in db.scalars(select(Record).where(Record.kind == 'schedules')):
-        if not live_record(sched, 'schedules'):
-            continue
-        p = sched.payload or {}
-        if p.get('draft_id') in draft_ids and p.get('status') == 'published':
-            published_draft_ids.add(p['draft_id'])
+    published_draft_ids, published_versions = published_draft_markers(db, draft_ids)
 
     media_types: dict[tuple[str, int | None], set[str]] = {}
     for asset in db.scalars(select(Record).where(Record.kind == 'assets')):
@@ -92,18 +75,7 @@ def pending_publish_summary(db, app, user) -> dict[str, int]:
         if p.get('source_type') != 'ai_generated' and app.state.ops_service._asset_record_available(asset):
             media_types.setdefault((p.get('draft_id'), p.get('draft_version')), set()).add(p.get('type'))
 
-    approved_parent_versions = {
-        row.id: row.payload.get('version')
-        for row in drafts
-        if not row.payload.get('publish_derivative')
-    }
-    parents_with_approved_children = {
-        row.payload.get('parent_draft_id')
-        for row in drafts
-        if row.payload.get('publish_derivative')
-        and row.payload.get('parent_draft_id') in approved_parent_versions
-        and row.payload.get('parent_version') == approved_parent_versions.get(row.payload.get('parent_draft_id'))
-    }
+    parents_with_approved_children = parents_with_current_approved_children(drafts)
 
     need_media = 0
     need_publish = 0

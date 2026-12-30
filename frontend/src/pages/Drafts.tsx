@@ -158,6 +158,9 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
   const demand = current?.demand_snapshot;
   const demandHighlights: string[] = Array.isArray(current?.demand_highlights) ? current.demand_highlights : [];
   const isAnalysisOnly = (current?.checks as ReviewCheck[] | undefined)?.some((check) => check.id === "analysis" && !check.passed);
+  const isCurrentApproved = Boolean(
+    current && current.status === "approved" && current.approved_version === current.version,
+  );
   const skillName = skills.find((skill) => skill.id === current?.skill)?.name;
   const editBaseline = useRef<Row | null>(null);
   const publishCopyLength = Array.from(edit?.publish_copy ?? "").length;
@@ -451,13 +454,15 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                         name={current.title}
                         onDeleted={() => setSelected("")}
                       />
-                      <button
-                        className="primary"
-                        disabled={approving || isAnalysisOnly}
-                        onClick={() => handleApproveClick(current)}
-                      >
-                        {approving ? "处理中…" : "批准通过"}
-                      </button>
+                      {!isCurrentApproved && (
+                        <button
+                          className="primary"
+                          disabled={approving || isAnalysisOnly}
+                          onClick={() => handleApproveClick(current)}
+                        >
+                          {approving ? "处理中…" : "批准通过"}
+                        </button>
+                      )}
                     </>
                   )}
                 </div>
@@ -507,7 +512,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 <span>封面字：{current.cover || "未设置"}</span>
                 {current.read_only && <span className="badge">共享 · 只读</span>}
                 <div className="draft-meta-actions">
-                  {!current.read_only && (
+                  {!current.read_only && !isCurrentApproved && (
                     <button className="text-button" type="button" onClick={() => openEditor(current)}>
                       编辑文案
                     </button>
@@ -550,7 +555,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                         由客户需求挖掘写手提炼 · 可自由删减或改造
                       </span>
                     </div>
-                    {!current.read_only && (
+                    {!current.read_only && !isCurrentApproved && (
                       <div className="button-row">
                         <button
                           type="button"
@@ -606,7 +611,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                             </span>
                             <span>{parsed.text}</span>
                           </div>
-                          {!current.read_only && (
+                          {!current.read_only && !isCurrentApproved && (
                             <div style={{ display: "inline-flex", gap: 4, flexShrink: 0 }}>
                               <button
                                 type="button"
@@ -691,9 +696,9 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               <ReviewChecks
                 checks={current.checks}
                 deliveryPack={current.delivery_pack}
-                onCleanFormat={!current.read_only ? (fields) => openEditor(current, fields) : undefined}
+                onCleanFormat={!current.read_only && !isCurrentApproved ? (fields) => openEditor(current, fields) : undefined}
                 draftData={
-                  !current.read_only
+                  !current.read_only && !isCurrentApproved
                     ? {
                         draft_id: current.id,
                         version: current.version,
@@ -707,7 +712,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                     : undefined
                 }
                 onApplyAiSuggestion={
-                  !current.read_only
+                  !current.read_only && !isCurrentApproved
                     ? (fields) => {
                         openEditor(current, fields);
                         c.notify("已将 AI 修改建议填入编辑区，请核对后点击「保存新版本」");

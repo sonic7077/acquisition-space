@@ -519,3 +519,87 @@ def test_admin_generated_derivative_isolates_owner_knowledge_and_leader_can_appr
         'source_ids': [admin_doc['id']],
     })
     assert bad_create.status_code == 403
+
+
+def test_newly_approved_derivative_floats_parent_and_matches_sidebar_badge(env, monkeypatch):
+    app, client, ip, _ = env
+    assert client.put('/api/settings', json={'model': {
+        'enabled': True, 'base_url': 'https://example.org/v1', 'model': 'test', 'api_key': 'test',
+    }}).is_success
+
+    # Create an older parent and a newer parent
+    old_parent = client.post('/api/drafts', json={
+        'ip_id': ip['id'], 'title': '旧母稿-参观幼儿园', 'body': '参观幼儿园前先问清这几件事。', 'fact_status': 'none',
+    }).json()
+    assert client.post(f"/api/drafts/{old_parent['id']}/approve", json={'version': 1}).is_success
+    with app.state.Session.begin() as db:
+        r = db.get(Record, old_parent['id'])
+        r.payload = {**r.payload, 'approved_at': '2026-12-10T02:00:00+00:00'}
+
+    new_parent = client.post('/api/drafts', json={
+        'ip_id': ip['id'], 'title': '新母稿-年金规划', 'body': '先算清每年缴费与领取口径。', 'fact_status': 'none',
+    }).json()
+    assert client.post(f"/api/drafts/{new_parent['id']}/approve", json={'version': 1}).is_success
+    with app.state.Session.begin() as db:
+        r = db.get(Record, new_parent['id'])
+        r.payload = {**r.payload, 'approved_at': '2026-12-20T02:00:00+00:00'}
+
+    class FakeModel:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def post(self, url, **kwargs):
+            content = json.dumps({'title': '参观幼儿园别被带节奏', 'body': '家长参观幼儿园时重点核对六项细节。'}, ensure_ascii=False)
+            return httpx.Response(200, json={'choices': [{'message': {'content': content}}]}, request=httpx.Request('POST', url))
+
+    monkeypatch.setattr(worker.httpx, 'Client', FakeModel)
+
+    # Generate 2 derivatives under the OLD parent
+    gen = client.post(f"/api/assets/pending-content/{old_parent['id']}/generate", json={
+        'version': 1, 'skills': ['tietu-writer', 'moments-writer'],
+    })
+    assert gen.is_success, gen.text
+    assert worker.run_once(app)
+    assert worker.run_once(app)
+
+    listing_before = client.get('/api/assets/pending-content').json()
+    old_group_before = next(item for item in listing_before if item['id'] == old_parent['id'])
+    assert len(old_group_before['children']) == 2
+    tietu_child = next(ch for ch in old_group_before['children'] if ch['skill'] == 'tietu-writer')
+
+    # Approve the derivative child under old_parent
+    assert client.patch(f"/api/drafts/{tietu_child['id']}", json={'version': 1, 'fact_status': 'none'}).is_success
+    assert client.post(f"/api/drafts/{tietu_child['id']}/approve", json={'version': 2}).is_success
+
+    listing_after = client.get('/api/assets/pending-content').json()
+    # Old parent MUST float to index 0 because its child was just approved!
+    assert listing_after[0]['id'] == old_parent['id']
+    assert listing_after[0]['approved_children_count'] == 1
+    assert listing_after[0]['need_media_count'] == 1
+    assert listing_after[0]['latest_child_approved_at'] is not None
+    # Newly approved child awaiting media must come FIRST inside children
+    assert listing_after[0]['children'][0]['id'] == tietu_child['id']
+    assert listing_after[0]['children'][0]['needs_media'] is True
+    # Total need_media_count across pending-content MUST match notifications sidebar badge 1-to-1!
+    notif = client.get('/api/notifications').json()
+    total_need_media = sum(item['need_media_count'] for item in listing_after)
+    assert total_need_media == notif['pending_publish']['need_media']
+    assert total_need_media == notif['pending_publish']['count']
+
+    # Orphaned derivative case: editing old_parent revokes its approval, yet approved child MUST stay visible at top level
+    assert client.patch(f"/api/drafts/{old_parent['id']}", json={'version': 1, 'body': '修改母稿正文。'}).is_success
+    listing_orphan = client.get('/api/assets/pending-content').json()
+    orphan_entry = next((item for item in listing_orphan if item['id'] == tietu_child['id']), None)
+    assert orphan_entry is not None
+    assert orphan_entry['publish_derivative'] is True
+    assert orphan_entry['needs_media'] is True
+    assert orphan_entry['need_media_count'] == 1
+    assert 'review_images' in orphan_entry
+    notif_orphan = client.get('/api/notifications').json()
+    assert sum(item['need_media_count'] for item in listing_orphan) == notif_orphan['pending_publish']['need_media']

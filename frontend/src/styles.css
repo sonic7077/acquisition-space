@@ -3737,6 +3737,155 @@ button.pending-media-progress.is-ready:hover:not(:disabled) {
 .pending-unfinished-pill.is-hint .pending-unfinished-dot {
   background: #3b82f6;
 }
+.pending-unfinished-pill.is-need-media {
+  border-color: #bfdbfe;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+.pending-unfinished-pill.is-need-media .pending-unfinished-dot {
+  background: #2563eb;
+}
+.pending-status-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+}
+.pending-child-activity-time {
+  font-size: 11px;
+  color: #2563eb;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.pending-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin-bottom: 12px;
+}
+.pending-filter-tabs {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.pending-filter-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid #dbe2ee;
+  background: #ffffff;
+  color: #475569;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.pending-filter-tab:hover {
+  border-color: #93c5fd;
+  color: #1d4ed8;
+  background: #f8fbff;
+}
+.pending-filter-tab.is-active {
+  border-color: #2563eb;
+  background: #2563eb;
+  color: #ffffff;
+}
+.pending-filter-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: #e2e8f0;
+  color: #475569;
+}
+.pending-filter-count.is-alert {
+  background: #ef4444;
+  color: #ffffff;
+}
+.pending-filter-tab.is-active .pending-filter-count {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+.pending-filter-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.pending-search-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  height: 32px;
+  border: 1px solid #dbe2ee;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #64748b;
+}
+.pending-search-box:focus-within {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.12);
+}
+.pending-search-box input {
+  border: none;
+  outline: none;
+  background: transparent;
+  font-size: 12.5px;
+  min-width: 190px;
+  padding: 0;
+  color: #1e293b;
+}
+.pending-content-table tr.pending-row-need-media td {
+  background: #f8fbff;
+}
+.pending-content-table tr.pending-child.is-need-media td {
+  background: #f0f7ff;
+}
+.pending-content-table tr.pending-child.is-need-media td:first-child {
+  border-left-color: #2563eb;
+}
+.pending-content-table tr.pending-child.is-just-approved td {
+  background: #e0edff;
+}
+.pending-child-status-cell {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+.pending-child-status-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.pending-child-need-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #dbeafe;
+  color: #1d4ed8;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.pending-child-approved-time {
+  margin: 0 !important;
+  font-size: 11px;
+  color: #64748b !important;
+  white-space: nowrap;
+}
 .pending-expand-icon {
   flex: none;
   transition: transform 0.18s ease;
