@@ -2155,10 +2155,95 @@ class VcatAgentRunner:
                     extend_lease_sec=600,
                 ),
             )
+            cloud_upload = raw_args.get("cloud_upload")
+            if isinstance(cloud_upload, dict) and cloud_upload.get("enabled"):
+                res["cloud_uploads"] = self._upload_workshop_artifacts(action_id, res, cloud_upload)
             if res.get("installed_packs"):
                 self.wake_heartbeat()
             return res
         raise RuntimeError(f"未识别的本机工坊工具: {tool_name}")
+
+    def _upload_workshop_artifacts(
+        self,
+        action_id: str,
+        run_result: dict[str, Any],
+        cloud_upload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Upload locally rendered workshop/timeline outputs to server or presigned COS URLs."""
+        targets = cloud_upload.get("targets") if isinstance(cloud_upload.get("targets"), dict) else {}
+        if not targets:
+            return {}
+        outputs = run_result.get("outputs") if isinstance(run_result.get("outputs"), list) else []
+        by_role: dict[str, dict[str, Any]] = {}
+        for out in outputs:
+            if not isinstance(out, dict):
+                continue
+            role = str(out.get("role") or "").strip()
+            if role:
+                by_role[role] = out
+            elif out.get("modality") == "video" and "video" not in by_role:
+                by_role["video"] = out
+
+        uploaded: dict[str, Any] = {}
+        upload_started = time.monotonic()
+        for role, spec in targets.items():
+            if not isinstance(spec, dict):
+                continue
+            entry = by_role.get(role)
+            if not entry:
+                continue
+            fpath = Path(str(entry.get("local_path") or ""))
+            if not fpath.is_file():
+                continue
+            ctype = str(spec.get("content_type") or entry.get("mime_type") or "application/octet-stream")
+            file_size = fpath.stat().st_size
+            self._report_progress(
+                action_id,
+                "uploading",
+                message=f"正在回传成片素材 ({role}, {file_size / (1024 * 1024):.1f} MB)...",
+                percent=97,
+                extend_lease_sec=600,
+            )
+            server_path = str(spec.get("server_path") or "").strip()
+            put_url = str(spec.get("put_url") or "").strip()
+            if server_path.startswith("/internal/agents/"):
+                url = server_path if self._server_client is not None else f"{self.server_url}{server_path}"
+                headers = {
+                    **self._auth_headers(),
+                    "Content-Type": ctype,
+                    "X-Action-Id": action_id,
+                    "X-File-Sha256": _skill_runtime._sha256_file(fpath),
+                }
+                if self._server_client is not None:
+                    resp = self._server_client.put(url, content=fpath.read_bytes(), headers=headers, timeout=300.0)
+                else:
+                    with httpx.Client(timeout=httpx.Timeout(connect=15.0, read=300.0, write=300.0, pool=15.0)) as hc:
+                        with fpath.open("rb") as fh:
+                            resp = hc.put(url, content=fh, headers=headers)
+                _raise_for_status(resp)
+                payload = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+                uploaded[role] = {
+                    "ok": True,
+                    "mode": "server",
+                    "size_bytes": file_size,
+                    "response": payload,
+                }
+            elif put_url.startswith(("http://", "https://")):
+                extra_headers = dict(spec.get("headers") or {})
+                extra_headers.setdefault("Content-Type", ctype)
+                with httpx.Client(timeout=httpx.Timeout(connect=15.0, read=300.0, write=300.0, pool=15.0)) as hc:
+                    with fpath.open("rb") as fh:
+                        resp = hc.put(put_url, content=fh, headers=extra_headers)
+                _raise_for_status(resp)
+                uploaded[role] = {
+                    "ok": True,
+                    "mode": "cos_presigned",
+                    "object_key": str(spec.get("object_key") or ""),
+                    "size_bytes": file_size,
+                }
+        if isinstance(run_result.get("metrics"), dict):
+            run_result["metrics"]["upload_elapsed_sec"] = round(time.monotonic() - upload_started, 2)
+        return uploaded
 
     @property
     def is_paired(self) -> bool:

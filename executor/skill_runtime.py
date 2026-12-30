@@ -15,9 +15,14 @@ Provides:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+import base64
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 import json
+import math
 import mimetypes
 import os
 from pathlib import Path
@@ -25,25 +30,365 @@ import platform
 import re
 import secrets
 import shutil
+import signal
+import socket
+import struct
 import subprocess
 import tarfile
 import threading
 import time
 from typing import Any, Callable
+from urllib.parse import unquote, urlparse
+import urllib.request
 
-RUNNER_PROTOCOL_VERSION = "v1"
+RUNNER_PROTOCOL_VERSION = "v2"
 
 ALLOWED_ATOMIC_OPS = frozenset({
     "image.render_social_cards",
     "image.render_storyboard_frames",
     "render.html_snapshot",
     "render.html_frames",
+    "render.timeline_video",
     "media.assemble_video",
     "media.video_polish",
     "media.extract_audio",
     "media.probe",
     "asr.transcribe",
 })
+
+TIMELINE_VIDEO_ENGINES = ("flat", "markmap", "lanshu")
+
+_TIMELINE_ENGINE_PRESETS: dict[str, dict[str, Any]] = {
+    "flat": {
+        "ready_expr": "window.__ready === true || Boolean(window.__bootError)",
+        "boot_error_expr": "window.__bootError || ''",
+        "duration_expr": "Number(window.TOTAL || window.__duration || 0)",
+        "seek_template": "window.renderAt({t})",
+        "warmup_frames": 1,
+        "post_ready_wait_ms": 0,
+        "frame_format": "jpeg",
+        "jpeg_quality": 92,
+        "crf": 18,
+        "preset": "faster",
+        "tune": "animation",
+        "cover_style": "flat_top_gold",
+        "cover_at_ratio": 0.42,
+        "cover_crop_height_ratio": 0.85,
+    },
+    "markmap": {
+        "ready_expr": "window.__ready === true",
+        "boot_error_expr": "",
+        "duration_expr": "Number(window.__duration || 0)",
+        "seek_template": "window.__seek({t})",
+        "warmup_frames": 1,
+        "post_ready_wait_ms": 300,
+        "frame_format": "jpeg",
+        "jpeg_quality": 94,
+        "crf": 18,
+        "preset": "faster",
+        "tune": "animation",
+        "cover_style": "markmap_top_red",
+        "cover_at_ratio": 0.45,
+        "cover_crop_height_ratio": 0.86,
+    },
+    "lanshu": {
+        "ready_expr": "Boolean(window.__timelines && window.__timelines.main)",
+        "boot_error_expr": "",
+        "duration_expr": "Number(window.__timelines && window.__timelines.main ? window.__timelines.main.duration() : 0)",
+        "seek_template": "window.__timelines.main.time({t})",
+        "warmup_frames": 1,
+        "post_ready_wait_ms": 150,
+        "frame_format": "jpeg",
+        "jpeg_quality": 92,
+        "crf": 22,
+        "preset": "faster",
+        "tune": "",
+        "cover_style": "lanshu_bottom_fade",
+        "cover_at_ratio": 0.35,
+        "cover_crop_height_ratio": 0.86,
+    },
+}
+
+_TIMELINE_STATIC_MIME: dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
+    ".ttc": "font/collection",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".m4a": "audio/mp4",
+    ".wav": "audio/wav",
+}
+
+
+def _detect_total_ram_gb() -> float | None:
+    try:
+        sys_name = platform.system().lower()
+        if sys_name == "darwin":
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=3).strip()
+            return round(int(out) / (1024 ** 3), 1)
+        if sys_name == "linux" and Path("/proc/meminfo").is_file():
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    kb = int(line.split()[1])
+                    return round(kb / (1024 ** 2), 1)
+        if sys_name.startswith("win"):
+            import ctypes
+
+            class _MemStat(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MemStat()
+            st.dwLength = ctypes.sizeof(_MemStat)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return round(st.ullTotalPhys / (1024 ** 3), 1)
+    except Exception:
+        pass
+    return None
+
+
+def _kill_process_tree(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=8,
+                check=False,
+                **_subprocess_kwargs(low_priority=False),
+            )
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+class _MinimalCDPClient:
+    """Zero-dependency pure-Python RFC 6455 WebSocket client for Chrome DevTools Protocol."""
+
+    def __init__(self, ws_url: str, *, timeout: float = 60.0) -> None:
+        parsed = urlparse(ws_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = int(parsed.port or 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self._sock.settimeout(timeout)
+        self._buf = bytearray()
+        self._req_id = 0
+
+        ws_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        self._sock.sendall(handshake)
+
+        header_end = -1
+        while header_end < 0:
+            chunk = self._sock.recv(8192)
+            if not chunk:
+                raise RuntimeError("CDP WebSocket 握手被关闭")
+            self._buf.extend(chunk)
+            header_end = self._buf.find(b"\r\n\r\n")
+            if len(self._buf) > 65536 and header_end < 0:
+                raise RuntimeError("CDP WebSocket 握手响应头异常过长")
+        raw_header = bytes(self._buf[:header_end]).decode("latin-1", errors="replace")
+        del self._buf[: header_end + 4]
+        status_line = raw_header.splitlines()[0] if raw_header else ""
+        if "101" not in status_line:
+            raise RuntimeError(f"CDP WebSocket 握手失败: {status_line[:160]}")
+
+    def close(self) -> None:
+        try:
+            self._send_frame(0x8, b"")
+        except Exception:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def _recv_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(65536, n - len(self._buf)))
+            if not chunk:
+                raise RuntimeError("CDP WebSocket 连接意外断开")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask = secrets.token_bytes(4)
+        length = len(payload)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def _recv_message(self) -> str:
+        fragments: list[bytes] = []
+        while True:
+            b1, b2 = self._recv_exact(2)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact(8))[0]
+            mask_key = self._recv_exact(4) if masked else b""
+            data = self._recv_exact(length) if length else b""
+            if masked and data:
+                data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
+            if opcode == 0x8:
+                raise RuntimeError("CDP WebSocket 已由浏览器关闭")
+            if opcode == 0x9:
+                self._send_frame(0xA, data)
+                continue
+            if opcode == 0xA:
+                continue
+            fragments.append(data)
+            if fin:
+                return b"".join(fragments).decode("utf-8", errors="replace")
+
+    def call(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 60.0) -> dict[str, Any]:
+        self._sock.settimeout(timeout)
+        self._req_id += 1
+        req_id = self._req_id
+        msg = json.dumps({"id": req_id, "method": method, "params": params or {}}, separators=(",", ":")).encode("utf-8")
+        self._send_frame(0x1, msg)
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"CDP 调用超时: {method}")
+            self._sock.settimeout(max(0.5, rem))
+            raw = self._recv_message()
+            parsed = json.loads(raw)
+            if parsed.get("id") != req_id:
+                continue
+            if "error" in parsed:
+                err = parsed["error"]
+                raise RuntimeError(f"CDP 错误 ({method}): {err.get('message') or err}")
+            return parsed.get("result") or {}
+
+    def eval_value(self, expression: str, *, await_promise: bool = True, timeout: float = 30.0) -> Any:
+        res = self.call(
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "returnByValue": True,
+                "awaitPromise": await_promise,
+            },
+            timeout=timeout,
+        )
+        exc = res.get("exceptionDetails")
+        if exc:
+            desc = (exc.get("exception") or {}).get("description") or exc.get("text") or str(exc)
+            raise RuntimeError(f"页面 JS 执行异常: {desc[:300]}")
+        return (res.get("result") or {}).get("value")
+
+
+def _start_timeline_http_server(bundle_dir: Path, fonts_dir: Path | None) -> tuple[ThreadingHTTPServer, int, threading.Thread]:
+    """Start ephemeral 127.0.0.1 HTTP server exposing bundle root `/` and shared web fonts `/__fonts__/`."""
+    bundle_real = bundle_dir.resolve()
+    fonts_real = fonts_dir.resolve() if (fonts_dir and fonts_dir.is_dir()) else None
+
+    class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            raw_path = unquote((self.path or "/").split("?", 1)[0])
+            if raw_path.startswith("/__fonts__/"):
+                if fonts_real is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                rel = raw_path[len("/__fonts__/"):].lstrip("/")
+                base = fonts_real
+            else:
+                rel = "index.html" if raw_path in ("", "/") else raw_path.lstrip("/")
+                base = bundle_real
+            try:
+                target = (base / rel).resolve()
+            except OSError:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if not str(target).startswith(str(base)) or not target.is_file():
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            data = target.read_bytes()
+            ctype = _TIMELINE_STATIC_MIME.get(target.suffix.lower()) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.daemon_threads = True
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, name=f"timeline-http-{port}", daemon=True)
+    thread.start()
+    return server, port, thread
 
 
 def current_platform_key() -> str:
@@ -658,8 +1003,11 @@ def detect_host_capabilities(state_dir: Path, plugin_mgr: PluginManager) -> dict
     return {
         "supports_local_workshop": True,
         "skill_runner_protocol": RUNNER_PROTOCOL_VERSION,
+        "supported_ops": sorted(ALLOWED_ATOMIC_OPS),
+        "timeline_video_engines": list(TIMELINE_VIDEO_ENGINES),
         "platform_key": plat_key,
         "cpu_cores": os.cpu_count() or 2,
+        "ram_gb": _detect_total_ram_gb(),
         "disk_free_gb": disk_free_gb,
         "hw_encoders": hw_encoders,
         "system_browsers": _probe_system_browsers(),
@@ -859,6 +1207,12 @@ class SkillRunner:
                 elif op == "render.html_frames":
                     out = self._op_render_html_frames(params, scratch_dir, cancel_ev)
                     step_outputs[sid] = out
+                elif op == "render.timeline_video":
+                    out = self._op_render_timeline_video(
+                        job_id, params, scratch_dir, output_dir, cancel_ev, progress_cb=progress_cb
+                    )
+                    step_outputs[sid] = out
+                    registered_outputs.extend(out.get("registered_outputs") or [])
                 elif op == "media.assemble_video":
                     out = self._op_assemble_video(job_id, params, scratch_dir, output_dir, cancel_ev)
                     step_outputs[sid] = out
@@ -889,6 +1243,20 @@ class SkillRunner:
                                 reg["height"] = out["height"]
 
             elapsed = round(time.monotonic() - started, 2)
+            timeline_metrics: dict[str, Any] = {}
+            for sout in step_outputs.values():
+                if isinstance(sout, dict) and sout.get("frame_count") and sout.get("engine"):
+                    timeline_metrics = {
+                        "engine": sout.get("engine"),
+                        "frame_count": sout.get("frame_count"),
+                        "fps": sout.get("fps"),
+                        "chunks": sout.get("chunks"),
+                        "gpu_accelerated": sout.get("gpu_accelerated"),
+                        "browser_kind": sout.get("browser_kind"),
+                        "render_elapsed_sec": sout.get("render_elapsed_sec"),
+                        "avg_fps": sout.get("avg_fps"),
+                    }
+                    break
             progress_cb("completed", 100, f"本机执行完成（耗时 {elapsed}s）")
             return {
                 "job_id": job_id,
@@ -898,6 +1266,7 @@ class SkillRunner:
                     "elapsed_sec": elapsed,
                     "step_count": len(steps),
                     "platform_key": current_platform_key(),
+                    **timeline_metrics,
                 },
                 "summary": f"本机执行完成，共生成 {len(registered_outputs)} 个本地成品（耗时 {elapsed}s）",
             }
@@ -1817,3 +2186,761 @@ class SkillRunner:
         reg["text"] = transcript_text
         reg["duration_sec"] = duration_sec
         return {"text": transcript_text, "engine": asr_engine, "duration_sec": duration_sec, "registered_outputs": [reg]}
+
+    def _resolve_ffmpeg_for_timeline(self) -> tuple[Path, list[Path]]:
+        resolved = self.plugin_mgr.resolve_entry("pack-media-core", "ffmpeg")
+        if resolved:
+            _, ffmpeg_bin = resolved
+            return ffmpeg_bin, [ffmpeg_bin.parents[1]]
+        sys_ff = shutil.which("ffmpeg")
+        if sys_ff:
+            return Path(sys_ff).resolve(), []
+        try:
+            import imageio_ffmpeg
+
+            bundled = Path(imageio_ffmpeg.get_ffmpeg_exe()).resolve()
+            if bundled.is_file():
+                return bundled, []
+        except Exception:
+            pass
+        raise RuntimeError("隔离插件包 pack-media-core 未安装且系统缺少 ffmpeg")
+
+    def _safe_extract_bundle(self, archive: Path, dest_dir: Path) -> None:
+        if dest_dir.exists():
+            shutil.rmtree(dest_dir, ignore_errors=True)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_real = dest_dir.resolve()
+        with tarfile.open(archive, "r:*") as tar:
+            for member in tar.getmembers():
+                if member.issym() or member.islnk() or member.isdev():
+                    raise ValueError(f"安全校验拒绝：舞台包包含不允许的链接或设备项 {member.name}")
+                rel = Path(member.name)
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise ValueError(f"安全校验拒绝：舞台包路径越界 {member.name}")
+                target = (dest_real / rel).resolve()
+                if not str(target).startswith(str(dest_real)):
+                    raise ValueError(f"安全校验拒绝：舞台包目标越界 {member.name}")
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                elif member.isfile():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    src_fh = tar.extractfile(member)
+                    if src_fh is None:
+                        continue
+                    with src_fh, target.open("wb") as out_fh:
+                        shutil.copyfileobj(src_fh, out_fh)
+
+    def _launch_cdp_browser(
+        self,
+        *,
+        browser_bin: str,
+        is_portable_shell: bool,
+        width: int,
+        height: int,
+        profile_dir: Path,
+        use_gpu: bool,
+        cancel_ev: threading.Event,
+    ) -> tuple[subprocess.Popen, _MinimalCDPClient]:
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        headless_flag = "--headless" if is_portable_shell else "--headless=new"
+        cmd = [
+            browser_bin,
+            headless_flag,
+            "--remote-debugging-port=0",
+            "--remote-allow-origins=*",
+            f"--user-data-dir={profile_dir}",
+            f"--window-size={width},{height}",
+            "--force-device-scale-factor=1",
+            "--hide-scrollbars",
+            "--mute-audio",
+            "--no-first-run",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-dev-shm-usage",
+            "--font-render-hinting=none",
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+        ]
+        if not use_gpu:
+            cmd.extend(["--disable-gpu", "--enable-unsafe-swiftshader"])
+
+        popen_kwargs = _subprocess_kwargs(low_priority=True)
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = popen_kwargs.get("creationflags", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+            popen_kwargs.pop("preexec_fn", None)
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            **popen_kwargs,
+        )
+
+        port_holder: dict[str, Any] = {"port": None, "stderr_tail": []}
+
+        def _read_stderr() -> None:
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                port_holder["stderr_tail"].append(line.strip())
+                if len(port_holder["stderr_tail"]) > 25:
+                    port_holder["stderr_tail"].pop(0)
+                if port_holder["port"] is None:
+                    m = re.search(r"ws://(?:127\.0\.0\.1|localhost):(\d+)/", line)
+                    if m:
+                        port_holder["port"] = int(m.group(1))
+
+        t_err = threading.Thread(target=_read_stderr, name="cdp-stderr-pump", daemon=True)
+        t_err.start()
+
+        active_port_file = profile_dir / "DevToolsActivePort"
+        deadline = time.monotonic() + 25.0
+        cdp_port: int | None = None
+        while time.monotonic() < deadline:
+            if cancel_ev.is_set():
+                _kill_process_tree(proc)
+                raise RuntimeError("视频渲染任务已被取消")
+            if proc.poll() is not None:
+                tail = " | ".join(port_holder["stderr_tail"][-6:])
+                raise RuntimeError(f"无头浏览器启动失败 (code={proc.returncode}): {tail[-300:]}")
+            if port_holder["port"]:
+                cdp_port = int(port_holder["port"])
+                break
+            if active_port_file.is_file():
+                try:
+                    lines = active_port_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    if lines and lines[0].strip().isdigit():
+                        cdp_port = int(lines[0].strip())
+                        break
+                except OSError:
+                    pass
+            time.sleep(0.08)
+
+        if not cdp_port:
+            tail = " | ".join(port_holder["stderr_tail"][-6:])
+            _kill_process_tree(proc)
+            raise RuntimeError(f"无头浏览器 CDP 端口探测超时: {tail[-300:]}")
+
+        ws_url = ""
+        list_deadline = time.monotonic() + 12.0
+        while time.monotonic() < list_deadline and not ws_url:
+            if cancel_ev.is_set():
+                _kill_process_tree(proc)
+                raise RuntimeError("视频渲染任务已被取消")
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/list", timeout=3) as resp:
+                    targets = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if isinstance(targets, list):
+                        for t in targets:
+                            if isinstance(t, dict) and t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                                ws_url = str(t["webSocketDebuggerUrl"])
+                                break
+            except Exception:
+                pass
+            if not ws_url:
+                for method in ("PUT", "GET"):
+                    try:
+                        req = urllib.request.Request(f"http://127.0.0.1:{cdp_port}/json/new?about:blank", method=method)
+                        with urllib.request.urlopen(req, timeout=3) as resp:
+                            t = json.loads(resp.read().decode("utf-8", errors="replace"))
+                            if isinstance(t, dict) and t.get("webSocketDebuggerUrl"):
+                                ws_url = str(t["webSocketDebuggerUrl"])
+                                break
+                    except Exception:
+                        continue
+            if not ws_url:
+                time.sleep(0.12)
+
+        if not ws_url:
+            _kill_process_tree(proc)
+            raise RuntimeError("无法获取无头浏览器页面 CDP WebSocket 地址")
+
+        try:
+            cdp = _MinimalCDPClient(ws_url, timeout=60.0)
+        except Exception:
+            _kill_process_tree(proc)
+            raise
+        return proc, cdp
+
+    def _is_frame_pure_black(self, frame_bytes: bytes) -> bool:
+        try:
+            from PIL import Image, ImageStat
+
+            with Image.open(BytesIO(frame_bytes)) as im:
+                stat = ImageStat.Stat(im.convert("RGB"))
+                return max(stat.extrema[0][1], stat.extrema[1][1], stat.extrema[2][1]) <= 2
+        except Exception:
+            return False
+
+    def _render_timeline_covers(
+        self,
+        *,
+        job_id: str,
+        video_path: Path,
+        duration: float,
+        cover_cfg: dict[str, Any],
+        engine_preset: dict[str, Any],
+        ffmpeg_bin: Path,
+        ffmpeg_pack_dirs: list[Path],
+        output_dir: Path,
+    ) -> list[dict[str, Any]]:
+        from PIL import Image, ImageDraw, ImageOps
+
+        ratios = [r for r in (cover_cfg.get("ratios") or ["portrait", "landscape"]) if r in ("portrait", "landscape")]
+        if not ratios:
+            return []
+        at_sec_raw = cover_cfg.get("at_sec")
+        if isinstance(at_sec_raw, (int, float)) and at_sec_raw >= 0:
+            at = max(0.2, min(max(0.2, duration - 0.3), float(at_sec_raw)))
+        else:
+            at_ratio = float(cover_cfg.get("at_ratio") or engine_preset["cover_at_ratio"])
+            at = max(0.3, min(max(0.3, duration - 0.5), duration * at_ratio))
+        crop_ratio = max(0.5, min(1.0, float(cover_cfg.get("crop_height_ratio") or engine_preset["cover_crop_height_ratio"])))
+        env = self.plugin_mgr.isolated_env(ffmpeg_pack_dirs) if ffmpeg_pack_dirs else None
+        proc = subprocess.run(
+            [
+                str(ffmpeg_bin), "-v", "error", "-nostdin", "-ss", f"{at:.2f}",
+                "-i", str(video_path), "-frames:v", "1",
+                "-vf", f"crop=iw:ih*{crop_ratio:.3f}:0:0",
+                "-c:v", "png", "-f", "image2pipe", "pipe:1",
+            ],
+            capture_output=True,
+            timeout=35,
+            check=False,
+            env=env,
+            **_subprocess_kwargs(low_priority=True),
+        )
+        if proc.returncode != 0 or len(proc.stdout) < 512:
+            return []
+        source = Image.open(BytesIO(proc.stdout)).convert("RGB")
+        clean_title = " ".join(str(cover_cfg.get("title") or "").split())[:72]
+        style = str(cover_cfg.get("style") or engine_preset["cover_style"])
+
+        registered: list[dict[str, Any]] = []
+        dims_map = {"portrait": (900, 1200, "3:4 竖版封面"), "landscape": (1200, 900, "4:3 横版封面")}
+        for kind in ratios:
+            w, h, label = dims_map[kind]
+            if style == "lanshu_bottom_fade":
+                canvas = ImageOps.fit(source, (w, h), centering=(0.57, 0.38))
+                sz = round(w * 0.072)
+                font = _load_cjk_font(sz, self.plugin_mgr)
+                margin = round(w * 0.07)
+                draw_tmp = ImageDraw.Draw(canvas)
+                rows = _wrap_text(draw_tmp, clean_title, font, w - 2 * margin, max_lines=3)
+                lh = round(sz * 1.23)
+                block = lh * len(rows) + margin * 2
+                shade = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+                odraw = ImageDraw.Draw(shade)
+                for y_line in range(max(0, h - block), h):
+                    frac = (y_line - (h - block)) / max(1, block)
+                    odraw.line((0, y_line, w, y_line), fill=(13, 22, 32, round(min(0.94, frac * 1.45) * 255)))
+                cover = Image.alpha_composite(canvas.convert("RGBA"), shade)
+                draw = ImageDraw.Draw(cover)
+                y = h - margin - lh * len(rows)
+                for ln in rows:
+                    draw.text((margin, y), ln, font=font, fill="white", stroke_width=2, stroke_fill="#14202c")
+                    y += lh
+                final_img = cover.convert("RGB")
+            else:
+                centering = (0.5, 0.45) if style == "markmap_top_red" else (0.5, 0.48)
+                canvas = ImageOps.fit(source, (w, h), centering=centering)
+                sz = round(w * 0.068)
+                font = _load_cjk_font(sz, self.plugin_mgr)
+                margin = round(w * 0.07)
+                draw_tmp = ImageDraw.Draw(canvas)
+                rows = _wrap_text(draw_tmp, clean_title, font, w - 2 * margin, max_lines=3)
+                band_h = max(round(h * 0.24), len(rows) * round(sz * 1.32) + round(sz * 0.9))
+                overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+                odraw = ImageDraw.Draw(overlay)
+                bg_rgba = (24, 28, 40, 220) if style == "markmap_top_red" else (18, 22, 34, 222)
+                accent_rgba = (224, 65, 58, 255) if style == "markmap_top_red" else (240, 194, 92, 255)
+                odraw.rectangle((0, 0, w, band_h), fill=bg_rgba)
+                odraw.rectangle((0, band_h - 6, w, band_h), fill=accent_rgba)
+                final_img = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
+                draw = ImageDraw.Draw(final_img)
+                y = round((band_h - len(rows) * sz * 1.28) / 2)
+                for ln in rows:
+                    draw.text((margin, y), ln, font=font, fill=(255, 255, 255))
+                    y += round(sz * 1.28)
+
+            out_png = output_dir / f"cover-{kind}.png"
+            final_img.save(out_png, format="PNG")
+            reg = self.assets.register(out_png, job_id=job_id, modality="image", title=label, width=w, height=h)
+            reg["role"] = kind
+            registered.append(reg)
+        return registered
+
+    def _op_render_timeline_video(
+        self,
+        job_id: str,
+        params: dict[str, Any],
+        scratch_dir: Path,
+        output_dir: Path,
+        cancel_ev: threading.Event,
+        *,
+        progress_cb: Callable[[str, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Render a deterministic 1920x1080@30fps web timeline (flat / markmap / lanshu) via pure-Python Chrome CDP -> FFmpeg pipe."""
+        engine = str(params.get("engine") or "flat").strip().lower()
+        if engine not in _TIMELINE_ENGINE_PRESETS:
+            raise ValueError(f"不支持的时间轴视频引擎: {engine}")
+        preset_cfg = _TIMELINE_ENGINE_PRESETS[engine]
+
+        selected_browser = self._select_render_browser(min_major=120)
+        if not selected_browser:
+            raise RuntimeError("本机未检测到 Chrome/Edge (>=120) 且未安装 pack-browser-shell，无法执行时间轴视频渲染")
+        browser_bin, is_portable_shell = selected_browser
+        ffmpeg_bin, ffmpeg_pack_dirs = self._resolve_ffmpeg_for_timeline()
+
+        bundle_dir_raw = str(params.get("bundle_dir") or "").strip()
+        bundle_archive_raw = str(params.get("bundle_archive") or "").strip()
+        bundle_dir = scratch_dir / "timeline_bundle"
+        if bundle_dir_raw and Path(bundle_dir_raw).is_dir():
+            bundle_dir = Path(bundle_dir_raw).resolve()
+        elif bundle_archive_raw and Path(bundle_archive_raw).is_file():
+            self._safe_extract_bundle(Path(bundle_archive_raw), bundle_dir)
+        else:
+            raise RuntimeError("缺少时间轴渲染舞台包 (bundle_archive / bundle_dir)")
+
+        audio_raw = str(params.get("audio_file") or "").strip()
+        audio_path = Path(audio_raw).resolve() if audio_raw else None
+        if audio_path is not None and not audio_path.is_file():
+            raise RuntimeError(f"混音音频文件不存在: {audio_path}")
+
+        entry_html = str(params.get("entry_html") or "index.html").lstrip("/")
+        if ".." in Path(entry_html).parts or not (bundle_dir / entry_html).is_file():
+            raise RuntimeError(f"舞台入口页面不存在: {entry_html}")
+
+        fonts_dir: Path | None = None
+        fw_resolved = self.plugin_mgr.resolve_pack_dir("pack-fonts-web")
+        if fw_resolved and (fw_resolved[1] / "fonts").is_dir():
+            fonts_dir = fw_resolved[1] / "fonts"
+        elif params.get("fonts_dir") and Path(str(params["fonts_dir"])).is_dir():
+            fonts_dir = Path(str(params["fonts_dir"])).resolve()
+
+        render_tier = str(params.get("render_tier") or "final").strip().lower()
+        is_demo = render_tier == "demo"
+        canvas_w = max(320, min(3840, int(params.get("canvas_width") or 1920)))
+        canvas_h = max(240, min(2160, int(params.get("canvas_height") or 1080)))
+        out_w = max(240, min(3840, int(params.get("width") or (640 if is_demo else canvas_w))))
+        out_h = max(180, min(2160, int(params.get("height") or (360 if is_demo else canvas_h))))
+        out_w = out_w if out_w % 2 == 0 else out_w - 1
+        out_h = out_h if out_h % 2 == 0 else out_h - 1
+        fps = max(8, min(60, int(params.get("fps") or (12 if is_demo else 30))))
+
+        encode_cfg = params.get("encode") if isinstance(params.get("encode"), dict) else {}
+        frame_format = str(encode_cfg.get("frame_format") or preset_cfg["frame_format"]).lower()
+        if frame_format not in ("jpeg", "png"):
+            frame_format = "jpeg"
+        jpeg_quality = max(55, min(100, int(encode_cfg.get("jpeg_quality") or (78 if is_demo else preset_cfg["jpeg_quality"]))))
+        crf = str(max(14, min(38, int(encode_cfg.get("crf") or (32 if is_demo else preset_cfg["crf"])))))
+        ff_preset = str(encode_cfg.get("preset") or ("veryfast" if is_demo else preset_cfg["preset"]))
+        if ff_preset not in ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"):
+            ff_preset = "veryfast" if is_demo else "faster"
+        ff_tune = str(encode_cfg.get("tune") if "tune" in encode_cfg else preset_cfg["tune"]).strip()
+        target_br_kbps = int(encode_cfg.get("target_bitrate_kbps") or (260 if is_demo else 0))
+        audio_br_kbps = int(encode_cfg.get("audio_bitrate_kbps") or (32 if is_demo else 192))
+        audio_channels = 1 if int(encode_cfg.get("audio_channels") or (1 if is_demo else 2)) == 1 else 2
+        audio_sr = 24000 if is_demo else 48000
+        clip_scale = (out_w / float(canvas_w)) if (out_w < canvas_w) else 1.0
+
+        ready_expr = preset_cfg["ready_expr"]
+        boot_error_expr = preset_cfg["boot_error_expr"]
+        duration_expr = preset_cfg["duration_expr"]
+        seek_template = preset_cfg["seek_template"]
+        warmup_frames = int(preset_cfg["warmup_frames"])
+        post_ready_wait_ms = int(preset_cfg["post_ready_wait_ms"])
+
+        http_server, http_port, _http_thread = _start_timeline_http_server(bundle_dir, fonts_dir)
+        page_url = f"http://127.0.0.1:{http_port}/{entry_html}"
+        prefer_gpu = not current_platform_key().startswith("linux")
+        if params.get("force_disable_gpu"):
+            prefer_gpu = False
+
+        ff_env = self.plugin_mgr.isolated_env(ffmpeg_pack_dirs) if ffmpeg_pack_dirs else None
+        out_mp4 = output_dir / ("demo-preview.mp4" if is_demo else "video.mp4")
+        t_render_start = time.monotonic()
+
+        def _boot_page(cdp: _MinimalCDPClient, *, check_blank: bool = False) -> tuple[float, bool]:
+            cdp.call("Page.enable", {}, timeout=15.0)
+            cdp.call("Runtime.enable", {}, timeout=15.0)
+            cdp.call(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": canvas_w, "height": canvas_h, "deviceScaleFactor": 1, "mobile": False},
+                timeout=15.0,
+            )
+            cdp.call("Page.navigate", {"url": page_url}, timeout=30.0)
+            ready_deadline = time.monotonic() + 30.0
+            while time.monotonic() < ready_deadline:
+                self._check_cancelled(cancel_ev)
+                try:
+                    if bool(cdp.eval_value(ready_expr, await_promise=True, timeout=10.0)):
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.12)
+            else:
+                raise RuntimeError(f"时间轴舞台 ({engine}) 初始化超时 (>30s)")
+
+            if boot_error_expr:
+                boot_err = str(cdp.eval_value(boot_error_expr, await_promise=False, timeout=10.0) or "").strip()
+                if boot_err:
+                    raise RuntimeError(f"时间轴舞台 ({engine}) 启动异常: {boot_err[:240]}")
+
+            try:
+                cdp.eval_value("document.fonts ? document.fonts.ready.then(() => true) : true", await_promise=True, timeout=15.0)
+            except Exception:
+                pass
+            if post_ready_wait_ms > 0:
+                time.sleep(post_ready_wait_ms / 1000.0)
+
+            blank_detected = False
+            if warmup_frames > 0:
+                cdp.eval_value(seek_template.format(t=f"{0.0:.6f}"), await_promise=False, timeout=15.0)
+                shot_res = cdp.call("Page.captureScreenshot", {"format": "png", "fromSurface": True}, timeout=25.0)
+                warm_bytes = base64.b64decode(shot_res.get("data") or "")
+                if check_blank and (len(warm_bytes) < 512 or self._is_frame_pure_black(warm_bytes)):
+                    blank_detected = True
+
+            dur_val = float(cdp.eval_value(duration_expr, await_promise=False, timeout=10.0) or 0.0)
+            if dur_val <= 0.05:
+                dur_val = float(params.get("duration_sec") or 5.0)
+            return dur_val, blank_detected
+
+        try:
+            # Probe duration & verify GPU rendering works on this host (fallback to software if blank/crash)
+            effective_gpu = prefer_gpu
+            probed_duration = float(params.get("duration_sec") or 0.0)
+            probe_profile = scratch_dir / f"cdp-probe-{secrets.token_hex(4)}"
+            probe_proc: subprocess.Popen | None = None
+            probe_cdp: _MinimalCDPClient | None = None
+            try:
+                try:
+                    probe_proc, probe_cdp = self._launch_cdp_browser(
+                        browser_bin=browser_bin,
+                        is_portable_shell=is_portable_shell,
+                        width=canvas_w,
+                        height=canvas_h,
+                        profile_dir=probe_profile,
+                        use_gpu=effective_gpu,
+                        cancel_ev=cancel_ev,
+                    )
+                    dur_val, blank_detected = _boot_page(probe_cdp, check_blank=effective_gpu)
+                    probed_duration = dur_val
+                    if blank_detected and effective_gpu:
+                        effective_gpu = False
+                except Exception:
+                    if not effective_gpu:
+                        raise
+                    effective_gpu = False
+                    if probe_cdp:
+                        probe_cdp.close()
+                        probe_cdp = None
+                    _kill_process_tree(probe_proc)
+                    probe_proc = None
+                    shutil.rmtree(probe_profile, ignore_errors=True)
+                    probe_proc, probe_cdp = self._launch_cdp_browser(
+                        browser_bin=browser_bin,
+                        is_portable_shell=is_portable_shell,
+                        width=canvas_w,
+                        height=canvas_h,
+                        profile_dir=probe_profile,
+                        use_gpu=False,
+                        cancel_ev=cancel_ev,
+                    )
+                    dur_val, _ = _boot_page(probe_cdp, check_blank=False)
+                    probed_duration = dur_val
+            finally:
+                if probe_cdp:
+                    probe_cdp.close()
+                _kill_process_tree(probe_proc)
+                shutil.rmtree(probe_profile, ignore_errors=True)
+
+            eff_duration = probed_duration
+            max_dur_param = params.get("max_duration_sec")
+            if isinstance(max_dur_param, (int, float)) and max_dur_param > 0:
+                eff_duration = min(eff_duration, float(max_dur_param))
+            total_frames = max(1, int(round(eff_duration * fps)))
+            req_from = max(0, int(params.get("from_frame") or 0))
+            req_to = min(total_frames, int(params.get("to_frame") or total_frames))
+            if params.get("max_frames"):
+                req_to = min(req_to, req_from + max(1, int(params["max_frames"])))
+            frame_count = max(1, req_to - req_from)
+
+            cpu_cores = os.cpu_count() or 4
+            ram_gb = _detect_total_ram_gb()
+            req_chunks = params.get("parallel_chunks")
+            if isinstance(req_chunks, int) and req_chunks >= 1:
+                n_chunks = max(1, min(4, req_chunks)) if frame_count >= 120 else 1
+            else:
+                n_chunks = 2 if (frame_count > 1200 and cpu_cores >= 8 and (ram_gb is None or ram_gb >= 12.0)) else 1
+
+            progress_lock = threading.Lock()
+            chunk_done: dict[int, int] = {}
+            last_report_state = {"pct": -1, "ts": 0.0}
+            abort_ev = threading.Event()
+
+            def _report_frames(c_idx: int, done_in_chunk: int) -> None:
+                if progress_cb is None:
+                    return
+                with progress_lock:
+                    chunk_done[c_idx] = done_in_chunk
+                    total_done = min(frame_count, sum(chunk_done.values()))
+                    elapsed = max(0.001, time.monotonic() - t_render_start)
+                    fps_rate = total_done / elapsed
+                    eta = int((frame_count - total_done) / max(0.1, fps_rate)) if total_done > 0 else -1
+                    pct = min(94, 42 + int(total_done * 50 / max(1, frame_count)))
+                    now_t = time.monotonic()
+                    if total_done == frame_count or pct > last_report_state["pct"] or (now_t - last_report_state["ts"] >= 4.0):
+                        last_report_state["pct"] = pct
+                        last_report_state["ts"] = now_t
+                        eta_txt = f" · 预计剩余 {eta}s" if eta >= 0 else ""
+                        progress_cb(
+                            "rendering",
+                            pct,
+                            f"本机渲染 {total_done}/{frame_count} 帧（{fps_rate:.1f} fps{eta_txt}）",
+                        )
+
+            def _render_chunk(c_idx: int, f_start: int, f_end: int, target_mp4: Path, chunk_audio: Path | None) -> None:
+                ff_args = [
+                    str(ffmpeg_bin), "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "image2pipe", "-vcodec", "mjpeg" if frame_format == "jpeg" else "png",
+                    "-framerate", str(fps), "-i", "pipe:0",
+                ]
+                if chunk_audio is not None:
+                    ff_args.extend(["-i", str(chunk_audio)])
+                ff_args.extend([
+                    "-vf", f"scale={out_w}:{out_h}:flags=lanczos,format=yuv420p",
+                    "-c:v", "libx264", "-preset", ff_preset, "-crf", crf,
+                ])
+                if target_br_kbps > 0:
+                    ff_args.extend(["-maxrate", f"{target_br_kbps}k", "-bufsize", f"{target_br_kbps * 2}k"])
+                if ff_tune:
+                    ff_args.extend(["-tune", ff_tune])
+                ff_args.extend([
+                    "-pix_fmt", "yuv420p", "-profile:v", "high", "-level", "4.1",
+                    "-r", str(fps),
+                ])
+                if chunk_audio is not None:
+                    ff_args.extend([
+                        "-c:a", "aac", "-b:a", f"{audio_br_kbps}k",
+                        "-ar", str(audio_sr), "-ac", str(audio_channels),
+                        "-af", "apad", "-shortest",
+                    ])
+                else:
+                    ff_args.append("-an")
+                ff_args.extend(["-movflags", "+faststart", str(target_mp4)])
+
+                ff_popen_kwargs = _subprocess_kwargs(low_priority=True)
+                if os.name == "nt":
+                    ff_popen_kwargs["creationflags"] = ff_popen_kwargs.get("creationflags", 0) | getattr(
+                        subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+                    )
+                else:
+                    ff_popen_kwargs["start_new_session"] = True
+                    ff_popen_kwargs.pop("preexec_fn", None)
+
+                shot_params: dict[str, Any] = {"format": frame_format, "fromSurface": True}
+                if frame_format == "jpeg":
+                    shot_params["quality"] = jpeg_quality
+                    shot_params["optimizeForSpeed"] = True
+                if clip_scale < 0.999:
+                    shot_params["clip"] = {
+                        "x": 0,
+                        "y": 0,
+                        "width": canvas_w,
+                        "height": canvas_h,
+                        "scale": round(clip_scale, 6),
+                    }
+
+                last_exc: Exception | None = None
+                for attempt in range(1, 3):
+                    prof_dir = scratch_dir / f"cdp-c{c_idx}-a{attempt}-{secrets.token_hex(3)}"
+                    b_proc: subprocess.Popen | None = None
+                    cdp: _MinimalCDPClient | None = None
+                    ff_proc: subprocess.Popen | None = None
+                    try:
+                        b_proc, cdp = self._launch_cdp_browser(
+                            browser_bin=browser_bin,
+                            is_portable_shell=is_portable_shell,
+                            width=canvas_w,
+                            height=canvas_h,
+                            profile_dir=prof_dir,
+                            use_gpu=effective_gpu,
+                            cancel_ev=cancel_ev,
+                        )
+                        _boot_page(cdp, check_blank=False)
+                        ff_proc = subprocess.Popen(
+                            ff_args,
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE,
+                            env=ff_env,
+                            **ff_popen_kwargs,
+                        )
+                        assert ff_proc.stdin is not None
+                        ff_err_chunks: list[bytes] = []
+
+                        def _drain_ff_err() -> None:
+                            assert ff_proc is not None and ff_proc.stderr is not None
+                            try:
+                                while True:
+                                    b = ff_proc.stderr.read(4096)
+                                    if not b:
+                                        break
+                                    if len(ff_err_chunks) < 32:
+                                        ff_err_chunks.append(b)
+                            except OSError:
+                                pass
+
+                        t_ff_err = threading.Thread(target=_drain_ff_err, name=f"ff-err-{c_idx}", daemon=True)
+                        t_ff_err.start()
+                        c_total = f_end - f_start
+                        for idx_in_chunk, frame_i in enumerate(range(f_start, f_end), start=1):
+                            if cancel_ev.is_set() or abort_ev.is_set():
+                                raise RuntimeError("视频渲染任务已被取消")
+                            t_sec = frame_i / float(fps)
+                            cdp.eval_value(seek_template.format(t=f"{t_sec:.6f}"), await_promise=False, timeout=25.0)
+                            shot_res = cdp.call("Page.captureScreenshot", shot_params, timeout=30.0)
+                            raw_img = base64.b64decode(shot_res.get("data") or "")
+                            if not raw_img:
+                                raise RuntimeError(f"第 {frame_i} 帧截屏返回空数据")
+                            ff_proc.stdin.write(raw_img)
+                            if idx_in_chunk == c_total or idx_in_chunk % 15 == 0:
+                                _report_frames(c_idx, idx_in_chunk)
+                        ff_proc.stdin.close()
+                        ff_proc.wait(timeout=240)
+                        t_ff_err.join(timeout=5)
+                        ff_err_bytes = b"".join(ff_err_chunks)
+                        if ff_proc.returncode != 0 or not target_mp4.is_file() or target_mp4.stat().st_size == 0:
+                            err_tail = ff_err_bytes.decode("utf-8", errors="replace")[-400:]
+                            raise RuntimeError(f"本机 FFmpeg 分块编码失败 (code={ff_proc.returncode}): {err_tail}")
+                        return
+                    except Exception as exc:
+                        last_exc = exc
+                        if cancel_ev.is_set() or abort_ev.is_set() or attempt >= 2:
+                            raise
+                    finally:
+                        if cdp:
+                            cdp.close()
+                        _kill_process_tree(b_proc)
+                        if ff_proc is not None and ff_proc.poll() is None:
+                            _kill_process_tree(ff_proc)
+                        shutil.rmtree(prof_dir, ignore_errors=True)
+                if last_exc:
+                    raise last_exc
+
+            if n_chunks == 1:
+                _render_chunk(0, req_from, req_to, out_mp4, audio_path)
+            else:
+                step_size = math.ceil(frame_count / n_chunks)
+                chunk_specs: list[tuple[int, int, int, Path]] = []
+                for ci in range(n_chunks):
+                    a = req_from + ci * step_size
+                    b = min(req_to, a + step_size)
+                    if a < b:
+                        chunk_specs.append((ci, a, b, scratch_dir / f"chunk_{ci:02d}.mp4"))
+                pool = ThreadPoolExecutor(max_workers=len(chunk_specs))
+                futs = [
+                    pool.submit(_render_chunk, ci, a, b, c_mp4, None)
+                    for ci, a, b, c_mp4 in chunk_specs
+                ]
+                try:
+                    for fut in as_completed(futs):
+                        fut.result()
+                except BaseException:
+                    abort_ev.set()
+                    raise
+                finally:
+                    pool.shutdown(wait=True, cancel_futures=True)
+
+                concat_txt = scratch_dir / "concat.txt"
+                concat_txt.write_text(
+                    "\n".join(f"file '{c_mp4.as_posix()}'" for _, _, _, c_mp4 in chunk_specs) + "\n",
+                    encoding="utf-8",
+                )
+                video_only = scratch_dir / "video_only.mp4"
+                c_res = self._run_ffmpeg(
+                    ["-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(video_only)],
+                    ffmpeg_bin=ffmpeg_bin,
+                    pack_dir=ffmpeg_pack_dirs[0] if ffmpeg_pack_dirs else ffmpeg_bin.parent,
+                    cancel_ev=cancel_ev,
+                    timeout=180,
+                )
+                if c_res.returncode != 0 or not video_only.is_file():
+                    raise RuntimeError(f"分块视频拼接失败: {(c_res.stderr or '')[-400:]}")
+                if audio_path is not None:
+                    mux_res = self._run_ffmpeg(
+                        [
+                            "-y", "-v", "error",
+                            "-i", str(video_only), "-i", str(audio_path),
+                            "-c:v", "copy", "-c:a", "aac", "-b:a", f"{audio_br_kbps}k",
+                            "-ar", str(audio_sr), "-ac", str(audio_channels),
+                            "-af", "apad", "-shortest", "-movflags", "+faststart", str(out_mp4),
+                        ],
+                        ffmpeg_bin=ffmpeg_bin,
+                        pack_dir=ffmpeg_pack_dirs[0] if ffmpeg_pack_dirs else ffmpeg_bin.parent,
+                        cancel_ev=cancel_ev,
+                        timeout=240,
+                    )
+                    if mux_res.returncode != 0 or not out_mp4.is_file():
+                        raise RuntimeError(f"音画封装失败: {(mux_res.stderr or '')[-400:]}")
+                else:
+                    shutil.move(str(video_only), str(out_mp4))
+
+            render_elapsed = round(time.monotonic() - t_render_start, 2)
+            actual_dur = round(frame_count / float(fps), 2)
+            video_reg = self.assets.register(
+                out_mp4,
+                job_id=job_id,
+                modality="video",
+                title=f"本机渲染{'小样' if is_demo else '成片'}（{engine}）",
+                width=out_w,
+                height=out_h,
+                duration_sec=actual_dur,
+            )
+            video_reg["role"] = "video"
+            registered: list[dict[str, Any]] = [video_reg]
+
+            cover_cfg = params.get("covers") if isinstance(params.get("covers"), dict) else {}
+            if cover_cfg.get("enabled"):
+                if progress_cb:
+                    progress_cb("rendering", 96, "本机正在抽取并合成发布封面...")
+                registered.extend(
+                    self._render_timeline_covers(
+                        job_id=job_id,
+                        video_path=out_mp4,
+                        duration=actual_dur,
+                        cover_cfg=cover_cfg,
+                        engine_preset=preset_cfg,
+                        ffmpeg_bin=ffmpeg_bin,
+                        ffmpeg_pack_dirs=ffmpeg_pack_dirs,
+                        output_dir=output_dir,
+                    )
+                )
+
+            return {
+                "engine": engine,
+                "video_path": str(out_mp4),
+                "frame_count": frame_count,
+                "fps": fps,
+                "chunks": n_chunks,
+                "gpu_accelerated": effective_gpu,
+                "browser_kind": "portable_headless_shell" if is_portable_shell else "host_browser",
+                "render_elapsed_sec": render_elapsed,
+                "avg_fps": round(frame_count / max(0.01, render_elapsed), 2),
+                "registered_outputs": registered,
+            }
+        finally:
+            try:
+                http_server.shutdown()
+                http_server.server_close()
+            except Exception:
+                pass

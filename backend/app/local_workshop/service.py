@@ -549,7 +549,12 @@ def _resolve_media_input(
     if local_file_path and str(local_file_path).strip():
         raw = str(local_file_path).strip()
         ext = Path(raw).suffix.lower()
-        mod = "video" if ext in (".mp4", ".mov", ".webm", ".mkv") else "image"
+        if ext in (".mp4", ".mov", ".webm", ".mkv"):
+            mod = "video"
+        elif ext in (".m4a", ".mp3", ".wav", ".aac", ".ogg", ".flac"):
+            mod = "audio"
+        else:
+            mod = "image"
         return raw, mod, []
 
     ref = str(media_ref_id or "").strip()
@@ -578,7 +583,12 @@ def _resolve_media_input(
         fname = str(p.get("filename") or f"{asset_id}.bin")
         ext = Path(fname).suffix.lower()
         ctype = str(p.get("content_type") or p.get("mime") or "").lower()
-        mod = "video" if (ctype.startswith("video/") or ext in (".mp4", ".mov", ".webm", ".mkv")) else "image"
+        if ctype.startswith("video/") or ext in (".mp4", ".mov", ".webm", ".mkv"):
+            mod = "video"
+        elif ctype.startswith("audio/") or ext in (".m4a", ".mp3", ".wav", ".aac", ".ogg", ".flac"):
+            mod = "audio"
+        else:
+            mod = "image"
         if p.get("storage_mode") == "local_path" and p.get("local_path"):
             return str(p["local_path"]), mod, []
         fpath = Path(data_dir) / "assets" / asset_id
@@ -783,6 +793,89 @@ def create_hybrid_workshop_job(
             options=merged_options,
             render_tier=eff_render_tier,
         )
+    elif compiler_skill_id in (
+        "workshop-timeline-flat",
+        "workshop-timeline-markmap",
+        "workshop-timeline-lanshu",
+        "copy-flat-vector-video",
+        "copy-markmap-mindmap-video",
+        "copy-lanshu-explainer",
+    ) or str(skill.get("compiler_kind") or "") in (
+        "timeline_flat",
+        "timeline_markmap",
+        "timeline_lanshu",
+    ):
+        if not (eff_text or "").strip():
+            raise HTTPException(422, "请先输入口播文案或正文作为矢量/信息图视频生成入参")
+        from .render_profiles import DEMO_PROFILE_SPEC
+        from .timeline_bundler import build_timeline_dispatch_payload, prepare_workshop_timeline_inputs
+
+        ck = str(skill.get("compiler_kind") or "")
+        if ck.startswith("timeline_"):
+            tl_scheme = ck.removeprefix("timeline_")
+        elif "markmap" in compiler_skill_id:
+            tl_scheme = "markmap"
+        elif "lanshu" in compiler_skill_id:
+            tl_scheme = "lanshu"
+        else:
+            tl_scheme = "flat"
+        audio_src_path: Path | None = None
+        if media_mod == "audio":
+            if local_file_path and Path(str(local_file_path)).is_file():
+                audio_src_path = Path(str(local_file_path))
+            elif media_ref_id and str(media_ref_id).startswith("asset:"):
+                cand = Path(app.state.data_dir) / "assets" / str(media_ref_id).split(":", 1)[1]
+                if cand.is_file():
+                    audio_src_path = cand
+        tl_work = Path(app.state.data_dir) / "pixel-media" / job_id
+        bundle_info = None
+        try:
+            bundle_info = prepare_workshop_timeline_inputs(
+                app,
+                db,
+                user.id,
+                tl_work,
+                scheme=tl_scheme,
+                title=eff_title,
+                source_text=eff_text,
+                options=merged_options,
+                audio_source_path=audio_src_path,
+            )
+        except RuntimeError as tl_exc:
+            if tl_scheme == "lanshu" and "GSAP" in str(tl_exc):
+                from .studio import compile_lanshu_html_video_plan
+
+                plan = compile_lanshu_html_video_plan(
+                    job_id=job_id,
+                    skill_id=skill_id,
+                    title=eff_title,
+                    source_text=eff_text,
+                    options={**(merged_options or {}), "render_tier": eff_render_tier},
+                )
+            else:
+                raise
+        if bundle_info is not None:
+            max_demo_dur: float | None = None
+            if eff_render_tier == "demo" and (merged_options or {}).get("max_duration_sec"):
+                max_demo_dur = float((merged_options or {})["max_duration_sec"])
+            dispatch = build_timeline_dispatch_payload(
+                data_dir=app.state.data_dir,
+                job_id=job_id,
+                bundle_info=bundle_info,
+                node_info=node_info,
+                render_tier=eff_render_tier,
+                max_duration_sec=max_demo_dur,
+                generate_covers=(eff_render_tier != "demo"),
+                upload_to_server=False,
+            )
+            plan = dispatch["plan"]
+            plan["render_spec"] = resolve_render_spec(
+                render_tier=eff_render_tier,
+                modality="video",
+                aspect_ratio="16:9",
+                platform_preset=None if eff_render_tier == "demo" else "channels_landscape_1080p",
+            )
+            media_refs = list(dispatch["media_refs"])
     elif skill.get("compiler_kind"):
         plan = compile_studio_skill_plan(
             skill,

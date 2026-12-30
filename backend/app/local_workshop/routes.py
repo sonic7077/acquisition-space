@@ -1348,6 +1348,7 @@ def register_local_workshop(app, get_db, current, audit):
             options=opts,
             auto_install_packs=bool(verify_inputs.get("auto_install_packs", True)),
             skill_override=p,
+            render_tier=str(opts.get("render_tier") or "demo"),
         )
 
     def _execute_escort_repair_round(

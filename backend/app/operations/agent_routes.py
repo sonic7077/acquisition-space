@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
+import re
 import secrets
 import threading
 import time
@@ -693,6 +694,17 @@ def register_agent_routes(app):
             allowed_ids = {m.get("asset_id") for m in (cmd.media_refs_json or []) if isinstance(m, dict)}
             if asset_id not in allowed_ids:
                 raise HTTPException(403, "资产未在指令白名单内")
+            if asset_id.startswith("timeline_bundle:"):
+                parts = asset_id.split(":")
+                if len(parts) != 3:
+                    raise HTTPException(404, "时间轴舞台包路径无效")
+                _, pm_id, bname = parts
+                if not re.match(r"^[A-Za-z0-9_-]{4,80}$", pm_id) or bname not in ("timeline-bundle.tar.gz", "mix.m4a", "narration.wav"):
+                    raise HTTPException(403, "非法的时间轴舞台包文件名")
+                path = (app.state.data_dir / "pixel-media" / pm_id / bname).resolve()
+                if not path.is_file():
+                    raise HTTPException(404, "时间轴舞台包文件未就绪")
+                return FileResponse(path, filename=bname)
             if asset_id.startswith("pixel_media:"):
                 parts = asset_id.split(":")
                 if len(parts) != 3:
@@ -704,7 +716,9 @@ def register_agent_routes(app):
                 fname = ((pm_rec.payload or {}).get("outputs") or {}).get(kind)
                 if not fname:
                     raise HTTPException(404, "历史媒体文件未就绪")
-                path = app.state.data_dir / "pixel_media" / pm_id / str(fname)
+                path = app.state.data_dir / "pixel-media" / pm_id / str(fname)
+                if not path.is_file():
+                    path = app.state.data_dir / "pixel_media" / pm_id / str(fname)
                 if not path.is_file():
                     raise HTTPException(404, "历史媒体文件缺失")
                 return FileResponse(path, filename=str(fname))
@@ -728,6 +742,76 @@ def register_agent_routes(app):
         if not path.is_file():
             raise HTTPException(404, "资产文件缺失")
         return FileResponse(path, filename=filename)
+
+    @app.put("/internal/agents/pixel-media/{job_id}/artifact/{kind}")
+    async def upload_pixel_media_artifact(
+        job_id: str,
+        kind: str,
+        request: Request,
+        node: ExecutorNode = Depends(agent_auth),
+    ):
+        import hashlib as _hl
+
+        kind_map = {
+            "video": "video.mp4",
+            "portrait": "cover-portrait.png",
+            "landscape": "cover-landscape.png",
+        }
+        if not re.match(r"^[A-Za-z0-9_-]{4,80}$", job_id) or kind not in kind_map:
+            raise HTTPException(422, "非法的任务 ID 或产物类型")
+        action_id = (request.headers.get("x-action-id") or "").strip()
+        if not action_id:
+            raise HTTPException(403, "缺少 X-Action-Id 指令标识")
+        with app.state.Session() as db:
+            cmd = db.scalar(
+                select(AgentCommand).where(
+                    AgentCommand.action_id == action_id,
+                    AgentCommand.node_id == node.id,
+                    AgentCommand.status.in_(("queued", "leased")),
+                )
+            )
+            if not cmd:
+                raise HTTPException(403, "节点无权回传该任务产物")
+            cmd_job_id = str((cmd.arguments_json or {}).get("job_id") or "")
+            if cmd_job_id and cmd_job_id != job_id:
+                raise HTTPException(403, "回传目标与指令任务不匹配")
+
+        fname = kind_map[kind]
+        work_dir = (app.state.data_dir / "pixel-media" / job_id).resolve()
+        work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp_path = work_dir / f".{fname}.{node.id[:8]}.upload.tmp"
+        dest_path = work_dir / fname
+        max_bytes = 100 * 1024 * 1024
+        hasher = _hl.sha256()
+        written = 0
+        try:
+            with tmp_path.open("wb") as fh:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise HTTPException(413, "上传产物超过 100 MB 上限")
+                    hasher.update(chunk)
+                    fh.write(chunk)
+            if written <= 0:
+                raise HTTPException(422, "上传产物为空")
+            expected_sha = (request.headers.get("x-file-sha256") or "").strip().lower()
+            actual_sha = hasher.hexdigest()
+            if expected_sha and actual_sha != expected_sha:
+                raise HTTPException(422, "上传产物 SHA-256 校验不一致")
+            tmp_path.replace(dest_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "kind": kind,
+            "filename": fname,
+            "size_bytes": written,
+            "sha256": actual_sha,
+        }
 
     @app.post("/internal/agents/commands/{action_id}/result")
     def submit_result(action_id: str, data: AgentResultInput, node: ExecutorNode = Depends(agent_auth)):

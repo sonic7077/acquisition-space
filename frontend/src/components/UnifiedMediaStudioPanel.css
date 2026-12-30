@@ -360,12 +360,75 @@
   align-items: flex-start;
 }
 
+.ums-video-player-wrap {
+  display: grid;
+  gap: 8px;
+  max-width: 100%;
+}
+
 .ums-video-player {
   max-height: 300px;
   max-width: 100%;
   border-radius: 10px;
   background: #0f172a;
   border: 1px solid #cbd5e1;
+}
+
+.ums-video-comment-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #fff;
+  border: 1px solid #cbd5e1;
+}
+
+.ums-video-time-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+  font-variant-numeric: tabular-nums;
+}
+
+.ums-video-time-pill em {
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.ums-video-time-pill em.is-paused {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.ums-video-time-pill em.is-playing {
+  background: #f1f5f9;
+  color: #64748b;
+}
+
+.ums-ts-insert-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  padding: 4px 10px;
+  border-color: #2563eb;
+  color: #1d4ed8;
+  background: #eff6ff;
+}
+
+.ums-ts-insert-btn:disabled {
+  border-color: #cbd5e1;
+  color: #94a3b8;
+  background: #f8fafc;
 }
 
 /* Zero-AI Restyle Strip */
@@ -430,15 +493,59 @@
   font-weight: 600;
 }
 
+.ums-refine-box {
+  display: grid;
+  gap: 6px;
+}
+
+.ums-refine-hint-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: #475569;
+}
+
+.ums-ts-count-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
 .ums-refine-row {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  align-items: center;
+  align-items: flex-end;
 }
 
-.ums-refine-row input {
-  flex: 1 1 260px;
+.ums-refine-textarea {
+  flex: 1 1 280px;
+  min-height: 64px;
+  resize: vertical;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  color: #0f172a;
+}
+
+.ums-refine-textarea:focus {
+  outline: none;
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14);
+}
+
+.ums-refine-submit-btn {
+  align-self: flex-end;
 }
 
 /* Step 2: Multi-size Export Grid */

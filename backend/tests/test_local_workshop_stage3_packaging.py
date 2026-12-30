@@ -48,7 +48,7 @@ def test_version_alignment_and_single_file_hot_upgrade_embeds_skill_runtime(tmp_
         assert pm.list_installed() == {}
         caps = mod._skill_runtime.detect_host_capabilities(tmp_path / "state", pm)
         assert caps["supports_local_workshop"] is True
-        assert caps["skill_runner_protocol"] == "v1"
+        assert caps["skill_runner_protocol"] == "v2"
     finally:
         sys.path = orig_path
         if orig_sr is not None:

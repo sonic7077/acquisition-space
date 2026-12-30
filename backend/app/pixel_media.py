@@ -12,8 +12,8 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from time import monotonic
-from typing import Literal
+from time import monotonic, sleep
+from typing import Any, Literal
 import wave
 
 from fastapi import Depends, File, Form, HTTPException, UploadFile
@@ -29,7 +29,7 @@ from .chanjing_voice import (
     resolve_chanjing_audio_credentials_for_job,
     voice_binding,
 )
-from .db import Record, User, live_record, now, uid
+from .db import ExecutorNode, Record, User, live_record, now, uid
 from .minimax_voice import (
     effective_minimax_settings,
     list_user_voices,
@@ -132,7 +132,12 @@ def cloud_video_concurrency() -> int:
 
 
 def job_lane(payload: dict | None) -> Literal['cloud', 'local']:
-    return 'cloud' if (payload or {}).get('scheme') == 'framevideo' else 'local'
+    p = payload or {}
+    if p.get('scheme') == 'framevideo':
+        return 'cloud'
+    if p.get('prefer_client_lane') and p.get('scheme') in ('flat', 'markmap', 'lanshu'):
+        return 'cloud'
+    return 'local'
 
 
 def lane_slots(lane: Literal['cloud', 'local']) -> tuple[str, ...]:
@@ -581,6 +586,7 @@ def queue_info_for_job(db, row, viewer=None) -> dict:
 def job_view(row, *, db=None, viewer=None, app=None):
     fields = ('draft_id', 'version', 'status', 'progress', 'error', 'cover', 'covers', 'cover_ratios',
               'scheme', 'variant', 'aspect_ratio', 'quality', 'director_mode', 'render_engine',
+              'render_mode', 'render_node_name', 'render_metrics',
               'beats_source', 'word_timing', 'voice', 'prompt', 'replace_job_id',
               'transition_person', 'transition_gender', 'public_avatar_id', 'framevideo_self',
               'personal_voice_name', 'minimax_voice_name', 'minimax_voice_record_id',
@@ -855,6 +861,7 @@ def register(app, get_db, current, audit):
         lanshu_mode = lanshu_engine_mode()
         word_align_ok = pixel_word_align_ready()
         director_ok = llm_director_ready(app)
+        client_timeline_node = _find_online_timeline_client_info(db, user)
         rt_setup = video_runtime_status(app.state.data_dir, include_logs=(user.role == 'admin'))
         if user.role != 'admin':
             rt_setup = {**rt_setup, 'error': None}
@@ -871,6 +878,7 @@ def register(app, get_db, current, audit):
             'jaycen_ready': jaycen_env_ok,
             'llm_director_ready': director_ok,
             'pixel_word_align_ready': word_align_ok,
+            'client_timeline_node': client_timeline_node,
             'runtime_setup': rt_setup,
             'diagnostics': {
                 'minimax_ready': minimax_enabled,
@@ -1109,6 +1117,7 @@ def register(app, get_db, current, audit):
                 transition_gender: Literal['male', 'female'] | None = Form(None),
                 public_avatar_id: str = Form('', max_length=128), framevideo_self: bool = Form(False),
                 cover_ratios: str | None = Form(None),
+                render_mode: Literal['auto', 'cloud_only'] = Form('auto'),
                 user=Depends(current), db=Depends(get_db)):
         draft = draft_for(db, user, draft_id, version, write=True)
         existing = current_job(db, draft_id, version)
@@ -1239,7 +1248,10 @@ def register(app, get_db, current, audit):
         payload = {'draft_id': draft_id, 'version': version, 'voice': voice, 'requested_by': user.id,
                    'status': 'queued', 'progress': 0, 'scheme': scheme, 'variant': variant,
                    'aspect_ratio': effective_aspect, 'quality': effective_quality,
+                   'render_mode': render_mode,
                    'prompt': prompt, 'saved_voice': use_saved_reference, 'cover_ratios': requested_covers}
+        if scheme in ('flat', 'markmap', 'lanshu') and render_mode != 'cloud_only' and _find_online_timeline_client_info(db, user):
+            payload['prefer_client_lane'] = True
         if transition:
             payload['transition_person'] = transition_person
         if allow_transition_gender:
@@ -2563,6 +2575,202 @@ def requeue_active_jobs_on_shutdown(app) -> int:
     return requeued
 
 
+def _find_online_timeline_client_info(db, user: User | None) -> dict[str, Any] | None:
+    """Return online thick client info supporting `render.timeline_video` for this user, or None."""
+    if user is None:
+        return None
+    from .local_workshop.service import list_workshop_nodes
+
+    nodes = list_workshop_nodes(db, user=user)
+    for n in nodes:
+        if not n.get('workshop_ready'):
+            continue
+        # Only pick nodes owned by the user (or shared/unowned) that explicitly declare render.timeline_video
+        if n.get('owner_user_id') and n.get('owner_user_id') != user.id:
+            continue
+        node_row = db.get(ExecutorNode, n['id']) if n.get('id') else None
+        caps = dict((node_row.capabilities_json if node_row else None) or {})
+        supported_ops = caps.get('supported_ops') or []
+        if 'render.timeline_video' in supported_ops:
+            return {
+                'online': True,
+                'node_id': n['id'],
+                'node_name': n['name'],
+                'platform_key': n.get('platform_key') or '',
+                'engines': list(caps.get('timeline_video_engines') or ('flat', 'markmap', 'lanshu')),
+                'node_info': n,
+            }
+    return None
+
+
+def _try_render_timeline_via_client(
+    app,
+    work: Path,
+    payload: dict[str, Any],
+    stage,
+) -> bool:
+    """Attempt client-side thick-agent rendering for flat/markmap/lanshu; return False to fall back to cloud."""
+    scheme = str(payload.get('scheme') or '').strip().lower()
+    if scheme not in ('flat', 'markmap', 'lanshu'):
+        return False
+    if payload.get('render_mode') == 'cloud_only' or app is None:
+        return False
+    requested_by = str(payload.get('requested_by') or '').strip()
+    if not requested_by:
+        return False
+
+    from .db import AgentCommand
+    from .local_workshop.service import enqueue_agent_workshop_command
+    from .local_workshop.timeline_bundler import build_timeline_dispatch_payload, prepare_timeline_bundle
+    from scripts.video_validation import verify_render
+
+    with app.state.Session() as db:
+        req_user = db.get(User, requested_by)
+        client_info = _find_online_timeline_client_info(db, req_user)
+    if not client_info:
+        return False
+
+    node_id = client_info['node_id']
+    node_name = client_info['node_name']
+    job_id = Path(work).name
+    action_id = f'pm-timeline-{job_id}-{uid()[:6]}'
+    write_detail = getattr(_JOB_CONTEXT, 'detail', None)
+    cancel_check = getattr(_JOB_CONTEXT, 'cancel_check', None)
+
+    try:
+        stage('rendering', 43)
+        if callable(write_detail):
+            write_detail(f'云端正在准备舞台渲染包，即将派发本机【{node_name}】加速渲染...')
+        bundle_info = prepare_timeline_bundle(scheme, work, payload)
+        dispatch = build_timeline_dispatch_payload(
+            data_dir=app.state.data_dir,
+            job_id=job_id,
+            bundle_info=bundle_info,
+            node_info=client_info['node_info'],
+            generate_covers=not bool(payload.get('external_covers')),
+            upload_to_server=True,
+        )
+        with app.state.Session() as db:
+            cmd = enqueue_agent_workshop_command(
+                app,
+                db,
+                node_id=node_id,
+                action_id=action_id,
+                tool_name='skill_plan_run',
+                arguments={
+                    'job_id': job_id,
+                    'plan': dispatch['plan'],
+                    'ensure_packs': dispatch['ensure_packs'],
+                    'cloud_upload': dispatch['cloud_upload'],
+                },
+                media_refs=dispatch['media_refs'],
+            )
+            cmd_id = cmd.id
+            row = db.get(Record, job_id)
+            if row and row.kind == KIND:
+                row.payload = {
+                    **row.payload,
+                    'render_node_name': node_name,
+                    'render_detail': f'已派发本机【{node_name}】加速渲染...',
+                }
+                row.updated_at = now()
+                db.commit()
+
+        stage('rendering', 45)
+        t_start = monotonic()
+        last_activity = t_start
+        last_prog_sig = ''
+        stall_limit = 180.0
+        total_limit = 2400.0
+
+        while True:
+            if callable(cancel_check):
+                stop_msg = cancel_check()
+                if stop_msg:
+                    try:
+                        with app.state.Session() as db:
+                            enqueue_agent_workshop_command(
+                                app, db, node_id=node_id, action_id=f'cancel-{action_id}',
+                                tool_name='skill_plan_cancel', arguments={'job_id': job_id},
+                            )
+                    except Exception:
+                        pass
+                    raise RenderError(stop_msg)
+
+            with app.state.Session() as db:
+                cmd_row = db.get(AgentCommand, cmd_id)
+                if not cmd_row:
+                    LOG.warning('Client timeline render command %s disappeared; falling back to cloud', cmd_id)
+                    return False
+                c_status = str(cmd_row.status or '')
+                c_prog = dict(cmd_row.progress_json or {})
+                c_res = dict(cmd_row.result_json or {})
+
+            prog_sig = f"{c_status}:{c_prog.get('percent')}:{c_prog.get('message')}:{c_prog.get('updated_at')}"
+            if prog_sig != last_prog_sig:
+                last_prog_sig = prog_sig
+                last_activity = monotonic()
+                msg = str(c_prog.get('message') or '').strip()
+                raw_pct = int(c_prog.get('percent') or 0)
+                mapped_pct = min(97, max(45, 45 + int(raw_pct * 52 / 100)))
+                stage('rendering', mapped_pct)
+                if callable(write_detail) and msg:
+                    write_detail(f'本机加速（{node_name}）· {msg}')
+
+            if c_status == 'succeeded':
+                res_payload = c_res.get('payload') if isinstance(c_res.get('payload'), dict) else {}
+                metrics = res_payload.get('metrics') if isinstance(res_payload.get('metrics'), dict) else {}
+                expected_dur = float(bundle_info['duration_sec'])
+                verify_render(
+                    work,
+                    scheme,
+                    expected_dur,
+                    covers=not bool(payload.get('external_covers')),
+                    aspect_ratio='16:9',
+                )
+                meta = {
+                    **bundle_info['render_meta'],
+                    'render_node_name': node_name,
+                    'render_metrics': metrics,
+                }
+                (work / f'{scheme}-render.json').write_text(
+                    json.dumps(meta, ensure_ascii=False, indent=2), encoding='utf-8'
+                )
+                for tmp_name in ('timeline-bundle.tar.gz', 'mix.m4a'):
+                    (work / tmp_name).unlink(missing_ok=True)
+                stage('rendering', 98)
+                return True
+
+            if c_status in ('failed', 'expired', 'unknown'):
+                err_msg = str(c_res.get('error_message') or c_status)[:180]
+                LOG.warning('Client timeline render %s failed (%s); falling back to cloud', job_id, err_msg)
+                break
+
+            now_m = monotonic()
+            if (now_m - last_activity) > stall_limit or (now_m - t_start) > total_limit:
+                LOG.warning('Client timeline render %s stalled/timed out on node %s; falling back to cloud', job_id, node_name)
+                try:
+                    with app.state.Session() as db:
+                        enqueue_agent_workshop_command(
+                            app, db, node_id=node_id, action_id=f'cancel-{action_id}',
+                            tool_name='skill_plan_cancel', arguments={'job_id': job_id},
+                        )
+                except Exception:
+                    pass
+                break
+            sleep(1.5)
+    except RenderError:
+        raise
+    except Exception as exc:
+        LOG.warning('Client timeline render skipped/failed for %s (%s): %s; falling back to cloud', job_id, type(exc).__name__, str(exc)[:200])
+
+    for tmp_name in ('timeline-bundle.tar.gz', 'mix.m4a', 'video.mp4', 'cover-portrait.png', 'cover-landscape.png'):
+        (work / tmp_name).unlink(missing_ok=True)
+    if callable(write_detail):
+        write_detail('本机渲染未完成，已自动回落云端继续渲染...')
+    return False
+
+
 def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=None, secrets=None, app=None):
     resuming = bool(payload.get('_resuming'))
     is_calibration = bool(payload.get('calibration_of'))
@@ -2720,26 +2928,42 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
             LOG.warning('AI video director skipped for %s (%s): %s', work.name, type(exc).__name__, str(exc)[:180])
     manifest = work / 'job.json'
     manifest.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
-    if payload.get('scheme') == 'lanshu':
-        stage('rendering', 45)
-        run_command([sys.executable, str(ROOT / 'scripts/lanshu_video.py'), '--manifest', str(manifest)],
-                    work, LANSHU_RENDER_TIMEOUT, '蓝书完整渲染失败，请联系管理员检查 HyperFrames 运行环境',
-                    progress=lambda percent: stage('rendering', percent))
-    elif payload.get('scheme') == 'markmap':
-        stage('rendering', 45)
-        run_command([sys.executable, str(ROOT / 'scripts/markmap_video.py'), '--manifest', str(manifest)],
-                    work, MARKMAP_RENDER_TIMEOUT, '思维导图视频渲染失败，请联系管理员检查 Markmap 运行环境',
-                    progress=lambda percent: stage('rendering', percent))
-    elif payload.get('scheme') == 'flat':
-        stage('rendering', 45)
-        run_command([sys.executable, str(ROOT / 'scripts/flat_video.py'), '--manifest', str(manifest)],
-                    work, FLAT_RENDER_TIMEOUT, '平涂矢量视频渲染失败，请联系管理员检查平涂渲染环境',
-                    progress=lambda percent: stage('rendering', percent))
+    if payload.get('scheme') in ('lanshu', 'markmap', 'flat'):
+        if _try_render_timeline_via_client(app, work, payload, stage):
+            return
+
+    def _run_server_renderer():
+        if payload.get('scheme') == 'lanshu':
+            stage('rendering', 45)
+            run_command([sys.executable, str(ROOT / 'scripts/lanshu_video.py'), '--manifest', str(manifest)],
+                        work, LANSHU_RENDER_TIMEOUT, '蓝书完整渲染失败，请联系管理员检查 HyperFrames 运行环境',
+                        progress=lambda percent: stage('rendering', percent))
+        elif payload.get('scheme') == 'markmap':
+            stage('rendering', 45)
+            run_command([sys.executable, str(ROOT / 'scripts/markmap_video.py'), '--manifest', str(manifest)],
+                        work, MARKMAP_RENDER_TIMEOUT, '思维导图视频渲染失败，请联系管理员检查 Markmap 运行环境',
+                        progress=lambda percent: stage('rendering', percent))
+        elif payload.get('scheme') == 'flat':
+            stage('rendering', 45)
+            run_command([sys.executable, str(ROOT / 'scripts/flat_video.py'), '--manifest', str(manifest)],
+                        work, FLAT_RENDER_TIMEOUT, '平涂矢量视频渲染失败，请联系管理员检查平涂渲染环境',
+                        progress=lambda percent: stage('rendering', percent))
+        else:
+            stage('rendering', 45)
+            run_command([render_python(), str(ROOT / 'scripts/pixel_video.py'), '--manifest', str(manifest),
+                         '--skill-dir', str(skill_dir())], work, 1800, '视频渲染失败，请联系管理员',
+                        progress=lambda percent: stage('rendering', percent))
+
+    if payload.get('prefer_client_lane') and app is not None:
+        # Guard 4C server CPU when a client-lane job falls back to local server rendering
+        with _slot_lock_path(app.state.data_dir, 'local').open('a') as fallback_lock:
+            fcntl.flock(fallback_lock, fcntl.LOCK_EX)
+            try:
+                _run_server_renderer()
+            finally:
+                fcntl.flock(fallback_lock, fcntl.LOCK_UN)
     else:
-        stage('rendering', 45)
-        run_command([render_python(), str(ROOT / 'scripts/pixel_video.py'), '--manifest', str(manifest),
-                     '--skill-dir', str(skill_dir())], work, 1800, '视频渲染失败，请联系管理员',
-                    progress=lambda percent: stage('rendering', percent))
+        _run_server_renderer()
 
 
 def still_writable(db, row):
@@ -3049,6 +3273,9 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                        'cover': draft.payload.get('cover') or '',
                        'publish_copy': draft.payload.get('publish_copy') or '',
                        'voice': row.payload['voice'],
+                       'requested_by': row.payload.get('requested_by'),
+                       'render_mode': row.payload.get('render_mode', 'auto'),
+                       'prefer_client_lane': bool(row.payload.get('prefer_client_lane')),
                        'scheme': row.payload.get('scheme', 'pixel'), 'variant': row.payload.get('variant', 'arcade'),
                        'aspect_ratio': normalize_aspect_ratio(row.payload.get('scheme', 'pixel'), row.payload.get('aspect_ratio')),
                        'quality': normalize_quality(row.payload.get('quality')),
@@ -3429,6 +3656,10 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                     extra_meta['beats_source'] = render_meta['beats_source']
                 if render_meta.get('timing'):
                     extra_meta['word_timing'] = render_meta['timing']
+                if render_meta.get('render_node_name'):
+                    extra_meta['render_node_name'] = render_meta['render_node_name']
+                if render_meta.get('render_metrics'):
+                    extra_meta['render_metrics'] = render_meta['render_metrics']
             if not requested_covers:
                 row.payload = {**row.payload, **extra_meta, 'cover_only': False, 'cover_error': None, 'cover_source': 'none'}
             elif covers_reused_ready:

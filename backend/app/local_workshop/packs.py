@@ -115,11 +115,22 @@ STANDARD_PACK_SPECS: dict[str, dict[str, Any]] = {
         "estimated_mb": 20,
         "tools": ["fonts.cjk"],
     },
+    "pack-fonts-web": {
+        "pack_id": "pack-fonts-web",
+        "name": "网页动效与矢量视频共享字体包（Web Fonts）",
+        "description": "统一打包 Noto Sans SC / Noto Serif SC / 得意黑及蓝书 10 套风格与导图手写 woff2 字体，客户端一次安装后供平涂矢量、思维导图、蓝书三引擎零流量共享。",
+        "default_version": "1.0.0",
+        "arch_scoped": False,
+        "buildable": True,
+        "optional_only": False,
+        "estimated_mb": 45,
+        "tools": ["fonts.web", "render.timeline_video"],
+    },
     "pack-web-render": {
         "pack_id": "pack-web-render",
         "name": "统一网页动效渲染包（阶段二）",
         "description": "统一无头渲染驱动配置（跨平台 noarch，优先复用本机 Chrome/Edge >= 120；缺失时自动按需拉取便携浏览器内核）。",
-        "default_version": "1.0.0",
+        "default_version": "1.1.0",
         "arch_scoped": False,
         "buildable": True,
         "optional_only": False,
@@ -136,7 +147,7 @@ STANDARD_PACK_SPECS: dict[str, dict[str, Any]] = {
         "optional_only": False,
         "browser_fallback_only": True,
         "estimated_mb": 110,
-        "tools": ["render.html_snapshot", "render.html_frames"],
+        "tools": ["render.html_snapshot", "render.html_frames", "render.timeline_video"],
     },
     "pack-asr-local": {
         "pack_id": "pack-asr-local",
@@ -891,6 +902,177 @@ def _build_fonts_cjk(
     }
 
 
+def _find_lanshu_font_node_modules(data_dir: Path) -> Path | None:
+    """Locate managed node_modules containing @fontsource-variable / @fontsource / @chinese-fonts packs."""
+    candidates: list[Path] = [
+        Path(data_dir).resolve() / "video-runtime" / "lanshu" / "node_modules",
+    ]
+    env_rt = str(os.getenv("ACQUISITION_VIDEO_RUNTIME_DIR") or "").strip()
+    if env_rt:
+        candidates.append(Path(env_rt).expanduser().resolve() / "lanshu" / "node_modules")
+    env_ls = str(os.getenv("ACQUISITION_LANSHU_RUNTIME") or "").strip()
+    if env_ls:
+        candidates.append(Path(env_ls).expanduser().resolve() / "node_modules")
+    candidates.append(Path.home() / ".local" / "share" / "acquisition-space" / "lanshu-runtime" / "node_modules")
+    for cand in candidates:
+        if (cand / "@fontsource-variable" / "noto-sans-sc" / "files").is_dir():
+            return cand
+    return None
+
+
+def _build_fonts_web(
+    data_dir: Path,
+    catalog: dict[str, Any],
+    *,
+    force: bool = False,
+) -> tuple[str, dict[str, Any] | str]:
+    """Build cross-platform noarch `pack-fonts-web` archive shared by flat / markmap / lanshu client renders."""
+    root = packs_root(data_dir)
+    pack = catalog["packs"]["pack-fonts-web"]
+    ver = pack["latest_version"]
+    rel = f"pack-fonts-web/{ver}/pack-fonts-web-{ver}-noarch.tar.gz"
+    archive = root / rel
+    existing_art = (pack.get("artifacts") or {}).get("noarch")
+    if not force and existing_art and (archive.is_file() or existing_art.get("cos_object_key")):
+        return "skipped", f"pack-fonts-web@{ver} (noarch)"
+
+    nm = _find_lanshu_font_node_modules(data_dir)
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    tmp_archive = archive.with_suffix(".tar.gz.tmp")
+
+    packed_keys: list[str] = []
+    file_count = 0
+    source_mode = "lanshu_node_modules"
+
+    def _add_bytes(tar: tarfile.TarFile, arcname: str, data: bytes) -> None:
+        info = tarfile.TarInfo(name=arcname)
+        info.size = len(data)
+        info.mode = 0o644
+        tar.addfile(info, io.BytesIO(data))
+
+    if nm is not None:
+        from scripts.lanshu_runtime import FONT_PACKS, SMILEY_PACK
+
+        with tarfile.open(tmp_archive, "w:gz") as tar:
+            for key, pkg_rel in FONT_PACKS.items():
+                src_dir = nm / pkg_rel
+                files_dir = src_dir / "files"
+                index_css = src_dir / "index.css"
+                if not files_dir.is_dir() or not index_css.is_file():
+                    continue
+                css_text = index_css.read_text(encoding="utf-8", errors="ignore")
+                if key == "instrument" and (src_dir / "400-italic.css").is_file():
+                    css_text += "\n" + (src_dir / "400-italic.css").read_text(encoding="utf-8", errors="ignore")
+                # Keep both original family name and Variable-stripped alias for flat/markmap/lanshu parity
+                aliased = css_text.replace(" Variable'", "'").replace(' Variable"', '"')
+                combined_css = css_text if aliased == css_text else (css_text + "\n" + aliased)
+                combined_css = re.sub(r'''url\((["']?)(?:\./)?files/''', rf"url(\1/__fonts__/{key}/files/", combined_css)
+                _add_bytes(tar, f"fonts/{key}/index.css", combined_css.encode("utf-8"))
+                file_count += 1
+                for fpath in sorted(files_dir.iterdir()):
+                    if fpath.is_file() and fpath.suffix.lower() in (".woff2", ".woff", ".ttf", ".otf"):
+                        _add_file_to_tar(tar, fpath, f"fonts/{key}/files/{fpath.name}", executable=False)
+                        file_count += 1
+                packed_keys.append(key)
+
+            smiley_dir = nm / SMILEY_PACK
+            smiley_css_path = smiley_dir / "result.css"
+            if smiley_dir.is_dir() and smiley_css_path.is_file():
+                s_css = smiley_css_path.read_text(encoding="utf-8", errors="ignore")
+                s_css = s_css.replace("Smiley Sans Oblique", "Smiley Sans").replace('local("Smiley Sans"),', "")
+                s_css = re.sub(r'''url\((["']?)(?:\./)?''', r"url(\1/__fonts__/smiley/", s_css)
+                _add_bytes(tar, "fonts/smiley/index.css", s_css.encode("utf-8"))
+                file_count += 1
+                for fpath in sorted(smiley_dir.iterdir()):
+                    if fpath.is_file() and fpath.suffix.lower() in (".woff2", ".woff", ".ttf", ".otf"):
+                        _add_file_to_tar(tar, fpath, f"fonts/smiley/{fpath.name}", executable=False)
+                        file_count += 1
+                packed_keys.append("smiley")
+
+            if not packed_keys:
+                source_mode = "fallback_empty"
+            else:
+                font_catalog = {"source_mode": source_mode, "keys": packed_keys, "file_count": file_count}
+                manifest = {
+                    "pack_id": "pack-fonts-web",
+                    "version": ver,
+                    "platform": "noarch",
+                    "entries": {"catalog": "fonts/catalog.json"},
+                    "font_keys": packed_keys,
+                    "requires": [],
+                    "conflicts": [],
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+                _add_json_to_tar(tar, "fonts/catalog.json", font_catalog)
+                _add_json_to_tar(tar, "manifest.json", manifest)
+
+    if not packed_keys:
+        # Lightweight fallback using host/managed CJK font so tests & bare dev hosts still build a valid pack
+        cjk_fonts = _find_host_cjk_fonts(data_dir)
+        if not cjk_fonts:
+            tmp_archive.unlink(missing_ok=True)
+            return "warning", "当前服务器未检测到 Web 字体包或可用中文字体，暂无法自动生成 pack-fonts-web"
+        source_mode = "host_cjk_fallback"
+        alias, primary_path = cjk_fonts[0]
+        ext = primary_path.suffix.lower()
+        fmt = "opentype" if ext == ".otf" else ("woff2" if ext == ".woff2" else "truetype")
+        css_sans = (
+            f'@font-face {{ font-family: "Noto Sans SC Variable"; font-style: normal; font-weight: 100 900; '
+            f'font-display: block; src: url("/__fonts__/sans/files/{alias}") format("{fmt}"); }}\n'
+            f'@font-face {{ font-family: "Noto Sans SC"; font-style: normal; font-weight: 100 900; '
+            f'font-display: block; src: url("/__fonts__/sans/files/{alias}") format("{fmt}"); }}\n'
+        )
+        css_serif = (
+            f'@font-face {{ font-family: "Noto Serif SC"; font-style: normal; font-weight: 100 900; '
+            f'font-display: block; src: url("/__fonts__/sans/files/{alias}") format("{fmt}"); }}\n'
+        )
+        packed_keys = ["sans", "serif"]
+        with tarfile.open(tmp_archive, "w:gz") as tar:
+            _add_file_to_tar(tar, primary_path, f"fonts/sans/files/{alias}", executable=False)
+            _add_bytes(tar, "fonts/sans/index.css", css_sans.encode("utf-8"))
+            _add_bytes(tar, "fonts/serif/index.css", css_serif.encode("utf-8"))
+            file_count = 3
+            font_catalog = {"source_mode": source_mode, "keys": packed_keys, "file_count": file_count}
+            manifest = {
+                "pack_id": "pack-fonts-web",
+                "version": ver,
+                "platform": "noarch",
+                "entries": {"catalog": "fonts/catalog.json"},
+                "font_keys": packed_keys,
+                "requires": [],
+                "conflicts": [],
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            _add_json_to_tar(tar, "fonts/catalog.json", font_catalog)
+            _add_json_to_tar(tar, "manifest.json", manifest)
+
+    tmp_archive.replace(archive)
+    digest = _sha256_file(archive)
+    size_bytes = archive.stat().st_size
+    art = {
+        "version": ver,
+        "platform": "noarch",
+        "filename": archive.name,
+        "relative_path": rel,
+        "sha256": digest,
+        "size_bytes": size_bytes,
+        "download_path": f"/internal/agents/plugin-packs/pack-fonts-web/{ver}/noarch",
+        "font_keys": packed_keys,
+        "source_mode": source_mode,
+        "file_count": file_count,
+    }
+    pack.setdefault("artifacts", {})["noarch"] = art
+    pack["ready"] = True
+    return "built", {
+        "pack_id": "pack-fonts-web",
+        "version": ver,
+        "platform": "noarch",
+        "size_bytes": size_bytes,
+        "sha256": digest,
+        "font_keys": packed_keys,
+    }
+
+
 def _build_web_render(
     data_dir: Path,
     catalog: dict[str, Any],
@@ -1207,6 +1389,8 @@ def ensure_pack_artifact(
             )
         elif pack_id == "pack-fonts-cjk":
             status, _ = _build_fonts_cjk(data_dir, catalog, force=False)
+        elif pack_id == "pack-fonts-web":
+            status, _ = _build_fonts_web(data_dir, catalog, force=False)
         elif pack_id == "pack-web-render":
             status, _ = _build_web_render(data_dir, catalog, force=False)
         else:
@@ -1276,6 +1460,15 @@ def bootstrap_host_packs(
         skipped.append(info_f)
     elif st_f == "warning" and isinstance(info_f, str):
         warnings.append(info_f)
+
+    # 2b. pack-fonts-web (noarch, shared by flat/markmap/lanshu client rendering)
+    st_fw, info_fw = _build_fonts_web(data_dir, catalog, force=force)
+    if st_fw == "built" and isinstance(info_fw, dict):
+        built.append(info_fw)
+    elif st_fw == "skipped" and isinstance(info_fw, str):
+        skipped.append(info_fw)
+    elif st_fw == "warning" and isinstance(info_fw, str):
+        warnings.append(info_fw)
 
     # 3. pack-web-render (noarch)
     st_w, info_w = _build_web_render(data_dir, catalog, force=force)

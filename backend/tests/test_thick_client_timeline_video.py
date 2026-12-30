@@ -1,0 +1,596 @@
+"""Unit & integration tests for thick-client browser timeline video rendering (flat / markmap / lanshu)."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sys
+import tarfile
+import wave
+
+import pytest
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parents[2]
+EXECUTOR_DIR = ROOT / "executor"
+if str(EXECUTOR_DIR) not in sys.path:
+    sys.path.insert(0, str(EXECUTOR_DIR))
+
+import skill_runtime as sr  # noqa: E402
+from backend.app.local_workshop.packs import (  # noqa: E402
+    STANDARD_PACK_SPECS,
+    _build_fonts_web,
+    load_pack_catalog,
+)
+from backend.app.local_workshop.render_profiles import (  # noqa: E402
+    DEMO_PROFILE_SPEC,
+    infer_plan_primary_modality,
+    resolve_render_spec,
+    retarget_master_plan,
+)
+from backend.app.local_workshop.skills import ALLOWED_ATOMIC_OPS  # noqa: E402
+from backend.app.local_workshop.timeline_bundler import (  # noqa: E402
+    build_timeline_dispatch_payload,
+    prepare_flat_bundle,
+)
+from backend.app.pixel_media import job_lane  # noqa: E402
+
+
+def _make_silent_wav(path: Path, duration_sec: float = 2.0, sr_hz: int = 48000) -> Path:
+    n_frames = int(duration_sec * sr_hz)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr_hz)
+        wf.writeframes(b"\x00\x00" * n_frames)
+    return path
+
+
+def test_pack_fonts_web_spec_and_build(tmp_path: Path):
+    assert "pack-fonts-web" in STANDARD_PACK_SPECS
+    assert "render.timeline_video" in ALLOWED_ATOMIC_OPS
+    assert "render.timeline_video" in sr.ALLOWED_ATOMIC_OPS
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    # Create a tiny synthetic @fontsource-variable/noto-sans-sc structure to test deterministic web font packing
+    nm = data_dir / "video-runtime" / "lanshu" / "node_modules"
+    sans_dir = nm / "@fontsource-variable" / "noto-sans-sc"
+    (sans_dir / "files").mkdir(parents=True)
+    (sans_dir / "files" / "noto-sans-sc-0.woff2").write_bytes(b"wOF2FAKEFONTBYTES" * 16)
+    (sans_dir / "index.css").write_text(
+        '@font-face { font-family: "Noto Sans SC Variable"; src: url("./files/noto-sans-sc-0.woff2") format("woff2"); }\n',
+        encoding="utf-8",
+    )
+
+    catalog = load_pack_catalog(data_dir)
+    status, info = _build_fonts_web(data_dir, catalog, force=True)
+    assert status == "built"
+    assert isinstance(info, dict)
+    assert info["pack_id"] == "pack-fonts-web"
+    assert "sans" in info["font_keys"]
+
+    art = catalog["packs"]["pack-fonts-web"]["artifacts"]["noarch"]
+    archive = data_dir / "plugin-packs" / art["relative_path"]
+    assert archive.is_file()
+    with tarfile.open(archive, "r:gz") as tf:
+        names = set(tf.getnames())
+        assert "manifest.json" in names
+        assert "fonts/catalog.json" in names
+        assert "fonts/sans/index.css" in names
+        assert "fonts/sans/files/noto-sans-sc-0.woff2" in names
+        css = tf.extractfile("fonts/sans/index.css").read().decode("utf-8")
+        assert "/__fonts__/sans/files/noto-sans-sc-0.woff2" in css
+        assert '"Noto Sans SC"' in css
+
+
+def test_host_capabilities_advertise_timeline_video_v2(tmp_path: Path):
+    state_dir = tmp_path / "agent-state"
+    pm = sr.PluginManager(state_dir)
+    caps = sr.detect_host_capabilities(state_dir, pm)
+    assert caps["skill_runner_protocol"] == "v2"
+    assert "render.timeline_video" in caps["supported_ops"]
+    assert caps["timeline_video_engines"] == ["flat", "markmap", "lanshu"]
+
+
+def test_prepare_flat_bundle_and_dispatch_payload(tmp_path: Path):
+    work = tmp_path / "pm-job-flat"
+    work.mkdir(parents=True)
+    _make_silent_wav(work / "narration.wav", duration_sec=3.0)
+    (work / "captions.json").write_text(
+        json.dumps([
+            [0.0, 1.5, "60岁父母买医疗险先查续保条款"],
+            [1.5, 3.0, "预算4000元一年对比三栏账单"],
+        ], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    spec = {
+        "title": "60岁父母怎么买医疗险",
+        "body": "60岁父母买医疗险先查续保条款，预算4000元一年对比三栏账单。",
+        "scheme": "flat",
+        "variant": "vector",
+        "prompt": "不要配乐",
+    }
+
+    bundle_info = prepare_flat_bundle(work, spec)
+    assert bundle_info["engine"] == "flat"
+    assert bundle_info["entry_html"] == "index.html"
+    archive = Path(bundle_info["bundle_archive"])
+    audio = Path(bundle_info["audio_file"])
+    assert archive.is_file()
+    assert audio.is_file()
+    # Compact bundle without BGM or fonts (< 500 KB)
+    assert archive.stat().st_size < 500 * 1024
+
+    with tarfile.open(archive, "r:gz") as tf:
+        names = set(tf.getnames())
+        assert "index.html" in names
+        assert "plan.json" in names
+        assert "fonts.css" in names
+        assert "engine/flat_player.js" in names
+        assert "stagekit/lib.js" in names
+        assert not any("relax_science.m4a" in n for n in names)
+        fonts_css = tf.extractfile("fonts.css").read().decode("utf-8")
+        assert "/__fonts__/sans/index.css" in fonts_css
+
+    data_dir = tmp_path / "server-data"
+    data_dir.mkdir()
+    dispatch = build_timeline_dispatch_payload(
+        data_dir=data_dir,
+        job_id="pm-job-flat",
+        bundle_info=bundle_info,
+        node_info={
+            "platform_key": "macos_arm64",
+            "installed_packs": {"pack-media-core": {"version": "1.0.0"}, "pack-web-render": {"version": "1.1.0"}},
+            "system_browsers": [{"kind": "chrome", "eligible": True, "major": 135}],
+        },
+        generate_covers=True,
+        upload_to_server=True,
+    )
+    assert dispatch["plan"]["protocol_version"] == "v2"
+    assert dispatch["plan"]["steps"][0]["op"] == "render.timeline_video"
+    assert len(dispatch["media_refs"]) == 2
+    assert dispatch["cloud_upload"]["enabled"] is True
+    assert set(dispatch["cloud_upload"]["targets"].keys()) == {"video", "portrait", "landscape"}
+
+
+def test_pixel_media_client_lane_routing():
+    assert job_lane({"scheme": "framevideo"}) == "cloud"
+    assert job_lane({"scheme": "flat"}) == "local"
+    assert job_lane({"scheme": "flat", "prefer_client_lane": True}) == "cloud"
+    assert job_lane({"scheme": "markmap", "prefer_client_lane": True}) == "cloud"
+    assert job_lane({"scheme": "lanshu", "prefer_client_lane": True}) == "cloud"
+    assert job_lane({"scheme": "pixel", "prefer_client_lane": True}) == "local"
+
+
+def test_cdp_render_timeline_video_smoke_if_browser_available(tmp_path: Path):
+    """Real Chrome CDP smoke render (12 frames) when host Chrome/Edge + ffmpeg are installed."""
+    state_dir = tmp_path / "agent-state"
+    pm = sr.PluginManager(state_dir)
+    assets = sr.LocalAssetRegistry(state_dir)
+    runner = sr.SkillRunner(state_dir, pm, assets)
+    if runner._select_render_browser(min_major=120) is None:
+        pytest.skip("当前环境未检测到可用 Chrome/Edge (>=120)")
+    try:
+        runner._resolve_ffmpeg_for_timeline()
+    except RuntimeError:
+        pytest.skip("当前环境未检测到 FFmpeg")
+
+    work = tmp_path / "flat-smoke"
+    work.mkdir(parents=True)
+    _make_silent_wav(work / "narration.wav", duration_sec=2.0)
+    (work / "captions.json").write_text(json.dumps([[0.0, 2.0, "测试平涂矢量端侧渲染"]]), encoding="utf-8")
+    bundle_info = prepare_flat_bundle(
+        work,
+        {"title": "端侧渲染冒烟测试", "body": "测试平涂矢量端侧渲染。", "prompt": "不要配乐"},
+    )
+
+    plan = {
+        "protocol_version": "v2",
+        "job_id": "smoke-flat-real",
+        "pack_requirements": {},
+        "steps": [
+            {
+                "step_id": "render_video",
+                "op": "render.timeline_video",
+                "params": {
+                    "engine": "flat",
+                    "bundle_archive": str(bundle_info["bundle_archive"]),
+                    "audio_file": str(bundle_info["audio_file"]),
+                    "entry_html": "index.html",
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 30,
+                    "max_frames": 12,
+                    "covers": {"enabled": True, "title": "端侧平涂测试封面", "ratios": ["portrait", "landscape"]},
+                },
+            }
+        ],
+    }
+    res = runner.run_plan(
+        job_id="smoke-flat-real",
+        plan=plan,
+        ensure_packs=[],
+        download_pack_fn=lambda *a, **k: None,
+        progress_cb=lambda *a: None,
+    )
+    roles = {o.get("role"): o for o in res["outputs"]}
+    assert "video" in roles and Path(roles["video"]["local_path"]).stat().st_size > 4096
+    assert "portrait" in roles and roles["portrait"]["width"] == 900
+    assert "landscape" in roles and roles["landscape"]["width"] == 1200
+    assert res["metrics"]["frame_count"] == 12
+    assert res["metrics"]["engine"] == "flat"
+
+
+def test_demo_tier_dispatch_and_zero_ai_retarget(tmp_path: Path):
+    """Verify unified thick-client Demo spec (640x360@12fps) and zero-AI retarget to 1080p@30fps Final."""
+    work = tmp_path / "flat-demo-spec"
+    work.mkdir(parents=True)
+    _make_silent_wav(work / "narration.wav", duration_sec=4.0)
+    (work / "captions.json").write_text(json.dumps([[0.0, 4.0, "厚客户端统一低分辨率小样规格测试"]]), encoding="utf-8")
+    bundle_info = prepare_flat_bundle(
+        work,
+        {"title": "小样规格测试", "body": "厚客户端统一低分辨率小样规格测试。", "prompt": "不要配乐"},
+    )
+    data_dir = tmp_path / "server-data"
+    data_dir.mkdir()
+    dispatch = build_timeline_dispatch_payload(
+        data_dir=data_dir,
+        job_id="pm-demo-spec",
+        bundle_info=bundle_info,
+        node_info={
+            "platform_key": "macos_arm64",
+            "installed_packs": {"pack-media-core": {"version": "1.0.0"}, "pack-web-render": {"version": "1.1.0"}},
+            "system_browsers": [{"kind": "chrome", "eligible": True, "major": 135}],
+        },
+        render_tier="demo",
+        generate_covers=False,
+        upload_to_server=False,
+    )
+    plan = dispatch["plan"]
+    assert infer_plan_primary_modality(plan) == "video"
+    step_params = plan["steps"][0]["params"]
+    assert step_params["render_tier"] == "demo"
+    assert step_params["canvas_width"] == 1920 and step_params["canvas_height"] == 1080
+    assert (step_params["width"], step_params["height"]) == DEMO_PROFILE_SPEC["video"]["default_sizes"]["16:9"]
+    assert step_params["fps"] == DEMO_PROFILE_SPEC["video"]["fps"]
+    assert "max_duration_sec" not in step_params
+    assert step_params["encode"]["crf"] == DEMO_PROFILE_SPEC["video"]["crf"]
+    assert step_params["encode"]["preset"] == DEMO_PROFILE_SPEC["video"]["ffmpeg_preset"]
+    assert step_params["encode"]["target_bitrate_kbps"] == DEMO_PROFILE_SPEC["video"]["target_bitrate_kbps"]
+    assert step_params["encode"]["audio_bitrate_kbps"] == DEMO_PROFILE_SPEC["video"]["audio_bitrate_kbps"]
+    assert step_params["encode"]["audio_channels"] == 1
+    assert "max_file_mb" not in step_params["encode"]
+
+    # Zero-AI retarget Demo -> 1080p Final
+    final_spec = resolve_render_spec(
+        render_tier="final",
+        modality="video",
+        aspect_ratio="16:9",
+        platform_preset="channels_landscape_1080p",
+    )
+    final_plan = retarget_master_plan(plan, final_spec, new_job_id="pm-final-retargeted")
+    f_params = final_plan["steps"][0]["params"]
+    assert f_params["render_tier"] == "final"
+    assert (f_params["width"], f_params["height"]) == (1920, 1080)
+    assert f_params["fps"] == 30
+    assert "max_duration_sec" not in f_params
+    assert "max_file_mb" not in f_params["encode"]
+    assert f_params["encode"]["audio_bitrate_kbps"] == 192
+    assert f_params["encode"]["audio_channels"] == 2
+
+
+def test_cdp_render_timeline_video_demo_tier_smoke_if_browser_available(tmp_path: Path):
+    """Real Chrome CDP low-res Demo smoke render verifying 640x360@12fps demo-preview.mp4 output."""
+    state_dir = tmp_path / "agent-state"
+    pm = sr.PluginManager(state_dir)
+    assets = sr.LocalAssetRegistry(state_dir)
+    runner = sr.SkillRunner(state_dir, pm, assets)
+    if runner._select_render_browser(min_major=120) is None:
+        pytest.skip("当前环境未检测到可用 Chrome/Edge (>=120)")
+    try:
+        runner._resolve_ffmpeg_for_timeline()
+    except RuntimeError:
+        pytest.skip("当前环境未检测到 FFmpeg")
+
+    work = tmp_path / "flat-demo-smoke"
+    work.mkdir(parents=True)
+    _make_silent_wav(work / "narration.wav", duration_sec=2.0)
+    (work / "captions.json").write_text(json.dumps([[0.0, 2.0, "测试低分辨率Demo小样"]]), encoding="utf-8")
+    bundle_info = prepare_flat_bundle(
+        work,
+        {"title": "端侧低分辨率小样", "body": "测试低分辨率Demo小样。", "prompt": "不要配乐"},
+    )
+    plan = {
+        "protocol_version": "v2",
+        "job_id": "smoke-flat-demo",
+        "pack_requirements": {},
+        "steps": [
+            {
+                "step_id": "render_video",
+                "op": "render.timeline_video",
+                "params": {
+                    "engine": "flat",
+                    "render_tier": "demo",
+                    "bundle_archive": str(bundle_info["bundle_archive"]),
+                    "audio_file": str(bundle_info["audio_file"]),
+                    "entry_html": "index.html",
+                    "canvas_width": 1920,
+                    "canvas_height": 1080,
+                    "width": 640,
+                    "height": 360,
+                    "fps": 12,
+                    "max_duration_sec": 1.0,
+                    "covers": {"enabled": False},
+                },
+            }
+        ],
+    }
+    res = runner.run_plan(
+        job_id="smoke-flat-demo",
+        plan=plan,
+        ensure_packs=[],
+        download_pack_fn=lambda *a, **k: None,
+        progress_cb=lambda *a: None,
+    )
+    roles = {o.get("role"): o for o in res["outputs"]}
+    out_path = Path(roles["video"]["local_path"])
+    assert out_path.name == "demo-preview.mp4"
+    assert out_path.stat().st_size > 2048
+    assert roles["video"]["width"] == 640
+    assert roles["video"]["height"] == 360
+    assert res["metrics"]["frame_count"] == 12
+    assert res["metrics"]["fps"] == 12
+
+
+def test_normal_workshop_page_flow_flat_demo_and_zero_ai_final(tmp_path: Path):
+    """End-to-end normal Local Workshop page flow: POST /api/admin/local-workshop/jobs (demo) -> VcatAgentRunner -> render-final (0-AI)."""
+    from executor import vcat_agent
+    from backend.app.db import ExecutorNode, User, now
+    from backend.app.main import create_app
+    from backend.app.security import password_hash
+
+    state_probe = tmp_path / "probe-state"
+    pm_probe = sr.PluginManager(state_probe)
+    runner_probe = sr.SkillRunner(state_probe, pm_probe, sr.LocalAssetRegistry(state_probe))
+    if runner_probe._select_render_browser(min_major=120) is None:
+        pytest.skip("当前环境未检测到可用 Chrome/Edge (>=120)")
+    try:
+        runner_probe._resolve_ffmpeg_for_timeline()
+    except RuntimeError:
+        pytest.skip("当前环境未检测到 FFmpeg")
+
+    app = create_app(tmp_path / "data")
+    ts = now()
+    node_id = "node-tl-page-1"
+    secret = "vcat_tl_page_secret_998877"
+    with app.state.Session.begin() as db:
+        admin = db.query(User).filter(User.role == "admin").first()
+        assert admin is not None
+        admin_id = admin.id
+        db.add(ExecutorNode(
+            id=node_id, name="测试厚客户端", node_scope="client_local",
+            owner_user_id=admin_id, transport_mode="agent_relay",
+            secret_hash=hashlib.sha256(secret.encode()).hexdigest(),
+            status="online", vcat_version="3.8.0", last_heartbeat_at=ts, capabilities_json={},
+        ))
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "admin", "password": "admin"}).status_code == 200
+        # 1. Bootstrap server plugin packs (normal admin setup)
+        boot = client.post("/api/admin/local-workshop/packs/bootstrap", json={"force": False, "include_cross_platform": False})
+        assert boot.status_code == 200
+
+        # 2. Boot real VcatAgentRunner paired to server
+        agent = vcat_agent.VcatAgentRunner(
+            server_url="http://testserver",
+            mcp_url="http://127.0.0.1:19999/mcp",
+            mcp_token="",
+            state_dir=tmp_path / "agent_state",
+            node_secret=secret,
+            node_id=node_id,
+            node_name="测试厚客户端",
+            local_port=18922,
+            server_http_client=client,
+        )
+        agent.heartbeat_once()
+
+        # 3. Normal page flow: submit workshop-timeline-flat in Demo tier (render_tier="demo")
+        create_res = client.post(
+            "/api/admin/local-workshop/jobs",
+            json={
+                "skill_id": "workshop-timeline-flat",
+                "node_id": node_id,
+                "title": "页面流程平涂矢量小样测试",
+                "source_text": "家庭买医疗险要看三大核心条款，第一看保证续保年限，第二看外购药清单，第三看住院前后门急诊。",
+                "options": {"prompt": "不要配乐", "max_duration_sec": 1.5},
+                "render_tier": "demo",
+                "auto_install_packs": True,
+            },
+        )
+        assert create_res.status_code == 200, create_res.text
+        demo_job = create_res.json()
+        assert demo_job["render_tier"] == "demo"
+        assert demo_job["master_plan"]["steps"][0]["op"] == "render.timeline_video"
+        assert demo_job["master_plan"]["steps"][0]["params"]["width"] == 640
+        assert demo_job["master_plan"]["steps"][0]["params"]["height"] == 360
+        assert demo_job["master_plan"]["steps"][0]["params"]["fps"] == 12
+        assert len(demo_job["master_media_refs"]) == 2
+
+        # 4. Real thick client polls & executes the Demo job end-to-end
+        assert agent.poll_once() is True
+
+        # 5. Page polls job status and gets demo-preview.mp4 output
+        done_res = client.get(f"/api/admin/local-workshop/jobs/{demo_job['job_id']}")
+        assert done_res.status_code == 200
+        done_job = done_res.json()
+        assert done_job["status"] == "succeeded", done_job.get("error_message")
+        assert done_job["render_tier"] == "demo"
+        vid_out = next((o for o in done_job["outputs"] if o.get("modality") == "video"), None)
+        assert vid_out is not None
+        assert vid_out["width"] == 640 and vid_out["height"] == 360
+        assert Path(vid_out["local_path"]).name == "demo-preview.mp4"
+        assert Path(vid_out["local_path"]).stat().st_size > 2048
+
+        # 6. Normal page flow: 0-AI upgrade Demo -> 1080p Final via /render-final
+        final_res = client.post(
+            f"/api/admin/local-workshop/jobs/{demo_job['job_id']}/render-final",
+            json={"platform_preset": "channels_landscape_1080p", "node_id": node_id},
+        )
+        assert final_res.status_code == 200, final_res.text
+        final_job = final_res.json()
+        assert final_job["zero_ai_retarget"] is True
+        assert final_job["render_tier"] == "final"
+        assert final_job["parent_demo_job_id"] == demo_job["job_id"]
+        f_params = final_job["master_plan"]["steps"][0]["params"]
+        assert (f_params["width"], f_params["height"], f_params["fps"]) == (1920, 1080, 30)
+        assert "max_duration_sec" not in f_params
+        assert len(final_job["master_media_refs"]) == 2
+
+
+def test_skill_studio_refactor_and_unified_media_tree_flow(tmp_path: Path):
+    """End-to-end real user flow: Skill Studio import/refactor/publish -> Assets Unified Media Studio (Demo -> 0-AI Final)."""
+    from executor import vcat_agent
+    from backend.app.db import ExecutorNode, Record, User, now
+    from backend.app.local_workshop.studio import STUDIO_SKILL_KIND
+    from backend.app.main import create_app
+    from backend.app.security import password_hash
+
+    state_probe = tmp_path / "probe-state"
+    pm_probe = sr.PluginManager(state_probe)
+    runner_probe = sr.SkillRunner(state_probe, pm_probe, sr.LocalAssetRegistry(state_probe))
+    if runner_probe._select_render_browser(min_major=120) is None:
+        pytest.skip("当前环境未检测到可用 Chrome/Edge (>=120)")
+    try:
+        runner_probe._resolve_ffmpeg_for_timeline()
+    except RuntimeError:
+        pytest.skip("当前环境未检测到 FFmpeg")
+
+    app = create_app(tmp_path / "data")
+    ts = now()
+    node_id = "node-ums-1"
+    draft_id = "draft-ums-flat-1"
+    secret = "vcat_ums_test_secret_112233"
+    with app.state.Session.begin() as db:
+        admin = db.query(User).filter(User.role == "admin").first()
+        assert admin is not None
+        admin_id = admin.id
+        db.add(ExecutorNode(
+            id=node_id, name="内容模块厚客户端", node_scope="client_local",
+            owner_user_id=admin_id, transport_mode="agent_relay",
+            secret_hash=hashlib.sha256(secret.encode()).hexdigest(),
+            status="online", vcat_version="3.8.0", last_heartbeat_at=ts, capabilities_json={},
+        ))
+        db.add(Record(
+            id=draft_id, kind="drafts", owner_id=admin_id,
+            payload={
+                "title": "统一工作台平涂矢量验证",
+                "cover": "统一工作台平涂矢量验证",
+                "version": 1,
+                "skill": "short-video-writer",
+                "status": "approved",
+                "content": "买保险前先算三笔账，第一看家庭应急储备，第二看医疗保额，第三看续保条件。",
+            },
+            created_at=ts, updated_at=ts,
+        ))
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "admin", "password": "admin"}).status_code == 200
+        assert client.post("/api/admin/local-workshop/packs/bootstrap", json={"force": False, "include_cross_platform": False}).status_code == 200
+
+        # 1. Skill Studio: import read-only copies for flat, markmap, lanshu -> refactor -> publish flat copy
+        imp = client.post(
+            "/api/admin/local-workshop/studio/import/legacy",
+            json={"legacy_ids": ["flat-vector-video", "markmap-mindmap-video", "lanshu-explainer-video"]},
+        )
+        assert imp.status_code == 200, imp.text
+        ref = client.post(
+            "/api/admin/local-workshop/studio/skills/copy-flat-vector-video/refactor",
+            json={},
+        )
+        assert ref.status_code == 200, ref.text
+        with app.state.Session.begin() as db:
+            row = db.get(Record, "copy-flat-vector-video")
+            assert row is not None and row.kind == STUDIO_SKILL_KIND
+            row.payload = {**row.payload, "status": "lab_published"}
+
+        # 2. Boot paired thick client
+        agent = vcat_agent.VcatAgentRunner(
+            server_url="http://testserver",
+            mcp_url="http://127.0.0.1:19999/mcp",
+            mcp_token="",
+            state_dir=tmp_path / "agent_state",
+            node_secret=secret,
+            node_id=node_id,
+            node_name="内容模块厚客户端",
+            local_port=18944,
+            server_http_client=client,
+        )
+        agent.heartbeat_once()
+
+        # 3. Assets -> Unified Media Studio tree shows published copy-flat-vector-video and deduplicates pilot
+        tree0 = client.get(f"/api/media-studio/drafts/{draft_id}/tree?modality=video&version=1")
+        assert tree0.status_code == 200, tree0.text
+        tpl_ids = {t["id"] for t in tree0.json()["templates"]}
+        assert "copy-flat-vector-video" in tpl_ids
+        assert "workshop-timeline-flat" not in tpl_ids
+
+        # 4. Create root node via normal Assets Unified Media Studio API (Demo 640x360@12fps)
+        create_node = client.post(
+            f"/api/media-studio/drafts/{draft_id}/nodes",
+            json={
+                "modality": "video",
+                "draft_version": 1,
+                "skill_id": "copy-flat-vector-video",
+                "style_overlay": {"prompt": "不要配乐", "max_duration_sec": 1.5},
+            },
+        )
+        assert create_node.status_code == 200, create_node.text
+        node_data = create_node.json()["node"]
+        assert node_data["execution_mode"] == "local_agent"
+        assert node_data["timeline_scheme"] == "flat"
+        assert node_data["demo_render_spec"]["width"] == 640
+        assert node_data["demo_render_spec"]["height"] == 360
+        assert node_data["demo_render_spec"]["fps"] == 12
+
+        # 5. Thick client executes Demo job
+        assert agent.poll_once() is True
+        tree1 = client.get(f"/api/media-studio/drafts/{draft_id}/tree?modality=video&version=1").json()
+        done_node = next(n for n in tree1["nodes"] if n["node_id"] == node_data["node_id"])
+        assert done_node["demo_status"] == "succeeded"
+        vid_out = next(o for o in done_node["demo_outputs"] if o.get("modality") == "video")
+        assert vid_out["width"] == 640 and vid_out["height"] == 360
+        assert Path(vid_out["local_path"]).name == "demo-preview.mp4"
+
+        # 6. Export 1080p Final with 0-AI via Unified Media Studio API
+        exp = client.post(
+            f"/api/media-studio/nodes/{node_data['node_id']}/export-finals",
+            json={"preset_ids": ["channels_landscape_1080p"]},
+        )
+        assert exp.status_code == 200, exp.text
+        exp_item = exp.json()["exports"][0]
+        assert exp_item["ai_invoked"] is False
+        assert exp_item["tts_reused"] is True
+        assert exp_item["render_spec"]["width"] == 1920
+        assert exp_item["render_spec"]["height"] == 1080
+        assert exp_item["render_spec"]["fps"] == 30
+
+
+def test_video_multi_timestamp_comments_parsing_and_refine():
+    """Verify multi-timestamp video comments ('XXXX秒附近修改意见:') route to semantic refinement & preserve all notes."""
+    from backend.app.local_workshop.media_tree import (
+        is_visual_only_feedback,
+        parse_timestamp_comments,
+    )
+
+    comment = (
+        "12.5秒附近修改意见: 这里画面切太快，希望多停留突出对比数字\n"
+        "68秒附近修改意见: 字体颜色可以更亮一点，并强调续保条件"
+    )
+    assert is_visual_only_feedback(comment) is False
+    parsed = parse_timestamp_comments(comment)
+    assert parsed == [
+        {"sec": 12.5, "note": "这里画面切太快，希望多停留突出对比数字"},
+        {"sec": 68.0, "note": "字体颜色可以更亮一点，并强调续保条件"},
+    ]

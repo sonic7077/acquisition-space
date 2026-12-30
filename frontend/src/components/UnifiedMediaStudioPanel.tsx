@@ -3,9 +3,11 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   ImagePlus,
   LayoutGrid,
   Loader2,
+  MessageSquarePlus,
   Palette,
   Send,
   Sparkles,
@@ -86,6 +88,12 @@ function defaultScheduleDateTime(): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function formatVideoTimestampSec(sec: number): string {
+  const safe = Number.isFinite(sec) && sec > 0 ? sec : 0;
+  const rounded = Math.round(safe * 10) / 10;
+  return Math.abs(rounded - Math.round(rounded)) < 0.05 ? String(Math.round(rounded)) : rounded.toFixed(1);
+}
+
 export default function UnifiedMediaStudioPanel({
   draftId,
   version,
@@ -138,6 +146,39 @@ export default function UnifiedMediaStudioPanel({
   const [brokenLocalUrls, setBrokenLocalUrls] = useState<Record<string, boolean>>({});
   const [localTicket, setLocalTicket] = useState("");
   const styleRefInputRef = useRef<HTMLInputElement>(null);
+  const videoPlayerRef = useRef<HTMLVideoElement | null>(null);
+  const refineTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [videoPaused, setVideoPaused] = useState(true);
+  const [videoCurrentTime, setVideoCurrentTime] = useState(0);
+
+  const timestampCommentCount = useMemo(() => {
+    const matches = refineText.match(/\d+(?:\.\d+)?\s*秒附近修改意见\s*[:：]/g);
+    return matches ? matches.length : 0;
+  }, [refineText]);
+
+  useEffect(() => {
+    setVideoPaused(true);
+    setVideoCurrentTime(0);
+  }, [selectedNodeId, previewTab]);
+
+  function handleInsertVideoTimestampComment() {
+    if (!videoPaused) return;
+    const rawSec = videoPlayerRef.current ? videoPlayerRef.current.currentTime : videoCurrentTime;
+    const secLabel = formatVideoTimestampSec(rawSec);
+    const prefix = `${secLabel}秒附近修改意见: `;
+    setRefineText((prev) => {
+      const cleaned = prev.replace(/[ \t]+$/, "");
+      return cleaned ? `${cleaned}\n${prefix}` : prefix;
+    });
+    window.requestAnimationFrame(() => {
+      const el = refineTextareaRef.current;
+      if (!el) return;
+      el.focus();
+      const pos = el.value.length;
+      el.setSelectionRange(pos, pos);
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  }
 
   useEffect(() => {
     if (!treeData?.active_agent?.workshop_ready) return;
@@ -744,15 +785,51 @@ export default function UnifiedMediaStudioPanel({
                         }
                         if (out.modality === "video") {
                           return (
-                            <video
-                              key={i}
-                              className="ums-video-player"
-                              controls
-                              playsInline
-                              preload="metadata"
-                              src={src}
-                              onError={() => setBrokenLocalUrls((prev) => ({ ...prev, [src]: true }))}
-                            />
+                            <div key={i} className="ums-video-player-wrap">
+                              <video
+                                ref={videoPlayerRef}
+                                className="ums-video-player"
+                                controls
+                                playsInline
+                                preload="metadata"
+                                src={src}
+                                onPlay={() => setVideoPaused(false)}
+                                onPause={(e) => {
+                                  setVideoPaused(true);
+                                  setVideoCurrentTime(e.currentTarget.currentTime || 0);
+                                }}
+                                onTimeUpdate={(e) => setVideoCurrentTime(e.currentTarget.currentTime || 0)}
+                                onSeeked={(e) => setVideoCurrentTime(e.currentTarget.currentTime || 0)}
+                                onEnded={(e) => {
+                                  setVideoPaused(true);
+                                  setVideoCurrentTime(e.currentTarget.currentTime || 0);
+                                }}
+                                onError={() => setBrokenLocalUrls((prev) => ({ ...prev, [src]: true }))}
+                              />
+                              <div className="ums-video-comment-bar">
+                                <span className="ums-video-time-pill">
+                                  <Clock size={13} />
+                                  当前位置：{formatVideoTimestampSec(videoCurrentTime)} 秒
+                                  <em className={videoPaused ? "is-paused" : "is-playing"}>
+                                    {videoPaused ? "已暂停" : "播放中"}
+                                  </em>
+                                </span>
+                                <button
+                                  type="button"
+                                  className="secondary ums-ts-insert-btn"
+                                  disabled={!videoPaused || Boolean(busyAction)}
+                                  title={
+                                    videoPaused
+                                      ? "将当前暂停时间点加入下方修改说明，可多次添加多条意见"
+                                      : "请先暂停视频，再点击加入当前时间点修改说明"
+                                  }
+                                  onClick={handleInsertVideoTimestampComment}
+                                >
+                                  <MessageSquarePlus size={14} />
+                                  加入修改说明
+                                </button>
+                              </div>
+                            </div>
                           );
                         }
                         return (
@@ -921,25 +998,46 @@ export default function UnifiedMediaStudioPanel({
                 </div>
 
                 {/* ✨ Dual-channel Natural Language Refine Input */}
-                <div className="ums-refine-row">
-                  <input
-                    type="text"
-                    value={refineText}
-                    onChange={(e) => setRefineText(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") void handleRefine();
-                    }}
-                    placeholder="基于当前分支继续微调（改色/字号自动走 0 AI；改文案/缩成3页/更犀利按需调 AI）"
-                  />
-                  <button
-                    type="button"
-                    className="secondary"
-                    disabled={!refineText.trim() || Boolean(busyAction)}
-                    onClick={handleRefine}
-                  >
-                    {busyAction === "refine" ? <Loader2 size={14} className="spin" /> : <Wand2 size={14} />}
-                    生成新分支
-                  </button>
+                <div className="ums-refine-box">
+                  {modality === "video" && (
+                    <div className="ums-refine-hint-row">
+                      <span>
+                        视频优化评论：播放小样并暂停后点击「加入修改说明」，可在同一评论中添加多条时间点意见
+                      </span>
+                      {timestampCommentCount > 0 && (
+                        <span className="ums-ts-count-badge">已含 {timestampCommentCount} 条时间点意见</span>
+                      )}
+                    </div>
+                  )}
+                  <div className="ums-refine-row">
+                    <textarea
+                      ref={refineTextareaRef}
+                      className="ums-refine-textarea"
+                      rows={modality === "video" ? 3 : 2}
+                      value={refineText}
+                      onChange={(e) => setRefineText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                          e.preventDefault();
+                          void handleRefine();
+                        }
+                      }}
+                      placeholder={
+                        modality === "video"
+                          ? "输入修改意见，或暂停上方视频后点击「加入修改说明」插入如“12.5秒附近修改意见: ”（支持多条换行，Ctrl/Cmd + Enter 提交）"
+                          : "基于当前分支继续微调（改色/字号自动走 0 AI；改文案/缩成3页/更犀利按需调 AI，Ctrl/Cmd + Enter 提交）"
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="secondary ums-refine-submit-btn"
+                      disabled={!refineText.trim() || Boolean(busyAction)}
+                      onClick={handleRefine}
+                    >
+                      {busyAction === "refine" ? <Loader2 size={14} className="spin" /> : <Wand2 size={14} />}
+                      生成新分支
+                    </button>
+                  </div>
                 </div>
               </section>
 
