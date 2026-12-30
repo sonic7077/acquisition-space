@@ -9,7 +9,6 @@ import PendingDraftReview from "./PendingDraftReview";
 import { IllustratedBody } from "./ReviewImages";
 import {
   FORMAT_NAMES,
-  formatGenerateButtonLabel,
   formatName,
   type Format,
 } from "./publishDraftLabel";
@@ -36,7 +35,6 @@ export default function PendingContentDialog({
   onJumpToMaterial,
   onClose,
   onGenerated,
-  onUpload,
   onTeleprompter,
   canReview,
 }: {
@@ -46,7 +44,6 @@ export default function PendingContentDialog({
   onJumpToMaterial?: (page: string, materialId: string) => void;
   onClose: () => void;
   onGenerated: () => void;
-  onUpload?: () => void;
   onTeleprompter?: () => void;
   canReview?: boolean;
 }) {
@@ -187,11 +184,6 @@ export default function PendingContentDialog({
           {onTeleprompter && (
             <button type="button" disabled={busy} onClick={onTeleprompter}>
               提词器
-            </button>
-          )}
-          {onUpload && (
-            <button type="button" className="primary" aria-haspopup="dialog" disabled={busy} onClick={onUpload}>
-              {formatGenerateButtonLabel(item.skill)}
             </button>
           )}
         </div>

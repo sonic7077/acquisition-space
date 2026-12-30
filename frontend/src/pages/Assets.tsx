@@ -1661,13 +1661,6 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
             c.go(page, materialId);
           }}
           onClose={closePreview}
-          onUpload={
-            isDraftApproved(availablePreview) &&
-            uploadOptions.includes(availablePreview) &&
-            !busy
-              ? () => openUpload(availablePreview.id)
-              : undefined
-          }
           onTeleprompter={
             isShortVideo(availablePreview)
               ? () => {
