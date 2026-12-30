@@ -39,6 +39,7 @@ def test_chanjing_preview_audio_proxy_caches_sniffs_mime_and_supports_range(tmp_
     assert r1.status_code == 200
     assert r1.headers['content-type'].startswith('audio/wav')
     assert r1.headers.get('accept-ranges') == 'bytes'
+    assert 'max-age=' in (r1.headers.get('cache-control') or '')
     assert r1.content == wav_bytes
     assert len(calls) == 1
 
@@ -46,8 +47,35 @@ def test_chanjing_preview_audio_proxy_caches_sniffs_mime_and_supports_range(tmp_
     r2 = c.get('/api/chanjing/preview-audio', params={'url': sample_url}, headers={'Range': 'bytes=0-127'})
     assert r2.status_code == 206
     assert r2.headers['content-type'].startswith('audio/wav')
+    assert 'max-age=' in (r2.headers.get('cache-control') or '')
     assert len(r2.content) == 128
     assert len(calls) == 1
+
+
+def test_chanjing_preview_audio_proxy_transcodes_ieee_float_wav_to_mp3(tmp_path):
+    import struct
+
+    # Build a minimal valid IEEE-float (fmt_tag=3) WAV like Chanjing's OpenAPI preview files
+    sr = 24000
+    n_samples = sr // 2
+    pcm_f32 = b'\x00\x00\x00\x00' * n_samples
+    fmt_chunk = struct.pack('<4sIHHIIHH', b'fmt ', 16, 3, 1, sr, sr * 4, 4, 32)
+    data_chunk = struct.pack('<4sI', b'data', len(pcm_f32)) + pcm_f32
+    float_wav = struct.pack('<4sI4s', b'RIFF', 4 + len(fmt_chunk) + len(data_chunk), b'WAVE') + fmt_chunk + data_chunk
+
+    app = create_app(tmp_path)
+    app.state.chanjing_preview_transport = httpx.MockTransport(
+        lambda _req: httpx.Response(200, content=float_wav, headers={'Content-Type': 'audio/x-wav'}),
+    )
+    c = TestClient(app)
+    assert c.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'}).status_code == 200
+
+    sample_url = 'https://res.chanjing.cc/chanjing/res/upload/tts/2026-12-20/float-sample.wav'
+    r = c.get('/api/chanjing/preview-audio', params={'url': sample_url})
+    assert r.status_code == 200
+    assert r.headers['content-type'].startswith('audio/mpeg')
+    assert 'max-age=' in (r.headers.get('cache-control') or '')
+    assert len(r.content) > 64
 
 
 def test_chanjing_preview_audio_proxy_blocks_ssrf_and_non_chanjing_hosts(tmp_path):

@@ -5,6 +5,7 @@ import logging
 from pathlib import Path
 import struct
 import subprocess
+import threading
 import time
 from typing import Literal
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -33,8 +34,11 @@ from .security import admin_only
 
 LOG = logging.getLogger(__name__)
 _PREVIEW_CACHE_DIR = 'chanjing-preview-cache'
+_PREVIEW_CACHE_VERSION = 'v2'
 _PREVIEW_CACHE_TTL_SECONDS = 24 * 3600
 _PREVIEW_MAX_BYTES = 15 * 1024 * 1024
+_PREWARM_LOCK = threading.Lock()
+_PREWARM_INFLIGHT: set[str] = set()
 
 
 AUDIO_VERIFY_KEYS = (
@@ -293,15 +297,28 @@ def _verify_chanjing_preview_url(raw_url: str) -> str:
 
 
 def _sniff_preview_audio(raw: bytes, url: str, header_ct: str = '') -> tuple[str, str, bool]:
-    """Return `(content_type, file_ext, needs_transcode)` from audio magic bytes."""
+    """Return `(content_type, file_ext, needs_transcode)` from audio magic bytes.
+
+    Transcodes non-PCM WAV (e.g. IEEE-float fmt_tag=3 / ADPCM) or streaming-header WAVs
+    into universal 44.1 kHz MPEG-1 Layer 3 MP3 so every browser decodes exact duration immediately.
+    """
     head = raw[:32]
     if len(head) >= 12 and head[:4] in (b'RIFF', b'RF64') and head[8:12] == b'WAVE':
-        # Check WAV PCM format tag (1 = PCM); non-PCM WAV formats (e.g. ADPCM/float) may show 0:00 in some browsers
         needs_transcode = False
+        riff_sz = struct.unpack('<I', raw[4:8])[0]
+        if riff_sz in (0, 0xFFFFFFFF):
+            needs_transcode = True
         fmt_idx = raw[:4096].find(b'fmt ')
         if fmt_idx != -1 and fmt_idx + 10 <= len(raw):
             fmt_tag = struct.unpack('<H', raw[fmt_idx + 8:fmt_idx + 10])[0]
             if fmt_tag != 1:
+                needs_transcode = True
+        else:
+            needs_transcode = True
+        data_idx = raw[:4096].find(b'data')
+        if data_idx != -1 and data_idx + 8 <= len(raw):
+            data_sz = struct.unpack('<I', raw[data_idx + 4:data_idx + 8])[0]
+            if data_sz in (0, 0xFFFFFFFF):
                 needs_transcode = True
         return 'audio/wav', '.wav', needs_transcode
     if head[:3] == b'ID3' or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
@@ -328,7 +345,7 @@ def _sniff_preview_audio(raw: bytes, url: str, header_ct: str = '') -> tuple[str
 
 
 def _transcode_preview_to_mp3(src_bytes: bytes, src_ext: str, cache_dir: Path, digest: str) -> bytes | None:
-    """Best-effort transcode unusual audio containers into browser-universal MP3."""
+    """Best-effort transcode WAV/unusual audio containers into universal 44.1kHz MPEG-1 MP3."""
     try:
         from scripts.pixkit import find_ffmpeg
         ffmpeg_bin = find_ffmpeg()
@@ -343,7 +360,7 @@ def _transcode_preview_to_mp3(src_bytes: bytes, src_ext: str, cache_dir: Path, d
         subprocess.run(
             [
                 ffmpeg_bin, '-y', '-v', 'error', '-i', str(tmp_in),
-                '-vn', '-ac', '1', '-ar', '24000', '-c:a', 'libmp3lame', '-b:a', '96k',
+                '-vn', '-ac', '1', '-ar', '44100', '-c:a', 'libmp3lame', '-b:a', '96k',
                 str(tmp_out),
             ],
             check=True,
@@ -361,14 +378,15 @@ def _transcode_preview_to_mp3(src_bytes: bytes, src_ext: str, cache_dir: Path, d
 
 def _download_chanjing_preview_bytes(url: str, *, transport=None) -> tuple[bytes, str]:
     """Fetch Chanjing preview audio trying direct connection first, with loopback proxy fallback on macOS."""
-    proxy = None if transport is not None else system_proxy_url(url)
-    proxy_candidates = [None] if proxy is None else [None, proxy]
+    fallback_proxy = None if transport is not None else (system_proxy_url(url) or system_proxy_url(''))
+    proxy_candidates = [None] if fallback_proxy is None else [None, fallback_proxy]
     last_exc: Exception | None = None
     for px_url in proxy_candidates:
         try:
             with httpx.Client(
                 transport=transport,
                 proxy=px_url,
+                http2=False,
                 timeout=httpx.Timeout(18.0, connect=8.0),
                 follow_redirects=False,
                 trust_env=False,
@@ -395,6 +413,63 @@ def _download_chanjing_preview_bytes(url: str, *, transport=None) -> tuple[bytes
             LOG.warning('Chanjing preview download error (%s, proxy=%s): %s', type(exc).__name__, bool(px_url), str(exc)[:140])
             continue
     raise HTTPException(502, f'拉取禅境试听音频超时或连接失败（{type(last_exc).__name__ if last_exc else "NetworkError"}）')
+
+
+def _preview_cache_digest(checked_url: str) -> str:
+    return hashlib.sha256(f'{_PREVIEW_CACHE_VERSION}:{checked_url}'.encode('utf-8')).hexdigest()[:24]
+
+
+def prewarm_chanjing_preview_async(data_dir: Path, raw_url: str) -> None:
+    """Pre-download & transcode a bound Chanjing preview URL on a background daemon thread so UI playback is instant."""
+    import os
+    if os.environ.get('PYTEST_CURRENT_TEST'):
+        return
+    try:
+        checked_url = _verify_chanjing_preview_url(raw_url)
+    except HTTPException:
+        return
+    cache_dir = Path(data_dir) / _PREVIEW_CACHE_DIR
+    digest = _preview_cache_digest(checked_url)
+    meta_path = cache_dir / f'{digest}.json'
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding='utf-8'))
+            cached_file = cache_dir / str(meta.get('filename') or '')
+            age = time.time() - float(meta.get('saved_at') or 0)
+            if cached_file.is_file() and cached_file.stat().st_size >= 16 and age < _PREVIEW_CACHE_TTL_SECONDS:
+                return
+        except (OSError, ValueError, TypeError):
+            pass
+    with _PREWARM_LOCK:
+        if digest in _PREWARM_INFLIGHT:
+            return
+        _PREWARM_INFLIGHT.add(digest)
+
+    def _worker():
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            raw, header_ct = _download_chanjing_preview_bytes(checked_url)
+            content_type, ext, needs_transcode = _sniff_preview_audio(raw, checked_url, header_ct)
+            if needs_transcode:
+                mp3_bytes = _transcode_preview_to_mp3(raw, ext, cache_dir, digest)
+                if mp3_bytes:
+                    raw, content_type, ext = mp3_bytes, 'audio/mpeg', '.mp3'
+            filename = f'{digest}{ext}'
+            data_path = cache_dir / filename
+            tmp_path = cache_dir / f'.tmp-{filename}'
+            tmp_path.write_bytes(raw)
+            tmp_path.replace(data_path)
+            meta_path.write_text(
+                json.dumps({'filename': filename, 'content_type': content_type, 'saved_at': time.time()}),
+                encoding='utf-8',
+            )
+        except Exception as exc:
+            LOG.debug('Chanjing preview prewarm skipped (%s): %s', type(exc).__name__, str(exc)[:100])
+        finally:
+            with _PREWARM_LOCK:
+                _PREWARM_INFLIGHT.discard(digest)
+
+    threading.Thread(target=_worker, name=f'chanjing-prewarm-{digest[:8]}', daemon=True).start()
 
 
 def _refresh_live_chanjing_preview_url(db, user, secrets, voice_id: str, voice_source: int) -> str | None:
@@ -735,6 +810,8 @@ def register(app, get_db, current, audit):
                 )
         audit(db, user, '绑定个人禅境声音', voice['id'])
         db.commit()
+        if voice.get('preview_url'):
+            prewarm_chanjing_preview_async(app.state.data_dir, str(voice['preview_url']))
         return {'voice': voice}
 
     @app.delete('/api/my/chanjing-settings/voice')
@@ -844,7 +921,7 @@ def register(app, get_db, current, audit):
         checked_url = _verify_chanjing_preview_url(url)
         cache_dir = Path(app.state.data_dir) / _PREVIEW_CACHE_DIR
         cache_dir.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha256(checked_url.encode('utf-8')).hexdigest()[:24]
+        digest = _preview_cache_digest(checked_url)
         meta_path = cache_dir / f'{digest}.json'
 
         if not refresh and meta_path.is_file():

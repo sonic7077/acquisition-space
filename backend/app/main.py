@@ -390,7 +390,7 @@ def create_app(data_dir=None):
         response.headers['Permissions-Policy'] = 'camera=(), geolocation=()'
         if _cookie_secure(request):
             response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
-        if request.url.path.startswith('/api'):
+        if request.url.path.startswith('/api') and request.url.path != '/api/chanjing/preview-audio':
             response.headers['Cache-Control'] = 'no-store'
         return response
 

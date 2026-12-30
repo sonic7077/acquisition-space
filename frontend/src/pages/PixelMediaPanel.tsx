@@ -1,10 +1,10 @@
 import { Loader2, RefreshCw, Volume2, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { api, post, type Row } from "../api";
+import ChanjingAudioPlayer, { preloadChanjingPreview } from "../components/ChanjingAudioPlayer";
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import type { Ctx } from "../context";
-import { toChanjingPreviewProxyUrl } from "../utils/chanjingPreviewUrl";
 
 const ANIMATION_SCHEME_IDS = new Set(["pixel", "lanshu", "markmap", "flat"]);
 
@@ -322,12 +322,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       ? (chanjingAuditionCache[selectedVoice]?.url
           || (selectedVoice === "chanjing" ? (config?.chanjing_audio_voice_preview_url || "") : ""))
       : "";
-  const activeChanjingPreviewUrl = toChanjingPreviewProxyUrl(rawChanjingPreviewUrl, {
-    voiceId: selectedVoice === "chanjing" ? config?.chanjing_audio_voice_id : undefined,
-    voiceSource: selectedVoice === "chanjing" ? config?.chanjing_audio_voice_source : undefined,
-    refresh: chanjingPreviewRetryNonce > 0,
-    nonce: chanjingPreviewRetryNonce || undefined,
-  });
   const activeChanjingPreviewName =
     chanjingAuditionCache[selectedVoice]?.name
     || (selectedVoice === "chanjing" ? (config?.chanjing_audio_voice_name || "已绑定声音") : selectedVoice === "chanjing_male" ? "禅境公共男声" : "禅境公共女声");
@@ -370,6 +364,14 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     ]).then(([settings, result]) => {
       if (controller.signal.aborted) return;
       setConfig(settings);
+      if (settings.chanjing_audio_voice_preview_url) {
+        void preloadChanjingPreview(settings.chanjing_audio_voice_preview_url, {
+          voiceId: settings.chanjing_audio_voice_id,
+          voiceSource: settings.chanjing_audio_voice_source,
+        }).catch(() => {
+          // ignore background prefetch failure; player handles retry cleanly
+        });
+      }
       setRuntimeSetup(settings.runtime_setup ?? null);
       setJob(result.job);
       setPrevious(result.previous);
@@ -1207,7 +1209,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             <div className="pixel-voice-sample" data-testid="audio-audition-section">
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", width: "100%" }}>
                 <span className="muted">试听禅境音频 · {activeChanjingPreviewName}</span>
-                {!activeChanjingPreviewUrl ? (
+                {!rawChanjingPreviewUrl ? (
                   <button
                     type="button"
                     disabled={busy || chanjingAuditionBusy}
@@ -1229,15 +1231,15 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                   </button>
                 ) : null}
               </div>
-              {activeChanjingPreviewUrl && (
-                <audio
-                  key={activeChanjingPreviewUrl}
-                  aria-label={`试听禅境音频：${activeChanjingPreviewName}`}
-                  controls
-                  preload="metadata"
-                  src={activeChanjingPreviewUrl}
-                  onLoadedMetadata={() => setChanjingAuditionError("")}
-                  onError={() => setChanjingAuditionError("试听音频加载失败，请点击「重新加载试听」重试（已启用同源代理并自动刷新失效链接）")}
+              {rawChanjingPreviewUrl && (
+                <ChanjingAudioPlayer
+                  key={`${rawChanjingPreviewUrl}-${chanjingPreviewRetryNonce}`}
+                  url={rawChanjingPreviewUrl}
+                  voiceId={selectedVoice === "chanjing" ? config?.chanjing_audio_voice_id : undefined}
+                  voiceSource={selectedVoice === "chanjing" ? config?.chanjing_audio_voice_source : undefined}
+                  ariaLabel={`试听禅境音频：${activeChanjingPreviewName}`}
+                  onReady={() => setChanjingAuditionError("")}
+                  onError={(msg) => setChanjingAuditionError(msg)}
                 />
               )}
               {chanjingAuditionError && (

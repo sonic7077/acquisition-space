@@ -25,6 +25,7 @@ from .chanjing_person import effective_chanjing_settings, official_person, perso
 from .chanjing_voice import (
     effective_chanjing_audio_settings,
     official_voice,
+    prewarm_chanjing_preview_async,
     resolve_chanjing_audio_credentials_for_job,
     voice_binding,
 )
@@ -722,6 +723,9 @@ def register(app, get_db, current, audit):
         rt_setup = video_runtime_status(app.state.data_dir, include_logs=(user.role == 'admin'))
         if user.role != 'admin':
             rt_setup = {**rt_setup, 'error': None}
+        chanjing_preview_url = str(chanjing_audio_cfg.get('voice_preview_url') or '').strip() if chanjing_audio_enabled else ''
+        if chanjing_preview_url:
+            prewarm_chanjing_preview_async(app.state.data_dir, chanjing_preview_url)
         return {
             'enabled': enabled,
             'unavailable_reasons': unavailable_reasons,
