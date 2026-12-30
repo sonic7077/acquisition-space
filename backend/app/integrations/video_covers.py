@@ -5,6 +5,7 @@ import hashlib
 import ipaddress
 from io import BytesIO
 import logging
+import random
 import re
 import shutil
 import socket
@@ -46,8 +47,19 @@ WECHAT_BODY_SPECS = {
 IMAGE_LIMIT = 16 * 1024 * 1024
 READ_TIMEOUT_SECONDS = 240.0
 CONNECT_TIMEOUT_SECONDS = 20.0
+CONNECT_RETRY_TIMEOUTS = (15.0, 15.0, 25.0, 30.0)
+CONNECT_RETRY_DELAYS = (1.2, 2.5, 4.0)
 WRITE_TIMEOUT_SECONDS = 30.0
 POOL_TIMEOUT_SECONDS = 20.0
+_TRANSIENT_CONNECT_ERRORS = (
+    httpx.ConnectTimeout,
+    httpx.ConnectError,
+    httpx.ProxyError,
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    httpx.WriteError,
+)
+_TRANSIENT_GATEWAY_STATUSES = frozenset({429, 502, 504})
 CACHE_DIR = '.hd-covers-cache'
 _FAKE_IP_NETWORK = ipaddress.ip_network('198.18.0.0/15')
 _LOCAL_SUFFIXES = ('.local', '.localhost', '.internal', '.lan', '.home', '.arpa')
@@ -530,18 +542,61 @@ def decoded_image(client, response, service_url, *, used_compact_fallback=False)
     raise IntegrationError('生图 API 未提供可下载的图片，请配置返回 Base64 或同域图片的服务')
 
 
-def _post_with_retry(client, url, key, payload, *, allow_sleep=True):
+def _make_cover_client(*, timeout, transport=None, proxy=None):
+    """Create a fresh HTTP/1.1 client so stalled TLS/proxy sockets are never reused across retries."""
+    return httpx.Client(
+        timeout=timeout,
+        trust_env=False,
+        follow_redirects=False,
+        http2=False,
+        transport=transport,
+        proxy=proxy,
+    )
+
+
+def _post_with_retry(
+    client,
+    url,
+    key,
+    payload,
+    *,
+    allow_sleep=True,
+    transport=None,
+    detected_proxy=None,
+):
     from ..credits import record_provider_call
+
+    max_attempts = len(CONNECT_RETRY_TIMEOUTS)
     response = None
-    for attempt in range(2):
+    winning_proxy = detected_proxy
+    for attempt in range(max_attempts):
         started = time.monotonic()
         status = 0
         req_id = ''
+        connect_t = CONNECT_RETRY_TIMEOUTS[min(attempt, len(CONNECT_RETRY_TIMEOUTS) - 1)]
+        # Alternate proxy <-> direct on retries when a local proxy exists, opening a fresh HTTP/1.1 socket each time
+        if transport is not None:
+            active_proxy = None
+        elif detected_proxy:
+            active_proxy = detected_proxy if (attempt % 2 == 0) else None
+        else:
+            active_proxy = None
+        req_timeout = httpx.Timeout(
+            READ_TIMEOUT_SECONDS,
+            connect=connect_t,
+            write=WRITE_TIMEOUT_SECONDS,
+            pool=POOL_TIMEOUT_SECONDS,
+        )
         try:
-            response = client.post(url, headers={'Authorization': f'Bearer {key}'}, json=payload)
+            if client is not None and transport is not None:
+                response = client.post(url, headers={'Authorization': f'Bearer {key}'}, json=payload)
+            else:
+                with _make_cover_client(timeout=req_timeout, transport=transport, proxy=active_proxy) as fresh_client:
+                    response = fresh_client.post(url, headers={'Authorization': f'Bearer {key}'}, json=payload)
             status = response.status_code
             req_id = response.headers.get('x-request-id') or ''
-        except (httpx.ConnectTimeout, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+            winning_proxy = active_proxy
+        except _TRANSIENT_CONNECT_ERRORS as exc:
             status = 504
             record_provider_call(
                 None,
@@ -554,10 +609,16 @@ def _post_with_retry(client, url, key, payload, *, allow_sleep=True):
                 duration_ms=int((time.monotonic() - started) * 1000),
                 action_key='biz_ai_image_generate',
             )
-            if attempt == 0:
-                LOG.warning('Cover API transient %s, retrying once', type(exc).__name__)
+            if attempt + 1 < max_attempts:
+                route_tag = 'proxy' if active_proxy else 'direct'
+                next_tag = 'direct' if (detected_proxy and active_proxy) else ('proxy' if detected_proxy else 'direct')
+                delay = CONNECT_RETRY_DELAYS[min(attempt, len(CONNECT_RETRY_DELAYS) - 1)]
+                LOG.warning(
+                    'Cover API transient %s on %s (attempt %d/%d, connect=%.0fs); retrying via %s in %.1fs',
+                    type(exc).__name__, route_tag, attempt + 1, max_attempts, connect_t, next_tag, delay,
+                )
                 if allow_sleep:
-                    time.sleep(2.0)
+                    time.sleep(delay + random.uniform(0.15, 0.75))
                 continue
             raise
         record_provider_call(
@@ -572,13 +633,17 @@ def _post_with_retry(client, url, key, payload, *, allow_sleep=True):
             duration_ms=int((time.monotonic() - started) * 1000),
             action_key='biz_ai_image_generate',
         )
-        if response.status_code == 429 and attempt == 0:
-            LOG.warning('Cover API returned HTTP 429, retrying once after backoff')
+        if response.status_code in _TRANSIENT_GATEWAY_STATUSES and attempt + 1 < max_attempts:
+            delay = 5.0 if response.status_code == 429 else CONNECT_RETRY_DELAYS[min(attempt, len(CONNECT_RETRY_DELAYS) - 1)]
+            LOG.warning(
+                'Cover API returned HTTP %s (attempt %d/%d), retrying after %.1fs backoff',
+                response.status_code, attempt + 1, max_attempts, delay,
+            )
             if allow_sleep:
-                time.sleep(5.0)
+                time.sleep(delay + random.uniform(0.2, 0.8))
             continue
-        return response
-    return response
+        return response, winning_proxy
+    return response, winning_proxy
 
 
 def _build_param_compat_payload(payload, code, msg):
@@ -592,11 +657,24 @@ def _build_param_compat_payload(payload, code, msg):
     return compat
 
 
-def _post_cover_with_fallback(client, url, key, payload, *, fallback_prompt='', allow_sleep=True):
+def _post_cover_with_fallback(
+    client,
+    url,
+    key,
+    payload,
+    *,
+    fallback_prompt='',
+    allow_sleep=True,
+    transport=None,
+    detected_proxy=None,
+):
     """Send image generation request and auto-recover from fixable HTTP 400 errors (param compat / moderation / length)."""
-    response = _post_with_retry(client, url, key, payload, allow_sleep=allow_sleep)
+    response, winning_proxy = _post_with_retry(
+        client, url, key, payload,
+        allow_sleep=allow_sleep, transport=transport, detected_proxy=detected_proxy,
+    )
     if response.status_code != 400:
-        return response, False
+        return response, False, winning_proxy
 
     code, msg = _upstream_error_detail(response)
     bucket = _classify_400(code, msg)
@@ -605,7 +683,7 @@ def _post_cover_with_fallback(client, url, key, payload, *, fallback_prompt='', 
         payload.get('model'), payload.get('size'), bucket, code or '-', msg or '<empty>',
     )
     if bucket in ('quota', 'auth', 'model'):
-        return response, False
+        return response, False, winning_proxy
 
     active_payload = dict(payload)
     if bucket == 'param':
@@ -615,14 +693,17 @@ def _post_cover_with_fallback(client, url, key, payload, *, fallback_prompt='', 
                 'Retrying cover API with compatibility payload (model=%s, size=%s, quality=%s)',
                 compat_payload.get('model'), compat_payload.get('size'), compat_payload.get('quality'),
             )
-            response = _post_with_retry(client, url, key, compat_payload, allow_sleep=allow_sleep)
+            response, winning_proxy = _post_with_retry(
+                client, url, key, compat_payload,
+                allow_sleep=allow_sleep, transport=transport, detected_proxy=detected_proxy,
+            )
             if response.status_code != 400:
-                return response, False
+                return response, False, winning_proxy
             active_payload = compat_payload
             code, msg = _upstream_error_detail(response)
             bucket = _classify_400(code, msg)
             if bucket in ('quota', 'auth', 'model'):
-                return response, False
+                return response, False, winning_proxy
 
     used_compact = False
     if fallback_prompt and fallback_prompt != active_payload.get('prompt') and bucket in ('moderation', 'length', 'other'):
@@ -632,7 +713,10 @@ def _post_cover_with_fallback(client, url, key, payload, *, fallback_prompt='', 
             'Retrying cover API after HTTP 400 (%s) with compact title-only prompt (model=%s, size=%s)',
             bucket, compact_payload.get('model'), compact_payload.get('size'),
         )
-        response = _post_with_retry(client, url, key, compact_payload, allow_sleep=allow_sleep)
+        response, winning_proxy = _post_with_retry(
+            client, url, key, compact_payload,
+            allow_sleep=allow_sleep, transport=transport, detected_proxy=detected_proxy,
+        )
         if response.status_code == 400:
             code2, msg2 = _upstream_error_detail(response)
             bucket2 = _classify_400(code2, msg2)
@@ -643,8 +727,11 @@ def _post_cover_with_fallback(client, url, key, payload, *, fallback_prompt='', 
                         'Retrying compact cover payload with parameter compatibility (model=%s, size=%s)',
                         compat_compact.get('model'), compat_compact.get('size'),
                     )
-                    response = _post_with_retry(client, url, key, compat_compact, allow_sleep=allow_sleep)
-    return response, used_compact
+                    response, winning_proxy = _post_with_retry(
+                        client, url, key, compat_compact,
+                        allow_sleep=allow_sleep, transport=transport, detected_proxy=detected_proxy,
+                    )
+    return response, used_compact, winning_proxy
 
 
 def _load_cached_cover(cache_file, dimensions, target):
@@ -704,8 +791,8 @@ def generate(
             pool=POOL_TIMEOUT_SECONDS,
         )
         proxy_url = None if transport is not None else system_proxy_url(url)
-        with TemporaryDirectory(prefix='.hd-covers-', dir=work) as scratch, httpx.Client(
-            timeout=timeout, trust_env=False, follow_redirects=False, transport=transport, proxy=proxy_url,
+        with TemporaryDirectory(prefix='.hd-covers-', dir=work) as scratch, _make_cover_client(
+            timeout=timeout, transport=transport, proxy=proxy_url,
         ) as client:
             pending = Path(scratch)
             for name in selected:
@@ -716,7 +803,7 @@ def generate(
                     LOG.info('Reused cached HD cover %s for model=%s', name, model)
                     continue
                 started = time.monotonic()
-                response, used_compact = _post_cover_with_fallback(
+                response, used_compact, winning_proxy = _post_cover_with_fallback(
                     client, url, key,
                     {
                         'model': model,
@@ -745,8 +832,14 @@ def generate(
                         variant=variant,
                     ),
                     allow_sleep=(transport is None),
+                    transport=transport,
+                    detected_proxy=proxy_url,
                 )
-                raw = decoded_image(client, response, url, used_compact_fallback=used_compact)
+                if transport is None and winning_proxy != proxy_url:
+                    with _make_cover_client(timeout=timeout, proxy=winning_proxy) as dl_client:
+                        raw = decoded_image(dl_client, response, url, used_compact_fallback=used_compact)
+                else:
+                    raw = decoded_image(client, response, url, used_compact_fallback=used_compact)
                 with Image.open(BytesIO(raw), formats=('PNG', 'JPEG', 'WEBP')) as source:
                     if (source.width < dimensions[0] or source.height < dimensions[1]
                             or source.width * source.height > 20_000_000):
@@ -763,6 +856,12 @@ def generate(
             shutil.rmtree(cache_dir, ignore_errors=True)
     except IntegrationError:
         raise
+    except httpx.ConnectTimeout:
+        LOG.warning('HD cover generation timed out on TLS/TCP connect (ConnectTimeout)')
+        raise IntegrationError(
+            '高清封面连接生图服务超时（ConnectTimeout），已自动轮换链路重试仍未能建立连接，'
+            '请检查本机代理/VPN 节点或网络状态后点击“重试生成高清封面”，视频已保留'
+        ) from None
     except httpx.TimeoutException as exc:
         LOG.warning('HD cover generation timed out (%s)', type(exc).__name__)
         raise IntegrationError(
@@ -880,9 +979,7 @@ def generate_wechat_images(
         outputs: list[dict] = []
         total = len(tasks)
         proxy_url = None if transport is not None else system_proxy_url(url)
-        with httpx.Client(
-            timeout=timeout, trust_env=False, follow_redirects=False, transport=transport, proxy=proxy_url,
-        ) as client:
+        with _make_cover_client(timeout=timeout, transport=transport, proxy=proxy_url) as client:
             for idx, task in enumerate(tasks):
                 if on_progress:
                     pct = 10 + int(idx * 85 / total)
@@ -897,13 +994,19 @@ def generate_wechat_images(
                         f'色彩统一、留白舒适、无长段文字、无水印、无品牌 Logo。主题：{(title or "")[:40]}'
                     )
                 )
-                response, used_compact = _post_cover_with_fallback(
+                response, used_compact, winning_proxy = _post_cover_with_fallback(
                     client, url, key,
                     {'model': model, 'prompt': task['prompt'], 'n': 1, 'size': task['api_size'], 'quality': 'high'},
                     fallback_prompt=compact_prompt,
                     allow_sleep=(transport is None),
+                    transport=transport,
+                    detected_proxy=proxy_url,
                 )
-                raw = decoded_image(client, response, url, used_compact_fallback=used_compact)
+                if transport is None and winning_proxy != proxy_url:
+                    with _make_cover_client(timeout=timeout, proxy=winning_proxy) as dl_client:
+                        raw = decoded_image(dl_client, response, url, used_compact_fallback=used_compact)
+                else:
+                    raw = decoded_image(client, response, url, used_compact_fallback=used_compact)
                 with Image.open(BytesIO(raw), formats=('PNG', 'JPEG', 'WEBP')) as source:
                     if source.width < 320 or source.height < 240 or source.width * source.height > 25_000_000:
                         raise IntegrationError('生图 API 返回的图片分辨率异常，请更换模型或重试')

@@ -1204,14 +1204,15 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                     by0 = board_cy - board_h // 2
                     n_steps = max(1, len(steps))
                     step_h = max(92, (board_h - 40) // n_steps)
-                    step_gap = min(0.32, max(0.14, (end - start) * 0.18))
+                    step_span = max(0.6, end - start)
+                    step_usable = max(0.35, step_span - 0.65)
                     step_times = []
                     for idx_s, st in enumerate(steps):
                         raw_at = st.get('at')
                         if isinstance(raw_at, (int, float)) and math.isfinite(raw_at):
                             st_at = max(start, min(end - 0.15, float(raw_at)))
                         else:
-                            st_at = reveal_t + idx_s * step_gap
+                            st_at = min(end - 0.15, reveal_t + step_usable * idx_s / n_steps)
                         step_times.append(st_at)
                     active_idx = max((i for i, at in enumerate(step_times) if t >= at), default=0)
                     draw_hi = ImageDraw.Draw(canvas)
@@ -1398,14 +1399,15 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                     by0 = board_cy - board_h // 2
                     n_steps = max(1, len(steps))
                     step_h = max(92, (board_h - 32) // n_steps)
-                    step_gap = min(0.28, max(0.12, (end - start) * 0.18))
+                    step_span = max(0.6, end - start)
+                    step_usable = max(0.35, step_span - 0.65)
                     step_times = []
                     for idx_s, st in enumerate(steps):
                         raw_at = st.get('at')
                         if isinstance(raw_at, (int, float)) and math.isfinite(raw_at):
                             st_at = max(start, min(end - 0.15, float(raw_at)))
                         else:
-                            st_at = reveal_t + idx_s * step_gap
+                            st_at = min(end - 0.15, reveal_t + step_usable * idx_s / n_steps)
                         step_times.append(st_at)
                     active_idx = max((i for i, at in enumerate(step_times) if t >= at), default=0)
                     draw_hi = ImageDraw.Draw(canvas)
@@ -1528,16 +1530,25 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
     return [build_scene(index, beat) for index, beat in enumerate(enriched_beats)]
 
 
+def _trim_chapter_label(text: str, max_len: int) -> str:
+    clean = display_text(text)
+    if len(clean) <= max_len:
+        return clean
+    trimmed = clean[:max_len]
+    trimmed = re.sub(r'(?:的|了|和|与|在|把|被|对|先|再|就|都|还|也|而|并|或|且|是|不|如)+$', '', trimmed).strip('· ')
+    return trimmed if len(trimmed) >= 2 else clean[:max_len]
+
+
 def pixel_chapters(beats, story_chapters=None, *, landscape=False):
-    max_len = 8 if landscape else 5
+    max_len = 10 if landscape else 5
     if story_chapters:
-        items = [(float(ch['start']), display_text(ch['title'])[:max_len])
+        items = [(float(ch['start']), _trim_chapter_label(ch['title'], max_len))
                  for ch in story_chapters[:5] if ch.get('title')]
         if items:
             return items
     count = min(5, len(beats))
     return [
-        (beats[index]['start'], display_text(beats[index].get('headline') or beats[index]['label'])[:max_len])
+        (beats[index]['start'], _trim_chapter_label(beats[index].get('headline') or beats[index]['label'], max_len))
         for index in (round(position * (len(beats) - 1) / max(1, count - 1)) for position in range(count))
     ]
 

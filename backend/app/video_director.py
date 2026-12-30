@@ -378,7 +378,8 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
 
 
 _DIRECTOR_TRANSIENT_STATUSES = frozenset({429, 502, 503, 504})
-_DIRECTOR_RETRY_DELAYS = (1.5, 3.5)
+_DIRECTOR_RETRY_DELAYS = (1.0, 2.5, 4.0)
+_DIRECTOR_CONNECT_TIMEOUTS = (15.0, 15.0, 25.0, 30.0)
 
 
 def _call_director_llm(
@@ -427,12 +428,13 @@ def _call_director_llm(
 
     for attempt in range(1, max_attempts + 1):
         proxy = detected_proxy if (detected_proxy and attempt % 2 == 1) else None
+        connect_timeout = _DIRECTOR_CONNECT_TIMEOUTS[min(attempt - 1, len(_DIRECTOR_CONNECT_TIMEOUTS) - 1)]
         try:
             with httpx.Client(
                 transport=transport,
                 proxy=proxy,
                 http2=False,
-                timeout=httpx.Timeout(read_timeout, connect=25.0),
+                timeout=httpx.Timeout(read_timeout, connect=connect_timeout),
                 follow_redirects=False,
                 trust_env=False,
             ) as client:
@@ -573,7 +575,12 @@ def direct_storyboard(
         '2. `beats` 必须完整覆盖从 0 到视频总时长，按自然段落合并为 5–12 拍（每拍约 5–12 秒，切忌把 1 句话拆成 2 秒碎片拍）。\n'
         '   【同段落与连续步骤统一化硬规则】：\n'
         '   - 同一段落的连续描述必须合并在同 1 拍内，或保持完全相同的 `layout`、相同的 `scene_bg` 与统一节奏，严禁在同一段话讲到一半时突然切换风格！\n'
-        '   - 凡出现「第一步/第二步/第三步」「三件事」「五种结论」等连续列举步骤，必须合并展示完整步骤（layout="steps"，把第1/2/3/4步完整放进 `steps` 数组，并尽量按口播顺序递增呈现），严禁只放第一步后就把后续步骤切到 compare/receipt/chalk 等无关版式！\n'
+        '   - 凡出现「第一步/第二步/第三步」「三件事」「五种结论」等连续列举步骤，必须合并展示完整步骤（layout="steps"），'
+        'steps 数组必须严格一一对应口播中的真实步骤数（口播只有 3 步就只写 3 步，严禁把同一步的细节子句拆成第4步/第5步/第8步），'
+        '严禁用「如果能/但是/因为」等连词作步骤 title，并且每步可填 `"at"` 秒数严格对齐该步开始播报的 `captions` 时间戳！\n'
+        '   - 【数据零虚构铁律】：仅当该拍口播中真实出现 >= 2 个可比数值时才可使用 `layout="bars"`（数值与单位必须严格取自口播原句），'
+        '仅当该拍真实出现核心数字时才可使用 `layout="number"`，严禁凭空编造 42%/74%/96% 等原文未出现的比例或数据！\n'
+        '   - 【标题与章节完整不截断】：`headline`（6–12字）与 `chapters[].title`（4–8字）必须是语义完整短语，严禁在句中半截截断或以「的/了/先/如果/是不是」结尾！\n'
         '   - 只有在切换到下一个不同主题的段落时，再合理变化 `layout` 以保持整片节奏层次感。\n'
         '3. 每拍必须从真实文案中提炼具体视觉内容，严禁空泛占位词。可用 layout 及必填字段：\n'
         '   - hero: 开场主标题卡片（headline, subline, stamp）\n'
@@ -622,7 +629,7 @@ def direct_storyboard(
         app,
         system_prompt=sys_prompt,
         user_payload=json.dumps(user_data, ensure_ascii=False),
-        max_tokens=3600 if quality == 'refined' else 2600,
+        max_tokens=3600,
         temperature=0.35 if quality == 'refined' else 0.25,
         timeout=110 if quality == 'refined' else 90,
     )
@@ -633,6 +640,25 @@ def direct_storyboard(
     if not parsed or not isinstance(parsed.get('beats'), list) or not parsed['beats']:
         LOG.warning('Video director returned unusable JSON; falling back to enriched rule storyboard')
         return baseline
+
+    # Grounding guard on LLM output: strip hallucinated bars/number layouts when the spoken beat has no real numbers
+    forced_seg_layouts = set((parsed_directives.get('segment_layouts') or {}).values())
+    forced_pref_layouts = set(parsed_directives.get('preferred_layouts') or [])
+    user_asked_bars = 'bars' in forced_seg_layouts or 'bars' in forced_pref_layouts
+    from scripts.video_story import _find_real_metrics as _story_real_metrics
+    for b in parsed['beats']:
+        if not isinstance(b, dict):
+            continue
+        b_ly = str(b.get('layout') or '').strip().lower()
+        b_txt = str(b.get('text') or '')
+        if b_ly == 'bars' and not user_asked_bars:
+            if len(_story_real_metrics(b_txt)) < 2 and len(re.findall(r'\d+', b_txt)) < 2:
+                b['layout'] = 'compare' if re.search(r'对比|比较|相比|区别|还是|不如', b_txt) else 'chalk'
+                b.pop('bars', None)
+        elif b_ly == 'number':
+            if not _story_real_metrics(b_txt) and not re.search(r'\d+', b_txt):
+                b['layout'] = 'warning' if re.search(r'注意|避坑|别忘|不要|风险|误区', b_txt) else 'chalk'
+                b.pop('metric', None)
 
     parsed['source'] = 'ai_refined_storyboard' if quality == 'refined' else 'ai_storyboard'
     enriched = enrich_storyboard(parsed, title, body, captions, prompt=prompt)

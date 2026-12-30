@@ -214,15 +214,16 @@ def _rolling_metric_text(val: float | None, disp: str, unit: str, u: float) -> s
 def _step_timings(steps: list[dict], start: float, end: float, trigger: float) -> list[float]:
     n = max(1, len(steps))
     span = max(0.6, end - start)
-    gap = min(0.55, max(0.18, span * 0.18))
-    reveal_t = start + min(0.14, span * 0.12)
+    reveal_t = start + min(0.14, span * 0.10)
+    usable = max(0.35, span - 0.65)
     out: list[float] = []
     for idx, st in enumerate(steps):
         raw_at = st.get("at") if isinstance(st, dict) else None
         if isinstance(raw_at, (int, float)) and math.isfinite(raw_at):
             out.append(max(start, min(end - 0.12, float(raw_at))))
         else:
-            out.append(min(end - 0.12, reveal_t + idx * gap))
+            # Spread untimed steps evenly across the beat instead of bunching within 0.5s
+            out.append(min(end - 0.12, reveal_t + (usable * idx / n)))
     return out
 
 
@@ -833,7 +834,16 @@ def _render_console_v3(
             use_vbar = len(rows) <= 3 and all(len(r[0]) <= 5 for r in rows)
             if use_vbar:
                 vbar_items = [(lbl[:5], val, ckey) for lbl, val, ckey, _ in rows]
-                CK.vbar(d, sx0 + 26, sy1 - 26, sx1 - 116, sy0 + 44, vbar_items, u=u_in, theme="dark", fmt="{:.0f}", gap=18)
+                CK.vbar(d, sx0 + 26, sy1 - 26, sx1 - 116, sy0 + 44, vbar_items, u=u_in, theme="dark", fmt="", gap=18)
+                # Render crisp 1080p exact value_text with real units above each vertical bar
+                vx0, vx1 = sx0 + 26, sx1 - 116
+                vgap = 18
+                vbw = (vx1 - vx0 - vgap * (len(rows) - 1)) / max(1, len(rows))
+                for idx_v, (_lbl, val_v, _ck, vtxt_v) in enumerate(rows):
+                    if u_in > 0.12:
+                        bcx = vx0 + idx_v * (vbw + vgap) + vbw / 2.0
+                        bh_v = int(round((sy1 - 26 - (sy0 + 44)) * (abs(val_v) / max(1e-6, mx)) * min(1.0, u_in)))
+                        texts.append(HK.T_(bcx, max(sy0 + 34, sy1 - 26 - bh_v - 10), vtxt_v, 24, fill=HK.GOLD_L, stroke=1))
                 top_row = max(rows, key=lambda r: r[1])
                 d.rectangle([sx1 - 102, sy0 + 34, sx1 - 12, sy1 - 14], fill="#0e2636", outline="#285c74")
                 texts.append(HK.T_(sx1 - 57, sy0 + 50, "最高项", 24, fill=(134, 212, 224), stroke=0))
@@ -858,16 +868,14 @@ def _render_console_v3(
         val, unit, disp, cap = _extract_metric_info(beat)
         _draw_console_frame(d, sx0, sy0, sx1, sy1, border_col="#f6b62c")
         _push_lines(texts, HK, 230, sy0 + 11, focus, 360, max_chars=16, max_lines=1, max_size=26, min_size=20, fill=HK.GOLD_L, stroke=1)
-        # Left gauge/donut calibrated strictly to real value!
+        # Left gauge/emblem calibrated strictly to real value (zero fabricated percentages!)
         if val is not None and unit in ("%", "％", "个百分点"):
             frac = max(0.05, min(1.0, val / 100.0))
             CK.gauge(d, 122, 146, 52, frac, u=u_in, theme="dark", color="gold", label="实测占比", value_text=disp[:8], width=7)
-        elif val is not None and val > 0:
-            # Show clean donut split representing real magnitude focus vs baseline (zero fake numbers)
-            parts_d = [(disp[:6], 72, "gold"), ("基准", 28, "blue")]
-            CK.donut(d, 122, 138, 46, parts_d, u=u_in, theme="dark", bg="#0a1c28", center_text=unit or "指标", center_size=12)
         else:
-            MK.draw_focus_box(d, 66, 94, 178, 182, u_in, fill="#50e8d0", w=2)
+            MK.draw_focus_box(d, 66, 94, 178, 182, u_in, fill="#f6b62c" if (val is not None and val > 0) else "#50e8d0", w=2)
+            texts.append(HK.T_(122, 126, unit or "核心指标", 28, fill=HK.GOLD_L, stroke=1))
+            texts.append(HK.T_(122, 156, (stamp_txt or "实测数据")[:6], 22, fill=(134, 212, 224), stroke=0))
         # Right giant 1080p digital counter
         shown = _rolling_metric_text(val, disp, unit, MK.seg(t, trigger, 0.52))
         num_sz = _fit_hk_size(shown, 224, 92, min_size=44)
@@ -928,8 +936,8 @@ def _render_console_v3(
         _push_lines(texts, HK, 345, 96, _clean(cmp.get("right_title") or "关键做法", 10), 166, max_chars=8, max_lines=1, max_size=32, min_size=22, fill=(198, 255, 222), stroke=1)
         _push_lines(texts, HK, 345, 138, _clean(cmp.get("right_body") or "", 24), 166, max_chars=9, max_lines=3, max_size=34, min_size=24, fill=HK.WHITE, stroke=1)
         texts.append(HK.T_(240, 128, "VS", 42, fill=HK.GOLD_L, stroke=2))
-        # Bottom stack_bar contrast indicator + verdict badge
-        CK.stack_bar(d, 46, 336, 190, 14, [(cmp.get("left_title", "A")[:5], 45, "red"), (cmp.get("right_title", "B")[:5], 55, "green")],
+        # Bottom balanced A/B contrast bar + verdict badge (neutral 50/50 split, zero invented ratios)
+        CK.stack_bar(d, 46, 336, 190, 14, [(cmp.get("left_title", "A")[:5], 50, "red"), (cmp.get("right_title", "B")[:5], 50, "green")],
                      u=u_trig, theme="dark", legend=False)
         verdict = _clean(cmp.get("verdict") or stamp_txt or "对比结论", 10)
         CK.delta_badge(d, 392, 197, verdict[:6], u=u_trig, theme="dark", color="gold", up=True)
@@ -1213,7 +1221,12 @@ def _render_quest_v3(
                 FK.resource_bar(d, 138, 22, res_items, lit=[t >= start + 0.15 + i * 0.2 for i in range(len(res_items))],
                                 cell_w=104, h=24, gap=4, u=u_in)
                 hbar_items = [(lbl[:6], val, ckey) for lbl, val, ckey, _ in rows]
-                CK.hbar(d, 38, 76, 440, hbar_items, u=u_in, row_h=28, label_w=96, val_w=64, theme="light", unit="", fmt="{:.0f}", bar_h=13)
+                CK.hbar(d, 38, 76, 440, hbar_items, u=u_in, row_h=28, label_w=96, val_w=70, theme="light", unit="", fmt="{:.0f}", bar_h=13)
+                for idx_q, (_, _, _, vtxt_q) in enumerate(rows):
+                    if any(ord(c) > 127 or c in "%％" for c in vtxt_q):
+                        cy_q = 76 + idx_q * 28 + 13
+                        d.rectangle([440 - 68, cy_q - 7, 442, cy_q + 7], fill="#d4bf94")
+                        texts.append(HK.T_(438, cy_q, vtxt_q, 24, fill=HK.INK, stroke=0, anchor="rm"))
         else:
             val, unit, disp, cap = _extract_metric_info(beat)
             FK.resource_bar(d, 152, 24, [(focus[:4], disp[:7]), ("重点", (stamp_txt or "核心")[:5])],

@@ -406,3 +406,80 @@ def test_cover_http_400_persistent_moderation_surfaces_specific_diagnostic(tmp_p
     err = str(exc_info.value)
     assert '触发上游内容安全审核' in err
     assert '已自动精简提示词仍被拦截' in err
+
+
+def test_cover_connect_timeout_rotates_proxy_and_direct_with_fresh_http1_clients(tmp_path, monkeypatch):
+    cfg = {'base_url': 'https://images.example/v1', 'model': 'gpt-image-2.6-sunburst', 'api_key_encrypted': 'k-secret'}
+    monkeypatch.setattr(video_covers, '_ensure_public_host', lambda _url: None)
+    monkeypatch.setattr(video_covers, 'system_proxy_url', lambda _url: 'http://127.0.0.1:1082')
+    monkeypatch.setattr(video_covers.time, 'sleep', lambda _sec: None)
+
+    seen_routes: list[tuple[str | None, float]] = []
+
+    class _FakeClient:
+        def __init__(self, *, timeout, proxy=None, http2=True, **_kwargs):
+            assert http2 is False
+            self.proxy = proxy
+            self.connect_t = timeout.connect
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            seen_routes.append((self.proxy, self.connect_t))
+            # Attempt 1 (proxy) stalls on TLS handshake; Attempt 2 (direct) hits ProxyError; Attempt 3 (proxy fresh) succeeds!
+            if len(seen_routes) == 1:
+                raise httpx.ConnectTimeout('TLS handshake timed out')
+            if len(seen_routes) == 2:
+                raise httpx.ConnectError('direct route reset')
+            return _png_response(json['size'])
+
+    monkeypatch.setattr(video_covers, '_make_cover_client', lambda **kw: _FakeClient(http2=False, **kw))
+
+    video_covers.generate(
+        tmp_path, cfg, _PlainSecrets(), '居民养老险付款前要对什么', '核对入口、参保人与金额。', formats=('portrait',),
+    )
+
+    # Initial outer client is never used for post when transport is None; 3 fresh attempts alternate proxy -> direct -> proxy
+    assert seen_routes == [
+        ('http://127.0.0.1:1082', 15.0),
+        (None, 15.0),
+        ('http://127.0.0.1:1082', 25.0),
+    ]
+    assert (tmp_path / 'cover-portrait.png').is_file()
+
+
+def test_cover_persistent_connect_timeout_surfaces_proxy_actionable_hint(tmp_path, monkeypatch):
+    cfg = {'base_url': 'https://images.example/v1', 'model': 'gpt-image-2.6-sunburst', 'api_key_encrypted': 'k-secret'}
+    monkeypatch.setattr(video_covers, '_ensure_public_host', lambda _url: None)
+    monkeypatch.setattr(video_covers, 'system_proxy_url', lambda _url: 'http://127.0.0.1:1082')
+    monkeypatch.setattr(video_covers.time, 'sleep', lambda _sec: None)
+
+    attempts = []
+
+    class _AlwaysTimeoutClient:
+        def __init__(self, *, timeout, proxy=None, **_kwargs):
+            self.proxy = proxy
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            attempts.append(self.proxy)
+            raise httpx.ConnectTimeout('TLS handshake timed out')
+
+    monkeypatch.setattr(video_covers, '_make_cover_client', lambda **kw: _AlwaysTimeoutClient(**kw))
+
+    with pytest.raises(video_covers.IntegrationError) as exc_info:
+        video_covers.generate(
+            tmp_path, cfg, _PlainSecrets(), '测试标题', '测试正文', formats=('portrait',),
+        )
+    assert attempts == ['http://127.0.0.1:1082', None, 'http://127.0.0.1:1082', None]
+    msg = str(exc_info.value)
+    assert 'ConnectTimeout' in msg and '轮换链路' in msg and '重试生成高清封面' in msg
