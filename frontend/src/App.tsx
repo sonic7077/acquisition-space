@@ -278,6 +278,7 @@ export default function App() {
     [collapsed, setCollapsed] = useState(false),
     [execInfo, setExecInfo] = useState<Row | null>(null),
     [execOpen, setExecOpen] = useState(false),
+    [execViewScope, setExecViewScope] = useState<"mine" | "all">("mine"),
     [deployOpen, setDeployOpen] = useState(false),
     [tourOpen, setTourOpen] = useState(false),
     tourOpenRef = useRef(false),
@@ -1032,9 +1033,29 @@ export default function App() {
             {canManageAccounts && (() => {
               const execNodes: Row[] = execInfo?.nodes || [];
               const localMatched = localNodeState.localNode;
-              const localProbeId = localNodeState.localProbe?.node_id || null;
-              const onlineCount = execNodes.filter((n) => n.status === "online").length;
-              const runningCount = execNodes.reduce(
+              const matchedViaRelay = localNodeState.matchedViaServerRelay;
+              const localNodeId = localMatched?.id || localNodeState.localProbe?.node_id || null;
+              const ownExecNodes = execNodes.filter(
+                (n) => n.owner_user_id === me.id || (localNodeId && n.id === localNodeId),
+              );
+              const hasOtherTeamNodes = me.role === "admin" && execNodes.length > ownExecNodes.length;
+              const scopedExecNodes =
+                hasOtherTeamNodes && execViewScope === "mine" ? ownExecNodes : execNodes;
+              const sortedPopoverNodes = [...scopedExecNodes].sort((a, b) => {
+                const aLocal = localNodeId && a.id === localNodeId ? 0 : 1;
+                const bLocal = localNodeId && b.id === localNodeId ? 0 : 1;
+                if (aLocal !== bLocal) return aLocal - bLocal;
+                const aMine = a.owner_user_id === me.id ? 0 : 1;
+                const bMine = b.owner_user_id === me.id ? 0 : 1;
+                if (aMine !== bMine) return aMine - bMine;
+                const aOn = a.status === "online" || a.status === "mcp_error" ? 0 : 1;
+                const bOn = b.status === "online" || b.status === "mcp_error" ? 0 : 1;
+                if (aOn !== bOn) return aOn - bOn;
+                return (a.is_default ? 0 : 1) - (b.is_default ? 0 : 1);
+              });
+              const scopedOnlineCount = scopedExecNodes.filter((n) => n.status === "online").length;
+              const runningSourceNodes = localMatched ? [localMatched] : ownExecNodes;
+              const runningCount = runningSourceNodes.reduce(
                 (sum, n) => sum + Number(n.queued_commands || 0) + Number(n.running_commands || 0),
                 0,
               );
@@ -1045,7 +1066,9 @@ export default function App() {
               const isPortConflict = localNodeState.status === "local_port_conflict";
               const isNoLocal = localNodeState.status === "no_local_node";
               const pillName = isLocalReady
-                ? "本机在线"
+                ? matchedViaRelay
+                  ? "在线"
+                  : "本机在线"
                 : localMatched
                   ? "本机执行端"
                   : isPortConflict
@@ -1077,11 +1100,10 @@ export default function App() {
                 : isLocalMcpErr || isLocalUnpaired || isPortConflict || isInstalledStopped
                   ? "offline"
                   : "idle";
+              // Only prompt topbar upgrade when THIS matched local node actually needs an upgrade.
+              // Never hijack the topbar CTA with another teammate's or offline legacy machine.
               const upgradeTargetNode: Row | null =
-                (localMatched && localMatched.upgrade_available ? localMatched : null) ||
-                execNodes.find((n) => n.upgrade_available && n.status === "online") ||
-                execNodes.find((n) => n.upgrade_available) ||
-                null;
+                localMatched && localMatched.upgrade_available ? localMatched : null;
               const hasUpgrade = Boolean(upgradeTargetNode);
               const latestAgentVer = String(
                 execInfo?.latest_agent_version || upgradeTargetNode?.latest_agent_version || "",
@@ -1143,7 +1165,21 @@ export default function App() {
                         <div>
                           <strong>本机发布执行端状态</strong>
                           <small className="muted">
-                            用户多节点 · {isLocalReady ? "当前本机已就绪" : isPortConflict ? "本机端口被占用" : isInstalledStopped ? "已安装但服务未启动" : isNoLocal ? "当前电脑未部署" : isLocalUnpaired ? "当前电脑待配对" : "本机发布端异常"} · 在线 {onlineCount}/{execNodes.length}
+                            {isLocalReady
+                              ? matchedViaRelay
+                                ? "已通过服务端心跳确认在线"
+                                : "当前本机已就绪"
+                              : isPortConflict
+                                ? "本机端口被占用"
+                                : isInstalledStopped
+                                  ? "已安装但服务未启动"
+                                  : isNoLocal
+                                    ? "当前电脑未部署"
+                                    : isLocalUnpaired
+                                      ? "当前电脑待配对"
+                                      : "本机发布端异常"}{" "}
+                            · {hasOtherTeamNodes && execViewScope === "all" ? "团队在线" : "我的设备在线"}{" "}
+                            {scopedOnlineCount}/{scopedExecNodes.length}
                           </small>
                         </div>
                         <button
@@ -1154,6 +1190,28 @@ export default function App() {
                           关闭
                         </button>
                       </div>
+                      {hasOtherTeamNodes && (
+                        <div style={{ padding: "6px 12px 2px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <div className="mode-switcher" role="group" aria-label="顶栏设备筛选">
+                            <button
+                              type="button"
+                              className={"mode-pill" + (execViewScope === "mine" ? " active" : "")}
+                              style={{ fontSize: 11.5, padding: "3px 8px" }}
+                              onClick={() => setExecViewScope("mine")}
+                            >
+                              我的设备 ({ownExecNodes.length})
+                            </button>
+                            <button
+                              type="button"
+                              className={"mode-pill" + (execViewScope === "all" ? " active" : "")}
+                              style={{ fontSize: 11.5, padding: "3px 8px" }}
+                              onClick={() => setExecViewScope("all")}
+                            >
+                              全部团队 ({execNodes.length})
+                            </button>
+                          </div>
+                        </div>
+                      )}
                       {hasUpgrade && upgradeTargetNode && (
                         <div className="exec-popover-upgrade-banner">
                           <div style={{ minWidth: 0 }}>
@@ -1202,8 +1260,8 @@ export default function App() {
                         </div>
                       )}
                       <div className="exec-popover-list">
-                        {execNodes.length > 0 ? (
-                          execNodes.map((n: Row) => (
+                        {sortedPopoverNodes.length > 0 ? (
+                          sortedPopoverNodes.map((n: Row) => (
                             <div className="exec-popover-node" key={n.id}>
                               <div className="exec-popover-node-main">
                                 <span
@@ -1214,12 +1272,15 @@ export default function App() {
                                 <div>
                                   <div className="exec-node-name">
                                     <strong>{n.name}</strong>
-                                    {localProbeId && n.id === localProbeId && (
+                                    {localNodeId && n.id === localNodeId && (
                                       <span className="badge good">当前本机</span>
                                     )}
                                     {n.is_default && <span className="badge">默认定时</span>}
-                                    {n.owner_user_id === me.id && (!localProbeId || n.id !== localProbeId) && (
+                                    {n.owner_user_id === me.id && (!localNodeId || n.id !== localNodeId) && (
                                       <span className="badge">我的设备</span>
+                                    )}
+                                    {n.owner_user_id !== me.id && n.owner_name && (
+                                      <span className="badge">{n.owner_name}</span>
                                     )}
                                     {n.upgrade_available && <span className="badge warn">可升级</span>}
                                   </div>

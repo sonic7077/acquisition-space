@@ -905,30 +905,59 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
                   data-testid="deploy-server-relay-notice"
                   style={{
                     display: "grid",
-                    gap: 8,
-                    padding: "10px 12px",
-                    borderRadius: 8,
-                    border: "1px solid #93c5fd",
-                    background: "#eff6ff",
+                    gap: 10,
+                    padding: "14px 16px",
+                    borderRadius: 12,
+                    border: "2px solid #2563eb",
+                    borderLeft: "6px solid #1d4ed8",
+                    background: "linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%)",
+                    boxShadow: "0 6px 18px rgba(37, 99, 235, 0.16)",
                     color: "#1e3a8a",
                     fontSize: 13,
                   }}
                 >
-                  <span>
-                    当前通过非 HTTPS 公网地址访问，浏览器会拦截直连本机 <code>127.0.0.1</code>，已自动切换为
-                    <strong>服务端心跳检测模式</strong>（无需修改 Chrome 配置）。完成上方安装包安装后，点击下方按钮一键配对：
-                  </span>
+                  <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                    <strong style={{ fontSize: 14 }}>
+                      安装完成后，请点击下方按钮确认连接并配对本机
+                    </strong>
+                    <span
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 700,
+                        background: "#1d4ed8",
+                        color: "#ffffff",
+                        padding: "2px 7px",
+                        borderRadius: 999,
+                      }}
+                    >
+                      测试环境必点步骤
+                    </span>
+                  </div>
                   <div className="button-row" style={{ flexWrap: "wrap" }}>
                     <button
                       type="button"
                       className="primary"
                       disabled={pairingBusy}
                       onClick={triggerProtocolPair}
+                      style={{
+                        fontSize: 14.5,
+                        fontWeight: 700,
+                        padding: "11px 20px",
+                        borderRadius: 9,
+                        boxShadow: "0 4px 12px rgba(37, 99, 235, 0.32)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 7,
+                      }}
                     >
-                      <ExternalLink size={13} />
-                      {pairingBusy ? "正在唤起本机…" : "已安装完成？一键唤起本机执行端配对"}
+                      <ExternalLink size={16} />
+                      {pairingBusy ? "正在唤起本机执行端…" : "安装完成后点此连接并配对本机"}
                     </button>
                   </div>
+                  <small style={{ color: "#1d4ed8", lineHeight: 1.5 }}>
+                    说明：仅当前<strong>非 HTTPS 测试地址</strong>因浏览器安全限制无法直连本机，需要点击此按钮（浏览器弹出提示时点「打开」即可）完成连接；
+                    <strong>线上 HTTPS 环境会自动识别并配对，无需点击此按钮</strong>。
+                  </small>
                 </div>
               ) : (
                 <div style={{ display: "grid", gap: 8 }}>

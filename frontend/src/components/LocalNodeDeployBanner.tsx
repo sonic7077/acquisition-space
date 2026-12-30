@@ -15,6 +15,7 @@ import {
   type Row,
 } from "../api";
 import { type Ctx } from "../context";
+import { isInsecurePublicHttp } from "../utils/agentDualMode";
 import { Modal } from "./ui";
 import AgentDeployModal from "./AgentDeployModal";
 import VcatOnboardingCard from "./VcatOnboardingCard";
@@ -32,6 +33,7 @@ export type LocalNodeStatusResult = {
   status: LocalNodeAvailability;
   localProbe: LocalAgentHealthProbe | null;
   localNode: Row | null;
+  matchedViaServerRelay: boolean;
   ownActiveNodes: Row[];
   otherOnlineNodesCount: number;
   rememberedHint: RememberedLocalAgentHint | null;
@@ -133,14 +135,32 @@ export function useLocalNodeStatus(
         localProbe.paired &&
         isDifferentServerOrigin(localProbe.server_url),
     );
-    const matchedLocal =
+    const loopbackMatchedLocal =
       localProbe?.reachable && !foreignServer && localProbe.paired && localProbe.node_id
         ? visibleActiveNodes.find((n) => n.id === localProbe.node_id) || null
         : null;
+    const hint = getRememberedLocalAgentHint();
+    const insecureHttp = isInsecurePublicHttp();
+    const ownOnlineOrMcpErrNodes = ownActiveNodes.filter(
+      (n) => n.agent_online === true || n.status === "online" || n.status === "mcp_error",
+    );
+    // On non-HTTPS public addresses (where Chrome PNA blocks 127.0.0.1 loopback),
+    // fall back to the current user's active online server node instead of falsely reporting "服务未启动".
+    const serverFallbackLocal: Row | null =
+      !localProbe?.reachable && insecureHttp && ownOnlineOrMcpErrNodes.length > 0
+        ? (hint?.last_node_id &&
+            ownOnlineOrMcpErrNodes.find((n) => n.id === hint.last_node_id)) ||
+          ownOnlineOrMcpErrNodes.find((n) => n.status === "online" && n.is_default) ||
+          ownOnlineOrMcpErrNodes.find((n) => n.status === "online") ||
+          ownOnlineOrMcpErrNodes.find((n) => n.is_default) ||
+          ownOnlineOrMcpErrNodes[0] ||
+          null
+        : null;
+    const matchedLocal = loopbackMatchedLocal || serverFallbackLocal;
+    const matchedViaServerRelay = Boolean(!loopbackMatchedLocal && serverFallbackLocal);
     const otherOnlineNodesCount = ownActiveNodes.filter(
       (n) => n.status === "online" && n.id !== matchedLocal?.id,
     ).length;
-    const hint = getRememberedLocalAgentHint();
     const preferredPort = Number(
       matchedLocal?.local_port ||
         localProbe?.local_port ||
@@ -153,20 +173,28 @@ export function useLocalNodeStatus(
     if (!localProbe) {
       status = "checking";
     } else if (!localProbe.reachable) {
-      const likelyInstalledHere = Boolean(
-        hint?.installed ||
-          visibleActiveNodes.some((n) => n.status !== "online") ||
-          (visibleActiveNodes.length > 0 && otherOnlineNodesCount === 0),
-      );
-      status = likelyInstalledHere ? "local_installed_stopped" : "no_local_node";
+      if (serverFallbackLocal) {
+        status =
+          serverFallbackLocal.status === "mcp_error" || serverFallbackLocal.mcp_online === false
+            ? "local_mcp_error"
+            : "local_ready";
+      } else {
+        // Only consider THIS user's own nodes & local install hint; never let teammates' offline nodes
+        // falsely mark the current computer as "本机服务未启动".
+        const likelyInstalledHere = Boolean(
+          hint?.installed ||
+            (ownActiveNodes.length > 0 && otherOnlineNodesCount === 0),
+        );
+        status = likelyInstalledHere ? "local_installed_stopped" : "no_local_node";
+      }
     } else if (foreignServer) {
       status = "local_port_conflict";
     } else if (!localProbe.paired || !localProbe.node_id) {
       status = "local_unpaired";
-    } else if (nodesInfo && !matchedLocal) {
+    } else if (nodesInfo && !loopbackMatchedLocal) {
       // Running locally with a stale/revoked or other-user node_id
       status = "local_unpaired";
-    } else if (!localProbe.mcp_ready || matchedLocal?.status === "mcp_error") {
+    } else if (!localProbe.mcp_ready || loopbackMatchedLocal?.status === "mcp_error") {
       status = "local_mcp_error";
     } else {
       status = "local_ready";
@@ -176,6 +204,7 @@ export function useLocalNodeStatus(
       status,
       localProbe,
       localNode: matchedLocal,
+      matchedViaServerRelay,
       ownActiveNodes,
       otherOnlineNodesCount,
       rememberedHint: hint,
