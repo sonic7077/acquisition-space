@@ -14,7 +14,7 @@ import {
   ChevronRight,
   Compass,
   FileCheck2,
-  Flame,
+  FolderArchive,
   Layers,
   MessageSquareText,
   PieChart,
@@ -49,7 +49,7 @@ type CardId =
   | "funnel_dist"
   | "followup_eff"
   | "renewal_wave"
-  | "acq_bridge";
+  | "archive_assets";
 
 const PERIOD_OPTIONS: { key: PeriodKey; label: string; spans: { value: number; label: string }[] }[] = [
   {
@@ -94,7 +94,7 @@ const DEFAULT_CARD_KINDS: Record<CardId, ChartKind> = {
   funnel_dist: "bar",
   followup_eff: "line",
   renewal_wave: "bar",
-  acq_bridge: "line",
+  archive_assets: "pie",
 };
 
 const KPI_STYLE: Record<string, { color: string; light: string; soft: string; grad: string; Icon: typeof Users }> = {
@@ -138,7 +138,7 @@ const KPI_STYLE: Record<string, { color: string; light: string; soft: string; gr
     light: "#38bdf8",
     soft: "#e6f8fd",
     grad: "linear-gradient(90deg, #06b6d4, #0e7490)",
-    Icon: Flame,
+    Icon: FolderArchive,
   },
 };
 
@@ -184,7 +184,7 @@ export default function CrmAnalytics(c: Ctx) {
   const [premiumView, setPremiumView] = useState<"category" | "trend">("category");
   const [funnelView, setFunnelView] = useState<"deal" | "level" | "proposal">("deal");
   const [renewalView, setRenewalView] = useState<"premium" | "count" | "status">("premium");
-  const [acqView, setAcqView] = useState<"trend" | "platform">("trend");
+  const [archiveView, setArchiveView] = useState<"files" | "type" | "trend">("files");
 
   const [data, setData] = useState<Row | null>(null);
   const [loading, setLoading] = useState(true);
@@ -234,7 +234,7 @@ export default function CrmAnalytics(c: Ctx) {
         funnel_dist: mode,
         followup_eff: mode,
         renewal_wave: mode,
-        acq_bridge: mode,
+        archive_assets: mode,
       });
     }
   };
@@ -256,7 +256,7 @@ export default function CrmAnalytics(c: Ctx) {
   const topCustomers: Row[] = data?.top_customers || [];
   const rangeInfo: Row = data?.range || {};
 
-  // 1. Core Trend Series
+  // 1. Core Trend Series (pure CRM customer metrics)
   const coreTrendSeries: ChartSeries[] = useMemo(
     () => [
       {
@@ -265,6 +265,14 @@ export default function CrmAnalytics(c: Ctx) {
         color: "#0d9488",
         colorLight: "#2dd4bf",
         values: seriesObj.customers_new || [],
+        unit: "位",
+      },
+      {
+        key: "customers_active",
+        label: "活跃互动客户",
+        color: "#7c3aed",
+        colorLight: "#a78bfa",
+        values: seriesObj.customers_active || [],
         unit: "位",
       },
       {
@@ -282,16 +290,6 @@ export default function CrmAnalytics(c: Ctx) {
         colorLight: "#fbbf24",
         values: seriesObj.policies_count || [],
         unit: "单",
-      },
-      {
-        key: "drafts_posts",
-        label: "公域内容产出",
-        color: "#7c3aed",
-        colorLight: "#a78bfa",
-        values: (seriesObj.drafts_count || []).map(
-          (v: number, i: number) => Number(v || 0) + Number((seriesObj.published_posts_count || [])[i] || 0),
-        ),
-        unit: "篇",
       },
     ],
     [seriesObj],
@@ -421,56 +419,58 @@ export default function CrmAnalytics(c: Ctx) {
     };
   }, [renewalView, renewals, policyStatusList]);
 
-  // 7. Acquisition -> CRM Bridge
-  const platformList: Row[] = (breakdowns.content_platform?.[scope] || []) as Row[];
-  const acqCart = useMemo(() => {
-    if (acqView === "platform") {
+  // 7. Pure CRM Customer Archive & Type Distribution
+  const fileCategoryList: Row[] = (breakdowns.file_category?.[scope] || []) as Row[];
+  const customerTypeList: Row[] = (breakdowns.customer_type?.[scope] || []) as Row[];
+  const archiveCart = useMemo(() => {
+    if (archiveView === "files") {
       return {
-        ...breakdownToCartesian(platformList, "内容与发布数", "#0284c7", "#38bdf8", false, "条"),
-        pie: breakdownToPie(platformList),
+        ...breakdownToCartesian(fileCategoryList, "归档原件数", "#0284c7", "#38bdf8", false, "份"),
+        pie: breakdownToPie(fileCategoryList),
+        unit: "份",
       };
     }
-    const acqSeries: ChartSeries[] = [
+    if (archiveView === "type") {
+      return {
+        ...breakdownToCartesian(customerTypeList, "客户数", "#0d9488", "#2dd4bf", false, "位"),
+        pie: breakdownToPie(customerTypeList),
+        unit: "位",
+      };
+    }
+    const syncSeries: ChartSeries[] = [
       {
-        key: "materials",
-        label: "采集选题",
+        key: "files_count",
+        label: "归档原件",
         color: "#0284c7",
         colorLight: "#38bdf8",
-        values: seriesObj.materials_count || [],
-        unit: "条",
+        values: seriesObj.files_count || [],
+        unit: "份",
       },
       {
-        key: "leads_eff",
-        label: "有效客户线索",
+        key: "sync_runs_count",
+        label: "微信同步批次",
         color: "#0d9488",
         colorLight: "#2dd4bf",
-        values: seriesObj.leads_effective_count || [],
-        unit: "条",
+        values: seriesObj.sync_runs_count || [],
+        unit: "次",
       },
       {
-        key: "drafts",
-        label: "AI 成稿",
+        key: "customers_active",
+        label: "活跃互动客户",
         color: "#7c3aed",
         colorLight: "#a78bfa",
-        values: seriesObj.drafts_count || [],
-        unit: "篇",
-      },
-      {
-        key: "posts",
-        label: "多平台发布",
-        color: "#d97706",
-        colorLight: "#fbbf24",
-        values: seriesObj.published_posts_count || [],
-        unit: "篇",
+        values: seriesObj.customers_active || [],
+        unit: "位",
       },
     ];
     return {
       labels: bucketLabels,
       fullLabels: bucketFullLabels,
-      series: acqSeries,
+      series: syncSeries,
       pie: undefined,
+      unit: "",
     };
-  }, [acqView, platformList, seriesObj, bucketLabels, bucketFullLabels]);
+  }, [archiveView, fileCategoryList, customerTypeList, seriesObj, bucketLabels, bucketFullLabels]);
 
   return (
     <div className="crm-an-page">
@@ -480,12 +480,12 @@ export default function CrmAnalytics(c: Ctx) {
           <div className="crm-an-hero-title-group">
             <span className="crm-an-live-pill">
               <span className="crm-an-live-dot" />
-              CRM 经营驾驶舱 · 双系统全域数据实时聚合
+              CRM 经营驾驶舱 · 客户经营全维数据实时聚合
               {data?.generated_at ? ` · 更新于 ${String(data.generated_at).slice(11, 16)}` : ""}
             </span>
-            <h2>经营看板 · 全周期业绩与客户资产洞察</h2>
+            <h2>经营看板 · 全周期客户资产与业绩洞察</h2>
             <p>
-              自由切换按日 / 按月 / 按季 / 按年周期，全局或单卡随时在折线图、柱状图与饼图之间丝滑切换。
+              聚焦当前账号客户档案、跟进转化、家庭保单与资料沉淀；支持按日 / 按月 / 按季 / 按年切换，全局或单卡自由切换折线图、柱状图与饼图。
             </p>
           </div>
 
@@ -730,8 +730,8 @@ export default function CrmAnalytics(c: Ctx) {
                   <Activity size={17} />
                 </span>
                 <div className="crm-an-card-titles">
-                  <h3>全域经营核心趋势总览</h3>
-                  <p>同屏联动观察新增客户、有效跟进、保单转化与公域内容产出（点击下方图例可隐藏/对比单项指标）</p>
+                  <h3>客户经营核心趋势总览</h3>
+                  <p>同屏联动观察新增客户、活跃互动客户、有效跟进与保单转化（点击下方图例可隐藏/对比单项指标）</p>
                 </div>
               </div>
               <div className="crm-an-card-tools">
@@ -981,51 +981,61 @@ export default function CrmAnalytics(c: Ctx) {
             />
           </article>
 
-          {/* Chart 7: Acquisition Space -> CRM Lead Bridge */}
+          {/* Chart 7: Customer Archive & Segment Structure (pure CRM) */}
           <article className="crm-an-card crm-an-span-6">
             <div className="crm-an-card-head">
               <div className="crm-an-card-title-row">
                 <span className="crm-an-card-badge cyan">
-                  <Flame size={17} />
+                  <FolderArchive size={17} />
                 </span>
                 <div className="crm-an-card-titles">
-                  <h3>公域获客与私域线索联动</h3>
-                  <p>打通「获客空间」选题、评论有效线索、AI 成稿与多平台发布表现</p>
+                  <h3>客户资料沉淀与客群结构</h3>
+                  <p>查看客户归档原件分类、新老客结构以及微信同步与客户活跃节奏</p>
                 </div>
               </div>
               <div className="crm-an-card-tools">
                 <div className="crm-an-subtabs">
                   <button
                     type="button"
-                    className={acqView === "trend" ? "active" : ""}
-                    onClick={() => setAcqView("trend")}
+                    className={archiveView === "files" ? "active" : ""}
+                    onClick={() => setArchiveView("files")}
                   >
-                    时间趋势
+                    归档分类
                   </button>
                   <button
                     type="button"
-                    className={acqView === "platform" ? "active" : ""}
-                    onClick={() => setAcqView("platform")}
+                    className={archiveView === "type" ? "active" : ""}
+                    onClick={() => setArchiveView("type")}
                   >
-                    平台分布
+                    新老客
+                  </button>
+                  <button
+                    type="button"
+                    className={archiveView === "trend" ? "active" : ""}
+                    onClick={() => setArchiveView("trend")}
+                  >
+                    同步节奏
                   </button>
                 </div>
                 <ChartKindToggle
                   compact
-                  value={cardKinds.acq_bridge}
-                  onChange={(k) => setOneCardKind("acq_bridge", k)}
+                  value={cardKinds.archive_assets}
+                  onChange={(k) => setOneCardKind("archive_assets", k)}
                 />
               </div>
             </div>
             <CrmChartStage
-              chartKind={cardKinds.acq_bridge}
-              labels={acqCart.labels}
-              fullLabels={acqCart.fullLabels}
-              series={acqCart.series}
-              pieData={acqCart.pie}
-              pieCenterLabel={acqView === "platform" ? "平台内容占比" : "获客漏斗占比"}
+              chartKind={cardKinds.archive_assets}
+              labels={archiveCart.labels}
+              fullLabels={archiveCart.fullLabels}
+              series={archiveCart.series}
+              pieData={archiveCart.pie}
+              pieCenterLabel={
+                archiveView === "files" ? "归档原件构成" : archiveView === "type" ? "新老客占比" : "资料与同步活跃"
+              }
+              unit={archiveCart.unit}
               height={265}
-              emptyText="当前周期暂无公域获客数据"
+              emptyText="当前周期暂无客户资料归档数据"
             />
           </article>
 
@@ -1113,13 +1123,13 @@ export default function CrmAnalytics(c: Ctx) {
               </div>
               <div className="crm-an-insight-box">
                 <header>
-                  <span>公域流量与私域沉淀联动</span>
-                  <span className="crm-chip teal">有效线索 {health.effective_leads_total ?? 0} 条</span>
+                  <span>客户档案沉淀与活跃度</span>
+                  <span className="crm-chip teal">本期活跃率 {health.active_customer_rate ?? 0}%</span>
                 </header>
                 <p>
                   已累计沉淀 <strong>{health.kb_archive_docs ?? 0}</strong> 份客户知识库文档与{" "}
-                  <strong>{health.crm_files_total ?? 0}</strong> 份客户归档原件，本期客户活跃度{" "}
-                  <strong>{health.active_customer_rate ?? 0}%</strong>，建议持续将高意向评论线索转入私域打标签同步。
+                  <strong>{health.crm_files_total ?? 0}</strong> 份客户归档原件，平均跟进密度{" "}
+                  <strong>{health.avg_followups_per_customer ?? 0} 次/客</strong>，建议持续对高意向客户完善体检与保单建档。
                 </p>
               </div>
               <div className="crm-an-quick-links">

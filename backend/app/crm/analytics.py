@@ -1,4 +1,4 @@
-"""Executive CRM & cross-system business operations analytics engine."""
+"""Executive CRM business operations analytics engine (pure CRM customer domain)."""
 from __future__ import annotations
 
 from calendar import monthrange
@@ -6,12 +6,9 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
-
-from ..db import PublishedPost, Record, business_today, live_record
+from ..db import business_today
 from ..knowledge import shared_documents
 from ..knowledge_categories import is_customer_category
-from ..security import can_ip, can_record
 from .service import (
     CUSTOMER_SOURCES,
     DEAL_STATUSES,
@@ -21,6 +18,26 @@ from .service import (
     local_now_seconds,
     normalize_follow_grade,
     visible_crm,
+)
+
+_CRM_FILE_CATEGORY_LABEL = {
+    'medical_report': '体检与病历',
+    'policy': '家庭保单',
+    'proposal': '保障方案',
+    'wechat_zip_inner': '压缩包解析原件',
+    'wechat_image': '微信往来图片',
+    'wechat_file': '微信往来文档',
+    'local_sync': '本地同步文件',
+}
+_CRM_FILE_CATEGORY_ORDER = (
+    '体检与病历',
+    '家庭保单',
+    '保障方案',
+    '压缩包解析原件',
+    '微信往来图片',
+    '微信往来文档',
+    '本地同步文件',
+    '其他归档资料',
 )
 
 SHANGHAI_TZ = ZoneInfo('Asia/Shanghai')
@@ -206,11 +223,6 @@ def _delta_pct(cur: float, prev: float) -> float | None:
     return round(((cur - prev) / prev) * 100.0, 1)
 
 
-def _visible_records(db, user, kind: str) -> list[Record]:
-    rows = db.scalars(select(Record).where(Record.kind == kind))
-    return [r for r in rows if live_record(r, kind) and can_record(db, user, r)]
-
-
 def _normalize_source(raw: Any) -> str:
     src = str(raw or '').strip()
     if not src or src == '微信私域':
@@ -218,25 +230,9 @@ def _normalize_source(raw: Any) -> str:
     return src
 
 
-def _normalize_platform(raw: Any) -> str:
-    val = str(raw or '').strip()
-    low = val.lower()
-    mapping = {
-        'douyin': '抖音',
-        '抖音': '抖音',
-        'xiaohongshu': '小红书',
-        'xhs': '小红书',
-        '小红书': '小红书',
-        'wechat': '公众号',
-        'gzh': '公众号',
-        '公众号': '公众号',
-        'channels': '视频号',
-        'shipinhao': '视频号',
-        '视频号': '视频号',
-        'moments': '朋友圈',
-        '朋友圈': '朋友圈',
-    }
-    return mapping.get(low, val or '其他平台')
+def _normalize_file_category(raw: Any) -> str:
+    key = str(raw or '').strip()
+    return _CRM_FILE_CATEGORY_LABEL.get(key, '其他归档资料')
 
 
 def _safe_float(val: Any) -> float:
@@ -285,7 +281,7 @@ def build_crm_analytics(
     span: int | None = None,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """Aggregate real-time CRM + acquisition business metrics across day/month/quarter/year buckets."""
+    """Aggregate real-time CRM customer business metrics across day/month/quarter/year buckets."""
     db.info.setdefault('_perm_memo', {'ip': {}, 'owner': {}})
     period_clean = period if period in VALID_PERIODS else 'month'
     lo, hi = SPAN_BOUNDS_BY_PERIOD[period_clean]
@@ -314,7 +310,7 @@ def build_crm_analytics(
     def _in_prev(d: date | None) -> bool:
         return d is not None and prev_start <= d <= prev_end
 
-    # Load visible CRM records
+    # Load visible CRM records (strictly scoped to CRM customer domain)
     customers = visible_crm(db, user, 'crm_customer')
     followups = visible_crm(db, user, 'crm_followup')
     policies = visible_crm(db, user, 'crm_policy')
@@ -322,16 +318,6 @@ def build_crm_analytics(
     medical_reports = visible_crm(db, user, 'crm_medical_report')
     crm_files = visible_crm(db, user, 'crm_file')
     sync_runs = visible_crm(db, user, 'crm_wechat_sync_run')
-
-    # Load visible Acquisition records (cross-system business bridge)
-    drafts = _visible_records(db, user, 'drafts')
-    materials = _visible_records(db, user, 'materials')
-    leads = _visible_records(db, user, 'leads')
-    raw_posts = list(db.scalars(select(PublishedPost)))
-    published_posts = [
-        p for p in raw_posts
-        if (user.role == 'admin') or (p.ip_id and can_ip(db, user, p.ip_id))
-    ]
     customer_kb_docs = [
         d for d in shared_documents(db, user)
         if is_customer_category((d.payload or {}).get('category_id'), (d.payload or {}).get('category_path'))
@@ -349,10 +335,6 @@ def build_crm_analytics(
     s_med_count = _zeros_int()
     s_files_count = _zeros_int()
     s_sync_runs = _zeros_int()
-    s_materials = _zeros_int()
-    s_leads_eff = _zeros_int()
-    s_drafts = _zeros_int()
-    s_posts = _zeros_int()
 
     # Period vs prev totals for KPI deltas
     cur_cust_new = prev_cust_new = 0
@@ -360,7 +342,7 @@ def build_crm_analytics(
     cur_pol = prev_pol = 0
     cur_prem = prev_prem = 0.0
     cur_deliv = prev_deliv = 0
-    cur_acq = prev_acq = 0
+    cur_files = prev_files = 0
 
     # Breakdowns (period & all)
     src_cur: dict[str, float] = {}
@@ -381,8 +363,8 @@ def build_crm_analytics(
     pol_status_all: dict[str, float] = {}
     fu_chan_cur: dict[str, float] = {}
     fu_chan_all: dict[str, float] = {}
-    platform_cur: dict[str, float] = {}
-    platform_all: dict[str, float] = {}
+    file_cat_cur: dict[str, float] = {}
+    file_cat_all: dict[str, float] = {}
 
     # Per-customer rollup for top customer leaderboard
     cust_rollup: dict[str, dict[str, Any]] = {}
@@ -578,11 +560,18 @@ def build_crm_analytics(
             prev_deliv += 1
 
     for frow in crm_files:
+        fp = frow.payload or {}
         d_f = _parse_biz_date(frow.created_at)
+        fcat = _normalize_file_category(fp.get('category'))
+        file_cat_all[fcat] = file_cat_all.get(fcat, 0) + 1
         if _in_cur(d_f):
+            cur_files += 1
+            file_cat_cur[fcat] = file_cat_cur.get(fcat, 0) + 1
             bk = _date_to_bucket_key(d_f, period_clean)
             if bk in bucket_index:
                 s_files_count[bucket_index[bk]] += 1
+        elif _in_prev(d_f):
+            prev_files += 1
 
     for srun in sync_runs:
         p = srun.payload or {}
@@ -592,60 +581,12 @@ def build_crm_analytics(
             if bk in bucket_index:
                 s_sync_runs[bucket_index[bk]] += 1
 
-    # Cross-system Acquisition metrics (materials, effective leads, drafts, published posts)
-    for m in materials:
-        p = m.payload or {}
-        d_m = _parse_biz_date(p.get('collected_at')) or _parse_biz_date(m.created_at)
-        plat = _normalize_platform(p.get('platform'))
-        platform_all[plat] = platform_all.get(plat, 0) + 1
-        if _in_cur(d_m):
-            platform_cur[plat] = platform_cur.get(plat, 0) + 1
-            bk = _date_to_bucket_key(d_m, period_clean)
-            if bk in bucket_index:
-                s_materials[bucket_index[bk]] += 1
-
-    effective_leads_total = 0
-    for ld in leads:
-        p = ld.payload or {}
-        if not p.get('effective_demand'):
-            continue
-        effective_leads_total += 1
-        d_ld = _parse_biz_date(p.get('collected_at')) or _parse_biz_date(ld.created_at)
-        if _in_cur(d_ld):
-            bk = _date_to_bucket_key(d_ld, period_clean)
-            if bk in bucket_index:
-                s_leads_eff[bucket_index[bk]] += 1
-
-    for dr in drafts:
-        d_dr = _parse_biz_date(dr.created_at)
-        if _in_cur(d_dr):
-            cur_acq += 1
-            bk = _date_to_bucket_key(d_dr, period_clean)
-            if bk in bucket_index:
-                s_drafts[bucket_index[bk]] += 1
-        elif _in_prev(d_dr):
-            prev_acq += 1
-
-    for pp in published_posts:
-        d_pp = _parse_biz_date(pp.post_time_utc) or _parse_biz_date(pp.created_at)
-        plat = _normalize_platform(pp.platform)
-        platform_all[plat] = platform_all.get(plat, 0) + 1
-        if _in_cur(d_pp):
-            cur_acq += 1
-            platform_cur[plat] = platform_cur.get(plat, 0) + 1
-            bk = _date_to_bucket_key(d_pp, period_clean)
-            if bk in bucket_index:
-                s_posts[bucket_index[bk]] += 1
-        elif _in_prev(d_pp):
-            prev_acq += 1
-
     s_cust_active = [len(st) for st in s_cust_active_sets]
     s_deliv_total = [s_prop_count[i] + s_med_count[i] for i in range(n_buckets)]
-    s_acq_total = [s_drafts[i] + s_posts[i] for i in range(n_buckets)]
 
     total_customers = len(customers)
     total_deliverables = len(proposals) + len(medical_reports)
-    total_acq_outputs = len(drafts) + len(published_posts)
+    total_crm_files = len(crm_files)
 
     kpis = [
         {
@@ -710,16 +651,16 @@ def build_crm_analytics(
             'sparkline': s_deliv_total,
         },
         {
-            'id': 'acquisition',
-            'title': '公域内容产出',
-            'value': cur_acq,
-            'unit': '篇',
-            'total': total_acq_outputs,
-            'total_label': '累计内容产出',
-            'prev_value': prev_acq,
-            'delta_pct': _delta_pct(cur_acq, prev_acq),
+            'id': 'archive_files',
+            'title': '本期客户归档',
+            'value': cur_files,
+            'unit': '份',
+            'total': total_crm_files,
+            'total_label': '累计归档原件',
+            'prev_value': prev_files,
+            'delta_pct': _delta_pct(cur_files, prev_files),
             'accent': 'cyan',
-            'sparkline': s_acq_total,
+            'sparkline': s_files_count,
         },
     ]
 
@@ -741,7 +682,6 @@ def build_crm_analytics(
         'renewals_30d_premium': round(renewals_30d_premium, 2),
         'kb_archive_docs': len(customer_kb_docs),
         'crm_files_total': len(crm_files),
-        'effective_leads_total': effective_leads_total,
     }
 
     grade_order = tuple(f'{g}级' for g in FOLLOW_GRADE_OPTIONS)
@@ -771,10 +711,6 @@ def build_crm_analytics(
             'deliverables_total': s_deliv_total,
             'files_count': s_files_count,
             'sync_runs_count': s_sync_runs,
-            'materials_count': s_materials,
-            'leads_effective_count': s_leads_eff,
-            'drafts_count': s_drafts,
-            'published_posts_count': s_posts,
         },
         'breakdowns': {
             'source': {
@@ -813,9 +749,9 @@ def build_crm_analytics(
                 'period': _sorted_breakdown(fu_chan_cur, preferred_order=('微信按天自动导入', '人工跟进纪要')),
                 'all': _sorted_breakdown(fu_chan_all, preferred_order=('微信按天自动导入', '人工跟进纪要')),
             },
-            'content_platform': {
-                'period': _sorted_breakdown(platform_cur, preferred_order=('抖音', '小红书', '视频号', '公众号', '朋友圈')),
-                'all': _sorted_breakdown(platform_all, preferred_order=('抖音', '小红书', '视频号', '公众号', '朋友圈')),
+            'file_category': {
+                'period': _sorted_breakdown(file_cat_cur, preferred_order=_CRM_FILE_CATEGORY_ORDER),
+                'all': _sorted_breakdown(file_cat_all, preferred_order=_CRM_FILE_CATEGORY_ORDER),
             },
         },
         'renewals_schedule': renewal_months,

@@ -111,6 +111,15 @@ def test_crm_analytics_periods_breakdowns_and_effective_premiums(tmp_path):
         assert kpi_map['premium']['value'] == 6800.0
         assert kpi_map['premium']['total'] == 6800.0
         assert kpi_map['policies']['total'] == 1
+        # Pure CRM scope: zero public-domain acquisition metrics leak into CRM analytics
+        assert 'acquisition' not in kpi_map
+        assert 'archive_files' in kpi_map
+        assert 'materials_count' not in body['series']
+        assert 'drafts_count' not in body['series']
+        assert 'published_posts_count' not in body['series']
+        assert 'content_platform' not in body['breakdowns']
+        assert 'file_category' in body['breakdowns']
+        assert 'effective_leads_total' not in body['health_metrics']
 
         # Breakdowns check
         src_all = {i['name']: i['value'] for i in body['breakdowns']['source']['all']}
