@@ -53,7 +53,7 @@ SUPPORTED_AGENT_OS: dict[str, dict[str, str]] = {
 
 DEFAULT_PROTOCOL_SCHEME = "acq-vcat-agent"
 DEFAULT_VCAT_DOWNLOAD_URL = "https://baoteyun.com/vcat"
-CURRENT_AGENT_VERSION = "3.7.1"
+CURRENT_AGENT_VERSION = "3.8.0"
 
 GUI_INSTALLER_SPECS: dict[str, dict[str, str]] = {
     "macos_arm64": {
@@ -385,6 +385,10 @@ if (Test-Path (Join-Path $AppDir "vcat_agent.py")) {{
 }}
 Expand-Archive -Path $TmpPkg -DestinationPath $AppDir -Force
 Remove-Item -Force $TmpPkg -ErrorAction SilentlyContinue
+$PyBin = Join-Path $BaseDir "venv\\Scripts\\python.exe"
+if ((Test-Path $PyBin) -and (Test-Path (Join-Path $AppDir "requirements.txt"))) {{
+  & $PyBin -m pip install --quiet --disable-pip-version-check -r (Join-Path $AppDir "requirements.txt") 2>$null
+}}
 
 Write-Host "[2/2] 保留既有配对凭据与令牌，重启 Agent 守护任务..."
 Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%vcat_agent.py%'" | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
@@ -423,6 +427,9 @@ curl -fsSL {q_url} -o "$TMP_PKG"
 tar -xzf "$TMP_PKG" -C "$APP_DIR"
 rm -f "$TMP_PKG"
 chmod +x "$APP_DIR/vcat_agent.py"
+if [ -x "$BASE_DIR/venv/bin/python" ] && [ -f "$APP_DIR/requirements.txt" ]; then
+  "$BASE_DIR/venv/bin/python" -m pip install --quiet --disable-pip-version-check -r "$APP_DIR/requirements.txt" >/dev/null 2>&1 || true
+fi
 
 echo "[2/2] 保留既有配对凭据与令牌，平滑重启 Agent 守护进程..."
 {restart_cmd}

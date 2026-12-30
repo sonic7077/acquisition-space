@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - test
     paths:
       - "executor/vcat_agent.py"
       - "executor/workbuddy_bridge.py"
@@ -160,17 +161,28 @@ jobs:
       - name: Publish installers to rolling GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ inputs.release_tag || 'agent-installers-latest' }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
           SOURCE_COMMIT: ${{ github.sha }}
         run: |
-          TAG="${RELEASE_TAG:-agent-installers-latest}"
-          NOTES="Automated GUI agent installers for commit ${SOURCE_COMMIT}."
+          if [ -n "${INPUT_RELEASE_TAG}" ]; then
+            TAG="${INPUT_RELEASE_TAG}"
+          elif [ "${REF_NAME}" = "test" ]; then
+            TAG="agent-installers-test"
+          else
+            TAG="agent-installers-latest"
+          fi
+          TITLE="Local Agent GUI Installers (Latest)"
+          if [ "${TAG}" = "agent-installers-test" ]; then
+            TITLE="Local Agent GUI Installers (Test)"
+          fi
+          NOTES="Automated GUI agent installers for branch ${REF_NAME} commit ${SOURCE_COMMIT}."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" bundle/* --clobber
             gh release edit "$TAG" --target "${SOURCE_COMMIT}" --notes "$NOTES"
           else
             gh release create "$TAG" bundle/* \
               --target "${SOURCE_COMMIT}" \
-              --title "Local Agent GUI Installers (Latest)" \
+              --title "$TITLE" \
               --notes "$NOTES"
           fi
