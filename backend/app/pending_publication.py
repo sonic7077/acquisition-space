@@ -224,11 +224,12 @@ def resolve_reference_transcript(
     return apply_asr_glossary_fixes(reference)[0] if reference else ''
 
 
-PIXEL_ACTIVE_STATUSES = {'queued', 'narrating', 'presenting', 'rendering', 'covering'}
+PIXEL_ACTIVE_STATUSES = {'queued', 'calibrating', 'narrating', 'presenting', 'rendering', 'covering'}
 AI_MEDIA_ACTIVE_STATUSES = {'queued', 'running'}
 MEDIA_JOB_KINDS = ('pixel_media_jobs', 'wechat_image_jobs', 'social_card_jobs', 'ai_cover_jobs')
 PIXEL_STAGE_LABELS = {
     'queued': '排队等待生成',
+    'calibrating': '正在视频校准',
     'narrating': '正在生成配音',
     'presenting': '正在合成数字人',
     'rendering': '正在渲染视频',

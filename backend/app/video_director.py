@@ -10,9 +10,12 @@ Bridges the gap between the official agent-authored skills and the web app:
 """
 from __future__ import annotations
 
+import base64
+import io
 import json
 import logging
 import os
+from pathlib import Path
 import random
 import re
 import time
@@ -498,6 +501,7 @@ def direct_storyboard(
     quality: str = 'ai',
     owner_persona: dict[str, str] | None = None,
     generic_title: str = '',
+    calibration_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate a rich official-grade visual storyboard via LLM with deterministic fallback."""
     baseline = plan_storyboard(title, body, captions, prompt=prompt)
@@ -530,6 +534,7 @@ def direct_storyboard(
         '\n最高优先级导演指令（必须严格落地，不得忽略或弱化）：\n' + '\n'.join(f'- {r}' for r in directive_rules) + '\n'
         if directive_rules else ''
     )
+    calibration_block = _build_calibration_prompt_block(calibration_context)
 
     if scheme == 'pixel':
         if variant == 'console':
@@ -601,6 +606,7 @@ def direct_storyboard(
         '7. 严格遵循用户的导演/调整提示词（若用户要求某类图表、指定某段版式、重点词、节奏或配色倾向，必须逐条硬性落地）。\n'
         '8. 若输入包含 `owner_persona`（来自《老板说明书》的名称与角色），左上角已由系统固定展示金色名片；结尾拍（summary）需自然承接片尾固定自我介绍（如“我是xxx，xxx”，严禁添加“欢迎前来咨询”或“欢迎咨询”等推销引导语）。\n'
         f'{hard_directive_block}'
+        f'{calibration_block}'
         '输出 JSON 结构：\n'
         '{"chapters":[{"title":"4-10字章名","start":0.0}],'
         '"recap_points":[{"title":"6-10字","text":"18字内总结"}],'
@@ -623,6 +629,10 @@ def direct_storyboard(
         'total_duration': baseline['duration'],
         'body': body[:3000],
         'captions': caption_rows,
+        **(
+            {'video_calibration': _compact_calibration_payload(calibration_context)}
+            if calibration_context else {}
+        ),
     }
 
     raw = _call_director_llm(
@@ -692,6 +702,7 @@ def author_lanshu_beats_js(
     captions: list[list],
     prompt: str = '',
     owner_persona: dict[str, str] | None = None,
+    calibration_context: dict[str, Any] | None = None,
 ) -> str | None:
     """Mode C (精制模式): ask LLM to author a bespoke per-episode Lanshu beats.js using official Kit APIs."""
     if not llm_director_ready(app):
@@ -700,6 +711,7 @@ def author_lanshu_beats_js(
         return None
 
     kit_guide = LANSHU_KIT_GUIDES[variant]
+    calibration_block = _build_calibration_prompt_block(calibration_context)
     sys_prompt = (
         '你是 HyperFrames + Lanshu 官方样式套件的首席动效工程师。请为本集短视频编写专属的 `beats.js`。\n'
         '硬性技术规范（违反将导致校验失败）：\n'
@@ -714,6 +726,7 @@ def author_lanshu_beats_js(
         '8. 必须过滤掉结束句：`const closing = api.story.end ? api.story.end.line : null;` 且对所有外部读取做空值防御。\n'
         '9. `window.ACQUISITION_BEATS` 中已注入本集完整结构化分镜，`window.ACQUISITION_PERSONA` 包含老板说明书主讲人名称与角色（可能为空），可直接读取并在开场/对话/结尾等合适位置展示。\n'
         '10. 步骤与正文排版统一使用无衬线清晰字重（Noto Sans SC, font-weight 500–600, font-synthesis: none），避免过粗假加粗导致中文字迹模糊。\n'
+        f'{calibration_block}'
     )
     compact_beats = [
         {
@@ -737,6 +750,10 @@ def author_lanshu_beats_js(
             'user_director_prompt': prompt or '充分发挥该风格官方组件质感，信息清晰、排版大气、动效随口播节奏推进。',
             'lines_count': len(captions),
             'beats': compact_beats,
+            **(
+                {'video_calibration': _compact_calibration_payload(calibration_context)}
+                if calibration_context else {}
+            ),
         },
         ensure_ascii=False,
     )
@@ -766,12 +783,14 @@ def direct_markmap_outline(
     captions: list[list],
     prompt: str = '',
     owner_persona: dict[str, str] | None = None,
+    calibration_context: dict[str, Any] | None = None,
 ) -> str | None:
     """Use the system LLM director to distill an article/script into a clean 4-level Markmap outline.md."""
     if not llm_director_ready(app):
         return None
     from scripts.markmap_runtime import sanitize_outline_md
 
+    calibration_block = _build_calibration_prompt_block(calibration_context)
     sys_prompt = (
         '你是专业的「思维导图讲解视频」内容架构师。请把给定的口播成稿提炼成一份结构清晰、适合 markmap cards 主题展示的 Markdown 大纲。\n'
         '硬性规范（必须严格遵守）：\n'
@@ -782,6 +801,7 @@ def direct_markmap_outline(
         '5. 每个节点文案必须简短精炼：中间层 4–10 字，叶子节点 6–16 字；保留原文中的关键数字、专有名词、金额、公式与对照短语，便于后续手绘红圈/高亮标注。\n'
         '6. 严禁使用加粗 `**`、斜体 `*`、反引号 `` ` ``、HTML 标签或 Markdown 链接，全部使用干净纯文本。\n'
         '7. 小标题里的数字必须与下挂子节点数量完全一致；同一结论不要在多个章节重复出现；收尾行动建议或金句单独作为最后一个 `##` 章节。\n'
+        f'{calibration_block}'
     )
     user_payload = json.dumps(
         {
@@ -790,6 +810,10 @@ def direct_markmap_outline(
             'director_prompt': prompt or '结构清晰、层次均衡、保留核心数字和对比结论。',
             'owner_persona': owner_persona,
             'caption_segments': len(captions or []),
+            **(
+                {'video_calibration': _compact_calibration_payload(calibration_context)}
+                if calibration_context else {}
+            ),
         },
         ensure_ascii=False,
     )
@@ -820,6 +844,7 @@ def direct_flat_storyboard(
     duration: float,
     prompt: str = '',
     owner_persona: dict[str, str] | None = None,
+    calibration_context: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Use the system LLM director to plan a semantic Act-based Flat Vector (stagekit-texture) storyboard."""
     if not llm_director_ready(app):
@@ -831,6 +856,7 @@ def direct_flat_storyboard(
     if dur <= 12.0:
         target_acts = max(2, min(3, int(round(dur / 4.0))))
     timeline_blocks = group_caption_sentences(captions, dur, max_blocks=36)
+    calibration_block = _build_calibration_prompt_block(calibration_context)
 
     sys_prompt = (
         '你是「平涂矢量信息动画（stagekit-texture 质感档）」总导演。请严格遵循“画面拍实景、文字落实物、一幕讲透一件事、绝不出现残句与省略号”的铁律，'
@@ -852,6 +878,7 @@ def direct_flat_storyboard(
         '3. 45 秒以上视频必须轮换使用至少 4–5 套不同舞台 stage，严禁连续两幕重复同一舞台，严禁只在 night_desk 和 money_table 之间来回切。\n'
         '4. 必须把口播中的中文数字转换为醒目阿拉伯数字上屏（如“六十岁”→“60岁”、“每人两千”→“2000元/人”、“两份四千”→“4000元/年”、“三百多块”→“300+元/月”），严禁编造原稿不存在的产品名、费率或第三方人名。\n'
         '5. 右上角 pot 固定 2–6 字（如"4000元/年"、"看三年十年"、"身体+费率"、"续保条款"、"同条件对比"、"住院报销"、"三栏算账表"），严禁把结尾主讲人自我介绍截进 pot。'
+        f'{calibration_block}'
     )
     user_payload = json.dumps(
         {
@@ -862,6 +889,10 @@ def direct_flat_storyboard(
             'timeline': timeline_blocks,
             'director_prompt': prompt or '五套实景舞台均衡轮换，把预算数字、今年/三年后/十年后、条款对比和实操清单真正落到实物道具上，杜绝残句和重复。',
             'owner_persona': owner_persona,
+            **(
+                {'video_calibration': _compact_calibration_payload(calibration_context)}
+                if calibration_context else {}
+            ),
         },
         ensure_ascii=False,
     )
@@ -885,3 +916,467 @@ def direct_flat_storyboard(
         LOG.warning('Flat AI director returned neither acts nor shots')
         return None
     return sanitize_flat_plan(parsed, title=title, body=body, captions=captions, duration=dur, owner_persona=owner_persona)
+
+
+# ---------------------------------------------------------------------------
+# Iterative Video Calibration (Video-as-Attachment Multimodal Review & Loop)
+# ---------------------------------------------------------------------------
+
+_TIMECODE_COLON_RE = re.compile(r'(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)')
+_TIMECODE_MIN_SEC_RE = re.compile(r'(\d{1,2})\s*分(?:钟)?\s*(\d{1,2})?\s*秒?')
+_TIMECODE_SEC_RE = re.compile(r'(?:第\s*)?(\d{1,3})\s*(?:秒|s\b|S\b)')
+
+
+def format_timecode(seconds: float) -> str:
+    secs = max(0, int(round(float(seconds))))
+    return f'{secs // 60:02d}:{secs % 60:02d}'
+
+
+def parse_feedback_timestamps(feedback: str, duration: float = 0.0, *, extra_times: list[float] | None = None) -> list[float]:
+    """Extract user-mentioned timestamps (MM:SS, M分S秒, N秒) from calibration prompt."""
+    raw: list[float] = []
+    if extra_times:
+        for t in extra_times:
+            try:
+                val = float(t)
+                if val >= 0:
+                    raw.append(val)
+            except (TypeError, ValueError):
+                pass
+    text = str(feedback or '')
+    cleaned = text
+    for m in _TIMECODE_COLON_RE.finditer(cleaned):
+        mins, secs = int(m.group(1)), int(m.group(2))
+        if secs < 60:
+            raw.append(float(mins * 60 + secs))
+    cleaned = _TIMECODE_COLON_RE.sub(' ', cleaned)
+    for m in _TIMECODE_MIN_SEC_RE.finditer(cleaned):
+        mins = int(m.group(1))
+        secs = int(m.group(2)) if m.group(2) else 0
+        if mins <= 20 and secs < 60:
+            raw.append(float(mins * 60 + secs))
+    cleaned = _TIMECODE_MIN_SEC_RE.sub(' ', cleaned)
+    for m in _TIMECODE_SEC_RE.finditer(cleaned):
+        sec_val = int(m.group(1))
+        if 0 <= sec_val <= 900:
+            raw.append(float(sec_val))
+
+    upper = max(0.5, float(duration) - 0.25) if duration and duration > 0.5 else 900.0
+    deduped: list[float] = []
+    for t in sorted(raw):
+        clamped = round(max(0.25, min(upper, float(t))), 2)
+        if not deduped or abs(clamped - deduped[-1]) >= 1.5:
+            deduped.append(clamped)
+    return deduped[:8]
+
+
+def extract_calibration_frames(
+    video_path: Path | None,
+    duration: float = 0.0,
+    focus_times: list[float] | None = None,
+    *,
+    max_frames: int = 8,
+    max_width: int = 640,
+) -> list[dict[str, Any]]:
+    """Sample timestamped JPEG keyframes from an attached generated video for multimodal review."""
+    if not video_path or not Path(video_path).is_file():
+        return []
+    try:
+        from PIL import Image
+        from scripts.pyav_media import extract_frame_rgb, probe_media
+    except Exception:
+        return []
+
+    dur = float(duration or 0.0)
+    if dur <= 0.5:
+        try:
+            info = probe_media(video_path)
+            dur = float(info.get('duration') or 0.0)
+        except Exception:
+            dur = 0.0
+    if dur <= 0.2:
+        return []
+
+    focused = [round(max(0.2, min(dur - 0.2, float(t))), 2) for t in (focus_times or []) if float(t) >= 0]
+    min_gap = min(2.0, max(0.35, dur / max(3, max_frames + 1)))
+    chosen: list[tuple[float, bool]] = []
+    for t in sorted(focused):
+        if not chosen or all(abs(t - prev) >= min_gap for prev, _ in chosen):
+            chosen.append((t, True))
+        if len(chosen) >= max_frames:
+            break
+
+    remaining = max(0, max_frames - len(chosen))
+    if remaining > 0:
+        # Uniform coverage across opening, middle, and ending beats
+        grid_count = max(remaining, 4)
+        for idx in range(grid_count):
+            if len(chosen) >= max_frames:
+                break
+            frac = 0.06 + (0.88 * idx / max(1, grid_count - 1)) if grid_count > 1 else 0.5
+            t = round(max(0.2, min(dur - 0.2, dur * frac)), 2)
+            if all(abs(t - prev) >= min_gap for prev, _ in chosen):
+                chosen.append((t, False))
+
+    chosen.sort(key=lambda item: item[0])
+    frames: list[dict[str, Any]] = []
+    for t, is_focused in chosen[:max_frames]:
+        try:
+            img = extract_frame_rgb(video_path, at_seconds=t)
+            if img.width > max_width:
+                ratio = max_width / float(img.width)
+                img = img.resize((max_width, max(1, int(round(img.height * ratio)))), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format='JPEG', quality=72, optimize=True)
+            b64 = base64.b64encode(buf.getvalue()).decode('ascii')
+            frames.append({
+                'time': t,
+                'timecode': format_timecode(t),
+                'focused': is_focused,
+                'data_url': f'data:image/jpeg;base64,{b64}',
+            })
+        except Exception as exc:
+            LOG.debug('Calibration keyframe extraction skipped at %.2fs (%s)', t, type(exc).__name__)
+    return frames
+
+
+def _resolve_vision_candidates(app: Any) -> list[dict[str, str]]:
+    """Load ordered multimodal LLM configs (`vision` -> `model`) without crashing in tests."""
+    try:
+        from .crm.ai_pipeline import get_vision_llm_configs
+        session_factory = getattr(getattr(app, 'state', None), 'Session', None)
+        if session_factory is not None:
+            with session_factory() as db:
+                configs = get_vision_llm_configs(app, db)
+                if configs:
+                    return configs
+    except Exception:
+        pass
+    cfg = integration_config(app, 'model')
+    if cfg.get('enabled') and cfg.get('api_key_encrypted') and cfg.get('base_url') and cfg.get('model'):
+        try:
+            return [{
+                'base_url': str(cfg['base_url']).strip(),
+                'model': str(cfg['model']).strip(),
+                'api_key': app.state.secrets.decrypt(cfg['api_key_encrypted']),
+            }]
+        except Exception:
+            return []
+    return []
+
+
+def _call_calibration_vision_llm(
+    app: Any,
+    *,
+    system_prompt: str,
+    user_text: str,
+    frames: list[dict[str, Any]],
+    max_tokens: int = 1800,
+    timeout: int = 95,
+) -> tuple[str | None, bool, str]:
+    """Call multimodal Vision LLM with attached keyframes; gracefully falls back to text-only director LLM."""
+    from .credits import post_chat_completions
+    from .deai_pipeline import is_reasoning_model_name
+    from .net_proxy import system_proxy_url
+    from .worker import model_body
+
+    candidates = _resolve_vision_candidates(app)
+    transport = getattr(getattr(app, 'state', None), 'integration_transport', None)
+    if frames and candidates:
+        content_parts: list[dict[str, Any]] = [{'type': 'text', 'text': user_text}]
+        for fr in frames:
+            tag = '用户重点标记时间点' if fr.get('focused') else '关键帧采样'
+            content_parts.append({'type': 'text', 'text': f'【附带原视频画面 · {fr["timecode"]}（{tag}）】'})
+            content_parts.append({'type': 'image_url', 'image_url': {'url': fr['data_url'], 'detail': 'low'}})
+
+        for cfg in candidates:
+            base_url = cfg['base_url']
+            model_name = cfg['model']
+            api_key = cfg['api_key']
+            body: dict[str, Any] = {
+                'model': model_name,
+                'max_tokens': max_tokens,
+                'temperature': 0.2,
+                'messages': [
+                    {'role': 'system', 'content': system_prompt},
+                    {'role': 'user', 'content': content_parts},
+                ],
+            }
+            if is_reasoning_model_name(model_name) and urlsplit(base_url).hostname == 'api.apikey.fan':
+                body['thinking'] = {'type': 'disabled'}
+            proxy = None if transport is not None else system_proxy_url(base_url)
+            try:
+                with httpx.Client(
+                    transport=transport,
+                    proxy=proxy,
+                    http2=False,
+                    timeout=httpx.Timeout(float(timeout), connect=18.0),
+                    follow_redirects=False,
+                    trust_env=False,
+                ) as client:
+                    resp = post_chat_completions(
+                        app,
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=model_name,
+                        payload=body,
+                        client=client,
+                        stream=True,
+                        action_key='biz_video_generate',
+                    )
+                if resp.is_success:
+                    out = model_body(resp, structured=False, model_name=model_name)
+                    if out and out.strip():
+                        return out, True, model_name
+                LOG.warning(
+                    'Video calibration vision LLM %s returned HTTP %s; trying fallback',
+                    model_name, resp.status_code,
+                )
+            except Exception as exc:
+                LOG.warning('Video calibration vision LLM %s failed (%s); trying fallback', model_name, type(exc).__name__)
+
+    # Fallback: text-only calibration audit using previous storyboard + captions + user feedback
+    raw = _call_director_llm(
+        app,
+        system_prompt=system_prompt,
+        user_payload=user_text,
+        max_tokens=max_tokens,
+        temperature=0.2,
+        timeout=timeout,
+    )
+    cfg_model = str(integration_config(app, 'model').get('model') or '')
+    return raw, False, cfg_model
+
+
+def _summarize_previous_plan(previous_plan: dict[str, Any] | str | None) -> Any:
+    if previous_plan is None:
+        return None
+    if isinstance(previous_plan, str):
+        return previous_plan[:2600]
+    if isinstance(previous_plan, dict):
+        if isinstance(previous_plan.get('acts'), list):
+            return {
+                'type': 'flat_acts',
+                'title': previous_plan.get('title'),
+                'acts': previous_plan['acts'][:16],
+            }
+        if isinstance(previous_plan.get('shots'), list):
+            return {
+                'type': 'flat_shots',
+                'title': previous_plan.get('title'),
+                'shots': [
+                    {
+                        'from': s.get('from'),
+                        'to': s.get('to'),
+                        'stage': s.get('stage'),
+                        'pot': s.get('pot'),
+                        'props': s.get('props'),
+                    }
+                    for s in previous_plan['shots'][:20]
+                    if isinstance(s, dict)
+                ],
+            }
+        if isinstance(previous_plan.get('beats'), list):
+            return {
+                'type': 'storyboard_beats',
+                'chapters': previous_plan.get('chapters'),
+                'beats': [
+                    {
+                        'start': b.get('start'),
+                        'end': b.get('end'),
+                        'layout': b.get('layout'),
+                        'headline': b.get('headline'),
+                        'subline': b.get('subline'),
+                        'keywords': b.get('keywords'),
+                        'stamp': b.get('stamp'),
+                        'scene_bg': b.get('scene_bg'),
+                    }
+                    for b in previous_plan['beats'][:16]
+                    if isinstance(b, dict)
+                ],
+            }
+    return None
+
+
+def _build_calibration_prompt_block(calibration_context: dict[str, Any] | None) -> str:
+    if not calibration_context:
+        return ''
+    round_no = int(calibration_context.get('round') or 1)
+    feedback = str(calibration_context.get('feedback') or '').strip()
+    diagnosis = calibration_context.get('diagnosis') or {}
+    lines = [
+        f'\n【最高优先级 · 第 {round_no} 轮视频校准模式（已附带上一版生成视频审片结果）】',
+        '- 你正在修订一条用户已经预览并指出偏差的视频，严禁无视上一版问题盲目重做。',
+        '- 必须逐条落实用户的校准要求（`user_calibration_feedback`）与审片诊断（`calibration_diagnosis.issues` / `segment_instructions`），重点修正画面与口播不匹配、进度切换滞后/提前、数字/条款错误及视觉杂乱问题。',
+        '- 对于上一版视频中用户未指出问题的段落，尽量保留其良好结构与清晰表达，避免改好一处破坏另一处。',
+        '- 严格将每幕/每拍的起止时间对齐到 `captions` 对应句子的起止时间戳，确保画面表达进度与口播 100% 同步。',
+    ]
+    if feedback:
+        lines.append(f'- 本轮用户校准原话：{feedback}')
+    if isinstance(diagnosis, dict) and diagnosis.get('summary'):
+        lines.append(f'- 审片核心诊断：{diagnosis["summary"]}')
+    return '\n'.join(lines) + '\n'
+
+
+def _compact_calibration_payload(calibration_context: dict[str, Any]) -> dict[str, Any]:
+    diagnosis = calibration_context.get('diagnosis') or {}
+    history = [
+        {
+            'round': h.get('round'),
+            'feedback': str(h.get('feedback') or '')[:240],
+            'summary': str(h.get('summary') or '')[:160],
+        }
+        for h in (calibration_context.get('history') or [])[-4:]
+        if isinstance(h, dict)
+    ]
+    return {
+        'round': int(calibration_context.get('round') or 1),
+        'user_calibration_feedback': str(calibration_context.get('feedback') or '').strip(),
+        'focus_times': calibration_context.get('focus_times') or [],
+        'calibration_history': history,
+        'calibration_diagnosis': {
+            'summary': diagnosis.get('summary') or '',
+            'issues': (diagnosis.get('issues') or [])[:8],
+            'global_adjustments': (diagnosis.get('global_adjustments') or [])[:6],
+            'segment_instructions': (diagnosis.get('segment_instructions') or [])[:10],
+        },
+        'previous_plan': _summarize_previous_plan(calibration_context.get('previous_plan')),
+    }
+
+
+def analyze_video_for_calibration(
+    app: Any,
+    *,
+    video_path: Path | None,
+    scheme: str,
+    variant: str,
+    title: str,
+    body: str,
+    captions: list[list],
+    previous_plan: dict[str, Any] | str | None,
+    feedback: str,
+    history: list[dict[str, Any]] | None = None,
+    duration: float = 0.0,
+    focus_times: list[float] | None = None,
+    calibration_round: int = 1,
+) -> dict[str, Any]:
+    """Inspect attached previous video keyframes + storyboard + captions + user feedback to plan surgical fixes."""
+    dur = float(duration or 0.0)
+    if dur <= 0.2 and captions:
+        try:
+            dur = max(float(c[1]) for c in captions if len(c) >= 2)
+        except Exception:
+            dur = 0.0
+    parsed_focus = parse_feedback_timestamps(feedback, dur, extra_times=focus_times)
+    frames = extract_calibration_frames(video_path, dur, parsed_focus, max_frames=8)
+    sampled_times = [fr['time'] for fr in frames]
+
+    caption_rows = [
+        {'start': round(float(c[0]), 2), 'end': round(float(c[1]), 2), 'text': str(c[2])}
+        for c in (captions or [])[:60]
+        if len(c) >= 3
+    ]
+    sys_prompt = (
+        '你是专业短视频「审片与校准总监」。用户刚预览了系统生成的视频，发现内容与口播有偏差、画面表达进度不同步或视觉效果不理想，'
+        '现将【已生成的原视频关键帧（按时间码附带）】与【用户调整提示词】一并交给你审片诊断。\n'
+        '请你逐帧对照「原视频实际画面」「上一版分镜脚本」「精确口播字幕时间轴」「原文稿件」与「用户调整要求」，输出可被导演直接执行的精准校准方案。\n'
+        '严格要求：\n'
+        '1. 仅输出纯 JSON 对象（不要 markdown 围栏、不要多余解释）。\n'
+        '2. `summary` 用 1 句 45 字以内的清晰中文概括本轮排查出的核心偏差和调整重点（将直接展示给用户查看）。\n'
+        '3. `issues` 列出 1–6 条具体问题，每条含 `timecode`（如 "01:15" 或 "全片"）、`type`（内容偏差/进度节奏/数据文字/视觉排版/用户指定）、`problem`（25字内）、`fix`（35字内具体改法）。\n'
+        '4. `global_adjustments` 给出 1–4 条全局导演修正约束（如节奏加快、五套舞台轮换、重点数字上屏等）。\n'
+        '5. `segment_instructions` 给出需要重点改动的具体时间段指令：[{"from": 12.0, "to": 28.5, "action": "具体该段要呈现的舞台/版式/核心文字与数字"}]。\n'
+        '输出格式：\n'
+        '{"summary":"...","issues":[{"timecode":"00:30","type":"内容偏差","problem":"...","fix":"..."}],'
+        '"global_adjustments":["..."],"segment_instructions":[{"from":0.0,"to":15.0,"action":"..."}]}'
+    )
+    user_payload = json.dumps(
+        {
+            'calibration_round': calibration_round,
+            'scheme': scheme,
+            'variant': variant,
+            'title': title,
+            'total_duration': round(dur, 2),
+            'user_feedback': feedback,
+            'user_focus_timecodes': [format_timecode(t) for t in parsed_focus],
+            'sampled_video_timecodes': [fr['timecode'] for fr in frames],
+            'previous_rounds': [
+                {'round': h.get('round'), 'feedback': str(h.get('feedback') or '')[:200]}
+                for h in (history or [])[-3:]
+                if isinstance(h, dict)
+            ],
+            'previous_plan': _summarize_previous_plan(previous_plan),
+            'body': (body or '')[:2600],
+            'captions': caption_rows,
+        },
+        ensure_ascii=False,
+    )
+    raw, vision_used, model_name = _call_calibration_vision_llm(
+        app,
+        system_prompt=sys_prompt,
+        user_text=user_payload,
+        frames=frames,
+        max_tokens=1800,
+        timeout=95,
+    )
+    parsed = _extract_json_object(raw) if raw else None
+
+    fallback_summary = f'已附带原视频执行第 {calibration_round} 轮校准，按要求重点修正：{feedback.strip()[:36]}'
+    issues: list[dict[str, str]] = []
+    global_adj: list[str] = []
+    seg_inst: list[dict[str, Any]] = []
+    summary = fallback_summary
+
+    if isinstance(parsed, dict):
+        if str(parsed.get('summary') or '').strip():
+            summary = str(parsed['summary']).strip()[:120]
+        for item in (parsed.get('issues') or [])[:6]:
+            if isinstance(item, dict) and (item.get('problem') or item.get('fix')):
+                issues.append({
+                    'timecode': str(item.get('timecode') or '全片')[:16],
+                    'type': str(item.get('type') or '用户指定')[:12],
+                    'problem': str(item.get('problem') or '')[:80],
+                    'fix': str(item.get('fix') or '')[:120],
+                })
+        for adj in (parsed.get('global_adjustments') or [])[:6]:
+            s = str(adj or '').strip()
+            if s:
+                global_adj.append(s[:120])
+        for seg in (parsed.get('segment_instructions') or [])[:10]:
+            if isinstance(seg, dict) and str(seg.get('action') or '').strip():
+                try:
+                    t0 = max(0.0, float(seg.get('from') or 0.0))
+                    t1 = max(t0, float(seg.get('to') or t0))
+                except (TypeError, ValueError):
+                    t0, t1 = 0.0, 0.0
+                seg_inst.append({
+                    'from': round(t0, 2),
+                    'to': round(t1, 2),
+                    'action': str(seg['action']).strip()[:160],
+                })
+
+    if not issues:
+        tc = format_timecode(parsed_focus[0]) if parsed_focus else '全片'
+        issues.append({
+            'timecode': tc,
+            'type': '用户指定',
+            'problem': feedback.strip()[:80],
+            'fix': '结合口播时间轴重排分镜与实物文字展示',
+        })
+    if not global_adj:
+        global_adj.append(feedback.strip()[:120])
+
+    return {
+        'round': calibration_round,
+        'summary': summary,
+        'issues': issues,
+        'global_adjustments': global_adj,
+        'segment_instructions': seg_inst,
+        'feedback': feedback.strip(),
+        'focus_times': parsed_focus,
+        'sampled_times': sampled_times,
+        'frame_count': len(frames),
+        'vision_used': vision_used,
+        'model': model_name,
+        'source_video_attached': bool(video_path and Path(video_path).is_file()),
+    }

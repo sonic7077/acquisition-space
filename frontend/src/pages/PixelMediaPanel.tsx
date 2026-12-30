@@ -1,4 +1,4 @@
-import { Loader2, RefreshCw, Volume2, X } from "lucide-react";
+import { Clock, Film, Loader2, Paperclip, RefreshCw, SlidersHorizontal, Volume2, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { api, post, type Row } from "../api";
 import ChanjingAudioPlayer, { preloadChanjingPreview } from "../components/ChanjingAudioPlayer";
@@ -19,7 +19,29 @@ function providerForVoice(v: Voice | ""): AudioProvider {
 type CloneSource = "saved" | "upload";
 type DigitalPerson = "public" | "self";
 type Cover = "portrait" | "landscape";
-type Status = "queued" | "narrating" | "presenting" | "rendering" | "covering" | "ready" | "attached" | "failed";
+type Status = "queued" | "calibrating" | "narrating" | "presenting" | "rendering" | "covering" | "ready" | "attached" | "failed";
+type CalibrationIssue = { timecode?: string; type?: string; problem?: string; fix?: string };
+type CalibrationDiagnosis = {
+  round?: number;
+  summary?: string;
+  issues?: CalibrationIssue[];
+  global_adjustments?: string[];
+  frame_count?: number;
+  vision_used?: boolean;
+  model?: string;
+  source_video_attached?: boolean;
+};
+type CalibrationHistoryItem = {
+  round: number;
+  source_job_id?: string;
+  feedback: string;
+  summary?: string;
+  scheme?: string;
+  variant?: string;
+  keep_audio?: boolean;
+  keep_covers?: boolean;
+  created_at?: string;
+};
 type PublicAvatar = { id: string; name: string; gender: Gender; thumbnail: string };
 type PersonalVoiceOption = { id: string; voice_id: string; voice_name: string; is_default: boolean };
 type PixelJob = {
@@ -75,6 +97,18 @@ type PixelJob = {
   can_cancel?: boolean;
   render_detail?: string;
   cancel_requested?: boolean;
+  created_at?: string;
+  version_index?: number;
+  calibration_of?: string;
+  calibration_round?: number;
+  calibration_feedback?: string;
+  calibration_diagnosis?: CalibrationDiagnosis;
+  calibration_history?: CalibrationHistoryItem[];
+  reuse_audio?: boolean;
+  reused_covers?: boolean;
+  can_calibrate?: boolean;
+  can_reuse_audio?: boolean;
+  can_reuse_covers?: boolean;
 };
 type Variant = { id: string; name: string; description: string; available?: boolean; demo_url?: string; aspect?: string };
 type Scheme = {
@@ -104,7 +138,7 @@ type PronunciationCalibration = {
   glossary?: { term: string; reading: string; minimax_rule?: string; tip: string }[];
   minimax_tone_rules?: string[];
 };
-type JobState = { job: PixelJob | null; previous?: PixelJob; pronunciation_calibration?: PronunciationCalibration };
+type JobState = { job: PixelJob | null; previous?: PixelJob; versions?: PixelJob[]; pronunciation_calibration?: PronunciationCalibration };
 type PixelConfig = {
   schemes?: Scheme[];
   enabled: boolean;
@@ -146,11 +180,34 @@ const fallbackSchemes: Scheme[] = [{ id: "pixel", name: "像素风", aspect: "16
   variants: [{ id: "arcade", name: "街机闯关", description: "角色、章节进度与道具卡" }] }];
 const stage = {
   queued: "已排队",
+  calibrating: "正在附带原视频审片并校准分镜",
   narrating: "正在生成配音",
   presenting: "正在生成数字人口型",
   rendering: "正在渲染视频和封面",
   covering: "正在生成高清发布封面",
 } as const;
+const CALIBRATION_QUICK_TAGS = [
+  "画面与口播内容有偏差",
+  "内容表达进度与口播不同步",
+  "图表或数字展示有误",
+  "镜头切换偏慢，请加快节奏",
+  "核心重点不够突出",
+  "文字排版拥挤或元素遮挡",
+] as const;
+
+function formatTimecodeSec(seconds: number): string {
+  const s = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  const mm = String(Math.floor(s / 60)).padStart(2, "0");
+  const ss = String(s % 60).padStart(2, "0");
+  return `${mm}:${ss}`;
+}
+
+function parseTimecodeToSec(tc?: string): number | null {
+  if (!tc) return null;
+  const m = tc.trim().match(/^(\d{1,2})[:：](\d{2})$/);
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
 const allCovers: Cover[] = ["portrait", "landscape"];
 const coverLabels = { portrait: "3∶4 竖版封面", landscape: "4∶3 横版封面" } as const;
 
@@ -240,6 +297,17 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [config, setConfig] = useState<PixelConfig>();
   const [job, setJob] = useState<PixelJob | null>();
   const [previous, setPrevious] = useState<PixelJob>();
+  const [versions, setVersions] = useState<PixelJob[]>([]);
+  const [selectedVersionId, setSelectedVersionId] = useState("");
+  const [calibratingOpen, setCalibratingOpen] = useState(false);
+  const [calibrationFeedback, setCalibrationFeedback] = useState("");
+  const [calibrationKeepAudio, setCalibrationKeepAudio] = useState(true);
+  const [calibrationKeepCovers, setCalibrationKeepCovers] = useState(true);
+  const [calibrationFocusTimes, setCalibrationFocusTimes] = useState<number[]>([]);
+  const [calibrationDuration, setCalibrationDuration] = useState(0);
+  const [diagnosisExpanded, setDiagnosisExpanded] = useState(false);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const calibrationInputRef = useRef<HTMLTextAreaElement>(null);
   const [editing, setEditing] = useState(false);
   const [schemeId, setSchemeId] = useState("pixel");
   const [variantId, setVariantId] = useState("arcade");
@@ -396,6 +464,10 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       setRuntimeSetup(settings.runtime_setup ?? null);
       setJob(result.job);
       setPrevious(result.previous);
+      setVersions(Array.isArray(result.versions) ? result.versions : []);
+      if (result.job && (result.job.status === "ready" || result.job.status === "attached")) {
+        setSelectedVersionId(result.job.id);
+      }
       setPronCalibration(result.pronunciation_calibration ?? null);
       const firstScheme = settings.schemes?.find(item => item.variants.some(style => style.available !== false));
       const firstVariant = firstScheme?.variants.find(item => item.available !== false);
@@ -586,6 +658,10 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         if (controller.signal.aborted) return;
         setJob(result.job);
         setPrevious(result.previous);
+        setVersions(Array.isArray(result.versions) ? result.versions : []);
+        if (result.job && (result.job.status === "ready" || result.job.status === "attached")) {
+          setSelectedVersionId(result.job.id);
+        }
         setLoadError("");
         keepPolling = !!result.job && result.job.status in stage;
       } catch {
@@ -678,6 +754,79 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         const refreshed = await api<JobState>(query);
         setJob(refreshed.job);
         setPrevious(refreshed.previous);
+        setVersions(Array.isArray(refreshed.versions) ? refreshed.versions : []);
+      }
+    } catch (failure) {
+      setError(getError(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function openCalibrationPanel(target: PixelJob) {
+    setError("");
+    setEditing(false);
+    setCalibratingOpen(true);
+    setCalibrationFeedback("");
+    setCalibrationFocusTimes([]);
+    setCalibrationKeepAudio(target.can_reuse_audio !== false && target.scheme !== "framevideo");
+    setCalibrationKeepCovers(target.can_reuse_covers !== false);
+    window.requestAnimationFrame(() => {
+      calibrationInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      calibrationInputRef.current?.focus({ preventScroll: true });
+    });
+  }
+
+  function insertCurrentVideoTimestamp() {
+    const t = videoRef.current?.currentTime ?? 0;
+    const sec = Math.max(0, Math.round(t * 10) / 10);
+    const tc = `[${formatTimecodeSec(sec)}] `;
+    setCalibrationFocusTimes((prev) => {
+      if (prev.some((item) => Math.abs(item - sec) < 1.5)) return prev;
+      return [...prev, sec].slice(-8);
+    });
+    setCalibrationFeedback((prev) => {
+      const trimmed = prev.trimEnd();
+      return trimmed ? `${trimmed}\n${tc}` : tc;
+    });
+    calibrationInputRef.current?.focus();
+  }
+
+  function appendQuickCalibrationTag(tag: string) {
+    setCalibrationFeedback((prev) => {
+      if (prev.includes(tag)) return prev;
+      const sep = prev.trim() ? (prev.endsWith("\n") || prev.endsWith(" ") ? "" : "；") : "";
+      return `${prev}${sep}${tag}`;
+    });
+    calibrationInputRef.current?.focus();
+  }
+
+  async function submitCalibration(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const target = activePreview;
+    const text = calibrationFeedback.trim();
+    if (!target || busy || active) return;
+    if (text.length < 2) {
+      setError("请描述需要校准的偏差或调整要求（至少 2 个字）");
+      return;
+    }
+    setError("");
+    setDismissedFailedJobId("");
+    setBusy(true);
+    try {
+      const next = await post(`/assets/pixel/${target.id}/calibrate`, {
+        feedback: text,
+        keep_audio: calibrationKeepAudio,
+        keep_covers: calibrationKeepCovers,
+        focus_times: calibrationFocusTimes,
+      }) as PixelJob;
+      setPrevious(target);
+      setJob(next);
+      setCalibratingOpen(false);
+      setCalibrationFeedback("");
+      setCalibrationFocusTimes([]);
+      if (next.cover_ratios) {
+        setSelectedCovers(allCovers.filter(item => next.cover_ratios!.includes(item)));
       }
     } catch (failure) {
       setError(getError(failure));
@@ -687,21 +836,23 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   }
 
   async function attach(overrideCovers?: Cover[]) {
-    if (!job || job.status !== "ready" || busy) return;
+    const target = activePreview ?? job;
+    if (!target || target.status !== "ready" || busy) return;
     const coversToAttach = overrideCovers ?? selectedCovers.filter(item => generatedCovers.includes(item));
     setError("");
     setBusy(true);
     try {
       const result = await run(async () => {
         try {
-          return await post(`/assets/pixel/${job.id}/attach`, { covers: coversToAttach }) as PixelJob;
+          return await post(`/assets/pixel/${target.id}/attach`, { covers: coversToAttach }) as PixelJob;
         } catch (failure) {
           setError(getError(failure));
           throw failure;
         }
       }, coversToAttach.length ? "已关联生成的视频和封面" : "已关联生成的视频");
       if (result) {
-        setJob(result);
+        if (!job || result.id === job.id) setJob(result);
+        setVersions((prev) => prev.map((item) => (item.id === result.id ? { ...item, ...result } : item)));
         if (result.status === "attached") onAttached();
       }
     } finally {
@@ -726,20 +877,24 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
 
   const accessReady = config && job !== undefined;
   const previewReady = job?.status === "ready" || job?.status === "attached";
-  const preview = previewReady ? job : previous;
-  const generatedCovers: Cover[] = job?.cover_ratios !== undefined
-    ? allCovers.filter(item => job.cover_ratios!.includes(item))
+  const selectedVersion = previewReady && selectedVersionId
+    ? versions.find((item) => item.id === selectedVersionId)
+    : undefined;
+  const activePreview = previewReady ? (selectedVersion ?? job ?? undefined) : undefined;
+  const preview = previewReady ? activePreview : previous;
+  const generatedCovers: Cover[] = activePreview?.cover_ratios !== undefined
+    ? allCovers.filter(item => activePreview.cover_ratios!.includes(item))
     : allCovers;
   const needsAutoCover = Boolean(
-    job?.status === "ready" && generatedCovers.length > 0 && config?.image_cover_enabled
-    && job.cover_source !== "image_api" && !job.cover_error,
+    activePreview?.status === "ready" && generatedCovers.length > 0 && config?.image_cover_enabled
+    && activePreview.cover_source !== "image_api" && !activePreview.cover_error,
   );
-  const coverFailed = Boolean(job?.status === "ready" && generatedCovers.length > 0 && job.cover_error);
+  const coverFailed = Boolean(activePreview?.status === "ready" && generatedCovers.length > 0 && activePreview.cover_error);
   const effectiveCovers = selectedCovers.filter(item => generatedCovers.includes(item));
-  const attachedCovers: Cover[] = job?.covers !== undefined
-    ? allCovers.filter(item => job.covers!.includes(item))
-    : job?.cover
-      ? [job.cover]
+  const attachedCovers: Cover[] = activePreview?.covers !== undefined
+    ? allCovers.filter(item => activePreview.covers!.includes(item))
+    : activePreview?.cover
+      ? [activePreview.cover]
       : [];
 
   useEffect(() => {
@@ -1444,22 +1599,241 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       </div>;
     })()}
     {preview && <div className="pixel-media-result">
-      {!previewReady && <p className="muted">上一版预览</p>}
-      <video key={preview.id} controls playsInline preload="metadata" aria-label="视频预览" src={`/api/assets/pixel/${preview.id}/video`} />
-      {previewReady && job && <>
+      {!previewReady && <p className="muted">
+        {job?.calibration_of ? `校准参考视频（上一版 · 第 ${Math.max(1, (job.calibration_round ?? 1))} 轮校准进行中）` : "上一版预览"}
+      </p>}
+      {previewReady && versions.length > 1 && (
+        <div className="video-version-bar" role="tablist" aria-label="生成版本切换">
+          <span className="video-version-label"><Film size={13} /> 版本对比</span>
+          <div className="video-version-pills">
+            {versions.map((ver, idx) => {
+              const vNo = ver.version_index ?? idx + 1;
+              const isSelected = activePreview?.id === ver.id;
+              const round = ver.calibration_round ?? 0;
+              return (
+                <button
+                  key={ver.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  className={`video-version-pill${isSelected ? " active" : ""}`}
+                  onClick={() => {
+                    setSelectedVersionId(ver.id);
+                    setDiagnosisExpanded(false);
+                    const ratios = ver.cover_ratios !== undefined
+                      ? allCovers.filter((c) => ver.cover_ratios!.includes(c))
+                      : allCovers;
+                    setSelectedCovers(
+                      ver.covers !== undefined
+                        ? allCovers.filter((c) => ver.covers!.includes(c))
+                        : ver.cover ? [ver.cover] : ratios,
+                    );
+                  }}
+                >
+                  <span>{round > 0 ? `第 ${vNo} 版 · 校准${round}` : `第 ${vNo} 版 · 初版`}</span>
+                  {ver.status === "attached" && <em className="video-version-tag">已关联</em>}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      <video
+        ref={videoRef}
+        key={preview.id}
+        controls
+        playsInline
+        preload="metadata"
+        aria-label="视频预览"
+        src={`/api/assets/pixel/${preview.id}/video`}
+        onLoadedMetadata={(event) => {
+          const el = event.currentTarget;
+          if (Number.isFinite(el.duration) && el.duration > 0) {
+            setCalibrationDuration(el.duration);
+            if (el.paused && el.currentTime < 0.05 && el.duration > 1) {
+              try { el.currentTime = 0.5; } catch { /* ignore */ }
+            }
+          }
+        }}
+      />
+      {previewReady && activePreview?.calibration_diagnosis?.summary && (
+        <div className="video-calibration-diagnosis">
+          <div className="video-calibration-diagnosis-head">
+            <span className="video-calibration-badge">
+              第 {activePreview.calibration_round ?? activePreview.calibration_diagnosis.round ?? 1} 轮校准记录
+            </span>
+            {activePreview.calibration_diagnosis.vision_used && (
+              <span className="video-calibration-meta">
+                已附带原视频抽帧 {activePreview.calibration_diagnosis.frame_count ?? 0} 帧审片
+              </span>
+            )}
+            {activePreview.reuse_audio && <span className="video-calibration-meta">复用原配音</span>}
+            {activePreview.reused_covers && <span className="video-calibration-meta">复用原封面</span>}
+            {(activePreview.calibration_diagnosis.issues?.length ?? 0) > 0 && (
+              <button
+                type="button"
+                className="text-button"
+                style={{ marginLeft: "auto", fontSize: 12 }}
+                onClick={() => setDiagnosisExpanded((v) => !v)}
+              >
+                {diagnosisExpanded ? "收起校准明细" : `查看校准明细（${activePreview.calibration_diagnosis.issues!.length}项）`}
+              </button>
+            )}
+          </div>
+          <p className="video-calibration-diagnosis-summary">{activePreview.calibration_diagnosis.summary}</p>
+          {activePreview.calibration_feedback && (
+            <p className="video-calibration-diagnosis-feedback">本轮调整要求：{activePreview.calibration_feedback}</p>
+          )}
+          {diagnosisExpanded && (activePreview.calibration_diagnosis.issues?.length ?? 0) > 0 && (
+            <ul className="video-calibration-issue-list">
+              {activePreview.calibration_diagnosis.issues!.map((issue, idx) => {
+                const jumpSec = parseTimecodeToSec(issue.timecode);
+                return (
+                  <li key={`${issue.timecode || "all"}-${idx}`}>
+                    {jumpSec !== null ? (
+                      <button
+                        type="button"
+                        className="video-timecode-chip"
+                        title="点击跳转到该时间点核查"
+                        onClick={() => {
+                          if (videoRef.current) {
+                            videoRef.current.currentTime = jumpSec;
+                            void videoRef.current.play().catch(() => {});
+                          }
+                        }}
+                      >
+                        {issue.timecode}
+                      </button>
+                    ) : (
+                      <span className="video-timecode-chip is-static">{issue.timecode || "全片"}</span>
+                    )}
+                    <span className="video-issue-type">{issue.type || "调整"}</span>
+                    <span className="video-issue-text">
+                      {issue.problem}{issue.fix ? ` → ${issue.fix}` : ""}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      )}
+      {previewReady && activePreview && calibratingOpen && (
+        <form className="video-calibration-panel" onSubmit={submitCalibration}>
+          <div className="video-calibration-panel-head">
+            <div>
+              <strong>
+                <SlidersHorizontal size={14} /> 视频校准（第 {(activePreview.calibration_round ?? 0) + 1} 轮）
+              </strong>
+              <p className="muted" style={{ margin: "2px 0 0", fontSize: 12 }}>
+                预览不满意可直接循环微调，系统会自动附带当前视频关键帧与分镜进行定向修正，直到满意后再关联。
+              </p>
+            </div>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="收起校准面板"
+              disabled={busy}
+              onClick={() => setCalibratingOpen(false)}
+            >
+              <X size={16} />
+            </button>
+          </div>
+          <div className="video-calibration-attachment">
+            <Paperclip size={14} />
+            <span>
+              已自动附带当前预览视频作为校准附件
+              {activePreview.version_index ? `（第 ${activePreview.version_index} 版` : "（当前版本"}
+              {calibrationDuration > 0 ? ` · ${formatTimecodeSec(calibrationDuration)}` : ""}）
+            </span>
+          </div>
+          <div className="video-calibration-tools">
+            <button
+              type="button"
+              className="video-mark-time-btn"
+              disabled={busy}
+              onClick={insertCurrentVideoTimestamp}
+            >
+              <Clock size={13} /> + 标记当前播放时间点
+            </button>
+            <div className="video-calibration-chips">
+              {CALIBRATION_QUICK_TAGS.map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  className="video-quick-chip"
+                  disabled={busy}
+                  onClick={() => appendQuickCalibrationTag(tag)}
+                >
+                  + {tag}
+                </button>
+              ))}
+            </div>
+          </div>
+          <Field label="校准调整提示词（可结合时间点说明画面内容偏差、进度节奏或视觉修改要求）">
+            <textarea
+              ref={calibrationInputRef}
+              rows={3}
+              maxLength={1200}
+              required
+              disabled={busy}
+              value={calibrationFeedback}
+              onChange={(event) => setCalibrationFeedback(event.target.value)}
+              placeholder="例如：[00:45] 处口播讲的是四笔收入，画面只显示了一项请改成三栏资金对比；[01:30] 之后画面停留太久，请加快舞台切换并与口播同步。"
+            />
+          </Field>
+          <div className="video-calibration-options">
+            {activePreview.scheme !== "framevideo" && (
+              activePreview.can_reuse_audio !== false ? (
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={calibrationKeepAudio}
+                    disabled={busy}
+                    onChange={(event) => setCalibrationKeepAudio(event.target.checked)}
+                  />
+                  保留当前配音与字幕时间轴（跳过重新配音，仅校准分镜与画面，更快且不重复扣配音额度）
+                </label>
+              ) : (
+                <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+                  该历史版本未保留原配音轨，提交校准后将附带原视频重新生成配音与校准分镜。
+                </p>
+              )
+            )}
+            {activePreview.can_reuse_covers && (
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={calibrationKeepCovers}
+                  disabled={busy}
+                  onChange={(event) => setCalibrationKeepCovers(event.target.checked)}
+                />
+                保留当前已生成封面（不重复消耗生图额度）
+              </label>
+            )}
+          </div>
+          <div className="video-calibration-panel-actions">
+            <button type="button" disabled={busy} onClick={() => setCalibratingOpen(false)}>取消</button>
+            <button type="submit" className="primary" disabled={busy || calibrationFeedback.trim().length < 2}>
+              {busy ? "正在提交校准…" : `附带当前视频 · 提交第 ${(activePreview.calibration_round ?? 0) + 1} 轮校准`}
+            </button>
+          </div>
+        </form>
+      )}
+      {previewReady && activePreview && <>
         {needsAutoCover ? (
           <p role="status" className="muted">正在自动生成高清封面…</p>
         ) : coverFailed ? (
-          <p role="alert" className="error-text">{job.cover_error}</p>
+          <p role="alert" className="error-text">{activePreview.cover_error}</p>
         ) : generatedCovers.length > 0 ? (
-          <fieldset className="field" disabled={busy || job.status === "attached"}>
+          <fieldset className="field" disabled={busy || activePreview.status === "attached"}>
             <legend>选择发布封面（可多选，也可不选）</legend>
             <div className="pixel-cover-options">
               {generatedCovers.map(option => <label key={option}>
-                <img src={`/api/assets/pixel/${job.id}/${option}`} alt={coverLabels[option]} />
+                <img src={`/api/assets/pixel/${activePreview.id}/${option}`} alt={coverLabels[option]} />
                 <span>
                   <input type="checkbox" aria-label={coverLabels[option]}
-                    checked={(job.status === "attached" ? attachedCovers : effectiveCovers).includes(option)}
+                    checked={(activePreview.status === "attached" ? attachedCovers : effectiveCovers).includes(option)}
                     onChange={event => setSelectedCovers(prev => toggleCover(prev, option, event.target.checked))} />
                   {coverLabels[option]}
                 </span>
@@ -1469,24 +1843,36 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         ) : (
           <p className="muted">本次未生成封面，可直接关联视频。</p>
         )}
-        {job.status !== "ready" && (
+        {activePreview.status !== "ready" && (
           <p role="status" className="pixel-media-status">
             {attachedCovers.length
               ? `已关联视频和 ${attachedCovers.map(item => coverLabels[item]).join("、")}。`
               : "已关联视频（未附带封面）。"}
           </p>
         )}
-        {((coverFailed && config?.image_cover_enabled) || (config?.enabled && !editing) || (job.status === "ready" && !needsAutoCover)) && (
+        {((coverFailed && config?.image_cover_enabled) || (config?.enabled && !editing) || (activePreview.status === "ready" && !needsAutoCover)) && (
           <div className="pixel-media-actions">
             {config?.enabled && !editing &&
               <button type="button" disabled={busy} onClick={() => {
-                setPrompt(job.prompt ?? "");
+                setCalibratingOpen(false);
+                setPrompt(activePreview.prompt ?? "");
                 setEditing(true);
               }}>重新生成</button>}
-            {coverFailed && config?.image_cover_enabled && <button type="button" disabled={busy} onClick={generateCovers}>
+            {config?.enabled && !editing && activePreview.can_calibrate !== false && !calibratingOpen && (
+              <button
+                type="button"
+                className="video-calibrate-trigger"
+                disabled={busy}
+                onClick={() => openCalibrationPanel(activePreview)}
+              >
+                <SlidersHorizontal size={14} />
+                {(activePreview.calibration_round ?? 0) > 0 ? "继续视频校准" : "视频校准"}
+              </button>
+            )}
+            {coverFailed && config?.image_cover_enabled && activePreview.id === job?.id && <button type="button" disabled={busy} onClick={generateCovers}>
               重试生成高清封面
             </button>}
-            {job.status === "ready" && !needsAutoCover && (
+            {activePreview.status === "ready" && !needsAutoCover && (
               <button type="button" className="primary" disabled={busy}
                 onClick={() => attach(coverFailed ? [] : undefined)}>
                 {busy ? "正在关联…" : !coverFailed && effectiveCovers.length ? "关联视频和所选封面" : "仅关联视频"}

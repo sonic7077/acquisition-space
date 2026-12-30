@@ -4223,6 +4223,255 @@ button.pending-media-progress.is-ready:hover:not(:disabled) {
 .pixel-cover-options label:has(input:disabled) { cursor: default; }
 .pixel-cover-options img { display: block; width: 100%; height: 152px; object-fit: contain; border-radius: 5px; }
 
+/* Iterative video calibration & version switcher */
+.video-version-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+.video-version-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #475569;
+  white-space: nowrap;
+}
+.video-version-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.video-version-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  color: #334155;
+  font-size: 12px;
+  cursor: pointer;
+}
+.video-version-pill.active {
+  border-color: #2563eb;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+.video-version-tag {
+  font-style: normal;
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: #dcfce7;
+  color: #166534;
+}
+.video-calibration-diagnosis {
+  margin: 8px 0 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #dbeafe;
+  background: #f5f9ff;
+  font-size: 12.5px;
+}
+.video-calibration-diagnosis-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.video-calibration-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+}
+.video-calibration-meta {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #e0f2fe;
+  color: #0369a1;
+  font-size: 11px;
+}
+.video-calibration-diagnosis-summary {
+  margin: 2px 0 0;
+  color: #1e293b;
+  font-weight: 500;
+  line-height: 1.5;
+}
+.video-calibration-diagnosis-feedback {
+  margin: 4px 0 0;
+  color: #64748b;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.video-calibration-issue-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 8px 0 0;
+  border-top: 1px dashed #bfdbfe;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.video-calibration-issue-list li {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #334155;
+}
+.video-timecode-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid #93c5fd;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.video-timecode-chip.is-static {
+  cursor: default;
+  border-color: #cbd5e1;
+  background: #f1f5f9;
+  color: #475569;
+}
+.video-issue-type {
+  font-size: 11px;
+  font-weight: 600;
+  color: #b45309;
+  background: #fef3c7;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.video-issue-text {
+  flex: 1 1 200px;
+}
+.video-calibrate-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid #2563eb;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+.video-calibrate-trigger:hover:not(:disabled) {
+  background: #dbeafe;
+}
+.video-calibration-panel {
+  margin: 10px 0 14px;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1.5px solid #93c5fd;
+  background: #f8fbff;
+}
+.video-calibration-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.video-calibration-panel-head strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  color: #1e3a8a;
+}
+.video-calibration-attachment {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  margin-bottom: 10px;
+  border-radius: 7px;
+  background: #eff6ff;
+  border: 1px dashed #60a5fa;
+  color: #1e40af;
+  font-size: 12px;
+  font-weight: 500;
+}
+.video-calibration-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.video-mark-time-btn {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: 6px;
+  border: 1px solid #2563eb;
+  background: #fff;
+  color: #1d4ed8;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.video-mark-time-btn:hover:not(:disabled) {
+  background: #eff6ff;
+}
+.video-calibration-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.video-quick-chip {
+  min-height: 24px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  color: #475569;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.video-quick-chip:hover:not(:disabled) {
+  border-color: #2563eb;
+  color: #1d4ed8;
+  background: #eff6ff;
+}
+.video-calibration-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 12px;
+  font-size: 12.5px;
+}
+.video-calibration-panel-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
 /* Sidebar red warning counter badge for pending publish tasks */
 .nav-group button {
   position: relative;
