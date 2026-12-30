@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import {
   LayoutDashboard,
   Lightbulb,
@@ -34,7 +34,14 @@ import {
   ArrowUpCircle,
   Download,
 } from "lucide-react";
-import { api, post, type Row } from "./api";
+import {
+  AUTH_REQUIRED_EVENT,
+  api,
+  getLastAuthVerifiedAt,
+  markAuthVerified,
+  post,
+  type Row,
+} from "./api";
 
 import { Empty, Card, Badge, Field, Modal, Notice } from "./components/ui";
 import CartoonLoading from "./components/CartoonLoading";
@@ -300,7 +307,9 @@ export default function App() {
     [notifPulse, setNotifPulse] = useState(0),
     [refreshing, setRefreshing] = useState(false),
     [creditBalance, setCreditBalance] = useState<Row | null>(null),
-    [creditAlert, setCreditAlert] = useState<Row | null>(null);
+    [creditAlert, setCreditAlert] = useState<Row | null>(null),
+    [authNotice, setAuthNotice] = useState(""),
+    verifyAuthInflightRef = useRef(false);
   const can = (feature: string) =>
     canUseFeature(me, feature) ||
     (feature === "ops-calendar" && canUseFeature(me, "ops-tasks")) ||
@@ -320,6 +329,66 @@ export default function App() {
     return parts.length ? `评论与私信（${parts.join(" · ")}）` : "评论与私信";
   })();
   const sessionId = me?.id;
+  const triggerRelogin = useCallback((message?: string) => {
+    clearRowsCache();
+    setMe((prev) => {
+      if (prev) {
+        setAuthNotice(message || "登录状态已失效，请重新登录");
+      }
+      return null;
+    });
+    setError("");
+    setCreditAlert(null);
+    setExecOpen(false);
+    setDeployOpen(false);
+    setTourOpen(false);
+    setPreferredWriter(null);
+  }, []);
+  const verifySessionQuietly = useCallback(() => {
+    if (verifyAuthInflightRef.current) return;
+    if (Date.now() - getLastAuthVerifiedAt() < 2500) return;
+    verifyAuthInflightRef.current = true;
+    api<Row>("/auth/me", { cache: "no-store", retries: 0 })
+      .then((user) => {
+        markAuthVerified();
+        setMe((current) =>
+          current &&
+          current.id === user.id &&
+          current.role === user.role &&
+          current.data_revision === user.data_revision &&
+          JSON.stringify(current.features) === JSON.stringify(user.features) &&
+          JSON.stringify(current.career) === JSON.stringify(user.career)
+            ? current
+            : user,
+        );
+      })
+      .catch(() => {
+        // 401 is automatically intercepted by api() -> AUTH_REQUIRED_EVENT -> triggerRelogin
+      })
+      .finally(() => {
+        verifyAuthInflightRef.current = false;
+      });
+  }, []);
+  useEffect(() => {
+    const onAuthRequired = (evt: Event) => {
+      const ce = evt as CustomEvent<{ message?: string }>;
+      triggerRelogin(ce.detail?.message);
+    };
+    window.addEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
+    return () => window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
+  }, [triggerRelogin]);
+  useEffect(() => {
+    if (!sessionId) return;
+    const onAnyButtonClick = (evt: MouseEvent) => {
+      const target = evt.target as Element | null;
+      if (!target || target.closest(".simple-login")) return;
+      if (target.closest("button, [role='button'], a, input[type='submit'], input[type='button']")) {
+        verifySessionQuietly();
+      }
+    };
+    document.addEventListener("click", onAnyButtonClick, true);
+    return () => document.removeEventListener("click", onAnyButtonClick, true);
+  }, [sessionId, verifySessionQuietly]);
   useGlobalDatePickerAutoOpen();
   useGlobalInputDraftCache(sessionId ? String(sessionId) : "", page);
   const refresh = () => setVersion((v) => v + 1);
@@ -665,6 +734,8 @@ export default function App() {
       if (meRes.ok) {
         setMe(meRes.user);
         notify("已刷新当前页面与通知数据");
+      } else if ((meRes.err as any)?.status === 401) {
+        triggerRelogin("登录状态已失效，请重新登录");
       } else {
         notify("刷新失败：" + getError(meRes.err));
       }
@@ -728,6 +799,7 @@ export default function App() {
     }
     setPage(destination);
     setError("");
+    if (sessionId) verifySessionQuietly();
   };
   const switchSystem = (target: SystemKey) => {
     setActiveSystem(target);
@@ -772,7 +844,10 @@ export default function App() {
   if (!me)
     return (
       <Login
+        notice={authNotice}
         onLogin={(u) => {
+          setAuthNotice("");
+          markAuthVerified();
           const rawHash = location.hash.slice(1).split("?")[0];
           const requested = rawHash ? currentPage() : "";
           const canKeepRequested = Boolean(requested && canUseFeature(u, requested));
@@ -1293,6 +1368,7 @@ export default function App() {
                 run(async () => {
                   await post("/auth/logout", {});
                   clearRowsCache();
+                  setAuthNotice("");
                   history.replaceState(null, "", location.pathname + location.search);
                   setPage("dashboard");
                   setMe(null);

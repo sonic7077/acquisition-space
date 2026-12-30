@@ -360,6 +360,78 @@ export type ApiRequestInit = RequestInit & {
   retries?: number;
 };
 
+export const AUTH_REQUIRED_EVENT = "acq-auth-required";
+
+let lastAuthVerifiedAt = 0;
+let lastAuthRequiredDispatchedAt = 0;
+
+export function markAuthVerified(): void {
+  lastAuthVerifiedAt = Date.now();
+}
+
+export function getLastAuthVerifiedAt(): number {
+  return lastAuthVerifiedAt;
+}
+
+function isLoginOrPublicApiPath(rawUrlOrPath: string): boolean {
+  const clean = String(rawUrlOrPath || "").split("?")[0].trim();
+  return (
+    clean === "/auth/login" ||
+    clean === "/api/auth/login" ||
+    clean === "/health" ||
+    clean === "/api/health"
+  );
+}
+
+export function notifyAuthRequired(message?: string): void {
+  lastAuthVerifiedAt = 0;
+  if (typeof window === "undefined") return;
+  const now = Date.now();
+  if (now - lastAuthRequiredDispatchedAt < 300) return;
+  lastAuthRequiredDispatchedAt = now;
+  window.dispatchEvent(
+    new CustomEvent(AUTH_REQUIRED_EVENT, {
+      detail: { message: message || "登录状态已失效，请重新登录" },
+    }),
+  );
+}
+
+function installGlobalAuthFetchInterceptor(): void {
+  if (typeof window === "undefined" || typeof window.fetch !== "function") return;
+  const w = window as unknown as Record<string, any>;
+  if (w.__acqAuthFetchPatched) return;
+  w.__acqAuthFetchPatched = true;
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const resp = await nativeFetch(input, init);
+    try {
+      const rawUrl =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const parsed = new URL(rawUrl, window.location.origin);
+      if (
+        parsed.origin === window.location.origin &&
+        parsed.pathname.startsWith("/api/") &&
+        !isLoginOrPublicApiPath(parsed.pathname)
+      ) {
+        if (resp.status === 401) {
+          notifyAuthRequired("登录状态已失效，请重新登录");
+        } else if (resp.ok) {
+          markAuthVerified();
+        }
+      }
+    } catch {
+      // ignore URL parsing errors for non-standard inputs
+    }
+    return resp;
+  };
+}
+
+installGlobalAuthFetchInterceptor();
+
 const RETRYABLE_GATEWAY_STATUSES = new Set([502, 503, 504]);
 
 function waitWithSignal(ms: number, signal?: AbortSignal | null): Promise<void> {
@@ -440,7 +512,7 @@ export async function api<T = any>(
       throw new Error(String(data.detail.message || "积分不足，请联系管理员充值或重置"));
     }
     if (!response.ok) {
-      const err = new Error(
+      const message =
         typeof data.detail === "string"
           ? data.detail
           : typeof data.detail?.message === "string"
@@ -449,13 +521,19 @@ export async function api<T = any>(
               ? `服务正在重启或暂时繁忙（HTTP ${response.status}），请等待 5–10 秒后重试`
               : response.status >= 500
                 ? `服务端异常（HTTP ${response.status}），请稍后重试或查看后端日志`
-                : "请检查输入字段或重新登录",
-      ) as Error & { code?: string; status?: number };
+                : "请检查输入字段或重新登录";
+      if (response.status === 401 && !isLoginOrPublicApiPath(path)) {
+        notifyAuthRequired(message === "请先登录" ? "登录状态已失效，请重新登录" : message);
+      }
+      const err = new Error(message) as Error & { code?: string; status?: number };
       if (data?.detail && typeof data.detail === "object" && typeof data.detail.code === "string") {
         err.code = data.detail.code;
       }
       err.status = response.status;
       throw err;
+    }
+    if (!isLoginOrPublicApiPath(path)) {
+      markAuthVerified();
     }
     return data;
   } finally {
@@ -500,9 +578,15 @@ function uploadAssetViaServer(
     request.upload.onload = onTransferred;
     request.onload = () => {
       if (request.status >= 200 && request.status < 300 && request.response?.id) {
+        markAuthVerified();
         resolve(request.response);
       } else {
         const detail = request.response?.detail;
+        if (request.status === 401) {
+          notifyAuthRequired(
+            typeof detail === "string" && detail !== "请先登录" ? detail : "登录状态已失效，请重新登录",
+          );
+        }
         reject(new Error(typeof detail === "string" ? detail : "上传未确认，请重新检查文件或登录状态"));
       }
     };
