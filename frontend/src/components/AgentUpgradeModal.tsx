@@ -130,6 +130,7 @@ export default function AgentUpgradeModal({
   const [tokenSaving, setTokenSaving] = useState<boolean>(false);
   const [vcatLaunching, setVcatLaunching] = useState<boolean>(false);
   const [vcatFeedback, setVcatFeedback] = useState<string>("");
+  const [downloadedOnce, setDownloadedOnce] = useState<boolean>(false);
 
   const mountedRef = useRef(true);
   const inflightRef = useRef<Promise<void> | null>(null);
@@ -681,6 +682,7 @@ export default function AgentUpgradeModal({
                       className="button-link primary"
                       href={installerMeta.download_url}
                       download={installerMeta.filename || undefined}
+                      onClick={() => setDownloadedOnce(true)}
                     >
                       <Download size={14} />
                       下载最新版安装包（{installerMeta.filename}
@@ -704,17 +706,30 @@ export default function AgentUpgradeModal({
         <div
           data-testid="upgrade-live-check-panel"
           style={{
-            border: isUpgraded ? "1px solid #86efac" : serverRelayMode ? "1px solid #93c5fd" : "1px solid #cbd5e1",
-            background: isUpgraded ? "#f0fdf4" : serverRelayMode ? "#eff6ff" : "#f8fafc",
-            borderRadius: 10,
-            padding: "12px 14px",
+            border: isUpgraded
+              ? "1px solid #86efac"
+              : serverRelayMode
+                ? "2px solid #2563eb"
+                : "1px solid #cbd5e1",
+            borderLeft: !isUpgraded && serverRelayMode ? "6px solid #1d4ed8" : undefined,
+            background: isUpgraded
+              ? "#f0fdf4"
+              : serverRelayMode
+                ? "linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%)"
+                : "#f8fafc",
+            boxShadow:
+              !isUpgraded && serverRelayMode
+                ? "0 6px 18px rgba(37, 99, 235, 0.16)"
+                : undefined,
+            borderRadius: 12,
+            padding: !isUpgraded && serverRelayMode ? "14px 16px" : "12px 14px",
             display: "grid",
             gap: 10,
             fontSize: 13,
           }}
         >
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-            <strong style={{ display: "flex", alignItems: "center", gap: 6, color: isUpgraded ? "#166534" : "#0f172a" }}>
+            <strong style={{ display: "flex", alignItems: "center", gap: 6, color: isUpgraded ? "#166534" : serverRelayMode ? "#1e3a8a" : "#0f172a", fontSize: !isUpgraded && serverRelayMode ? 14 : 13 }}>
               {isUpgraded ? (
                 <CheckCircle2 size={16} color="#16a34a" />
               ) : (
@@ -724,9 +739,23 @@ export default function AgentUpgradeModal({
                 {isUpgraded
                   ? `安装完成！执行端「${upgradedDisplayName}」已升级至 v${detectedVersion}`
                   : serverRelayMode
-                    ? "服务端心跳自动检测模式（非 HTTPS 已自动切换）"
+                    ? "安装完成后需点此确认连接（非 HTTPS 测试环境自动切换）"
                     : "安装进度自动检测（每 2.5 秒刷新）"}
               </span>
+              {!isUpgraded && serverRelayMode && (
+                <span
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 700,
+                    background: "#1d4ed8",
+                    color: "#ffffff",
+                    padding: "2px 7px",
+                    borderRadius: 999,
+                  }}
+                >
+                  {downloadedOnce ? "请安装后点击下方按钮" : "测试环境必看"}
+                </span>
+              )}
             </strong>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               {checkedAt && <small className="muted">检测于 {checkedAt}</small>}
@@ -762,31 +791,36 @@ export default function AgentUpgradeModal({
                 </span>
               ) : serverRelayMode ? (
                 <>
-                  <div data-testid="server-relay-mode-notice" style={{ display: "grid", gap: 4, color: "#1e3a8a" }}>
-                    <span>
-                      当前页面为非 HTTPS 公网地址，浏览器会拦截直连本机 <code>127.0.0.1</code>，已自动切换为
-                      <strong>服务端心跳检测模式</strong>（无需修改 Chrome 配置）：
+                  <div data-testid="server-relay-mode-notice" style={{ display: "grid", gap: 6, color: "#1e3a8a" }}>
+                    <span style={{ fontSize: 13.5, fontWeight: 600 }}>
+                      下载并完成安装包安装后，请点击下方蓝色按钮唤起本机执行端并确认在线（浏览器弹出提示框时点「打开」即可）：
                     </span>
-                    <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 3, fontSize: 12.5 }}>
-                      <li>
-                        <strong>已配对电脑覆盖升级</strong>：完成安装后本机会自动上报新版心跳，此处<strong>无需点击</strong>，数秒内自动切换为安装完成；
-                      </li>
-                      <li>
-                        <strong>新安装或旧凭据失效</strong>：完成安装后请点下方按钮，通过本机协议一键连接并上报心跳。
-                      </li>
-                    </ul>
-                  </div>
-                  <div className="button-row" style={{ flexWrap: "wrap" }}>
-                    <button
-                      type="button"
-                      className="primary"
-                      disabled={pairingBusy}
-                      data-testid="upgrade-protocol-pair-btn"
-                      onClick={triggerProtocolPair}
-                    >
-                      <ExternalLink size={13} />
-                      {pairingBusy ? "正在唤起本机…" : "已安装完成？一键唤起本机执行端连接"}
-                    </button>
+                    <div className="button-row" style={{ flexWrap: "wrap", marginTop: 2 }}>
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={pairingBusy}
+                        data-testid="upgrade-protocol-pair-btn"
+                        onClick={triggerProtocolPair}
+                        style={{
+                          fontSize: 14.5,
+                          fontWeight: 700,
+                          padding: "11px 20px",
+                          borderRadius: 9,
+                          boxShadow: "0 4px 12px rgba(37, 99, 235, 0.32)",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 7,
+                        }}
+                      >
+                        <ExternalLink size={16} />
+                        {pairingBusy ? "正在唤起本机执行端…" : "安装完成后点此连接本机执行端"}
+                      </button>
+                    </div>
+                    <small style={{ color: "#1d4ed8", lineHeight: 1.5 }}>
+                      说明：仅当前<strong>非 HTTPS 测试地址</strong>因浏览器安全策略限制直连本机，需要手动点此按钮确认连接（已配对老电脑覆盖升级也会自动检测心跳）；
+                      <strong>线上 HTTPS 环境会自动直连检测，无需点击此按钮</strong>。
+                    </small>
                   </div>
                   {pairMessage && <Notice>{pairMessage}</Notice>}
                 </>
