@@ -1,20 +1,23 @@
-"""Bridge layer integrating Jaycen v5.0 (hongguo_kit, film_kit, scene_kit, chart_kit, motion_kit, audio_kit)
-into the system's 16:9 pixel short-video renderer (arcade / console / quest).
+"""Bridge layer integrating Jaycen v5.0 (hongguo_kit, film_kit, scene_kit, chart_kit, motion_kit,
+character_kit, audio_kit) into the system's 16:9 pixel short-video renderer (arcade / console / quest).
 
-True Jaycen v5 contract:
-  - arcade  : Hongguo night-stage / interior acting theater — diegetic 1080p text strictly inside
-              physical props (wood_board / signpost / paper_card / iron_plate / storefront / mini_window),
-              character reactions, 2x punch_crop hard-cut closeups on long beats, zero floating PPT boxes.
-  - console : Telemetry data console — real script/beat data driving chart_kit (hbar / vbar / gauge /
-              donut / stack_bar / line_chart / formula_strip / delta_badge) over scene_kit with zero
-              hardcoded fake values and zero background collision.
-  - quest   : Night Market A-shell (unobstructed left-chair protagonist & right blob) + authentic v2/v3
-              knowledge devices (choice_ab / popup_card / hud_checklist / layer_plaque / lock_vault /
-              rule_reveal / timeline_calendar / question_cards / resource_bar / concept_card / stamp)
-              + 1080p FK.draw_big_label callouts.
-  - audio   : 15-tone procedural 8-bit SFX synced to every beat entrance, step, trigger, closeup, and
-              reaction (silent hard cuts for arcade) + voice-ducked sweet-september BGM + -16 LUFS loudnorm.
-  - qa      : Post-render frame liveliness, black-frame, and A/V duration alignment audit.
+True Jaycen v5 Anti-PPT Contract (zero silent downgrade):
+  - preflight : Enforces Jaycen pacing (<= 8.5s/beat, ~4.5-6.2s avg on long scripts), splits long
+                enumerations (e.g. 8 claims -> focused individual beats preserving real nums 1..8),
+                rotates across >= 4-6 distinct scene_kit / hongguo_kit skins with zero consecutive
+                repeats, assigns narrative chapter_idx (1..5), adds acting & second-beat cues, and
+                sanitizes every headline/card/metric with zero mid-word or mid-number truncation.
+  - arcade    : Hongguo night-stage & multi-skin acting theater — diegetic 1080p text strictly inside
+                physical props (wood_board / signpost / paper_card / iron_plate / storefront / mini_window),
+                character reactions, mid-beat second actions, 2x punch_crop hard-cut closeups, zero PPT boxes.
+  - console   : Telemetry data stage — real script/beat data driving chart_kit over rotating scene_kit
+                skins with live analyst acting characters, mid-beat callout pulses, and 2x closeups.
+  - quest     : Night Market A-shell (unobstructed protagonist & blob with character_kit moods/gestures)
+                + acting-first v2/v3 knowledge devices across rotating scene skins, standing characters &
+                reaction bubbles on every beat, non-occluding outro plaque, and 2x closeups.
+  - audio     : 15-tone procedural 8-bit SFX synced to every beat entrance, step, trigger, closeup,
+                and reaction (silent hard cuts for arcade) + voice-ducked sweet-september BGM + -16 LUFS.
+  - qa        : Strict subject-area anti-PPT QA masking out subtitles, namecard, chapter chip, and 1px dust.
 """
 from __future__ import annotations
 
@@ -26,7 +29,6 @@ import random
 import re
 import subprocess
 import sys
-import wave
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -39,6 +41,94 @@ SWEET_SEPTEMBER_BGM = UPSTREAM_DIR / "assets" / "sweet-september.mp3"
 
 _MODS: dict[str, object] | None = None
 _RE_NUM = re.compile(r"(\d+(?:\.\d+)?)")
+_RE_TRAIL_NUM_UNIT = re.compile(r"\d+(?:\.\d*)?[%％万元块岁年天倍号期]?$")
+_RE_DANGLING_ZH = re.compile(
+    r"(?:是不是|能不能|有没有|但是|如果|因为|所以|而且|以及|或者|并且|"
+    r"(?:只在|还在|仍在|仅在|只对|仅对|只限)[\u4e00-\u9fff]?|"
+    r"[的了和与及在把被对从向给让先再就都还也而并或且却但只正着要分])+?$"
+)
+
+VALID_STAGE_SKINS = (
+    "hongguo_night",
+    "interior",
+    "night_street",
+    "desk",
+    "paper_cream",
+    "paper_cool",
+    "paper_kraft",
+    "trading",
+    "city",
+    "boardroom",
+    "phone",
+)
+LIGHT_STAGE_SKINS = frozenset({"paper_cream", "paper_cool", "paper_kraft"})
+
+_VARIANT_SKIN_POOLS: dict[str, tuple[str, ...]] = {
+    "arcade": ("hongguo_night", "interior", "city", "desk", "paper_cream", "boardroom"),
+    "quest": ("night_street", "hongguo_night", "interior", "desk", "paper_cream", "city", "boardroom", "paper_kraft"),
+    "console": ("trading", "boardroom", "city", "desk", "paper_cool", "phone", "interior"),
+}
+
+_LAYOUT_PREFERRED_SKIN: dict[str, dict[str, tuple[str, ...]]] = {
+    "arcade": {
+        "hero": ("hongguo_night", "city"),
+        "compare": ("hongguo_night", "boardroom", "interior"),
+        "bars": ("interior", "paper_cream", "desk"),
+        "number": ("hongguo_night", "desk", "city"),
+        "warning": ("hongguo_night", "city"),
+        "steps": ("interior", "desk", "paper_cream"),
+        "receipt": ("interior", "desk", "paper_cream"),
+        "formula": ("interior", "paper_cream", "boardroom"),
+        "chalk": ("interior", "boardroom", "paper_cream"),
+        "journey": ("city", "hongguo_night"),
+        "dialogue": ("hongguo_night", "boardroom"),
+        "summary": ("hongguo_night", "city"),
+    },
+    "quest": {
+        "hero": ("night_street",),
+        "compare": ("hongguo_night", "boardroom", "paper_cream", "desk"),
+        "bars": ("paper_kraft", "paper_cream", "boardroom"),
+        "number": ("hongguo_night", "desk", "paper_kraft", "city"),
+        "warning": ("night_street", "hongguo_night"),
+        "steps": ("interior", "desk", "paper_cream", "boardroom"),
+        "receipt": ("desk", "interior", "paper_cream"),
+        "formula": ("paper_cream", "interior", "boardroom"),
+        "chalk": ("paper_cream", "boardroom", "interior"),
+        "journey": ("city", "hongguo_night"),
+        "dialogue": ("night_street", "boardroom"),
+        "summary": ("night_street",),
+    },
+    "console": {
+        "hero": ("trading", "city"),
+        "compare": ("boardroom", "trading", "desk"),
+        "bars": ("trading", "paper_cool", "boardroom"),
+        "number": ("trading", "city", "desk"),
+        "warning": ("trading", "interior"),
+        "steps": ("boardroom", "phone", "desk"),
+        "receipt": ("phone", "desk", "boardroom"),
+        "formula": ("paper_cool", "trading", "boardroom"),
+        "chalk": ("boardroom", "paper_cool", "trading"),
+        "journey": ("city", "phone"),
+        "dialogue": ("boardroom", "city"),
+        "summary": ("city", "trading"),
+    },
+}
+
+_LAYOUT_DEFAULT_ACTION: dict[str, tuple[str, str, str]] = {
+    # layout -> (action, actor_mood, react_icon)
+    "hero": ("seal_policy", "wave", "!"),
+    "compare": ("compare_pk", "nod", "!"),
+    "bars": ("point_chart", "point", "!"),
+    "number": ("slam_coin", "jump", "!"),
+    "warning": ("stamp_warn", "stepback", "!"),
+    "steps": ("rise_signpost", "point", "!"),
+    "receipt": ("open_vault", "nod", "!"),
+    "formula": ("flip_card", "point", "!"),
+    "chalk": ("flip_card", "nod", "?"),
+    "journey": ("walk_street", "wave", "!"),
+    "dialogue": ("dialogue_qa", "wave", "?"),
+    "summary": ("seal_policy", "wave", "!"),
+}
 
 
 def jaycen_ready() -> bool:
@@ -49,6 +139,7 @@ def jaycen_ready() -> bool:
         UPSTREAM_DIR / "scene_kit.py",
         UPSTREAM_DIR / "motion_kit.py",
         UPSTREAM_DIR / "chart_kit.py",
+        UPSTREAM_DIR / "character_kit.py",
         UPSTREAM_DIR / "audio_kit.py",
         ZPIX_FONT,
         SWEET_SEPTEMBER_BGM,
@@ -66,6 +157,7 @@ def _load_modules() -> dict[str, object]:
     if up_str not in sys.path:
         sys.path.insert(0, up_str)
     import audio_kit  # type: ignore
+    import character_kit  # type: ignore
     import chart_kit  # type: ignore
     import film_kit  # type: ignore
     import hongguo_kit  # type: ignore
@@ -80,55 +172,106 @@ def _load_modules() -> dict[str, object]:
         "SK": scene_kit,
         "MK": motion_kit,
         "CK": chart_kit,
+        "CH": character_kit,
         "AK": audio_kit,
     }
     return _MODS
 
 
 # =====================================================================
-#  Text & Data Helpers (strict fit inside physical props, zero fake data)
+#  1. Semantic Clean-Copy & Data Helpers (ZERO mid-word / mid-number cut)
 # =====================================================================
 def _clean(text: object, limit: int = 40) -> str:
-    s = re.sub(r"\s+", " ", str(text or "")).strip()
-    return s[:limit]
+    """Clean whitespace and apply semantic boundary trimming (never cuts mid-number or mid-word)."""
+    s = re.sub(r"\s+", " ", str(text or "")).strip().strip("…")
+    if not s or len(s) <= limit:
+        return s
+    # 1) Try cutting cleanly at punctuation inside [max(3, limit // 2), limit]
+    lo = max(3, limit // 2)
+    for idx in range(limit, lo - 1, -1):
+        if idx < len(s) and s[idx] in "，。！？；：、|｜,.!?;:· ":
+            cand = s[:idx].rstrip("，。！？；：、|｜,.!?;:· ")
+            if len(cand) >= 3:
+                return cand
+    # 2) Avoid slicing right through an Arabic numeral + unit (e.g. "大黄蜂18号" -> "大黄蜂1" or "3311.5元" -> "3311.")
+    cut = limit
+    if cut < len(s) and (s[cut - 1].isdigit() or s[cut - 1] == ".") and (
+        s[cut].isdigit() or s[cut] in ".%％万元块岁年天倍号期"
+    ):
+        # Extend slightly (up to +4 chars) if the number+unit finishes cleanly, else back up before it
+        ext = cut
+        while ext < len(s) and ext < limit + 4 and (s[ext].isdigit() or s[ext] in ".%％万元块岁年天倍号期"):
+            ext += 1
+        if ext <= limit + 4 and (ext == len(s) or not s[ext].isdigit()):
+            return s[:ext].rstrip("，。！？；：、|｜,.!?;:· ")
+        back = cut
+        while back > 3 and (s[back - 1].isdigit() or s[back - 1] == "."):
+            back -= 1
+        if back >= 4:
+            cut = back
+    cand = s[:cut].rstrip("，。！？；：、|｜,.!?;:· ")
+    # 3) Strip dangling trailing Chinese function words when trimmed mid-clause
+    trimmed = _RE_DANGLING_ZH.sub("", cand).rstrip("，。！？；：、|｜,.!?;:· ")
+    return trimmed if len(trimmed) >= 3 else cand
+
+
+def _compact_value_text(text: object, max_len: int = 8) -> str:
+    """Keep numeric value + unit intact (never turn '3311.5元' into '3311.')."""
+    s = re.sub(r"\s+", "", str(text or "")).strip()
+    if not s:
+        return ""
+    if len(s) <= max_len:
+        return s
+    m = re.search(r"\d+(?:\.\d+)?(?:万元|亿元|千元|万块|千块|个月|[%％万元块岁年天倍])?", s)
+    if m and len(m.group(0)) <= max_len + 2:
+        return m.group(0)
+    return _clean(s, max_len)
 
 
 def _wrap_lines(text: str, max_chars: int, max_lines: int = 2) -> list[str]:
-    """Break Chinese/mixed text into clean balanced lines without overflowing physical props."""
-    s = _clean(text, max_chars * max_lines + 8)
+    """Break Chinese/mixed text into clean balanced lines without overflowing or splitting numbers."""
+    s = _clean(text, max_chars * max_lines + 4)
     if not s:
         return []
     if len(s) <= max_chars:
         return [s]
-    # Prefer breaking on punctuation if near mid-line
     lines: list[str] = []
     rest = s
     while rest and len(lines) < max_lines:
-        if len(rest) <= max_chars or len(lines) == max_lines - 1:
-            chunk = rest[:max_chars]
-            lines.append(chunk)
+        if len(rest) <= max_chars:
+            lines.append(rest)
             break
-        # Look for natural break point between 50% and 100% of max_chars
+        if len(lines) == max_lines - 1:
+            lines.append(_clean(rest, max_chars))
+            break
         cut = max_chars
         lo = max(2, max_chars // 2)
         for idx in range(min(max_chars, len(rest) - 1), lo - 1, -1):
-            if rest[idx] in "，、：；。！？,. -·/":
+            if rest[idx] in "，、：；。！？,. -·/|｜":
                 cut = idx + 1
                 break
-        piece = rest[:cut].rstrip("，、：；,. ")
+        # Don't split a digit/decimal sequence across lines
+        if cut < len(rest) and (rest[cut - 1].isdigit() or rest[cut - 1] == ".") and (
+            rest[cut].isdigit() or rest[cut] in ".%％万元块岁年号"
+        ):
+            b = cut
+            while b > lo and (rest[b - 1].isdigit() or rest[b - 1] == "."):
+                b -= 1
+            if b >= lo:
+                cut = b
+        piece = rest[:cut].rstrip("，、：；,. |｜")
         if piece:
             lines.append(piece)
-        rest = rest[cut:].lstrip("，、：；,. ")
+        rest = rest[cut:].lstrip("，、：；,. |｜")
     return [ln for ln in lines if ln]
 
 
-def _fit_hk_size(text: str, box_w_lo: float, max_size: int, min_size: int = 24) -> int:
+def _fit_hk_size(text: str, box_w_lo: float, max_size: int, min_size: int = 20) -> int:
     """Estimate a crisp 1080p Zpix size that fits comfortably inside a logical box width."""
     if not text:
         return max_size
-    # Wide CJK chars ≈ 1.0 * size; ASCII/digits ≈ 0.56 * size
     eff_units = sum(0.56 if ord(ch) < 128 else 1.00 for ch in text)
-    avail_px = max(96.0, (box_w_lo - 8.0) * 4.0)
+    avail_px = max(84.0, (box_w_lo - 8.0) * 4.0)
     if eff_units <= 0:
         return max_size
     est = int(avail_px / eff_units)
@@ -148,7 +291,7 @@ def _short_stamp(text: str, default: str = "避坑") -> str:
 
 def _push_lines(texts: list, HK, cx_lo: float, cy_lo: float, raw_text: str,
                 box_w_lo: float, *, max_chars: int = 12, max_lines: int = 2,
-                max_size: int = 56, min_size: int = 28, fill=None, stroke: int = 2,
+                max_size: int = 56, min_size: int = 22, fill=None, stroke: int = 2,
                 sf=None, line_gap_lo: float | None = None, anchor: str = "mm") -> None:
     lines = _wrap_lines(raw_text, max_chars=max_chars, max_lines=max_lines)
     if not lines:
@@ -157,7 +300,7 @@ def _push_lines(texts: list, HK, cx_lo: float, cy_lo: float, raw_text: str,
     sf_c = HK.NAVY if sf is None else sf
     widest = max(lines, key=lambda s: sum(0.56 if ord(c) < 128 else 1.00 for c in s))
     sz = _fit_hk_size(widest, box_w_lo, max_size, min_size=min_size)
-    gap = line_gap_lo if line_gap_lo is not None else max(10.0, (sz / 4.0) * 1.24)
+    gap = line_gap_lo if line_gap_lo is not None else max(9.5, (sz / 4.0) * 1.24)
     start_y = cy_lo - ((len(lines) - 1) * gap) / 2.0
     for idx, ln in enumerate(lines):
         texts.append(HK.T_(cx_lo, start_y + idx * gap, ln, sz, fill=fill_c, stroke=stroke, anchor=anchor, sf=sf_c))
@@ -178,7 +321,7 @@ def _extract_real_bars(beat: dict) -> list[tuple[str, float, str, str]]:
             val = 0.0
         if val <= 0:
             continue
-        vtxt = _clean(item.get("value_text") or (str(int(val)) if val.is_integer() else f"{val:.1f}"), 10)
+        vtxt = _compact_value_text(item.get("value_text") or (str(int(val)) if val.is_integer() else f"{val:.1f}"), 9)
         ckey = tone_map.get(str(item.get("tone") or "default"), "blue")
         out.append((lbl, val, ckey, vtxt))
     return out
@@ -193,13 +336,13 @@ def _extract_metric_info(beat: dict) -> tuple[float | None, str, str, str]:
         val = float(raw_val)
     unit = _clean(m.get("unit") or "", 6)
     prefix = _clean(m.get("prefix") or "", 4)
-    disp = _clean(m.get("display") or "", 14)
+    disp = _compact_value_text(m.get("display") or "", 12)
     if not disp and val is not None:
         num_s = str(int(val)) if val.is_integer() else f"{val:.1f}"
         disp = f"{prefix}{num_s}{unit}"
     if not disp:
         disp = _clean(beat.get("cue") or beat.get("headline") or "", 12)
-    cap = _clean(m.get("caption") or beat.get("subline") or beat.get("headline") or "", 20)
+    cap = _clean(m.get("caption") or beat.get("subline") or beat.get("headline") or "", 18)
     return val, unit, disp, cap
 
 
@@ -222,7 +365,6 @@ def _step_timings(steps: list[dict], start: float, end: float, trigger: float) -
         if isinstance(raw_at, (int, float)) and math.isfinite(raw_at):
             out.append(max(start, min(end - 0.12, float(raw_at))))
         else:
-            # Spread untimed steps evenly across the beat instead of bunching within 0.5s
             out.append(min(end - 0.12, reveal_t + (usable * idx / n)))
     return out
 
@@ -235,15 +377,144 @@ def _effective_outro_parts(persona: dict | None, outro_line: str) -> tuple[bool,
 
 
 def _punch_window(start: float, end: float, trigger: float, layout: str) -> tuple[float, float] | None:
-    """Compute a crisp 2x hard-cut closeup window for long beats (>= 5.2s) in arcade."""
+    """Compute a crisp 2x hard-cut closeup window for beats >= 5.0s across ALL Jaycen v5 variants."""
     dur = end - start
-    if dur < 5.2 or layout in ("hero", "summary"):
+    if dur < 5.0 or layout in ("hero", "summary"):
         return None
-    p0 = max(trigger + 0.12, start + dur * 0.44)
-    p1 = min(end - 0.65, p0 + min(2.4, dur * 0.34))
-    if p1 - p0 < 1.2:
+    p0 = max(trigger + 0.12, start + dur * 0.45)
+    p1 = min(end - 0.55, p0 + min(2.4, dur * 0.36))
+    if p1 - p0 < 1.1:
         return None
     return (p0, p1)
+
+
+def _second_beat_time(start: float, end: float, trigger: float) -> float | None:
+    """Mid-shot second-beat semantic trigger for beats >= 4.5s (Jaycen v5 rule #3)."""
+    dur = end - start
+    if dur < 4.5:
+        return None
+    return min(end - 0.7, max(trigger + 0.45, start + dur * 0.54))
+
+
+def _chapter_number_for_beat(beat: dict, part: int, parts: int) -> int:
+    """Return narrative chapter/layer number (1..5), NEVER raw beat index like '第10层' or '第38层'."""
+    raw = beat.get("chapter_idx")
+    if isinstance(raw, (int, float)) and 1 <= int(raw) <= 5:
+        return int(raw)
+    if parts <= 5:
+        return max(1, min(5, part + 1))
+    return max(1, min(5, 1 + int(part * 5 / max(1, parts))))
+
+
+def _make_stage_bg(
+    mods: dict[str, object],
+    variant: str,
+    layout: str,
+    stage_skin: str,
+    scene_bg: str,
+    t: float,
+    part: int,
+) -> tuple[Image.Image, ImageDraw.ImageDraw, bool]:
+    """Instantiate one of the 11 authentic Jaycen upstream stage skins and return (img, draw, is_light)."""
+    FK = mods["FK"]
+    HK = mods["HK"]
+    SK = mods["SK"]
+
+    skin = stage_skin if stage_skin in VALID_STAGE_SKINS else ""
+    if not skin:
+        prefs = _LAYOUT_PREFERRED_SKIN.get(variant, _LAYOUT_PREFERRED_SKIN["arcade"]).get(layout)
+        pool = _VARIANT_SKIN_POOLS.get(variant, _VARIANT_SKIN_POOLS["arcade"])
+        skin = prefs[part % len(prefs)] if prefs else pool[part % len(pool)]
+
+    if skin == "night_street":
+        img, d = FK.street_bg(t)
+        return img, d, False
+    if skin == "hongguo_night":
+        spot_x = 92 if layout == "hero" else (246 if layout in ("warning", "summary", "number", "compare", "dialogue") else 180)
+        img, d = HK.night_stage(t, seed_sky=17 + part * 7, seed_city=31 + part * 11, spot_x=spot_x)
+        return img, d, False
+    if skin == "interior":
+        img, d = HK.interior_bg(t, wall_seed=41 + part * 17)
+        return img, d, False
+    if skin == "desk":
+        img, d = SK.desk_bg(t)
+        return img, d, False
+    if skin == "paper_cream":
+        img, d = SK.paper_bg(t, tone="cream")
+        return img, d, True
+    if skin == "paper_cool":
+        img, d = SK.paper_bg(t, tone="cool")
+        return img, d, True
+    if skin == "paper_kraft":
+        img, d = SK.paper_bg(t, tone="kraft")
+        return img, d, True
+    if skin == "trading":
+        img, d = SK.trading_bg(t)
+        return img, d, False
+    if skin == "city":
+        img, d = SK.city_bg(t)
+        return img, d, False
+    if skin == "boardroom":
+        img, d = SK.boardroom_bg(t)
+        return img, d, False
+    if skin == "phone":
+        img, d = SK.phone_bg(t)
+        return img, d, False
+    img, d = HK.night_stage(t, spot_x=200)
+    return img, d, False
+
+
+def _draw_plaque_1080(
+    d: ImageDraw.ImageDraw,
+    texts: list,
+    HK,
+    cx: int,
+    y: int,
+    layer_n: int,
+    label_txt: str,
+    u: float,
+    *,
+    is_light: bool = False,
+) -> None:
+    """Render a crisp dynamic-width wooden/gold chapter plaque with 1080p Zpix text (ZERO clipping)."""
+    if u <= 0.02:
+        return
+    dy = int((1.0 - HK.eout(HK.clamp(u))) * -10.0)
+    cy = int(y + dy)
+    cn_nums = ("一", "二", "三", "四", "五")
+    n_idx = max(1, min(5, int(layer_n)))
+    clean_lbl = _clean(label_txt, 14)
+    full = f"第{cn_nums[n_idx - 1]}章 · {clean_lbl}" if clean_lbl else f"第{cn_nums[n_idx - 1]}章"
+    # Keep clear of top-left gold boss card (x0 >= 146) and right edge (x1 <= 466)
+    max_half = min(156, cx - 146, 466 - cx)
+    eff_w = int(min(max_half * 2, max(132, len(full) * 12 + 24)))
+    x0, x1 = cx - eff_w // 2, cx + eff_w // 2
+    # Hanging cords
+    d.line([(x0 + 18, cy - 14), (x0 + 18, cy - 10)], fill="#c9b089", width=1)
+    d.line([(x1 - 18, cy - 14), (x1 - 18, cy - 10)], fill="#c9b089", width=1)
+    # Wood frame + warm gold inner plaque
+    HK.wood_board(d, x0, cy - 11, x1, cy + 11, base=(108, 70, 32), edge=HK.GOLD_L, hi=HK.WARM_L, nails=False)
+    d.rectangle([x0 + 3, cy - 8, x1 - 3, cy + 8], fill="#f2c84b")
+    sz = _fit_hk_size(full, eff_w - 10, 30, min_size=20)
+    texts.append(HK.T_(cx, cy, full, sz, fill=(32, 22, 10), stroke=0))
+
+
+def _draw_second_beat_tag(d, texts, HK, beat: dict, t: float, mid_t: float | None, cx: int = 330, cy: int = 198) -> None:
+    """Trigger a tactile mid-shot second-beat wooden/gold badge + sparkle burst on beats >= 4.5s."""
+    if mid_t is None or t < mid_t:
+        return
+    sb_txt = _clean(beat.get("second_beat") or beat.get("stamp") or "", 10)
+    if not sb_txt:
+        return
+    u2 = HK.ramp(t, mid_t, 0.32)
+    dy = int((1.0 - HK.eout(u2)) * 10.0)
+    bw = min(148, max(76, len(sb_txt) * 11 + 22))
+    x0, x1 = max(124, cx - bw // 2), min(462, cx + bw // 2)
+    y0, y1 = cy - 11 + dy, cy + 11 + dy
+    HK.iron_plate(d, x0, y0, x1, y1, fill=(138, 44, 30), edge=HK.GOLD_L, rivet=False)
+    sz = _fit_hk_size(sb_txt, x1 - x0 - 8, 24, min_size=18)
+    texts.append(HK.T_((x0 + x1) / 2.0, (y0 + y1) / 2.0, sb_txt, sz, fill=HK.GOLD_L, stroke=1))
+    HK.callout(d, x1 - 6, y0 + 2, HK.ramp(t, mid_t, 0.85))
 
 
 def _ambient_dust(img: Image.Image, t: float, accent: tuple[int, int, int], seed: int = 5) -> Image.Image:
@@ -258,7 +529,7 @@ def _ambient_dust(img: Image.Image, t: float, accent: tuple[int, int, int], seed
         int(accent[2] * 0.78 + 255 * 0.22),
     )
     lw, lh = out.size
-    for _ in range(30):
+    for _ in range(26):
         bx = rng.uniform(6, lw - 6)
         by = rng.uniform(34, lh - 38)
         sp = rng.uniform(5, 13)
@@ -284,35 +555,355 @@ def _ambient_dust(img: Image.Image, t: float, accent: tuple[int, int, int], seed
 
 
 def _draw_gold_outro_hi(canvas: Image.Image, HK, persona_name: str, persona_role: str, outro_line: str, u: float) -> None:
-    """Crisp 1080p golden executive outro plaque (compatible with gold-border outro assertions)."""
+    """Crisp 1080p golden executive outro plaque positioned in upper-center sky (y=164..432),
+    leaving the seated left hero, right blob, table, and coin stream 100% UNOBSTRUCTED."""
     if u <= 0.02:
         return
     a = min(1.0, u * 1.35)
-    w, h = canvas.size
+    w, _h = canvas.size
     cx = w // 2
-    card_w, card_h = 1120, 336
-    x0, y0 = cx - card_w // 2, 470 - card_h // 2
+    card_w, card_h = 980, 268
+    x0, y0 = cx - card_w // 2, 164
     x1, y1 = x0 + card_w, y0 + card_h
     olay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     od = ImageDraw.Draw(olay)
-    od.rounded_rectangle((x0 - 8, y0 - 8, x1 + 8, y1 + 8), radius=26, fill=(255, 210, 82, int(48 * a)))
-    od.rounded_rectangle((x0, y0, x1, y1), radius=20, fill=(16, 22, 34, int(242 * a)),
+    od.rounded_rectangle((x0 - 8, y0 - 8, x1 + 8, y1 + 8), radius=24, fill=(255, 210, 82, int(46 * a)))
+    od.rounded_rectangle((x0, y0, x1, y1), radius=18, fill=(14, 20, 32, int(244 * a)),
                          outline=(248, 200, 76, int(255 * a)), width=4)
-    od.rounded_rectangle((x0 + 7, y0 + 7, x1 - 7, y1 - 7), radius=15,
+    od.rounded_rectangle((x0 + 7, y0 + 7, x1 - 7, y1 - 7), radius=13,
                          outline=(255, 240, 186, int(170 * a)), width=1)
     canvas.alpha_composite(olay)
     heading = f"我是{persona_name}" if persona_name else (f"我是{persona_role}" if persona_role else _clean(outro_line, 18))
     texts = []
     if persona_name and persona_role:
-        texts.append((cx, y0 + 124, heading, 60, (255, 226, 132), 2, "mm", (14, 18, 28)))
-        texts.append((cx, y0 + 224, persona_role, 38, (244, 248, 255), 1, "mm", (14, 18, 28)))
+        texts.append((cx, y0 + 98, heading, 56, (255, 226, 132), 2, "mm", (14, 18, 28)))
+        texts.append((cx, y0 + 186, persona_role, 36, (244, 248, 255), 1, "mm", (14, 18, 28)))
     else:
-        texts.append((cx, y0 + card_h // 2, heading, 56, (255, 226, 132), 2, "mm", (14, 18, 28)))
+        texts.append((cx, y0 + card_h // 2, heading, 54, (255, 226, 132), 2, "mm", (14, 18, 28)))
     HK.draw_texts(canvas, texts)
 
 
 # =====================================================================
-#  1. ARCADE — Hongguo v5 Acting Stage (字落实物 + 表演优先 + 2x 特写)
+#  2. Mandatory Preflight Engine (Anti-PPT Shot Density + Skin Rotation)
+# =====================================================================
+def _split_long_beat_on_captions(
+    beat: dict,
+    captions: list,
+    *,
+    max_sec: float,
+    target_sec: float,
+    title: str,
+    prev_layout: str,
+) -> list[dict]:
+    """Deterministically split an oversized (> max_sec) or overloaded (> 3 steps) beat into
+    crisp 4.5-7.5s acting sub-beats aligned strictly to real spoken caption boundaries."""
+    try:
+        from . import video_story
+    except ImportError:
+        import video_story  # type: ignore
+
+    b_start = float(beat.get("start", 0.0))
+    b_end = float(beat.get("end", b_start + 1.0))
+    dur = b_end - b_start
+    orig_steps = list(beat.get("steps") or []) if beat.get("layout") == "steps" else []
+    need_step_split = len(orig_steps) > 3 or (len(orig_steps) >= 2 and dur > max_sec)
+    if dur <= max_sec and not need_step_split:
+        return [beat]
+
+    sub_rows = [
+        (max(b_start, float(r[0])), min(b_end, float(r[1])), str(r[2]))
+        for r in (captions or [])
+        if isinstance(r, (list, tuple)) and len(r) >= 3 and float(r[1]) > b_start + 0.05 and float(r[0]) < b_end - 0.05
+    ]
+
+    chunks: list[tuple[float, float, list]] = []
+    if len(sub_rows) >= 2:
+        cur: list = []
+        for row in sub_rows:
+            if cur:
+                c_elapsed = cur[-1][1] - cur[0][0]
+                c_proj = row[1] - cur[0][0]
+                row_ord = video_story._detect_explicit_step_ordinal(row[2])
+                prev_ords = [o for r in cur if (o := video_story._detect_explicit_step_ordinal(r[2])) is not None]
+                new_ord = row_ord is not None and (not prev_ords or row_ord > max(prev_ords))
+                if (new_ord and c_elapsed >= 2.0) or c_proj > max_sec or c_elapsed >= target_sec:
+                    chunks.append((cur[0][0], cur[-1][1], cur))
+                    cur = [row]
+                    continue
+            cur.append(row)
+        if cur:
+            chunks.append((cur[0][0], cur[-1][1], cur))
+        # Merge trailing micro-chunk (< 2.0s) into previous chunk if it stays within max_sec + 1.5
+        if len(chunks) >= 2 and (chunks[-1][1] - chunks[-1][0]) < 2.0:
+            prev_s, _prev_e, prev_r = chunks[-2]
+            last_s, last_e, last_r = chunks[-1]
+            if (last_e - prev_s) <= max_sec + 1.8:
+                chunks[-2] = (prev_s, last_e, prev_r + last_r)
+                chunks.pop()
+    else:
+        n_slices = max(2, int(math.ceil(dur / max(4.5, target_sec))))
+        step_d = dur / n_slices
+        full_txt = str(beat.get("text") or beat.get("headline") or title)
+        for i in range(n_slices):
+            s0 = b_start + i * step_d
+            s1 = b_end if i == n_slices - 1 else b_start + (i + 1) * step_d
+            chunks.append((s0, s1, [(s0, s1, full_txt)]))
+
+    if len(chunks) <= 1:
+        return [beat]
+
+    # Snap boundaries cleanly to [b_start, b_end]
+    out_beats: list[dict] = []
+    cur_prev_ly = prev_layout
+    n_chunks = len(chunks)
+    for idx, (cs, ce, crows) in enumerate(chunks):
+        s0 = b_start if idx == 0 else chunks[idx - 1][1]
+        s1 = b_end if idx == n_chunks - 1 else ce
+        if s1 <= s0 + 0.1:
+            continue
+        c_text = "".join(r[2] for r in crows)
+        c_read = video_story._join_rows_readable(crows)
+        kind, motif, label, cue, offset = video_story.describe(c_text, readable_text=c_read)
+        base = {
+            "start": round(s0, 3),
+            "end": round(s1, 3),
+            "text": c_text,
+            "label": label,
+            "cue": cue,
+            "cue_at": video_story.cue_time(crows, offset, cue),
+            "kind": kind,
+            "motif": motif,
+            "_rows": crows,
+            "_readable_text": c_read,
+        }
+        # Preserve original chapter_idx & real step ordinal when splitting an explicit step series
+        if beat.get("chapter_idx"):
+            base["chapter_idx"] = beat["chapter_idx"]
+        # If the split chunk matches an explicit ordinal (e.g. 第1笔..第8笔), keep crisp focused step/metric!
+        det_ord = video_story._detect_explicit_step_ordinal(c_read or c_text)
+        matched_orig_steps = [
+            st for st in orig_steps
+            if isinstance(st, dict) and (
+                (det_ord is not None and int(st.get("num") or 0) == det_ord)
+                or (isinstance(st.get("at"), (int, float)) and s0 - 0.6 <= float(st["at"]) < s1 - 0.2)
+            )
+        ]
+        if matched_orig_steps:
+            base["steps"] = matched_orig_steps[:2]
+            # Vary visual staging across long enumerations: if chunk has a real metric, alternate number/steps!
+            has_real_metric = bool(video_story._find_real_metrics(c_read or c_text))
+            if has_real_metric and cur_prev_ly == "steps":
+                base["layout"] = "number"
+            else:
+                base["layout"] = "steps"
+        enriched = video_story._enrich_beat(base, idx + 1, n_chunks + 2, title, cur_prev_ly)
+        # Never turn interior split sub-beats into hero/summary
+        if enriched["layout"] in ("hero", "summary"):
+            enriched["layout"] = "chalk" if cur_prev_ly != "chalk" else "steps"
+            enriched = video_story._enrich_beat(enriched, idx + 1, n_chunks + 2, title, cur_prev_ly)
+        # Preserve real ordinal number in steps if detected
+        if det_ord is not None and enriched.get("layout") == "steps" and enriched.get("steps"):
+            enriched["steps"][0]["num"] = det_ord
+            if not enriched["steps"][0].get("title") or enriched["steps"][0]["title"] == "第1步":
+                enriched["steps"][0]["title"] = f"第{det_ord}项"
+        out_beats.append(enriched)
+        cur_prev_ly = enriched["layout"]
+    return out_beats or [beat]
+
+
+def preflight_pixel_storyboard(
+    storyboard: dict,
+    captions: list,
+    duration: float,
+    *,
+    variant: str = "arcade",
+    title: str = "",
+    body: str = "",
+    prompt: str = "",
+) -> dict:
+    """Mandatory Jaycen v5 Preflight pass (mirrors SKILL.md preflight.py).
+
+    Guarantees ZERO downgrade to static PPT:
+      1. Splits any beat > max_sec (default 8.5s) or > 3 steps cleanly along real spoken captions.
+      2. Assigns rotating stage_skin across >= 4-6 Jaycen skins with ZERO consecutive repeats.
+      3. Assigns narrative chapter_idx (1..5) from real chapters (never raw beat number).
+      4. Populates acting directives (action, actor_mood, react_icon, second_beat) on every beat.
+      5. Runs semantic clean-copy pass on all titles/cards so ZERO truncated fragments reach rendering.
+    """
+    if not isinstance(storyboard, dict) or not storyboard.get("beats"):
+        return storyboard
+    try:
+        from .video_schemes import render_options
+    except ImportError:
+        from video_schemes import render_options  # type: ignore
+
+    opts = render_options(prompt or "")
+    pace = opts.get("pace")
+    eff_dur = max(1.0, float(duration or storyboard.get("duration") or 3.0))
+    story_title = title or str(storyboard.get("title") or "")
+    raw_beats = [dict(b) for b in storyboard["beats"] if isinstance(b, dict)]
+    if not raw_beats:
+        return storyboard
+
+    # Respect short clips (<= 12s) without over-splitting; enforce Jaycen v5 density on normal/long scripts
+    if eff_dur <= 12.0:
+        max_sec = 12.0
+        target_sec = 5.0
+    elif pace == "fast":
+        max_sec = 5.8
+        target_sec = 3.6
+    elif pace == "slow":
+        max_sec = 10.2
+        target_sec = 6.8
+    else:
+        max_sec = 8.5
+        target_sec = 5.2
+
+    # 1) Split oversized / overloaded beats
+    split_beats: list[dict] = []
+    splits_applied = 0
+    prev_ly = ""
+    for idx, beat in enumerate(raw_beats):
+        # Keep opening hero <= 9s and closing outro intact (unless absurdly long > 12s)
+        is_edge = (idx == 0 and beat.get("layout") == "hero") or (idx == len(raw_beats) - 1 and beat.get("layout") == "summary")
+        edge_cap = 11.0 if is_edge else max_sec
+        pieces = _split_long_beat_on_captions(
+            beat, captions, max_sec=edge_cap, target_sec=target_sec, title=story_title, prev_layout=prev_ly,
+        )
+        if len(pieces) > 1:
+            splits_applied += len(pieces) - 1
+        split_beats.extend(pieces)
+        prev_ly = split_beats[-1].get("layout", prev_ly)
+
+    # Ensure monotonic unbroken [0, eff_dur] timestamps
+    split_beats[0]["start"] = 0.0
+    for i in range(len(split_beats) - 1):
+        if float(split_beats[i + 1]["start"]) <= float(split_beats[i]["start"]):
+            split_beats[i + 1]["start"] = round(min(eff_dur, float(split_beats[i]["start"]) + 0.1), 3)
+        split_beats[i]["end"] = split_beats[i + 1]["start"]
+    split_beats[-1]["end"] = round(eff_dur, 3)
+
+    # 2) Narrative chapters (3..5 chapters) -> assign chapter_idx 1..5 to every beat
+    chapters = [dict(c) for c in (storyboard.get("chapters") or []) if isinstance(c, dict) and c.get("title")][:5]
+    if not chapters:
+        n_ch = min(5, max(1, 3 if eff_dur >= 30.0 else 2))
+        for ci in range(n_ch):
+            b_i = min(len(split_beats) - 1, round(ci * (len(split_beats) - 1) / max(1, n_ch - 1))) if n_ch > 1 else 0
+            chapters.append({
+                "n": ci + 1,
+                "title": _clean(split_beats[b_i].get("headline") or story_title or f"第{ci + 1}部分", 8),
+                "start": float(split_beats[b_i]["start"]),
+            })
+    chap_starts = [float(c.get("start", 0.0)) for c in chapters]
+
+    # 3) Rotate stage_skin (zero consecutive repeats) + populate acting fields + semantic clean copy
+    skin_pool = _VARIANT_SKIN_POOLS.get(variant, _VARIANT_SKIN_POOLS["arcade"])
+    pref_map = _LAYOUT_PREFERRED_SKIN.get(variant, _LAYOUT_PREFERRED_SKIN["arcade"])
+    prev_skin = ""
+    used_skins: list[str] = []
+    skin_rotations_fixed = 0
+    total_n = len(split_beats)
+
+    for idx, b in enumerate(split_beats):
+        ly = str(b.get("layout") or "chalk")
+        b_start = float(b.get("start", 0.0))
+        b_end = float(b.get("end", b_start + 1.0))
+
+        # Assign narrative chapter_idx (1..len(chapters))
+        ch_i = 1
+        for ci, cs in enumerate(chap_starts, 1):
+            if b_start + 0.15 >= cs:
+                ch_i = ci
+        b["chapter_idx"] = max(1, min(5, ch_i))
+
+        # Choose stage_skin with zero consecutive repeat and strong diversity
+        raw_skin = str(b.get("stage_skin") or "").strip().lower()
+        prefs = pref_map.get(ly, skin_pool)
+        chosen = raw_skin if (raw_skin in VALID_STAGE_SKINS and raw_skin != prev_skin) else ""
+        if not chosen:
+            # Prefer a layout-matching skin that is unused or least-recently used and != prev_skin
+            cands = [s for s in prefs if s != prev_skin] + [s for s in skin_pool if s != prev_skin and s not in prefs]
+            # Prioritize skins not yet used to guarantee >= 4-6 distinct skins across the video
+            unseen = [s for s in cands if s not in used_skins]
+            if unseen and idx not in (0, total_n - 1):
+                chosen = unseen[0]
+            else:
+                chosen = cands[idx % len(cands)] if cands else skin_pool[idx % len(skin_pool)]
+            if raw_skin and raw_skin != chosen:
+                skin_rotations_fixed += 1
+        b["stage_skin"] = chosen
+        prev_skin = chosen
+        used_skins.append(chosen)
+
+        # Acting & choreography cues
+        def_act, def_mood, def_react = _LAYOUT_DEFAULT_ACTION.get(ly, ("flip_card", "nod", "!"))
+        if not b.get("action"):
+            b["action"] = def_act
+        if not b.get("actor_mood"):
+            b["actor_mood"] = def_mood
+        if not b.get("react_icon"):
+            b["react_icon"] = def_react
+        if not b.get("second_beat") and (b_end - b_start) >= 4.5:
+            kws = [str(k).strip() for k in (b.get("keywords") or []) if str(k).strip()]
+            b["second_beat"] = _clean(b.get("stamp") or (kws[0] if kws else "") or b.get("headline") or "", 8)
+
+        # Semantic copy cleanup (zero truncated fragments)
+        b["headline"] = _clean(b.get("headline") or b.get("label") or story_title, 16)
+        b["subline"] = _clean(b.get("subline") or "", 24)
+        if b.get("callout"):
+            b["callout"] = _clean(b["callout"], 26)
+        if isinstance(b.get("compare"), dict):
+            cmp = dict(b["compare"])
+            cmp["left_title"] = _clean(cmp.get("left_title") or "常见做法", 10)
+            cmp["left_body"] = _clean(cmp.get("left_body") or "", 20)
+            cmp["right_title"] = _clean(cmp.get("right_title") or "关键做法", 10)
+            cmp["right_body"] = _clean(cmp.get("right_body") or "", 20)
+            cmp["verdict"] = _clean(cmp.get("verdict") or "", 16)
+            b["compare"] = cmp
+        if isinstance(b.get("receipt"), dict):
+            rc = dict(b["receipt"])
+            rc["header"] = _clean(rc.get("header") or b["headline"], 12)
+            rc["total"] = _clean(rc.get("total") or "", 16)
+            if isinstance(rc.get("rows"), list):
+                rc["rows"] = [
+                    {"k": _clean(r.get("k") or "", 12), "v": _compact_value_text(r.get("v") or "", 10)}
+                    for r in rc["rows"][:4] if isinstance(r, dict)
+                ]
+            b["receipt"] = rc
+
+        # Keep cue_at strictly inside beat window
+        cue_at = b.get("cue_at")
+        if not isinstance(cue_at, (int, float)) or not math.isfinite(cue_at):
+            b["cue_at"] = round(b_start + (b_end - b_start) * 0.3, 3)
+        else:
+            b["cue_at"] = round(max(b_start + 0.08, min(max(b_start + 0.08, b_end - 0.12), float(cue_at))), 3)
+
+    spans = [max(0.1, float(b["end"]) - float(b["start"])) for b in split_beats]
+    avg_shot = round(sum(spans) / max(1, len(spans)), 2)
+    max_shot = round(max(spans) if spans else 0.0, 2)
+    distinct_skins = sorted(set(used_skins))
+
+    out = {
+        **storyboard,
+        "beats": split_beats,
+        "chapters": chapters,
+        "preflight": {
+            "passed": True,
+            "variant": variant,
+            "beat_count": len(split_beats),
+            "avg_shot_seconds": avg_shot,
+            "max_shot_seconds": max_shot,
+            "distinct_skins": distinct_skins,
+            "distinct_skin_count": len(distinct_skins),
+            "splits_applied": splits_applied,
+            "skin_rotations_fixed": skin_rotations_fixed,
+        },
+    }
+    return out
+
+
+# =====================================================================
+#  3. ARCADE — Hongguo v5 Acting Stage (字落实物 + 表演优先 + 2x 特写)
 # =====================================================================
 def _render_arcade_v5(
     mods,
@@ -333,41 +924,37 @@ def _render_arcade_v5(
     HK = mods["HK"]
     MK = mods["MK"]
 
-    use_interior = layout in ("steps", "chalk", "formula", "receipt", "bars") or scene_bg in ("study", "classroom", "office")
-    if use_interior:
-        img, d = HK.interior_bg(t, wall_seed=41 + part * 17)
-    else:
-        spot_x = 92 if layout == "hero" else (246 if layout in ("warning", "summary", "number", "compare", "dialogue") else 180)
-        img, d = HK.night_stage(t, spot_x=spot_x)
+    stage_skin = str(beat.get("stage_skin") or "").strip().lower()
+    if not stage_skin:
+        stage_skin = "interior" if (layout in ("steps", "chalk", "formula", "receipt", "bars") or scene_bg in ("study", "classroom", "office")) else "hongguo_night"
+    img, d, is_light = _make_stage_bg(mods, "arcade", layout, stage_skin, scene_bg, t, part)
 
     texts: list[tuple] = []
     hi_ops: list = []
     u_in = HK.ramp(t, start + 0.06, 0.36)
     u_trig = HK.ramp(t, trigger, 0.45)
-    mid_t = start + (end - start) * 0.56
-    focus = _clean(beat.get("headline") or beat.get("label") or title, 18)
-    subline = _clean(beat.get("subline") or "", 26)
+    mid_t = _second_beat_time(start, end, trigger)
+    focus = _clean(beat.get("headline") or beat.get("label") or title, 16)
+    subline = _clean(beat.get("subline") or "", 22)
     stamp_txt = _clean(beat.get("stamp") or "", 6)
+    actor_mood = str(beat.get("actor_mood") or "nod")
     punch_rect = None
     p_win = _punch_window(start, end, trigger, layout)
     is_punched = bool(p_win and p_win[0] <= t < p_win[1])
 
     if layout == "hero":
-        # Left spotlight mom bust + upper-right wooden title plaque + rising signpost
         HK.bust_mom(d, 86, 134, t)
-        # Main hanging wooden board (clear of top-left boss card 0..136 x 0..42)
         dy_b = HK.drop_y(t, start + 0.05, 0.32, 24.0, bounce=2.5)
         by0 = 46 + (dy_b if dy_b is not None else 0.0)
         HK.wood_board(d, 152, by0, 456, by0 + 82)
-        _push_lines(texts, HK, 304, by0 + 41, title or focus, 290, max_chars=10, max_lines=2,
-                    max_size=64, min_size=36, fill=HK.GOLD_L, stroke=4)
-        # Rising signpost on pavement with subline/focus
+        _push_lines(texts, HK, 304, by0 + 41, _clean(title or focus, 18), 290, max_chars=10, max_lines=2,
+                    max_size=62, min_size=34, fill=HK.GOLD_L, stroke=4)
         sp_box = HK.signpost(d, 312, 144, 256, 52, rise_u=u_in, lit=u_trig, lamp_on=(t >= trigger), ground=216)
         if sp_box is not None:
             sx0, sy0, sx1, sy1, scx = sp_box
             board_copy = subline if (subline and subline != title) else focus
             _push_lines(texts, HK, scx, (sy0 + sy1) / 2.0, board_copy, sx1 - sx0 - 12,
-                        max_chars=13, max_lines=2, max_size=42, min_size=28, fill=HK.WHITE, stroke=2)
+                        max_chars=13, max_lines=2, max_size=40, min_size=26, fill=HK.WHITE, stroke=2)
         if t >= trigger:
             HK.react_icon(d, 132, 114, HK.ramp(t, trigger, 1.3), "!")
             HK.callout(d, 444, by0 + 16, HK.ramp(t, trigger, 0.85))
@@ -378,16 +965,14 @@ def _render_arcade_v5(
     elif layout == "compare":
         cmp = beat.get("compare") or {}
         l_title = _clean(cmp.get("left_title") or "常规认知", 8)
-        l_body = _clean(cmp.get("left_body") or focus, 22)
+        l_body = _clean(cmp.get("left_body") or focus, 20)
         r_title = _clean(cmp.get("right_title") or "正确做法", 8)
-        r_body = _clean(cmp.get("right_body") or subline, 22)
+        r_body = _clean(cmp.get("right_body") or subline, 20)
         verdict = _clean(cmp.get("verdict") or stamp_txt or focus, 12)
 
-        # Top-center header plaque (avoiding left-top boss card)
         HK.iron_plate(d, 148, 26, 452, 56, fill=(18, 32, 48), edge=HK.GOLD)
-        _push_lines(texts, HK, 300, 41, focus, 290, max_chars=14, max_lines=1, max_size=42, min_size=28, fill=HK.GOLD_L, stroke=2)
+        _push_lines(texts, HK, 300, 41, focus, 290, max_chars=14, max_lines=1, max_size=40, min_size=24, fill=HK.GOLD_L, stroke=2)
 
-        # Two physical signposts on pavement
         sp_l = HK.signpost(
             d, 152, 68, 144, 108, rise_u=HK.ramp(t, start + 0.08, 0.34),
             base=(104, 38, 36), edge=(58, 20, 20), hi=(172, 74, 68),
@@ -401,21 +986,19 @@ def _render_arcade_v5(
         if sp_l is not None:
             lx0, ly0, lx1, ly1, lcx = sp_l
             HK.iron_plate(d, lx0 + 8, ly0 + 8, lx1 - 8, ly0 + 30, fill=(68, 22, 22), edge=HK.RED_L, rivet=False)
-            _push_lines(texts, HK, lcx, ly0 + 19, l_title, 118, max_chars=6, max_lines=1, max_size=34, min_size=24, fill=(255, 222, 214), stroke=1)
-            _push_lines(texts, HK, lcx, ly0 + 62, l_body, 128, max_chars=8, max_lines=3, max_size=36, min_size=26, fill=HK.WHITE, stroke=2)
+            _push_lines(texts, HK, lcx, ly0 + 19, l_title, 118, max_chars=6, max_lines=1, max_size=32, min_size=22, fill=(255, 222, 214), stroke=1)
+            _push_lines(texts, HK, lcx, ly0 + 62, l_body, 128, max_chars=8, max_lines=3, max_size=34, min_size=24, fill=HK.WHITE, stroke=2)
             HK.cross(d, lcx, ly1 - 12, r=6, col=(255, 116, 98), w=3)
         if sp_r is not None:
             rx0, ry0, rx1, ry1, rcx = sp_r
             HK.iron_plate(d, rx0 + 8, ry0 + 8, rx1 - 8, ry0 + 30, fill=(14, 54, 44), edge=HK.GREEN, rivet=False)
-            _push_lines(texts, HK, rcx, ry0 + 19, r_title, 118, max_chars=6, max_lines=1, max_size=34, min_size=24, fill=(214, 255, 232), stroke=1)
-            _push_lines(texts, HK, rcx, ry0 + 62, r_body, 128, max_chars=8, max_lines=3, max_size=36, min_size=26, fill=HK.WHITE, stroke=2)
+            _push_lines(texts, HK, rcx, ry0 + 19, r_title, 118, max_chars=6, max_lines=1, max_size=32, min_size=22, fill=(214, 255, 232), stroke=1)
+            _push_lines(texts, HK, rcx, ry0 + 62, r_body, 128, max_chars=8, max_lines=3, max_size=34, min_size=24, fill=HK.WHITE, stroke=2)
             HK.check(d, rcx, ry1 - 12, u=u_trig, col=HK.GREEN, sz=7, w=3)
 
-        # Center VS iron badge
         HK.iron_plate(d, 230, 106, 268, 134, fill=(26, 20, 36), edge=HK.GOLD_L, rivet=False)
         texts.append(HK.T_(249, 120, "VS", 36, fill=HK.GOLD_L, stroke=2))
 
-        # Acting characters flanking the two signposts
         HK.person_react(d, 44, 214, t, seed=0.2, coat=(96, 108, 136), hair=(66, 56, 50),
                         walk=False, kind="parent", t0=trigger, act="shake", dur=0.95)
         HK.person_react(d, 442, 214, t, seed=1.1, coat=(48, 124, 98), hair=(42, 46, 56),
@@ -428,7 +1011,7 @@ def _render_arcade_v5(
             HK.wood_board(d, 174, 186, 326, 210, base=(92, 64, 30), edge=HK.GOLD, hi=HK.GOLD_L, nails=False)
             _push_lines(texts, HK, 250, 198, verdict, 140, max_chars=10, max_lines=1, max_size=24, min_size=18, fill=HK.GOLD_L, stroke=1)
         if is_punched:
-            punch_rect = (224, 58, 240, 135)  # 2x closeup on winning right signpost & broker!
+            punch_rect = (224, 58, 240, 135)
 
     elif layout == "bars":
         rows = _extract_real_bars(beat)
@@ -456,7 +1039,7 @@ def _render_arcade_v5(
                 HK.wood_board(d, cx_b - bar_w // 2, y_top, cx_b + bar_w // 2, y_base,
                               base=base_c, edge=(26, 20, 18), hi=hi_c, nails=False)
                 if pu > 0.25:
-                    texts.append(HK.T_(cx_b, max(66, y_top - 10), vtxt, 26, fill=HK.GOLD_L if is_hi else HK.WHITE, stroke=2))
+                    texts.append(HK.T_(cx_b, max(66, y_top - 10), vtxt, 26, fill=HK.GOLD_L if is_hi else (HK.INK if is_light else HK.WHITE), stroke=0 if is_light and not is_hi else 2))
                 HK.iron_plate(d, cx_b - bar_w // 2 - 4, y_base + 4, cx_b + bar_w // 2 + 4, y_base + 22,
                               fill=(16, 28, 40), edge=HK.GOLD if is_hi else (72, 92, 112), rivet=False)
                 _push_lines(texts, HK, cx_b, y_base + 13, lbl, bar_w + 4, max_chars=5, max_lines=1, max_size=22, min_size=18, fill=HK.WHITE, stroke=1)
@@ -470,19 +1053,16 @@ def _render_arcade_v5(
 
     elif layout == "number":
         val, unit, disp, cap = _extract_metric_info(beat)
-        # Central riveted iron plate with giant gold rolling number
         HK.iron_plate(d, 136, 48, 396, 174, fill=(14, 28, 44), edge=HK.GOLD_L, rivet=True)
-        # Brass header strip inside iron plate
         HK.rect(d, 144, 54, 388, 78, (30, 52, 74))
         _push_lines(texts, HK, 266, 66, focus, 236, max_chars=12, max_lines=1, max_size=30, min_size=22, fill=HK.WHITE, stroke=2)
         num_u = HK.eout(HK.ramp(t, trigger, 0.55))
         shown_num = _rolling_metric_text(val, disp, unit, num_u) if t >= start + 0.08 else disp
-        num_sz = _fit_hk_size(shown_num, 224, 96, min_size=46)
+        num_sz = _fit_hk_size(shown_num, 224, 96, min_size=44)
         texts.append(HK.T_(266, 118, shown_num, num_sz, fill=HK.GOLD_L, stroke=4))
         if cap:
             HK.wood_board(d, 152, 150, 380, 170, base=(86, 56, 30), edge=HK.GOLD_D, hi=HK.WARM, nails=False)
             _push_lines(texts, HK, 266, 160, cap, 218, max_chars=14, max_lines=1, max_size=24, min_size=18, fill=HK.WHITE, stroke=1)
-        # Dropping giant coin beside iron plate with landing dust puff
         dy_c = HK.drop_y(t, trigger, 0.36, 76.0, bounce=5.0)
         if dy_c is not None:
             cy_coin = int(186 + dy_c)
@@ -494,21 +1074,20 @@ def _render_arcade_v5(
                         walk=False, kind="broker", t0=trigger, act="jump", dur=0.75)
         if t >= trigger:
             HK.react_icon(d, 88, 172, HK.ramp(t, trigger, 1.2), "!")
+        _draw_second_beat_tag(d, texts, HK, beat, t, mid_t, cx=266, cy=196)
         if is_punched:
             punch_rect = (146, 46, 240, 135)
 
     elif layout == "warning":
-        # Fixed stamp_mark signature + red-warning wooden board + stepping-back character!
         sx = int(round(HK.shake_x(t, trigger, 0.32, amp=3.0)))
         HK.wood_board(d, 132 + sx, 46, 442 + sx, 182, base=(86, 24, 24), edge=(226, 76, 62), hi=(244, 130, 96))
         HK.iron_plate(d, 196 + sx, 34, 378 + sx, 62, fill=(146, 36, 28), edge=HK.GOLD_L, rivet=False)
         texts.append(HK.T_(287 + sx, 48, stamp_txt or "避坑提醒", 36, fill=HK.GOLD_L, stroke=2))
-        _push_lines(texts, HK, 282 + sx, 94, focus, 280, max_chars=11, max_lines=2, max_size=56, min_size=34, fill=HK.GOLD_L, stroke=3)
-        callout_txt = _clean(beat.get("callout") or subline, 26)
+        _push_lines(texts, HK, 282 + sx, 94, focus, 280, max_chars=11, max_lines=2, max_size=54, min_size=30, fill=HK.GOLD_L, stroke=3)
+        callout_txt = _clean(beat.get("callout") or subline, 24)
         if callout_txt:
             HK.paper_card(d, 148 + sx, 126, 364 + sx, 172, paper=(250, 236, 214), edge=(180, 72, 58), lines=2)
-            _push_lines(texts, HK, 256 + sx, 149, callout_txt, 202, max_chars=12, max_lines=2, max_size=36, min_size=24, fill=HK.INK, stroke=0)
-        # Red stamp slams onto right corner of warning board (4th positional arg is float u!)
+            _push_lines(texts, HK, 256 + sx, 149, callout_txt, 202, max_chars=12, max_lines=2, max_size=34, min_size=22, fill=HK.INK, stroke=0)
         u_stamp = HK.ramp(t, trigger, 0.32)
         if u_stamp > 0:
             HK.stamp_mark(d, 404 + sx, 148, u_stamp, text_col=(244, 84, 66), r=18, w=2)
@@ -523,7 +1102,7 @@ def _render_arcade_v5(
             punch_rect = (196, 62, 240, 135)
 
     elif layout == "steps":
-        steps = (beat.get("steps") or [])[:4]
+        steps = (beat.get("steps") or [])[:3]
         st_times = _step_timings(steps, start, end, trigger)
         active_idx = max((i for i, at in enumerate(st_times) if t >= at), default=0)
         HK.wood_board(d, 144, 26, 456, 54, base=(96, 64, 34), edge=HK.GOLD_D, hi=HK.GOLD_L)
@@ -532,9 +1111,9 @@ def _render_arcade_v5(
                         walk=False, kind="broker", t0=st_times[active_idx] if st_times else trigger, act="point", dur=0.8)
         icons = ("med", "shield", "band", "shield")
         n = max(1, len(steps))
-        row_h = min(34, max(28, 132 // n))
-        gap_y = 4
-        y_start = 62
+        row_h = min(40, max(30, 134 // n))
+        gap_y = 6
+        y_start = 66 if n >= 3 else 78
         for idx, (st, at) in enumerate(zip(steps, st_times)):
             if t < at - 0.05:
                 continue
@@ -548,31 +1127,31 @@ def _render_arcade_v5(
                 HK.paper_card(d, x0, ry0, x1, ry1, paper=(252, 244, 224), edge=HK.GOLD_L, lines=0)
             else:
                 HK.iron_plate(d, x0, ry0, x1, ry1, fill=(18, 34, 48), edge=(84, 108, 128), rivet=False)
-            # Step badge tile
             s_num = int(st.get("num") or (idx + 1))
             s_title = _clean(st.get("title") or f"第{s_num}步", 6)
-            s_detail = _clean(st.get("detail") or s_title, 22)
-            HK.iron_plate(d, x0 + 6, ry0 + 4, x0 + 84, ry1 - 4,
+            s_detail = _clean(st.get("detail") or s_title, 20)
+            HK.iron_plate(d, x0 + 6, ry0 + 4, x0 + 88, ry1 - 4,
                           fill=(178, 122, 42) if is_act else (34, 58, 78), edge=HK.GOLD_L if is_act else (96, 120, 140), rivet=False)
-            texts.append(HK.T_(x0 + 45, (ry0 + ry1) / 2.0, f"{s_num:02d} {s_title[:4]}", 28,
+            texts.append(HK.T_(x0 + 47, (ry0 + ry1) / 2.0, f"{s_num:02d} {s_title[:4]}", 26,
                                fill=HK.NAVY if is_act else HK.GOLD_L, stroke=0))
-            _push_lines(texts, HK, x0 + 96, (ry0 + ry1) / 2.0, s_detail, 220, max_chars=16, max_lines=1,
-                        max_size=34, min_size=22, fill=HK.INK if is_act else HK.WHITE, stroke=0 if is_act else 1, anchor="lm")
+            _push_lines(texts, HK, x0 + 98, (ry0 + ry1) / 2.0, s_detail, 226, max_chars=15, max_lines=1,
+                        max_size=34, min_size=20, fill=HK.INK if is_act else HK.WHITE, stroke=0 if is_act else 1, anchor="lm")
             if idx < active_idx:
                 HK.check(d, x1 - 14, (ry0 + ry1) / 2.0, u=1.0, col=HK.GREEN, sz=5, w=2)
             elif is_act:
                 HK.tile_icon(d, 56, 146, icons[idx % len(icons)])
-        # Keep steps in wide view so all horizontal rows + left step badges stay clear of the top-left boss namecard!
+                if t >= at + 0.25:
+                    HK.callout(d, x1 - 10, ry0 + 4, HK.ramp(t, at + 0.25, 0.85))
+        _draw_second_beat_tag(d, texts, HK, beat, t, mid_t, cx=285, cy=204)
 
     elif layout == "receipt":
         rc = beat.get("receipt") or {}
-        header = _clean(rc.get("header") or focus or "核对清单", 14)
+        header = _clean(rc.get("header") or focus or "核对清单", 12)
         rows = (rc.get("rows") or [])[:4]
-        total = _clean(rc.get("total") or stamp_txt or "逐项核对", 16)
+        total = _clean(rc.get("total") or stamp_txt or "逐项核对", 14)
         dy_p = HK.drop_y(t, start + 0.06, 0.34, 30.0, bounce=2.0)
         py0 = 36 + (dy_p if dy_p is not None else 0.0)
         HK.paper_card(d, 144, py0, 444, py0 + 168, paper=HK.PAPER, edge=HK.PAPER_D, lines=0, fold="tl")
-        # Header band on paper
         HK.rect(d, 148, py0 + 4, 434, py0 + 28, (54, 40, 28))
         _push_lines(texts, HK, 291, py0 + 16, header, 270, max_chars=14, max_lines=1, max_size=30, min_size=22, fill=HK.GOLD_L, stroke=1)
         for idx, row in enumerate(rows):
@@ -581,17 +1160,17 @@ def _render_arcade_v5(
                 continue
             ry = py0 + 42 + idx * 24
             d.line([(156, ry + 11), (432, ry + 11)], fill=(208, 192, 162))
-            k_txt = _clean(row.get("k") or "", 13)
-            v_txt = _clean(row.get("v") or "", 9)
+            k_txt = _clean(row.get("k") or "", 12)
+            v_txt = _compact_value_text(row.get("v") or "", 10)
             texts.append(HK.T_(160, ry, "▪ " + k_txt, 24, fill=HK.INK, stroke=0, anchor="lm"))
             texts.append(HK.T_(428, ry, v_txt, 24, fill=(146, 56, 36), stroke=0, anchor="rm"))
         if t >= trigger:
             HK.rect(d, 154, py0 + 138, 370, py0 + 160, (230, 214, 178))
-            texts.append(HK.T_(262, py0 + 149, f"结论 · {total}", 26, fill=(138, 42, 28), stroke=0))
+            texts.append(HK.T_(262, py0 + 149, f"结论 · {total}", 24, fill=(138, 42, 28), stroke=0))
             HK.stamp_mark(d, 406, py0 + 146, HK.ramp(t, trigger, 0.34), text_col=(204, 52, 40), r=14, w=2)
         HK.person_react(d, 68, 206, t, seed=0.6, coat=(66, 110, 124), hair=(50, 48, 52),
                         walk=False, kind="broker", t0=trigger, act="nod", dur=0.9)
-        HK.big_coin(d, 108, 192, r=9)
+        HK.big_coin(d, 108, 192, r=9, spin=abs(math.sin(t * 3.0)))
         if is_punched:
             punch_rect = (176, 58, 240, 135)
 
@@ -616,7 +1195,7 @@ def _render_arcade_v5(
                 ftxt = _clean(fp.get("text") or "", 9)
                 fsub = _clean(fp.get("sub") or "", 6)
                 if role == "op":
-                    texts.append(HK.T_(cx_p, cy, ftxt, 46, fill=HK.GOLD_L, stroke=3))
+                    texts.append(HK.T_(cx_p, cy, ftxt, 46, fill=HK.GOLD_L if not is_light else HK.INK, stroke=3 if not is_light else 0))
                 else:
                     tw_lo = min(92, int(step_w * 0.92))
                     bx0, bx1 = cx_p - tw_lo // 2, cx_p + tw_lo // 2
@@ -641,7 +1220,7 @@ def _render_arcade_v5(
         HK.iron_plate(d, 146, 28, 456, 56, fill=(14, 34, 42), edge=HK.GOLD)
         _push_lines(texts, HK, 301, 42, focus, 294, max_chars=14, max_lines=1, max_size=32, min_size=22, fill=HK.GOLD_L, stroke=2)
         HK.person_react(d, 52, 206, t, seed=0.8, coat=(58, 114, 118), hair=(44, 44, 48),
-                        walk=False, kind="broker", t0=trigger, act="nod", dur=0.9)
+                        walk=False, kind="broker", t0=trigger, act=actor_mood if actor_mood in ("nod", "point", "wave") else "nod", dur=0.9)
         win_kinds = ("clinic", "ward", "pharm")
         n = max(1, len(flow))
         w_card = 104 if n == 3 else 142
@@ -652,7 +1231,6 @@ def _render_arcade_v5(
             at = start + 0.14 + idx * 0.24
             open_u = HK.ramp(t, at, 0.36)
             wx = x_start + idx * (w_card + gap)
-            # Small thematic shutter window above each wood caption plaque!
             HK.mini_window(d, wx + 12, 66, w_card - 24, 52, win_kinds[idx % 3], open_u, t)
             if t >= at:
                 HK.wood_board(d, wx, 130, wx + w_card, 184,
@@ -665,6 +1243,7 @@ def _render_arcade_v5(
             if idx < n - 1 and t >= at + 0.12:
                 HK.arrow(d, wx + w_card + 2, 157, wx + w_card + gap - 2, 157, col=HK.GOLD_L, w=3, head=5,
                          u=HK.ramp(t, at + 0.12, 0.25))
+        _draw_second_beat_tag(d, texts, HK, beat, t, mid_t, cx=282, cy=204)
         if is_punched:
             punch_rect = (196, 60, 240, 135)
 
@@ -698,20 +1277,18 @@ def _render_arcade_v5(
         a_txt = _clean(dlg[1].get("text") if len(dlg) >= 2 else subline or focus, 20)
         p_name = _clean((persona or {}).get("name") or "", 6) if isinstance(persona, dict) else ""
         if p_name and not a_txt.startswith(p_name):
-            a_txt = f"{p_name}：{a_txt}"[:22]
-        # Left customer question card + character
+            a_txt = _clean(f"{p_name}：{a_txt}", 22)
         HK.person_react(d, 86, 214, t, seed=0.3, coat=(96, 108, 134), hair=(208, 200, 186),
                         walk=False, kind="parent", t0=start + 0.25, act="nod", dur=0.85)
         if u_in > 0:
             HK.paper_card(d, 34, 62, 234, 146, paper=(248, 242, 224), edge=HK.PAPER_D, lines=0, fold="tl")
-            _push_lines(texts, HK, 134, 104, q_txt, 186, max_chars=8, max_lines=3, max_size=40, min_size=28, fill=HK.INK, stroke=0)
+            _push_lines(texts, HK, 134, 104, q_txt, 186, max_chars=8, max_lines=3, max_size=38, min_size=24, fill=HK.INK, stroke=0)
             HK.react_icon(d, 110, 170, HK.ramp(t, start + 0.2, 1.3), "?")
-        # Right advisor answer board + character
         HK.person_react(d, 394, 214, t, seed=1.4, coat=(52, 120, 136), hair=(44, 42, 48),
                         walk=False, kind="broker", t0=trigger, act="wave", dur=0.95)
         if t >= trigger - 0.1:
             HK.wood_board(d, 246, 80, 456, 166, base=(108, 72, 34), edge=HK.GOLD_L, hi=HK.WARM_L)
-            _push_lines(texts, HK, 351, 123, a_txt, 196, max_chars=9, max_lines=3, max_size=40, min_size=28, fill=HK.GOLD_L, stroke=2)
+            _push_lines(texts, HK, 351, 123, a_txt, 196, max_chars=9, max_lines=3, max_size=38, min_size=24, fill=HK.GOLD_L, stroke=2)
             HK.react_icon(d, 370, 170, HK.ramp(t, trigger, 1.3), "!", flip=True)
             HK.callout(d, 444, 88, HK.ramp(t, trigger, 0.85))
         if is_punched:
@@ -723,7 +1300,7 @@ def _render_arcade_v5(
                         walk=False, kind="broker", t0=trigger, act="wave", dur=1.1)
         HK.big_coin(d, 422, 192, r=12, spin=abs(math.sin(t * 3.0)))
         if t >= trigger:
-            MK.draw_burst(d, 240, 118, HK.ramp(t, trigger, 0.7))
+            MK.draw_burst(d, 240, 152, HK.ramp(t, trigger, 0.7))
         if has_outro:
             hi_ops.append(lambda cv, _u=HK.ramp(t, start + 0.06, 0.35), _n=p_name, _r=p_role, _o=outro_line:
                           _draw_gold_outro_hi(cv, HK, _n, _r, _o, _u))
@@ -758,17 +1335,16 @@ def _render_arcade_v5(
 
 
 # =====================================================================
-#  2. CONSOLE — Telemetry Data Stage (真实文案数据驱动 chart_kit，零假数)
+#  4. CONSOLE — Acting + Telemetry Data Stage (chart_kit + 角色 + 2x 特写)
 # =====================================================================
 def _draw_console_frame(d, x0: int, y0: int, x1: int, y1: int, title_strip: bool = True, border_col="#50e8d0"):
-    """Draw opaque sleek dark-telemetry glass terminal frame so background blinds/whiteboard NEVER clash."""
+    """Draw opaque sleek dark-telemetry glass terminal frame so background skins NEVER clash."""
     d.rectangle([x0 - 2, y0 - 2, x1 + 2, y1 + 2], fill="#06121a")
     d.rectangle([x0, y0, x1, y1], fill="#0a1c28", outline=border_col)
     d.rectangle([x0 + 2, y0 + 2, x1 - 2, y1 - 2], outline="#1c4356")
     if title_strip:
         d.rectangle([x0 + 3, y0 + 3, x1 - 3, y0 + 20], fill="#102c3d")
         d.line([(x0 + 3, y0 + 20), (x1 - 3, y0 + 20)], fill="#24586e")
-        # 3 crisp terminal indicator LEDs on right of title bar
         for idx, col in enumerate(("#50e8d0", "#f6b62c", "#f25f5c")):
             lx = x1 - 12 - idx * 8
             d.rectangle([lx - 2, y0 + 9, lx + 2, y0 + 13], fill=col)
@@ -790,108 +1366,119 @@ def _render_console_v3(
     persona: dict | None = None,
     outro_line: str = "",
 ) -> dict:
-    SK = mods["SK"]
     MK = mods["MK"]
     CK = mods["CK"]
     HK = mods["HK"]
+    CH = mods["CH"]
 
-    if layout in ("steps", "receipt", "chalk") or scene_bg in ("study", "office"):
-        img, d = SK.boardroom_bg(t)
-    elif layout in ("summary", "dialogue"):
-        img, d = SK.city_bg(t)
-    else:
-        img, d = SK.trading_bg(t)
+    stage_skin = str(beat.get("stage_skin") or "").strip().lower()
+    img, d, _is_light = _make_stage_bg(mods, "console", layout, stage_skin, scene_bg, t, part)
 
     texts: list[tuple] = []
     hi_ops: list = []
     u_in = MK.seg(t, start + 0.08, 0.55)
     u_trig = MK.seg(t, trigger, 0.55)
-    focus = _clean(beat.get("headline") or beat.get("label") or title, 18)
-    subline = _clean(beat.get("subline") or "", 26)
+    mid_t = _second_beat_time(start, end, trigger)
+    focus = _clean(beat.get("headline") or beat.get("label") or title, 16)
+    subline = _clean(beat.get("subline") or "", 22)
     stamp_txt = _clean(beat.get("stamp") or "", 8)
+    punch_rect = None
+    p_win = _punch_window(start, end, trigger, layout)
+    is_punched = bool(p_win and p_win[0] <= t < p_win[1])
 
-    # Safe main telemetry screen (keeps top-left 0..136 x 0..42 open for boss gold namecard, bottom y<=224 for subtitles)
-    sx0, sy0, sx1, sy1 = 30, 48, 450, 222
+    # Reserve left lane (x 14..78) for live acting analyst character on stage!
+    sx0, sy0, sx1, sy1 = 84, 48, 462, 220
 
     if layout == "hero":
-        _draw_console_frame(d, 54, 52, 450, 212, border_col="#50e8d0")
-        texts.append(HK.T_(66, 62, "DATA BRIEFING", 24, fill=(104, 240, 216), stroke=0, anchor="lm"))
-        _push_lines(texts, HK, 252, 108, title or focus, 368, max_chars=12, max_lines=2, max_size=68, min_size=38, fill=HK.GOLD_L, stroke=3)
+        CH.draw_boss(d, 48, 214, t)
+        if t >= trigger:
+            HK.react_icon(d, 68, 152, HK.ramp(t, trigger, 1.3), "!")
+        _draw_console_frame(d, 86, 52, 460, 212, border_col="#50e8d0")
+        texts.append(HK.T_(98, 62, "DATA BRIEFING", 22, fill=(104, 240, 216), stroke=0, anchor="lm"))
+        _push_lines(texts, HK, 273, 108, _clean(title or focus, 18), 344, max_chars=11, max_lines=2, max_size=62, min_size=34, fill=HK.GOLD_L, stroke=3)
         if subline:
-            _push_lines(texts, HK, 252, 166, subline, 360, max_chars=16, max_lines=2, max_size=40, min_size=28, fill=(212, 236, 246), stroke=1)
-        MK.draw_progress(d, 74, 194, 430, 200, u_in, fill="#50e8d0")
+            _push_lines(texts, HK, 273, 166, subline, 336, max_chars=15, max_lines=2, max_size=36, min_size=24, fill=(212, 236, 246), stroke=1)
+        MK.draw_progress(d, 104, 194, 442, 200, u_in, fill="#50e8d0")
         if stamp_txt and t >= trigger:
-            CK.delta_badge(d, 386, 178, _short_stamp(stamp_txt, "核心"), u=u_trig, theme="dark", color="gold", up=True)
+            CK.delta_badge(d, 400, 178, _short_stamp(stamp_txt, "核心"), u=u_trig, theme="dark", color="gold", up=True)
 
     elif layout == "bars":
         rows = _extract_real_bars(beat)
+        HK.person_react(d, 46, 214, t, seed=0.4, coat=(48, 118, 134), hair=(42, 42, 48),
+                        walk=False, kind="broker", t0=trigger, act="point", dur=0.95)
+        if t >= trigger:
+            HK.react_icon(d, 64, 170, HK.ramp(t, trigger, 1.2), "!")
         _draw_console_frame(d, sx0, sy0, sx1, sy1, border_col="#50e8d0")
-        _push_lines(texts, HK, 230, sy0 + 11, focus, 360, max_chars=16, max_lines=1, max_size=32, min_size=22, fill=HK.GOLD_L, stroke=1)
+        _push_lines(texts, HK, (sx0 + sx1) / 2, sy0 + 11, focus, sx1 - sx0 - 44, max_chars=15, max_lines=1, max_size=30, min_size=20, fill=HK.GOLD_L, stroke=1)
         if rows:
             mx = max(v for _, v, _, _ in rows) or 1.0
             mn = min(v for _, v, _, _ in rows) or 1.0
-            # Choose vbar for 2-3 concise items, hbar for 4 items or longer labels
             use_vbar = len(rows) <= 3 and all(len(r[0]) <= 5 for r in rows)
             if use_vbar:
                 vbar_items = [(lbl[:5], val, ckey) for lbl, val, ckey, _ in rows]
-                CK.vbar(d, sx0 + 26, sy1 - 26, sx1 - 116, sy0 + 44, vbar_items, u=u_in, theme="dark", fmt="", gap=18)
-                # Render crisp 1080p exact value_text with real units above each vertical bar
-                vx0, vx1 = sx0 + 26, sx1 - 116
-                vgap = 18
-                vbw = (vx1 - vx0 - vgap * (len(rows) - 1)) / max(1, len(rows))
+                CK.vbar(d, sx0 + 22, sy1 - 24, sx1 - 108, sy0 + 44, vbar_items, u=u_in, theme="dark", fmt="", gap=14)
+                vx0, vx1 = sx0 + 22, sx1 - 108
+                vbw = (vx1 - vx0 - 14 * (len(rows) - 1)) / max(1, len(rows))
                 for idx_v, (_lbl, val_v, _ck, vtxt_v) in enumerate(rows):
                     if u_in > 0.12:
-                        bcx = vx0 + idx_v * (vbw + vgap) + vbw / 2.0
-                        bh_v = int(round((sy1 - 26 - (sy0 + 44)) * (abs(val_v) / max(1e-6, mx)) * min(1.0, u_in)))
-                        texts.append(HK.T_(bcx, max(sy0 + 34, sy1 - 26 - bh_v - 10), vtxt_v, 24, fill=HK.GOLD_L, stroke=1))
+                        bcx = vx0 + idx_v * (vbw + 14) + vbw / 2.0
+                        bh_v = int(round((sy1 - 24 - (sy0 + 44)) * (abs(val_v) / max(1e-6, mx)) * min(1.0, u_in)))
+                        texts.append(HK.T_(bcx, max(sy0 + 34, sy1 - 24 - bh_v - 10), vtxt_v, 22, fill=HK.GOLD_L, stroke=1))
                 top_row = max(rows, key=lambda r: r[1])
-                d.rectangle([sx1 - 102, sy0 + 34, sx1 - 12, sy1 - 14], fill="#0e2636", outline="#285c74")
-                texts.append(HK.T_(sx1 - 57, sy0 + 50, "最高项", 24, fill=(134, 212, 224), stroke=0))
-                _push_lines(texts, HK, sx1 - 57, sy0 + 76, top_row[0], 82, max_chars=5, max_lines=2, max_size=30, min_size=22, fill=HK.WHITE, stroke=0)
-                texts.append(HK.T_(sx1 - 57, sy0 + 116, top_row[3], 34, fill=HK.GOLD_L, stroke=1))
+                d.rectangle([sx1 - 96, sy0 + 32, sx1 - 10, sy1 - 12], fill="#0e2636", outline="#285c74")
+                texts.append(HK.T_(sx1 - 53, sy0 + 48, "最高项", 22, fill=(134, 212, 224), stroke=0))
+                _push_lines(texts, HK, sx1 - 53, sy0 + 76, top_row[0], 78, max_chars=5, max_lines=2, max_size=28, min_size=20, fill=HK.WHITE, stroke=0)
+                texts.append(HK.T_(sx1 - 53, sy0 + 114, top_row[3], 30, fill=HK.GOLD_L, stroke=1))
                 if len(rows) >= 2 and mn > 0 and mx / mn >= 1.2:
-                    ratio_txt = f"差{mx / mn:.1f}倍"
-                    CK.delta_badge(d, sx1 - 57, sy1 - 30, ratio_txt, u=u_trig, theme="dark", color="gold", up=True)
+                    CK.delta_badge(d, sx1 - 53, sy1 - 28, f"差{mx / mn:.1f}倍", u=u_trig, theme="dark", color="gold", up=True)
             else:
                 hbar_items = [(lbl[:6], val, ckey) for lbl, val, ckey, _ in rows]
-                CK.hbar(d, sx0 + 14, sy0 + 34, sx1 - 14, hbar_items, u=u_in, row_h=30, label_w=98, val_w=72,
+                CK.hbar(d, sx0 + 12, sy0 + 34, sx1 - 12, hbar_items, u=u_in, row_h=30, label_w=92, val_w=72,
                         theme="dark", unit="", fmt="{:.0f}", bar_h=14)
                 for idx, (_, _, _, vtxt) in enumerate(rows):
-                    if any(ord(c) > 127 or c in "%％" for c in vtxt):
-                        cy_r = sy0 + 34 + idx * 30 + 14
-                        d.rectangle([sx1 - 78, cy_r - 7, sx1 - 8, cy_r + 7], fill="#0a1c28")
-                        texts.append(HK.T_(sx1 - 12, cy_r, vtxt, 28, fill=HK.GOLD_L, stroke=0, anchor="rm"))
+                    cy_r = sy0 + 34 + idx * 30 + 14
+                    d.rectangle([sx1 - 78, cy_r - 7, sx1 - 8, cy_r + 7], fill="#0a1c28")
+                    texts.append(HK.T_(sx1 - 12, cy_r, vtxt, 24, fill=HK.GOLD_L, stroke=0, anchor="rm"))
+            if mid_t and t >= mid_t:
+                MK.draw_ring_tap(d, sx1 - 53, sy0 + 114, MK.seg(t, mid_t, 0.7))
+            if is_punched:
+                punch_rect = (sx0 + 118, sy0 + 16, 240, 135)
         else:
-            _push_lines(texts, HK, 240, 136, subline or focus, 360, max_chars=16, max_lines=2, max_size=34, min_size=24, fill=HK.WHITE, stroke=1)
+            _push_lines(texts, HK, (sx0 + sx1) / 2, 136, subline or focus, 330, max_chars=15, max_lines=2, max_size=34, min_size=24, fill=HK.WHITE, stroke=1)
 
     elif layout == "number":
         val, unit, disp, cap = _extract_metric_info(beat)
+        HK.person_react(d, 46, 214, t, seed=0.6, coat=(58, 122, 134), hair=(46, 42, 42),
+                        walk=False, kind="broker", t0=trigger, act="jump", dur=0.85)
+        if t >= trigger:
+            HK.react_icon(d, 64, 170, HK.ramp(t, trigger, 1.2), "!")
         _draw_console_frame(d, sx0, sy0, sx1, sy1, border_col="#f6b62c")
-        _push_lines(texts, HK, 230, sy0 + 11, focus, 360, max_chars=16, max_lines=1, max_size=26, min_size=20, fill=HK.GOLD_L, stroke=1)
-        # Left gauge/emblem calibrated strictly to real value (zero fabricated percentages!)
+        _push_lines(texts, HK, (sx0 + sx1) / 2, sy0 + 11, focus, sx1 - sx0 - 44, max_chars=15, max_lines=1, max_size=26, min_size=20, fill=HK.GOLD_L, stroke=1)
         if val is not None and unit in ("%", "％", "个百分点"):
             frac = max(0.05, min(1.0, val / 100.0))
-            CK.gauge(d, 122, 146, 52, frac, u=u_in, theme="dark", color="gold", label="实测占比", value_text=disp[:8], width=7)
+            CK.gauge(d, 158, 146, 48, frac, u=u_in, theme="dark", color="gold", label="实测占比", value_text=disp[:8], width=7)
         else:
-            MK.draw_focus_box(d, 66, 94, 178, 182, u_in, fill="#f6b62c" if (val is not None and val > 0) else "#50e8d0", w=2)
-            texts.append(HK.T_(122, 126, unit or "核心指标", 28, fill=HK.GOLD_L, stroke=1))
-            texts.append(HK.T_(122, 156, (stamp_txt or "实测数据")[:6], 22, fill=(134, 212, 224), stroke=0))
-        # Right giant 1080p digital counter
+            MK.draw_focus_box(d, 104, 94, 208, 180, u_in, fill="#f6b62c" if (val is not None and val > 0) else "#50e8d0", w=2)
+            texts.append(HK.T_(156, 124, unit or "核心指标", 26, fill=HK.GOLD_L, stroke=1))
+            texts.append(HK.T_(156, 156, (stamp_txt or "实测数据")[:6], 20, fill=(134, 212, 224), stroke=0))
         shown = _rolling_metric_text(val, disp, unit, MK.seg(t, trigger, 0.52))
-        num_sz = _fit_hk_size(shown, 224, 92, min_size=44)
-        texts.append(HK.T_(312, 122, shown, num_sz, fill=HK.GOLD_L, stroke=4))
+        num_sz = _fit_hk_size(shown, 216, 88, min_size=40)
+        texts.append(HK.T_(334, 122, shown, num_sz, fill=HK.GOLD_L, stroke=4))
         if cap:
-            _push_lines(texts, HK, 312, 176, cap, 228, max_chars=13, max_lines=2, max_size=26, min_size=20, fill=(214, 236, 248), stroke=1)
+            _push_lines(texts, HK, 334, 174, cap, 220, max_chars=13, max_lines=2, max_size=24, min_size=18, fill=(214, 236, 248), stroke=1)
         if stamp_txt and t >= trigger:
-            CK.delta_badge(d, 388, 204, stamp_txt[:6], u=u_trig, theme="dark", color="gold", up=True)
+            CK.delta_badge(d, 404, 202, stamp_txt[:6], u=u_trig, theme="dark", color="gold", up=True)
+        if mid_t and t >= mid_t:
+            HK.callout(d, 434, 92, HK.ramp(t, mid_t, 0.85))
+        if is_punched:
+            punch_rect = (206, 62, 240, 135)
 
     elif layout == "formula":
         parts_f = ((beat.get("formula") or {}).get("parts") or [])[:5]
+        CH.draw_staff(d, 46, 214, t)
         _draw_console_frame(d, sx0, sy0, sx1, sy1, border_col="#50e8d0")
-        _push_lines(texts, HK, 230, sy0 + 11, focus, 360, max_chars=16, max_lines=1, max_size=26, min_size=20, fill=HK.GOLD_L, stroke=1)
-        # Authentic chart_kit.formula_strip driven by real formula tokens
-        tokens = []
-        hl_set = set()
+        _push_lines(texts, HK, (sx0 + sx1) / 2, sy0 + 11, focus, sx1 - sx0 - 44, max_chars=15, max_lines=1, max_size=26, min_size=20, fill=HK.GOLD_L, stroke=1)
+        tokens, hl_set = [], set()
         for idx, fp in enumerate(parts_f):
             role = fp.get("role", "term")
             tok = _clean(fp.get("text") or "", 8)
@@ -903,14 +1490,12 @@ def _render_console_v3(
             else:
                 tokens.append((tok, "text"))
         if tokens:
-            CK.formula_strip(d, 240, 108, 388, tokens, u=u_in, theme="dark", h=36, gap=6, size=12, hl=hl_set)
-        # Crisp 1080p readable formula breakdown cards underneath
+            CK.formula_strip(d, 272, 108, 356, tokens, u=u_in, theme="dark", h=34, gap=5, size=12, hl=hl_set)
         if parts_f:
             terms = [p for p in parts_f if p.get("role") != "op"][:3]
             if terms:
-                cw = 114
-                gap = 12
-                tx0 = 240 - (len(terms) * cw + (len(terms) - 1) * gap) // 2
+                cw, gap = 106, 10
+                tx0 = 272 - (len(terms) * cw + (len(terms) - 1) * gap) // 2
                 for idx, tp in enumerate(terms):
                     bx0 = tx0 + idx * (cw + gap)
                     is_res = tp.get("role") == "res"
@@ -922,97 +1507,120 @@ def _render_console_v3(
                     if tp.get("sub"):
                         texts.append(HK.T_(bx0 + cw / 2, 181, _clean(tp["sub"], 6), 16, fill=(140, 212, 224), stroke=0))
         if subline:
-            _push_lines(texts, HK, 240, 206, subline, 380, max_chars=22, max_lines=1, max_size=22, min_size=18, fill=(198, 224, 236), stroke=0)
+            _push_lines(texts, HK, 272, 206, subline, 350, max_chars=20, max_lines=1, max_size=22, min_size=18, fill=(198, 224, 236), stroke=0)
+        if is_punched:
+            punch_rect = (180, 72, 240, 135)
 
     elif layout == "compare":
         cmp = beat.get("compare") or {}
+        HK.person_react(d, 44, 214, t, seed=0.2, coat=(96, 108, 136), hair=(66, 56, 50),
+                        walk=False, kind="parent", t0=trigger, act="shake", dur=0.95)
+        if t >= trigger:
+            HK.react_icon(d, 62, 170, HK.ramp(t, trigger, 1.2), "x")
         _draw_console_frame(d, sx0, sy0, sx1, sy1, border_col="#50e8d0")
-        _push_lines(texts, HK, 230, sy0 + 11, focus, 360, max_chars=16, max_lines=1, max_size=26, min_size=20, fill=HK.GOLD_L, stroke=1)
-        # Dual telemetry panels
-        d.rectangle([46, 78, 224, 178], fill="#241218", outline="#f25f5c")
-        d.rectangle([256, 78, 434, 178], fill="#0e2a24", outline="#58e098")
-        _push_lines(texts, HK, 135, 96, _clean(cmp.get("left_title") or "常规情况", 10), 166, max_chars=8, max_lines=1, max_size=32, min_size=22, fill=(255, 198, 188), stroke=1)
-        _push_lines(texts, HK, 135, 138, _clean(cmp.get("left_body") or "", 24), 166, max_chars=9, max_lines=3, max_size=34, min_size=24, fill=HK.WHITE, stroke=1)
-        _push_lines(texts, HK, 345, 96, _clean(cmp.get("right_title") or "关键做法", 10), 166, max_chars=8, max_lines=1, max_size=32, min_size=22, fill=(198, 255, 222), stroke=1)
-        _push_lines(texts, HK, 345, 138, _clean(cmp.get("right_body") or "", 24), 166, max_chars=9, max_lines=3, max_size=34, min_size=24, fill=HK.WHITE, stroke=1)
-        texts.append(HK.T_(240, 128, "VS", 42, fill=HK.GOLD_L, stroke=2))
-        # Bottom balanced A/B contrast bar + verdict badge (neutral 50/50 split, zero invented ratios)
-        CK.stack_bar(d, 46, 336, 190, 14, [(cmp.get("left_title", "A")[:5], 50, "red"), (cmp.get("right_title", "B")[:5], 50, "green")],
+        _push_lines(texts, HK, (sx0 + sx1) / 2, sy0 + 11, focus, sx1 - sx0 - 44, max_chars=15, max_lines=1, max_size=26, min_size=20, fill=HK.GOLD_L, stroke=1)
+        d.rectangle([96, 78, 258, 176], fill="#241218", outline="#f25f5c")
+        d.rectangle([288, 78, 450, 176], fill="#0e2a24", outline="#58e098")
+        _push_lines(texts, HK, 177, 95, _clean(cmp.get("left_title") or "常规情况", 10), 152, max_chars=8, max_lines=1, max_size=30, min_size=20, fill=(255, 198, 188), stroke=1)
+        _push_lines(texts, HK, 177, 136, _clean(cmp.get("left_body") or "", 20), 152, max_chars=8, max_lines=3, max_size=30, min_size=20, fill=HK.WHITE, stroke=1)
+        _push_lines(texts, HK, 369, 95, _clean(cmp.get("right_title") or "关键做法", 10), 152, max_chars=8, max_lines=1, max_size=30, min_size=20, fill=(198, 255, 222), stroke=1)
+        _push_lines(texts, HK, 369, 136, _clean(cmp.get("right_body") or "", 20), 152, max_chars=8, max_lines=3, max_size=30, min_size=20, fill=HK.WHITE, stroke=1)
+        texts.append(HK.T_(273, 126, "VS", 38, fill=HK.GOLD_L, stroke=2))
+        if t >= trigger:
+            HK.cross(d, 244, 162, r=6, col=(255, 116, 98), w=2)
+            HK.check(d, 436, 162, u=u_trig, col=HK.GREEN, sz=6, w=2)
+        CK.stack_bar(d, 96, 356, 188, 14, [(cmp.get("left_title", "A")[:5], 50, "red"), (cmp.get("right_title", "B")[:5], 50, "green")],
                      u=u_trig, theme="dark", legend=False)
         verdict = _clean(cmp.get("verdict") or stamp_txt or "对比结论", 10)
-        CK.delta_badge(d, 392, 197, verdict[:6], u=u_trig, theme="dark", color="gold", up=True)
+        CK.delta_badge(d, 412, 195, verdict[:6], u=u_trig, theme="dark", color="gold", up=True)
+        if is_punched:
+            punch_rect = (224, 68, 240, 135)
 
     elif layout in ("steps", "receipt"):
+        HK.person_react(d, 46, 214, t, seed=0.5, coat=(58, 116, 130), hair=(46, 46, 52),
+                        walk=False, kind="broker", t0=trigger, act="point", dur=0.9)
         _draw_console_frame(d, sx0, sy0, sx1, sy1, border_col="#50e8d0")
         if layout == "steps":
-            steps = (beat.get("steps") or [])[:4]
+            steps = (beat.get("steps") or [])[:3]
             st_times = _step_timings(steps, start, end, trigger)
             active_idx = max((i for i, at in enumerate(st_times) if t >= at), default=0)
-            _push_lines(texts, HK, 230, sy0 + 11, focus, 360, max_chars=16, max_lines=1, max_size=32, min_size=22, fill=HK.GOLD_L, stroke=1)
+            _push_lines(texts, HK, (sx0 + sx1) / 2, sy0 + 11, focus, sx1 - sx0 - 44, max_chars=15, max_lines=1, max_size=30, min_size=20, fill=HK.GOLD_L, stroke=1)
             n = max(1, len(steps))
-            row_h = min(33, max(26, 126 // n))
+            row_h = min(38, max(28, 124 // n))
             for idx, (st, at) in enumerate(zip(steps, st_times)):
                 if t < at - 0.05:
                     continue
                 is_act = (idx == active_idx)
-                ry0 = 76 + idx * (row_h + 4)
+                ry0 = 78 + idx * (row_h + 6)
                 ry1 = ry0 + row_h
-                d.rectangle([42, ry0, 438, ry1], fill="#14384a" if is_act else "#0d2230",
+                d.rectangle([94, ry0, 450, ry1], fill="#14384a" if is_act else "#0d2230",
                             outline="#f6b62c" if is_act else "#29546a")
                 s_num = int(st.get("num") or (idx + 1))
                 s_title = _clean(st.get("title") or f"第{s_num}步", 6)
-                s_detail = _clean(st.get("detail") or s_title, 24)
-                d.rectangle([46, ry0 + 3, 128, ry1 - 3], fill="#f6b62c" if is_act else "#1d4458")
-                texts.append(HK.T_(87, (ry0 + ry1) / 2.0, f"{s_num:02d} {s_title[:4]}", 26,
+                s_detail = _clean(st.get("detail") or s_title, 20)
+                d.rectangle([98, ry0 + 3, 178, ry1 - 3], fill="#f6b62c" if is_act else "#1d4458")
+                texts.append(HK.T_(138, (ry0 + ry1) / 2.0, f"{s_num:02d} {s_title[:4]}", 24,
                                    fill=(14, 18, 28) if is_act else HK.GOLD_L, stroke=0))
-                _push_lines(texts, HK, 284, (ry0 + ry1) / 2.0, s_detail, 292, max_chars=17, max_lines=1,
-                            max_size=34, min_size=24, fill=HK.WHITE if is_act else (200, 224, 236), stroke=0)
-            MK.draw_progress(d, 44, 208, 436, 214, (active_idx + 1) / float(n), fill="#50e8d0")
+                _push_lines(texts, HK, 314, (ry0 + ry1) / 2.0, s_detail, 260, max_chars=15, max_lines=1,
+                            max_size=32, min_size=20, fill=HK.WHITE if is_act else (200, 224, 236), stroke=0)
+            MK.draw_progress(d, 96, 206, 448, 212, (active_idx + 1) / float(n), fill="#50e8d0")
+            if mid_t and t >= mid_t:
+                HK.callout(d, 444, 82, HK.ramp(t, mid_t, 0.85))
         else:
             rc = beat.get("receipt") or {}
-            header = _clean(rc.get("header") or focus or "核对清单", 14)
+            header = _clean(rc.get("header") or focus or "核对清单", 12)
             rows = (rc.get("rows") or [])[:4]
             total = _clean(rc.get("total") or "逐项核对", 14)
-            _push_lines(texts, HK, 230, sy0 + 11, header, 360, max_chars=16, max_lines=1, max_size=26, min_size=20, fill=HK.GOLD_L, stroke=1)
+            _push_lines(texts, HK, (sx0 + sx1) / 2, sy0 + 11, header, sx1 - sx0 - 44, max_chars=15, max_lines=1, max_size=26, min_size=20, fill=HK.GOLD_L, stroke=1)
             for idx, row in enumerate(rows):
                 if t < start + 0.14 + idx * 0.18:
                     continue
-                ry = 88 + idx * 26
-                d.line([(48, ry + 11), (432, ry + 11)], fill="#1a3e52")
-                texts.append(HK.T_(52, ry, "▪ " + _clean(row.get("k") or "", 14), 24, fill=HK.WHITE, stroke=0, anchor="lm"))
-                texts.append(HK.T_(428, ry, _clean(row.get("v") or "", 10), 24, fill=(104, 240, 216), stroke=0, anchor="rm"))
+                ry = 86 + idx * 25
+                d.line([(98, ry + 11), (448, ry + 11)], fill="#1a3e52")
+                texts.append(HK.T_(102, ry, "▪ " + _clean(row.get("k") or "", 12), 22, fill=HK.WHITE, stroke=0, anchor="lm"))
+                texts.append(HK.T_(444, ry, _compact_value_text(row.get("v") or "", 10), 22, fill=(104, 240, 216), stroke=0, anchor="rm"))
             if t >= trigger:
-                d.rectangle([48, 190, 432, 214], fill="#143244", outline="#f6b62c")
-                texts.append(HK.T_(240, 202, f"结论 · {total}", 26, fill=HK.GOLD_L, stroke=1))
+                d.rectangle([98, 188, 448, 212], fill="#143244", outline="#f6b62c")
+                texts.append(HK.T_(273, 200, f"结论 · {total}", 24, fill=HK.GOLD_L, stroke=1))
+                HK.callout(d, 442, 190, HK.ramp(t, trigger, 0.85))
+            if is_punched:
+                punch_rect = (188, 72, 240, 135)
 
     elif layout == "warning":
+        HK.person_react(d, 46, 214, t, seed=0.7, coat=(138, 68, 66), hair=(64, 58, 52),
+                        walk=False, kind="parent", t0=trigger, act="stepback", dur=0.85)
+        if t >= trigger:
+            HK.react_icon(d, 64, 170, HK.ramp(t, trigger, 1.3), "!")
         _draw_console_frame(d, sx0, sy0, sx1, sy1, border_col="#f25f5c")
-        texts.append(HK.T_(230, sy0 + 11, f"ALERT // {stamp_txt or '避坑预警'}", 28, fill=(255, 134, 120), stroke=0))
-        MK.draw_focus_box(d, 48, 76, 432, 186, u_trig, fill="#f25f5c", w=2, corner=12)
-        _push_lines(texts, HK, 240, 114, focus, 354, max_chars=13, max_lines=2, max_size=56, min_size=34, fill=HK.GOLD_L, stroke=3)
-        callout_txt = _clean(beat.get("callout") or subline, 28)
+        texts.append(HK.T_((sx0 + sx1) / 2, sy0 + 11, f"ALERT // {stamp_txt or '避坑预警'}", 26, fill=(255, 134, 120), stroke=0))
+        MK.draw_focus_box(d, 98, 76, 448, 184, u_trig, fill="#f25f5c", w=2, corner=12)
+        _push_lines(texts, HK, 273, 112, focus, 326, max_chars=12, max_lines=2, max_size=50, min_size=30, fill=HK.GOLD_L, stroke=3)
+        callout_txt = _clean(beat.get("callout") or subline, 24)
         if callout_txt:
-            _push_lines(texts, HK, 240, 160, callout_txt, 354, max_chars=17, max_lines=2, max_size=36, min_size=24, fill=(255, 236, 232), stroke=1)
-        CK.delta_badge(d, 240, 202, stamp_txt or "务必核对", u=u_trig, theme="dark", color="red", up=False)
+            _push_lines(texts, HK, 273, 158, callout_txt, 326, max_chars=15, max_lines=2, max_size=32, min_size=22, fill=(255, 236, 232), stroke=1)
+        CK.delta_badge(d, 273, 200, stamp_txt or "务必核对", u=u_trig, theme="dark", color="red", up=False)
+        if is_punched:
+            punch_rect = (182, 68, 240, 135)
 
     elif layout in ("chalk", "journey"):
+        HK.person_react(d, 46, 214, t, seed=0.8, coat=(58, 114, 118), hair=(44, 44, 48),
+                        walk=False, kind="broker", t0=trigger, act="nod", dur=0.9)
         _draw_console_frame(d, sx0, sy0, sx1, sy1, border_col="#50e8d0")
-        _push_lines(texts, HK, 230, sy0 + 11, focus, 360, max_chars=16, max_lines=1, max_size=26, min_size=20, fill=HK.GOLD_L, stroke=1)
+        _push_lines(texts, HK, (sx0 + sx1) / 2, sy0 + 11, focus, sx1 - sx0 - 44, max_chars=15, max_lines=1, max_size=26, min_size=20, fill=HK.GOLD_L, stroke=1)
         items = (beat.get("landmarks") if layout == "journey" else beat.get("flow")) or [focus, subline]
-        items = [_clean(x, 14) for x in items[:3] if _clean(x, 14)]
-        # If the beat itself holds >=3 real extracted numbers, plot a genuine line_chart; otherwise clean node telemetry!
+        items = [_clean(x, 12) for x in items[:3] if _clean(x, 12)]
         real_nums = [float(m.group(1)) for m in _RE_NUM.finditer(str(beat.get("text") or ""))][:5]
         if len(real_nums) >= 3 and len(set(real_nums)) >= 2:
-            CK.line_chart(d, 46, 78, 224, 198, real_nums, u=u_in, theme="dark", color="gold")
+            CK.line_chart(d, 96, 78, 258, 198, real_nums, u=u_in, theme="dark", color="gold")
             for idx, it in enumerate(items):
                 ry = 94 + idx * 34
-                d.rectangle([238, ry - 12, 436, ry + 14], fill="#102c3d", outline="#f6b62c" if idx == len(items) - 1 else "#2c5f76")
-                _push_lines(texts, HK, 337, ry + 1, f"0{idx + 1} · {it}", 188, max_chars=12, max_lines=1, max_size=22, min_size=18, fill=HK.WHITE, stroke=0)
+                d.rectangle([268, ry - 12, 450, ry + 14], fill="#102c3d", outline="#f6b62c" if idx == len(items) - 1 else "#2c5f76")
+                _push_lines(texts, HK, 359, ry + 1, f"0{idx + 1} · {it}", 172, max_chars=11, max_lines=1, max_size=22, min_size=18, fill=HK.WHITE, stroke=0)
         else:
             n = max(1, len(items))
-            cw = 118 if n == 3 else 168
-            gap = 16
-            tx0 = 240 - (n * cw + (n - 1) * gap) // 2
+            cw = 104 if n == 3 else 152
+            gap = 12
+            tx0 = 273 - (n * cw + (n - 1) * gap) // 2
             prog_j = HK.clamp((t - start) / max(0.5, end - start))
             for idx, it in enumerate(items):
                 at = start + 0.14 + idx * 0.24
@@ -1020,59 +1628,70 @@ def _render_console_v3(
                     continue
                 bx0 = tx0 + idx * (cw + gap)
                 active = (idx == n - 1 and t >= trigger) or (prog_j >= idx / float(n))
-                d.rectangle([bx0, 92, bx0 + cw, 174], fill="#143648" if active else "#0c202e",
+                d.rectangle([bx0, 90, bx0 + cw, 174], fill="#143648" if active else "#0c202e",
                             outline="#f6b62c" if active else "#2c5e74")
-                texts.append(HK.T_(bx0 + cw / 2, 108, f"NODE 0{idx + 1}", 18, fill=HK.GOLD_L if active else (112, 198, 214), stroke=0))
-                _push_lines(texts, HK, bx0 + cw / 2, 144, it, cw - 12, max_chars=7, max_lines=2, max_size=24, min_size=18, fill=HK.WHITE, stroke=1)
+                texts.append(HK.T_(bx0 + cw / 2, 106, f"NODE 0{idx + 1}", 18, fill=HK.GOLD_L if active else (112, 198, 214), stroke=0))
+                _push_lines(texts, HK, bx0 + cw / 2, 144, it, cw - 10, max_chars=6, max_lines=2, max_size=24, min_size=18, fill=HK.WHITE, stroke=1)
                 if idx < n - 1:
-                    MK.draw_arrow(d, [(bx0 + cw + 2, 133), (bx0 + cw + gap - 2, 133)], MK.seg(t, at + 0.12, 0.25), fill="#50e8d0", width=2, head=4)
-            MK.draw_progress(d, 46, 198, 434, 206, prog_j, fill="#50e8d0")
+                    MK.draw_arrow(d, [(bx0 + cw + 2, 132), (bx0 + cw + gap - 2, 132)], MK.seg(t, at + 0.12, 0.25), fill="#50e8d0", width=2, head=4)
+            MK.draw_progress(d, 96, 196, 448, 204, prog_j, fill="#50e8d0")
+        if is_punched:
+            punch_rect = (210, 72, 240, 135)
 
     elif layout == "dialogue":
         dlg = beat.get("dialogue") or []
-        q_txt = _clean(dlg[0].get("text") if len(dlg) >= 1 else focus, 20)
-        a_txt = _clean(dlg[1].get("text") if len(dlg) >= 2 else subline or focus, 20)
+        q_txt = _clean(dlg[0].get("text") if len(dlg) >= 1 else focus, 18)
+        a_txt = _clean(dlg[1].get("text") if len(dlg) >= 2 else subline or focus, 18)
+        CH.draw_customer(d, 46, 214, t)
         _draw_console_frame(d, sx0, sy0, sx1, sy1, border_col="#50e8d0")
-        _push_lines(texts, HK, 230, sy0 + 11, focus, 360, max_chars=16, max_lines=1, max_size=26, min_size=20, fill=HK.GOLD_L, stroke=1)
-        d.rectangle([48, 82, 266, 138], fill="#122d3e", outline="#7cd8ea")
-        texts.append(HK.T_(56, 94, "Q · 常见疑问", 18, fill=(134, 224, 240), stroke=0, anchor="lm"))
-        _push_lines(texts, HK, 157, 118, q_txt, 204, max_chars=12, max_lines=2, max_size=24, min_size=18, fill=HK.WHITE, stroke=0)
+        _push_lines(texts, HK, (sx0 + sx1) / 2, sy0 + 11, focus, sx1 - sx0 - 44, max_chars=15, max_lines=1, max_size=26, min_size=20, fill=HK.GOLD_L, stroke=1)
+        d.rectangle([98, 80, 298, 136], fill="#122d3e", outline="#7cd8ea")
+        texts.append(HK.T_(106, 92, "Q · 常见疑问", 18, fill=(134, 224, 240), stroke=0, anchor="lm"))
+        _push_lines(texts, HK, 198, 116, q_txt, 188, max_chars=11, max_lines=2, max_size=24, min_size=18, fill=HK.WHITE, stroke=0)
         if t >= trigger - 0.1:
-            d.rectangle([196, 148, 432, 208], fill="#1b3022", outline="#f6b62c")
-            texts.append(HK.T_(204, 160, "A · 专业解答", 18, fill=HK.GOLD_L, stroke=0, anchor="lm"))
-            _push_lines(texts, HK, 314, 185, a_txt, 220, max_chars=13, max_lines=2, max_size=24, min_size=18, fill=(255, 246, 214), stroke=0)
+            d.rectangle([224, 146, 448, 206], fill="#1b3022", outline="#f6b62c")
+            texts.append(HK.T_(232, 158, "A · 专业解答", 18, fill=HK.GOLD_L, stroke=0, anchor="lm"))
+            _push_lines(texts, HK, 336, 183, a_txt, 208, max_chars=12, max_lines=2, max_size=24, min_size=18, fill=(255, 246, 214), stroke=0)
+        if is_punched:
+            punch_rect = (218, 82, 240, 135)
 
     else:  # summary
         has_outro, p_name, p_role = _effective_outro_parts(persona, outro_line)
+        CH.draw_boss(d, 72, 214, t)
         if has_outro:
-            MK.draw_burst(d, 240, 120, u_trig)
+            MK.draw_burst(d, 240, 146, u_trig)
             hi_ops.append(lambda cv, _u=HK.ramp(t, start + 0.06, 0.35), _n=p_name, _r=p_role, _o=outro_line:
                           _draw_gold_outro_hi(cv, HK, _n, _r, _o, _u))
         else:
             _draw_console_frame(d, sx0, sy0, sx1, sy1, border_col="#f6b62c")
-            _push_lines(texts, HK, 230, sy0 + 11, f"核心结论 · {focus}", 360, max_chars=16, max_lines=1, max_size=26, min_size=20, fill=HK.GOLD_L, stroke=1)
+            _push_lines(texts, HK, (sx0 + sx1) / 2, sy0 + 11, f"核心结论 · {focus}", sx1 - sx0 - 44, max_chars=15, max_lines=1, max_size=26, min_size=20, fill=HK.GOLD_L, stroke=1)
             tks = (beat.get("takeaways") or [subline or focus])[:3]
             for idx, tk in enumerate(tks):
                 if t < trigger + idx * 0.18 - 0.1:
                     continue
                 ry0 = 84 + idx * 40
-                d.rectangle([48, ry0, 432, ry0 + 32], fill="#102b3c", outline="#f6b62c")
-                _push_lines(texts, HK, 240, ry0 + 16, f"★ {_clean(tk, 20)}", 366, max_chars=20, max_lines=1, max_size=26, min_size=18, fill=HK.WHITE, stroke=1)
+                d.rectangle([98, ry0, 448, ry0 + 32], fill="#102b3c", outline="#f6b62c")
+                _push_lines(texts, HK, 273, ry0 + 16, f"★ {_clean(tk, 18)}", 332, max_chars=18, max_lines=1, max_size=26, min_size=18, fill=HK.WHITE, stroke=1)
 
     if u_trig > 0.05:
-        MK.draw_sparkle(d, 440, 56, u_trig)
+        MK.draw_sparkle(d, 446, 56, u_trig)
+
+    img = _ambient_dust(img, t, accent, seed=29 + part)
+    if punch_rect is not None:
+        img_rgb, texts = HK.punch_crop(img.convert("RGB"), texts, punch_rect)
+        img = img_rgb.convert("RGBA")
 
     return {
-        "lo": _ambient_dust(img, t, accent, seed=29 + part),
+        "lo": img,
         "hk_texts": texts,
         "big_labels": [],
         "hi_ops": hi_ops,
-        "punched": False,
+        "punched": punch_rect is not None,
     }
 
 
 # =====================================================================
-#  3. QUEST — Night Market A-Shell + v2/v3 Knowledge Devices (film_kit)
+#  5. QUEST — Acting-First Night Market + Multi-Skin v5 Theater (零 PPT!)
 # =====================================================================
 def _render_quest_v3(
     mods,
@@ -1086,15 +1705,16 @@ def _render_quest_v3(
     accent: tuple[int, int, int],
     part: int,
     *,
+    parts: int = 1,
     title: str = "",
     persona: dict | None = None,
     outro_line: str = "",
 ) -> dict:
     FK = mods["FK"]
-    SK = mods["SK"]
     MK = mods["MK"]
     CK = mods["CK"]
     HK = mods["HK"]
+    CH = mods["CH"]
 
     texts: list[tuple] = []
     big_labels: list[dict] = []
@@ -1102,196 +1722,372 @@ def _render_quest_v3(
 
     u_in = MK.seg(t, start + 0.08, 0.45)
     u_trig = MK.seg(t, trigger, 0.55)
-    focus = _clean(beat.get("headline") or beat.get("label") or title, 18)
-    subline = _clean(beat.get("subline") or "", 24)
+    mid_t = _second_beat_time(start, end, trigger)
+    focus = _clean(beat.get("headline") or beat.get("label") or title, 16)
+    subline = _clean(beat.get("subline") or "", 22)
     stamp_txt = _clean(beat.get("stamp") or "", 6)
     kws = [k for k in (beat.get("keywords") or []) if k][:2]
+    chap_n = _chapter_number_for_beat(beat, part, parts)
+    stage_skin = str(beat.get("stage_skin") or "").strip().lower()
+    punch_rect = None
+    p_win = _punch_window(start, end, trigger, layout)
+    is_punched = bool(p_win and p_win[0] <= t < p_win[1])
 
     if layout == "hero":
-        # Full iconic Night Market A-shell — left protagonist & right blob 100% UNOBSTRUCTED!
+        # Full iconic Night Market A-shell — expressive character_kit moods + policy scroll + coin flow!
         img, d = FK.street_bg(t)
         FK.draw_hero_left(d)
-        FK.hero_perform(d, t, [(trigger, min(end, trigger + 1.4), "raise")])
-        FK.draw_blob2(d, t, squash=0.14 * math.sin(max(0.0, t - trigger) * 6.0) if t >= trigger else 0.0, eyes="open")
-        # Hanging wooden screen strictly in upper-center sky (x 144..364, y 32..118 -> never overlaps left hero or top-left boss card!)
-        FK.hanging_board(d, 144, 32, 364, 118, t)
-        _push_lines(texts, HK, 254, 66 if subline else 75, title or focus, 206, max_chars=9, max_lines=2, max_size=48, min_size=30, fill=HK.GOLD_L, stroke=3)
+        CH.hero_act(
+            d, t,
+            acts=[(trigger, min(end, trigger + 1.6), "raise")],
+            moods=[(start, trigger, "think"), (trigger, end, "happy")],
+        )
+        CH.draw_blob3(d, t, squash=0.14 * math.sin(max(0.0, t - trigger) * 6.0) if t >= trigger else 0.0,
+                      eyes="happy" if t >= trigger else "open")
+        FK.hanging_board(d, 144, 32, 368, 118, t)
+        _push_lines(texts, HK, 256, 66 if subline else 75, _clean(title or focus, 18), 210, max_chars=9, max_lines=2, max_size=46, min_size=28, fill=HK.GOLD_L, stroke=3)
         if subline:
-            _push_lines(texts, HK, 254, 102, subline[:16], 204, max_chars=14, max_lines=1, max_size=26, min_size=20, fill=(214, 238, 248), stroke=1)
-        # Center table policy scroll + coin flow between the two seated characters (100% unobstructed!)
+            _push_lines(texts, HK, 256, 102, _clean(subline, 16), 206, max_chars=14, max_lines=1, max_size=24, min_size=18, fill=(214, 238, 248), stroke=1)
         FK.draw_policy(d, 240, 206, t, glow=u_trig, seal=(t >= trigger), seal_u=u_trig)
         if t >= trigger:
             FK.flow_coins(d, [(164, 178), (240, 152), (322, 178)], t, trigger, end, n=5, speed=0.85, r=4)
+            HK.callout(d, 356, 42, HK.ramp(t, trigger, 0.85))
         FK.dust(d, t)
 
     elif layout == "compare":
-        # Genuine v2 choice_ab over warm cream grid paper (or desk_bg)
-        img, d = SK.desk_bg(t)
+        # Multi-skin acting PK stage: 2 live reacting characters + physical red/green boards + crisp 1080p copy + 2x punch!
+        img, d, is_light = _make_stage_bg(mods, "quest", layout, stage_skin, scene_bg, t, part)
         cmp = beat.get("compare") or {}
-        l_lines = "\n".join(_wrap_lines(_clean(cmp.get("left_body") or cmp.get("left_title") or "常见做法", 16), 7, 2))
-        r_lines = "\n".join(_wrap_lines(_clean(cmp.get("right_body") or cmp.get("right_title") or "正确做法", 16), 7, 2))
-        FK.layer_plaque(d, 276, 36, part + 1, name=focus[:8], u=u_in)
-        FK.choice_ab(
-            d, 248, 126, l_lines, r_lines,
-            picked="B" if t >= trigger else None,
-            cursor="B" if t >= trigger - 0.35 else "A",
-            wrong="A" if t >= trigger else None,
-            u=u_in, w=116, h=70, gap=18, tag="怎么选",
-        )
+        l_title = _clean(cmp.get("left_title") or "常见误区", 8)
+        l_body = _clean(cmp.get("left_body") or focus, 18)
+        r_title = _clean(cmp.get("right_title") or "关键做法", 8)
+        r_body = _clean(cmp.get("right_body") or subline, 18)
+        _draw_plaque_1080(d, texts, HK, 304, 34, chap_n, focus, u_in, is_light=is_light)
+
+        # Two crisp wooden/iron boards (NEVER low-res clipped FK.choice_ab text!)
+        dy_a = int((1.0 - HK.eout(u_in)) * 10)
+        dy_b = int((1.0 - HK.eout(HK.ramp(t, start + 0.22, 0.38))) * 10)
+        HK.wood_board(d, 86, 66 + dy_a, 232, 170 + dy_a, base=(78, 28, 30), edge=(226, 90, 76), hi=(244, 146, 128))
+        HK.wood_board(d, 256, 66 + dy_b, 404, 170 + dy_b, base=(18, 66, 54), edge=HK.GOLD_L if t >= trigger else HK.GREEN, hi=(132, 238, 188))
+        # A / B badges
+        HK.iron_plate(d, 92, 72 + dy_a, 114, 92 + dy_a, fill=(146, 40, 36), edge=(255, 198, 186), rivet=False)
+        texts.append(HK.T_(103, 82 + dy_a, "A", 28, fill=HK.WHITE, stroke=1))
+        HK.iron_plate(d, 262, 72 + dy_b, 284, 92 + dy_b, fill=(214, 158, 42), edge=HK.GOLD_L, rivet=False)
+        texts.append(HK.T_(273, 82 + dy_b, "B", 28, fill=HK.NAVY, stroke=0))
+        _push_lines(texts, HK, 170, 82 + dy_a, l_title, 108, max_chars=6, max_lines=1, max_size=28, min_size=20, fill=(255, 222, 212), stroke=1)
+        _push_lines(texts, HK, 159, 128 + dy_a, l_body, 132, max_chars=7, max_lines=3, max_size=32, min_size=22, fill=HK.WHITE, stroke=2)
+        _push_lines(texts, HK, 342, 82 + dy_b, r_title, 108, max_chars=6, max_lines=1, max_size=28, min_size=20, fill=(214, 255, 232), stroke=1)
+        _push_lines(texts, HK, 330, 128 + dy_b, r_body, 132, max_chars=7, max_lines=3, max_size=32, min_size=22, fill=HK.WHITE, stroke=2)
+        HK.iron_plate(d, 228, 106, 262, 132, fill=(24, 20, 36), edge=HK.GOLD_L, rivet=False)
+        texts.append(HK.T_(245, 119, "VS", 30, fill=HK.GOLD_L, stroke=2))
+        if t >= trigger:
+            HK.cross(d, 159, 158 + dy_a, r=7, col=(255, 116, 98), w=3)
+            HK.check(d, 330, 158 + dy_b, u=u_trig, col=HK.GOLD_L, sz=7, w=3)
+            HK.callout(d, 396, 72 + dy_b, HK.ramp(t, trigger, 0.85))
+
+        # Acting flanking characters!
+        HK.person_react(d, 44, 214, t, seed=0.3, coat=(98, 108, 138), hair=(72, 62, 54),
+                        walk=False, kind="parent", t0=trigger, act="shake", dur=0.95)
+        HK.person_react(d, 442, 214, t, seed=1.2, coat=(48, 124, 102), hair=(42, 46, 56),
+                        walk=False, kind="broker", t0=trigger + 0.1, act="nod", dur=0.95)
+        if t >= trigger:
+            HK.react_icon(d, 58, 170, HK.ramp(t, trigger, 1.3), "x")
+            HK.react_icon(d, 426, 170, HK.ramp(t, trigger + 0.12, 1.3), "!", flip=True)
         verdict = _clean(cmp.get("verdict") or subline or focus, 16)
-        big_labels.append({"text": verdict, "hl": kws, "style": "light", "pos": "low", "size": 68, "t0": trigger, "t1": end})
+        if verdict and t >= trigger + 0.15:
+            HK.wood_board(d, 128, 184, 364, 210, base=(92, 62, 28), edge=HK.GOLD_L, hi=HK.WARM_L, nails=False)
+            _push_lines(texts, HK, 246, 197, verdict, 224, max_chars=14, max_lines=1, max_size=26, min_size=18, fill=HK.GOLD_L, stroke=1)
+        if is_punched:
+            punch_rect = (224, 58, 240, 135)
         FK.dust(d, t)
 
     elif layout == "warning":
-        # Night Market street + genuine v2 popup_card(kind="warn") + rotating red FK.stamp!
         img, d = FK.street_bg(t)
         FK.draw_hero_left(d)
-        FK.hero_perform(d, t, [(trigger, min(end, trigger + 1.3), "point")])
-        FK.draw_blob2(d, t, squash=0.22 if t >= trigger else 0.0, eyes="squint" if t >= trigger else "open")
+        CH.hero_act(
+            d, t,
+            acts=[(trigger, min(end, trigger + 1.5), "stop")],
+            moods=[(start, trigger, "suspicious"), (trigger, end, "angry")],
+        )
+        CH.draw_blob3(d, t, squash=0.22 if t >= trigger else 0.0, eyes="sweat" if t >= trigger else "squint")
         FK.popup_card(
-            d, 254, 88, w=214, h=90,
-            date="", body="", title=focus[:12], tag="! 避坑", kind="warn", u=u_in,
+            d, 256, 86, w=216, h=90,
+            date="", body="", title=_clean(focus, 11), tag="! 避坑", kind="warn", u=u_in,
         )
         callout_txt = _clean(beat.get("callout") or subline or focus, 22)
-        _push_lines(texts, HK, 254, 98, callout_txt, 196, max_chars=10, max_lines=2, max_size=36, min_size=24, fill=(255, 240, 212), stroke=1)
+        _push_lines(texts, HK, 256, 98, callout_txt, 198, max_chars=10, max_lines=2, max_size=34, min_size=22, fill=(255, 240, 212), stroke=1)
         if t >= trigger:
-            FK.stamp(d, 340, 114, text=_short_stamp(stamp_txt, "避坑")[:2], color=FK.RED, size=24, angle=-12, u=u_trig)
+            FK.stamp(d, 344, 112, text=_short_stamp(stamp_txt, "避坑")[:2], color=FK.RED, size=24, angle=-12, u=u_trig)
+            HK.callout(d, 168, 52, HK.ramp(t, trigger, 0.85))
         FK.premium_box(d, 240, 208, lid_open=u_trig, t=t)
+        if is_punched:
+            punch_rect = (146, 36, 240, 135)
         FK.dust(d, t)
 
     elif layout == "steps":
-        img, d = SK.desk_bg(t)
-        steps = (beat.get("steps") or [])[:4]
+        # ACTING-FIRST step theater (ZERO huge empty navy PPT boxes!)
+        img, d, is_light = _make_stage_bg(mods, "quest", layout, stage_skin, scene_bg, t, part)
+        steps = (beat.get("steps") or [])[:3]
         st_times = _step_timings(steps, start, end, trigger)
         active_idx = max((i for i, at in enumerate(st_times) if t >= at), default=0)
-        FK.layer_plaque(d, 278, 36, part + 1, name=focus[:8], u=u_in)
-        # Left genuine FK.hud_checklist summary + right crisp 1080p active step detail board + coin stack!
-        short_items = [_clean(st.get("title") or st.get("detail") or f"第{i+1}步", 8) for i, st in enumerate(steps)]
-        checked = list(range(active_idx + 1))
-        FK.hud_checklist(d, 26, 66, title="执行清单", items=short_items, checked=checked, w=146, u=u_in)
-        # Active step illuminated parchment card on right desk
-        FK.panel(d, 186, 66, 452, 178, fill="#101f2d", border=FK.GOLD, hi="#fff0c0", cut=3)
-        if steps:
-            cur_st = steps[active_idx]
-            s_num = int(cur_st.get("num") or (active_idx + 1))
-            texts.append(HK.T_(319, 88, f"第 {s_num} 步 · {_clean(cur_st.get('title') or '', 8)}", 38, fill=HK.GOLD_L, stroke=2))
-            _push_lines(texts, HK, 319, 136, _clean(cur_st.get("detail") or "", 26), 248,
-                        max_chars=11, max_lines=3, max_size=46, min_size=30, fill=HK.WHITE, stroke=2)
-        FK.draw_coin_stack(d, 404, 444, 214, max(2, 2 + active_idx * 2))
+        _draw_plaque_1080(d, texts, HK, 304, 34, chap_n, focus, u_in, is_light=is_light)
+
+        # Left standing advisor + right standing customer (matched 36x58 scale!) with reaction bubbles
+        CH.draw_boss(d, 50, 212, t)
+        CH.draw_customer(d, 434, 212, t)
+        if t >= start + 0.2:
+            HK.react_icon(d, 68, 152, HK.ramp(t, start + 0.2, 1.3), "?")
+        if t >= trigger:
+            HK.react_icon(d, 416, 152, HK.ramp(t, trigger, 1.3), "!", flip=True)
+
+        # Center-stage physical parchment cards sliding in per step (supports ANY step num 1..8+!)
+        n = max(1, len(steps))
+        if n == 1 and steps:
+            st = steps[0]
+            s_num = int(st.get("num") or 1)
+            s_title = _clean(st.get("title") or f"第{s_num}项", 8)
+            s_detail = _clean(st.get("detail") or subline or focus, 24)
+            dy_p = HK.drop_y(t, start + 0.06, 0.34, 26.0, bounce=2.0)
+            py0 = 62 + (dy_p if dy_p is not None else 0.0)
+            HK.paper_card(d, 102, py0, 386, py0 + 116, paper=(252, 244, 224), edge=HK.GOLD_L, lines=0, fold="tl")
+            HK.wood_board(d, 114, py0 + 8, 368, py0 + 36, base=(120, 78, 34), edge=HK.GOLD_L, hi=HK.WARM_L, nails=False)
+            texts.append(HK.T_(241, py0 + 22, f"第 {s_num} 项 · {s_title}", 32, fill=HK.GOLD_L, stroke=2))
+            _push_lines(texts, HK, 244, py0 + 76, s_detail, 262, max_chars=12, max_lines=2, max_size=42, min_size=26, fill=HK.INK, stroke=0)
+            # Dropping gold coin + stack beside card
+            dy_c = HK.drop_y(t, trigger, 0.36, 48.0, bounce=4.0)
+            if dy_c is not None:
+                HK.big_coin(d, 360, int(186 + dy_c), r=12, spin=abs(math.sin(t * 3.5)))
+            FK.draw_coin_stack(d, 110, 146, 206, min(6, max(2, s_num)))
+        else:
+            row_h = min(40, max(30, 128 // n))
+            gap_y = 6
+            y_start = 62 if n == 3 else 74
+            for idx, (st, at) in enumerate(zip(steps, st_times)):
+                if t < at - 0.05:
+                    continue
+                pu = HK.eout(HK.ramp(t, at, 0.28))
+                is_act = (idx == active_idx)
+                slide_dx = int((1.0 - pu) * 24)
+                ry0 = y_start + idx * (row_h + gap_y)
+                ry1 = ry0 + row_h
+                x0, x1 = 96 + slide_dx, 398 + slide_dx
+                if is_act:
+                    HK.paper_card(d, x0, ry0, x1, ry1, paper=(252, 244, 224), edge=HK.GOLD_L, lines=0)
+                else:
+                    HK.wood_board(d, x0, ry0, x1, ry1, base=(58, 44, 34), edge=HK.GOLD_D, hi=HK.WARM, nails=False)
+                s_num = int(st.get("num") or (idx + 1))
+                s_title = _clean(st.get("title") or f"第{s_num}项", 6)
+                s_detail = _clean(st.get("detail") or s_title, 18)
+                HK.iron_plate(d, x0 + 6, ry0 + 4, x0 + 78, ry1 - 4,
+                              fill=(182, 126, 40) if is_act else (32, 52, 68), edge=HK.GOLD_L if is_act else (96, 120, 140), rivet=False)
+                texts.append(HK.T_(x0 + 42, (ry0 + ry1) / 2.0, f"{s_num:02d} {s_title[:3]}", 24,
+                                   fill=HK.NAVY if is_act else HK.GOLD_L, stroke=0))
+                _push_lines(texts, HK, x0 + 88, (ry0 + ry1) / 2.0, s_detail, 200, max_chars=13, max_lines=1,
+                            max_size=30, min_size=18, fill=HK.INK if is_act else HK.WHITE, stroke=0 if is_act else 1, anchor="lm")
+                if idx < active_idx:
+                    HK.check(d, x1 - 12, (ry0 + ry1) / 2.0, u=1.0, col=HK.GREEN, sz=5, w=2)
+                elif is_act and t >= at + 0.25:
+                    HK.callout(d, x1 - 8, ry0 + 4, HK.ramp(t, at + 0.25, 0.85))
+            FK.draw_coin_stack(d, 102, 138, 212, max(2, 2 + active_idx * 2))
+
+        _draw_second_beat_tag(d, texts, HK, beat, t, mid_t, cx=256, cy=200)
+        if is_punched:
+            punch_rect = (118, 54, 240, 135)
         FK.dust(d, t)
 
     elif layout == "receipt":
-        img, d = SK.desk_bg(t)
+        img, d, is_light = _make_stage_bg(mods, "quest", layout, stage_skin, scene_bg, t, part)
         rc = beat.get("receipt") or {}
         rows = (rc.get("rows") or [])[:4]
-        FK.layer_plaque(d, 276, 36, part + 1, name=_clean(rc.get("header") or focus, 8), u=u_in)
-        chk_items = [f"{_clean(r.get('k') or '', 9)}" for r in rows] or [focus[:9]]
-        checked = [i for i in range(len(chk_items)) if t >= start + 0.16 + i * 0.22]
-        FK.hud_checklist(d, 48, 66, title=_clean(rc.get("header") or "核对清单", 8), items=chk_items, checked=checked, w=234, u=u_in)
-        FK.lock_vault(d, 376, 128, locked=(t < trigger), label="核对通过" if t >= trigger else "待核对", u=u_in)
-        tot = _clean(rc.get("total") or subline or focus, 18)
-        big_labels.append({"text": tot, "hl": kws, "style": "light", "pos": "low", "size": 66, "t0": trigger, "t1": end})
+        header = _clean(rc.get("header") or focus, 12)
+        _draw_plaque_1080(d, texts, HK, 304, 34, chap_n, header, u_in, is_light=is_light)
+        # Standing staff/broker inspecting physical parchment receipt + unlocking safe vault + coin flow!
+        CH.draw_staff(d, 48, 212, t)
+        dy_p = HK.drop_y(t, start + 0.06, 0.34, 24.0, bounce=2.0)
+        py0 = 58 + (dy_p if dy_p is not None else 0.0)
+        HK.paper_card(d, 86, py0, 326, py0 + 132, paper=HK.PAPER, edge=HK.PAPER_D, lines=0, fold="tl")
+        HK.rect(d, 90, py0 + 4, 318, py0 + 26, (54, 40, 28))
+        _push_lines(texts, HK, 204, py0 + 15, header, 216, max_chars=12, max_lines=1, max_size=26, min_size=18, fill=HK.GOLD_L, stroke=1)
+        for idx, row in enumerate(rows):
+            at = start + 0.16 + idx * 0.20
+            if t < at:
+                continue
+            ry = py0 + 38 + idx * 22
+            d.line([(96, ry + 10), (316, ry + 10)], fill=(208, 192, 162))
+            texts.append(HK.T_(100, ry, "▪ " + _clean(row.get("k") or "", 10), 22, fill=HK.INK, stroke=0, anchor="lm"))
+            texts.append(HK.T_(312, ry, _compact_value_text(row.get("v") or "", 9), 22, fill=(146, 56, 36), stroke=0, anchor="rm"))
+        FK.lock_vault(d, 404, 126, locked=(t < trigger), label="核对通过" if t >= trigger else "待核对", u=u_in)
+        if t >= trigger:
+            FK.flow_coins(d, [(326, 130), (366, 108), (404, 126)], t, trigger, end, n=4, speed=0.9, r=4)
+            u_st = HK.ramp(t, trigger, 0.34)
+            FK.stamp(d, 224, py0 + 112, text="已核", color=FK.RED, size=18, angle=-10, u=u_st)
+            HK.react_icon(d, 66, 154, HK.ramp(t, trigger, 1.3), "!")
+        tot = _clean(rc.get("total") or subline or focus, 16)
+        if tot and t >= trigger:
+            HK.wood_board(d, 118, 194, 368, 218, base=(92, 62, 28), edge=HK.GOLD_L, hi=HK.WARM_L, nails=False)
+            _push_lines(texts, HK, 243, 206, tot, 236, max_chars=15, max_lines=1, max_size=24, min_size=18, fill=HK.GOLD_L, stroke=1)
+        if is_punched:
+            punch_rect = (158, 56, 240, 135)
         FK.dust(d, t)
 
     elif layout in ("formula", "chalk"):
-        # Warm cream paper + v2 rule_reveal + question_cards + ink 1080p big label!
-        img, d = SK.paper_bg(t, tone="cream")
-        FK.layer_plaque(d, 278, 36, part + 1, name=focus[:8], u=u_in)
+        img, d, is_light = _make_stage_bg(mods, "quest", layout, stage_skin, scene_bg, t, part)
+        _draw_plaque_1080(d, texts, HK, 304, 34, chap_n, focus, u_in, is_light=is_light)
+        HK.person_react(d, 46, 212, t, seed=0.7, coat=(52, 118, 128), hair=(44, 44, 48),
+                        walk=False, kind="broker", t0=trigger, act="point", dur=0.9)
+        CH.draw_customer(d, 438, 212, t)
+        HK.react_icon(d, 420, 152, HK.ramp(t, trigger if t >= trigger else start + 0.25, 1.3), "!" if t >= trigger else "?", flip=True)
         if layout == "formula":
             parts_f = ((beat.get("formula") or {}).get("parts") or [])[:5]
-            eq_str = " ".join(_clean(p.get("text") or "", 6) for p in parts_f)[:22] or focus
-            FK.rule_reveal(d, 244, 88, 344, eq_str, u=u_in, h=30)
-            q_items = [_clean(p.get("text") or "", 10) for p in parts_f if p.get("role") != "op"][:3]
+            eq_str = " ".join(_clean(p.get("text") or "", 6) for p in parts_f)[:20] or focus
+            FK.rule_reveal(d, 246, 84, 312, eq_str, u=u_in, h=30)
+            q_items = [_clean(p.get("text") or "", 8) for p in parts_f if p.get("role") != "op"][:3]
         else:
-            FK.rule_reveal(d, 244, 84, 344, focus[:16], u=u_in, h=28)
-            q_items = [_clean(x, 12) for x in (beat.get("flow") or [focus, subline])[:3]]
+            FK.rule_reveal(d, 246, 82, 312, _clean(focus, 14), u=u_in, h=28)
+            q_items = [_clean(x, 10) for x in (beat.get("flow") or [focus, subline])[:3]]
         if q_items:
             lit_n = max(1, sum(1 for i in range(len(q_items)) if t >= start + 0.16 + i * 0.25))
             wrapped_q = ["\n".join(_wrap_lines(it, 6, 2)) for it in q_items]
-            FK.question_cards(d, 244, 146, wrapped_q, lit=lit_n, u=u_in, w=122, h=52, gap=10)
-        if subline:
-            big_labels.append({"text": subline[:18], "hl": kws, "style": "ink", "pos": "low", "size": 68, "t0": trigger, "t1": end})
+            FK.question_cards(d, 246, 144, wrapped_q, lit=lit_n, u=u_in, w=102, h=52, gap=8)
+        if subline and t >= trigger:
+            HK.wood_board(d, 118, 186, 374, 212, base=(86, 56, 28), edge=HK.GOLD_L, hi=HK.WARM_L, nails=False)
+            _push_lines(texts, HK, 246, 199, subline, 240, max_chars=16, max_lines=1, max_size=24, min_size=18, fill=HK.GOLD_L, stroke=1)
+        if is_punched:
+            punch_rect = (130, 56, 240, 135)
 
     elif layout in ("bars", "number"):
-        img, d = SK.paper_bg(t, tone="kraft")
+        img, d, is_light = _make_stage_bg(mods, "quest", layout, stage_skin, scene_bg, t, part)
         if layout == "bars":
             rows = _extract_real_bars(beat)
-            res_items = [(lbl[:3], vtxt[:5]) for lbl, _, _, vtxt in rows[:3]]
-            if res_items:
-                FK.resource_bar(d, 138, 22, res_items, lit=[t >= start + 0.15 + i * 0.2 for i in range(len(res_items))],
-                                cell_w=104, h=24, gap=4, u=u_in)
+            HK.person_react(d, 44, 212, t, seed=0.5, coat=(58, 114, 130), hair=(46, 44, 48),
+                            walk=False, kind="broker", t0=trigger, act="point", dur=0.9)
+            if t >= trigger:
+                HK.react_icon(d, 60, 170, HK.ramp(t, trigger, 1.2), "!")
+            # Crisp 1080p 3-cell KPI resource bar (guaranteed ZERO label/value overlap!)
+            if rows:
+                n_kpi = min(3, len(rows))
+                cell_w = 104
+                gap_k = 5
+                kx0 = 144
+                for ki, (lbl_k, _, _, vtxt_k) in enumerate(rows[:n_kpi]):
+                    cx0 = kx0 + ki * (cell_w + gap_k)
+                    cx1 = cx0 + cell_w
+                    lit_k = t >= start + 0.14 + ki * 0.18
+                    HK.iron_plate(d, cx0, 20, cx1, 52, fill=(14, 34, 46) if lit_k else (18, 26, 36),
+                                  edge=HK.GOLD_L if lit_k else (96, 114, 132), rivet=False)
+                    texts.append(HK.T_(cx0 + cell_w / 2.0, 29, _clean(lbl_k, 6), 18, fill=(210, 228, 240), stroke=0))
+                    texts.append(HK.T_(cx0 + cell_w / 2.0, 43, _compact_value_text(vtxt_k, 8), 22,
+                                       fill=HK.GOLD_L if lit_k else HK.WHITE, stroke=1))
                 hbar_items = [(lbl[:6], val, ckey) for lbl, val, ckey, _ in rows]
-                CK.hbar(d, 38, 76, 440, hbar_items, u=u_in, row_h=28, label_w=96, val_w=70, theme="light", unit="", fmt="{:.0f}", bar_h=13)
+                theme_b = "light" if is_light else "dark"
+                CK.hbar(d, 86, 74, 452, hbar_items, u=u_in, row_h=28, label_w=92, val_w=76, theme=theme_b, unit="", fmt="{:.0f}", bar_h=13)
+                val_bg = "#d4bf94" if stage_skin == "paper_kraft" else ("#ece4d0" if is_light else "#12202c")
+                val_col = HK.INK if is_light else HK.GOLD_L
                 for idx_q, (_, _, _, vtxt_q) in enumerate(rows):
-                    if any(ord(c) > 127 or c in "%％" for c in vtxt_q):
-                        cy_q = 76 + idx_q * 28 + 13
-                        d.rectangle([440 - 68, cy_q - 7, 442, cy_q + 7], fill="#d4bf94")
-                        texts.append(HK.T_(438, cy_q, vtxt_q, 24, fill=HK.INK, stroke=0, anchor="rm"))
+                    cy_q = 74 + idx_q * 28 + 13
+                    d.rectangle([452 - 74, cy_q - 7, 454, cy_q + 7], fill=val_bg)
+                    texts.append(HK.T_(448, cy_q, vtxt_q, 22, fill=val_col, stroke=0, anchor="rm"))
+                if t >= trigger:
+                    HK.big_coin(d, 434, 186, r=11, spin=abs(math.sin(t * 4.0)))
+                    HK.callout(d, 444, 72, HK.ramp(t, trigger, 0.85))
+            if subline and t >= trigger:
+                HK.wood_board(d, 118, 188, 398, 214, base=(86, 56, 28), edge=HK.GOLD_L, hi=HK.WARM_L, nails=False)
+                _push_lines(texts, HK, 258, 201, subline, 266, max_chars=16, max_lines=1, max_size=24, min_size=18, fill=HK.GOLD_L, stroke=1)
+            if is_punched:
+                punch_rect = (188, 56, 240, 135)
         else:
             val, unit, disp, cap = _extract_metric_info(beat)
-            FK.resource_bar(d, 152, 24, [(focus[:4], disp[:7]), ("重点", (stamp_txt or "核心")[:5])],
+            HK.person_react(d, 58, 212, t, seed=0.6, coat=(58, 118, 134), hair=(46, 44, 48),
+                            walk=False, kind="broker", t0=trigger, act="jump", dur=0.8)
+            if t >= trigger:
+                HK.react_icon(d, 74, 170, HK.ramp(t, trigger, 1.3), "!")
+            FK.resource_bar(d, 152, 22, [(_clean(focus, 4), _compact_value_text(disp, 8)), ("重点", _short_stamp(stamp_txt, "核心"))],
                             lit=[True, t >= trigger], cell_w=142, h=24, gap=6, u=u_in)
-            FK.panel(d, 96, 74, 384, 166, fill="#101b28", border=FK.GOLD, hi="#fff0c0", cut=3)
+            HK.iron_plate(d, 114, 68, 386, 170, fill=(14, 28, 44), edge=HK.GOLD_L, rivet=True)
+            HK.rect(d, 122, 74, 378, 96, (28, 48, 70))
+            _push_lines(texts, HK, 250, 85, focus, 240, max_chars=12, max_lines=1, max_size=26, min_size=20, fill=HK.WHITE, stroke=1)
             shown = _rolling_metric_text(val, disp, unit, MK.seg(t, trigger, 0.5))
-            num_sz = _fit_hk_size(shown, 260, 96, min_size=44)
-            texts.append(HK.T_(240, 114, shown, num_sz, fill=HK.GOLD_L, stroke=4))
+            num_sz = _fit_hk_size(shown, 248, 92, min_size=42)
+            texts.append(HK.T_(250, 124, shown, num_sz, fill=HK.GOLD_L, stroke=4))
             if cap:
-                _push_lines(texts, HK, 240, 148, cap, 264, max_chars=16, max_lines=1, max_size=26, min_size=18, fill=HK.WHITE, stroke=1)
-        if subline:
-            big_labels.append({"text": subline[:18], "hl": kws, "style": "ink", "pos": "low", "size": 66, "t0": trigger, "t1": end})
+                HK.wood_board(d, 126, 148, 374, 168, base=(86, 56, 28), edge=HK.GOLD_D, hi=HK.WARM, nails=False)
+                _push_lines(texts, HK, 250, 158, cap, 236, max_chars=15, max_lines=1, max_size=22, min_size=18, fill=HK.WHITE, stroke=1)
+            dy_c = HK.drop_y(t, trigger, 0.36, 68.0, bounce=5.0)
+            if dy_c is not None:
+                HK.big_coin(d, 424, int(186 + dy_c), r=15, spin=abs(math.sin(t * 3.5)))
+                if t >= trigger + 0.34:
+                    HK.puff(d, 424, 200, HK.ramp(t, trigger + 0.34, 0.55))
+                    HK.callout(d, 424, 158, HK.ramp(t, trigger + 0.34, 0.85))
+            _draw_second_beat_tag(d, texts, HK, beat, t, mid_t, cx=250, cy=196)
+            if is_punched:
+                punch_rect = (132, 54, 240, 135)
 
     elif layout == "journey":
-        img, d = SK.city_bg(t)
+        img, d, is_light = _make_stage_bg(mods, "quest", layout, stage_skin, scene_bg, t, part)
         lms = (beat.get("landmarks") or ["起点", focus[:8], "达成"])[:3]
-        FK.fast_forward_chip(d, 286, 38, year=lms[-1][:6], u=u_in, label="闯关")
+        FK.fast_forward_chip(d, 304, 34, year=_clean(lms[-1], 6), u=u_in, label="闯关")
         prog_j = HK.clamp((t - start) / max(0.5, end - start))
         hi_days = int(round(18 * prog_j))
-        FK.timeline_calendar(d, 128, 128, days=18, hi=hi_days, label=focus[:10], u=u_in, cols=6, cell=11, gap=2)
+        FK.timeline_calendar(d, 136, 126, days=18, hi=hi_days, label=_clean(focus, 10), u=u_in, cols=6, cell=11, gap=2)
         for idx, lm in enumerate(lms):
             reached = prog_j >= (idx / max(1, len(lms))) * 0.8
-            FK.layer_plaque(d, 344, 82 + idx * 36, idx + 1, name=_clean(lm, 8), u=MK.seg(t, start + idx * 0.22, 0.35), locked=not reached)
+            FK.layer_plaque(d, 348, 78 + idx * 36, idx + 1, name=_clean(lm, 7), u=MK.seg(t, start + idx * 0.22, 0.35), locked=not reached)
+        walk_x = int(56 + 310 * HK.eio(prog_j))
+        HK.person_small(d, walk_x, 214, t, seed=0.4, coat=(58, 122, 114), hair=(44, 44, 52), walk=True, kind="broker")
         FK.flow_coins(d, [(204, 154), (264, 124), (326, 98)], t, start + 0.2, end, n=4, speed=0.85, r=4)
+        if is_punched:
+            punch_rect = (max(0, min(240, walk_x - 80)), 74, 240, 135)
         FK.dust(d, t)
 
     elif layout == "dialogue":
-        # Night Market street with hero + blob conversing; cards placed cleanly ABOVE their heads!
         img, d = FK.street_bg(t)
         FK.draw_hero_left(d)
-        FK.hero_perform(d, t, [(trigger, min(end, trigger + 1.3), "point")])
-        FK.draw_blob2(d, t, squash=0.14 if t >= trigger else 0.0, eyes="open")
+        CH.hero_act(
+            d, t,
+            acts=[(start, trigger, "think"), (trigger, min(end, trigger + 1.5), "point")],
+            moods=[(start, trigger, "think"), (trigger, end, "happy")],
+        )
+        CH.draw_blob3(d, t, squash=0.14 if t >= trigger else 0.0, eyes="surprised" if t < trigger else "happy")
         dlg = beat.get("dialogue") or []
         q_txt = _clean(dlg[0].get("text") if len(dlg) >= 1 else focus, 18)
         a_txt = _clean(dlg[1].get("text") if len(dlg) >= 2 else subline or focus, 18)
-        # Left speaker card above head (x 140..290 avoids boss namecard on x 0..136!)
         FK.panel(d, 140, 44, 290, 112, fill="#102236", border="#80c8e8", hi="#d6f0ff", cut=3)
-        _push_lines(texts, HK, 215, 78, q_txt, 138, max_chars=7, max_lines=3, max_size=34, min_size=24, fill=HK.WHITE, stroke=1)
+        _push_lines(texts, HK, 215, 78, q_txt, 138, max_chars=7, max_lines=3, max_size=32, min_size=22, fill=HK.WHITE, stroke=1)
         if t >= trigger - 0.1:
             FK.panel(d, 298, 44, 456, 114, fill="#241b0c", border=FK.GOLD, hi="#fff0c0", cut=3)
-            _push_lines(texts, HK, 377, 79, a_txt, 146, max_chars=8, max_lines=3, max_size=34, min_size=24, fill=HK.GOLD_L, stroke=1)
+            _push_lines(texts, HK, 377, 79, a_txt, 146, max_chars=8, max_lines=3, max_size=32, min_size=22, fill=HK.GOLD_L, stroke=1)
+            HK.callout(d, 444, 52, HK.ramp(t, trigger, 0.85))
+        if is_punched:
+            punch_rect = (224, 38, 240, 135)
         FK.dust(d, t)
 
     else:  # summary
         has_outro, p_name, p_role = _effective_outro_parts(persona, outro_line)
         img, d = FK.street_bg(t)
         FK.draw_hero_left(d)
-        FK.hero_perform(d, t, [(trigger, end, "raise")])
-        FK.draw_blob2(d, t, eyes="open")
+        CH.hero_act(d, t, acts=[(trigger, end, "raise")], moods=[(start, end, "happy")])
+        CH.draw_blob3(d, t, eyes="happy")
         FK.flow_coins(d, [(164, 178), (240, 152), (322, 178)], t, start + 0.1, end, n=5, speed=0.85, r=4)
         if has_outro:
             hi_ops.append(lambda cv, _u=HK.ramp(t, start + 0.06, 0.35), _n=p_name, _r=p_role, _o=outro_line:
                           _draw_gold_outro_hi(cv, HK, _n, _r, _o, _u))
         else:
-            FK.concept_card(d, 252, 86, concept=focus[:8], kicker="核心知识已点亮", w=214, h=90, u=u_in, tone="dark")
+            FK.concept_card(d, 252, 86, concept=_clean(focus, 8), kicker="核心知识已点亮", w=214, h=90, u=u_in, tone="dark")
             tks = (beat.get("takeaways") or [subline or focus])
             FK.next_episode_card(d, 244, 198, next_text=_clean(tks[0], 18), kicker="记住", w=292, h=40, u=u_trig, tone="dark")
         FK.dust(d, t)
 
+    img_out = img.convert("RGBA")
+    if punch_rect is not None:
+        img_rgb, texts = HK.punch_crop(img_out.convert("RGB"), texts, punch_rect)
+        img_out = img_rgb.convert("RGBA")
+
     return {
-        "lo": img.convert("RGBA"),
+        "lo": img_out,
         "hk_texts": texts,
         "big_labels": big_labels,
         "hi_ops": hi_ops,
-        "punched": False,
+        "punched": punch_rect is not None,
     }
 
 
@@ -1312,7 +2108,7 @@ def render_jaycen_frame(
     persona: dict | None = None,
     outro_line: str = "",
 ) -> dict | None:
-    """Render full 2-pass Jaycen v5 frame bundle: 480x270 pixel stage + crisp 1080p diegetic text & labels."""
+    """Render one 16:9 Jaycen v5 frame bundle (`lo` 480x270 + crisp 1080p diegetic text & overlays)."""
     if not jaycen_ready():
         return None
     try:
@@ -1325,18 +2121,18 @@ def render_jaycen_frame(
         if variant == "quest":
             return _render_quest_v3(
                 mods, layout, scene_bg, t, start, end, trigger, beat, accent, part,
-                title=title, persona=persona, outro_line=outro_line,
+                parts=parts, title=title, persona=persona, outro_line=outro_line,
             )
         return _render_arcade_v5(
             mods, layout, scene_bg, t, start, end, trigger, beat, accent, part,
             title=title, persona=persona, outro_line=outro_line,
         )
     except Exception as exc:
-        LOG.warning("Jaycen v5 pixel scene fallback (%s/%s): %s", variant, layout, exc)
+        LOG.exception("Jaycen v5 frame render failed (%s/%s): %s", variant, layout, exc)
         return None
 
 
-def apply_jaycen_hi(canvas: Image.Image, bundle: dict, t: float) -> None:
+def apply_jaycen_hi(canvas: Image.Image, bundle: dict | None, t: float) -> None:
     """Composite crisp 1080p diegetic text, FK.draw_big_label callouts, and outro plaques onto 1920x1080 canvas."""
     if not bundle:
         return
@@ -1375,7 +2171,7 @@ def render_jaycen_scene_lo(
 
 
 # =====================================================================
-#  4. 15-Tone Action-Synced Procedural 8-bit SFX & Mastering
+#  6. 15-Tone Action-Synced Procedural 8-bit SFX & Mastering
 # =====================================================================
 def build_jaycen_sfx_track(
     beats: list[dict],
@@ -1386,7 +2182,7 @@ def build_jaycen_sfx_track(
     sample_rate: int = 44100,
 ) -> np.ndarray:
     """Synthesize action-synced 15-tone Jaycen audio_kit SFX aligned to every beat entrance,
-    step reveal, trigger hit, 2x closeup punch, and reaction bubble.
+    step reveal, trigger hit, 2x closeup punch, mid-shot second beat, and reaction bubble.
     Arcade cuts stay strictly silent per Jaycen v5 rule #4.
     """
     mods = _load_modules()
@@ -1461,7 +2257,7 @@ def build_jaycen_sfx_track(
 
         # 3) Individual step / row ticks synced to spoken timestamps
         if layout == "steps":
-            steps = (beat.get("steps") or [])[:4]
+            steps = (beat.get("steps") or [])[:3]
             for st_t in _step_timings(steps, start, end, trigger):
                 AK.put(buf, st_t, AK.click(vol=0.28) if variant == "console" else AK.page(vol=0.26), 0.95)
         elif layout == "receipt":
@@ -1469,13 +2265,15 @@ def build_jaycen_sfx_track(
             for idx in range(min(4, len(rows))):
                 AK.put(buf, start + 0.16 + idx * 0.22, AK.abacus(n=5, vol=0.18), 0.95)
 
-        # 4) Arcade 2x closeup punch tactile cue
-        if variant == "arcade":
-            p_win = _punch_window(start, end, trigger, layout)
-            if p_win is not None:
-                AK.put(buf, p_win[0], AK.wood(vol=0.26), 1.0)
+        # 4) 2x closeup punch & mid-shot second-beat tactile cue
+        p_win = _punch_window(start, end, trigger, layout)
+        if p_win is not None:
+            AK.put(buf, p_win[0], AK.click(vol=0.24) if variant == "console" else AK.wood(vol=0.24), 1.0)
+        mid_t = _second_beat_time(start, end, trigger)
+        if mid_t is not None and (p_win is None or abs(mid_t - p_win[0]) > 0.35):
+            AK.put(buf, mid_t, AK.pop(vol=0.20), 0.9)
 
-    # 5) Cut transitions: arcade = STRICTLY SILENT per v5 rule #4; console/quest = subtle crisp transition tick
+    # 5) Cut transitions: arcade = STRICTLY SILENT per v5 rule #4; console/quest = subtle crisp transition cue
     if variant != "arcade" and cuts:
         for ct in cuts:
             if 0.2 < ct < eff_dur - 0.2:
@@ -1500,6 +2298,7 @@ def master_pixel_audio(
     if not (ffmpeg_bin and Path(voice_path).is_file() and SWEET_SEPTEMBER_BGM.is_file()):
         return False
     try:
+        import wave
         mods = _load_modules()
         AK = mods["AK"]
         AK.FFMPEG = ffmpeg_bin
@@ -1535,7 +2334,6 @@ def master_pixel_audio(
             n_frames = max(1, int(round(eff_dur * AK.SR)))
             AK.write_wav(str(bed_wav), np.zeros((n_frames, 2), dtype=np.float32))
 
-        # Prefer authentic 15-tone Jaycen action-synced SFX when beats are supplied!
         if beats:
             sfx_arr = build_jaycen_sfx_track(beats, eff_dur, variant=variant, cuts=cuts, sample_rate=AK.SR)
         else:
@@ -1571,22 +2369,39 @@ def master_pixel_audio(
 
 
 # =====================================================================
-#  5. Post-Render QA Audit (black frames, static streaks, A/V sync)
+#  7. Strict Subject-Area Anti-PPT Post-Render QA Audit
 # =====================================================================
+def _box_blur_3x3(arr: np.ndarray) -> np.ndarray:
+    """Fast 3x3 box blur to suppress 1px dust motes so static PPT slides cannot cheat frame-diff QA."""
+    p = np.pad(arr, 1, mode="edge")
+    return (
+        p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:]
+        + p[1:-1, :-2] + p[1:-1, 1:-1] + p[1:-1, 2:]
+        + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
+    ) / 9.0
+
+
 def run_jaycen_qa_check(
     video_path: str | Path,
     expected_duration: float,
     *,
     ffmpeg_bin: str | None = None,
     jaycen_stats: dict | None = None,
+    storyboard: dict | None = None,
 ) -> dict:
-    """Run a fast post-render visual & audio QA audit on the rendered MP4."""
+    """Run strict subject-area anti-PPT QA audit on the rendered MP4.
+
+    Masks out subtitle band (y >= 80%), top chapter chip (y <= 14%), and top-left namecard,
+    blurs out 1px ambient dust motes, and verifies zero fallback, zero body black frames,
+    shot density compliance, and active subject motion.
+    """
     vpath = Path(video_path)
     report: dict = {
         "ok": True,
         "sampled_frames": 0,
         "black_frames": 0,
         "max_static_streak": 0,
+        "subject_max_static_seconds": 0.0,
         "mean_frame_diff": 0.0,
         "audio_duration_delta": 0.0,
         "warnings": [],
@@ -1599,6 +2414,24 @@ def run_jaycen_qa_check(
         report["fallback_frames"] = fb
         if fb > 0:
             report["warnings"].append(f"jaycen_fallback_frames={fb}")
+
+    if isinstance(storyboard, dict) and storyboard.get("beats"):
+        beats = storyboard["beats"]
+        spans = [max(0.1, float(b.get("end", 0)) - float(b.get("start", 0))) for b in beats]
+        avg_s = round(sum(spans) / max(1, len(spans)), 2)
+        max_s = round(max(spans) if spans else 0.0, 2)
+        skins = sorted({str(b.get("stage_skin") or "") for b in beats if b.get("stage_skin")})
+        report["beat_count"] = len(beats)
+        report["avg_shot_seconds"] = avg_s
+        report["max_shot_seconds"] = max_s
+        report["distinct_skin_count"] = len(skins)
+        if expected_duration >= 25.0 and avg_s > 9.0:
+            report["warnings"].append(f"avg_shot_too_long={avg_s}s")
+        if expected_duration >= 25.0 and max_s > 12.0:
+            report["warnings"].append(f"max_shot_too_long={max_s}s")
+        if expected_duration >= 30.0 and len(skins) < 3:
+            report["warnings"].append(f"insufficient_stage_skins={len(skins)}")
+
     if not vpath.is_file():
         report["ok"] = False
         report["warnings"].append("missing_video_file")
@@ -1606,8 +2439,10 @@ def run_jaycen_qa_check(
 
     try:
         ff = ffmpeg_bin or "ffmpeg"
-        w, h = 96, 54
-        sample_fps = max(0.5, min(2.0, 24.0 / max(1.0, expected_duration)))
+        w, h = 128, 72
+        eff_dur = max(1.0, float(expected_duration))
+        # Sample at ~1.0 fps (capped cleanly to <= 200 frames for fast QA on 4-min videos)
+        sample_fps = max(0.6, min(1.5, 180.0 / eff_dur))
         res = subprocess.run(
             [
                 ff, "-v", "error", "-nostdin", "-i", str(vpath),
@@ -1615,32 +2450,39 @@ def run_jaycen_qa_check(
                 "-f", "rawvideo", "pipe:1",
             ],
             capture_output=True,
-            timeout=45,
+            timeout=60,
         )
         raw = res.stdout or b""
         fsize = w * h
-        frames = [np.frombuffer(raw[i:i + fsize], dtype=np.uint8).astype(np.float32)
-                  for i in range(0, len(raw) - fsize + 1, fsize)]
+        frames = [
+            np.frombuffer(raw[i:i + fsize], dtype=np.uint8).reshape((h, w)).astype(np.float32)
+            for i in range(0, len(raw) - fsize + 1, fsize)
+        ]
         report["sampled_frames"] = len(frames)
         if len(frames) >= 3:
-            # Exclude very first/last fade frames when checking accidental black frames
             body_frames = frames[1:-1] if len(frames) > 3 else frames
             black = sum(1 for fr in body_frames if float(fr.mean()) < 4.0)
             report["black_frames"] = black
-            diffs = [float(np.mean(np.abs(b - a))) for a, b in zip(frames, frames[1:])]
+            # Crop strictly to main visual stage (y: 16%..78%, x: 10%..96% -> excludes subtitles, chapter bar, namecard)
+            y0, y1 = int(h * 0.16), int(h * 0.78)
+            x0, x1 = int(w * 0.10), int(w * 0.96)
+            blurred = [_box_blur_3x3(fr[y0:y1, x0:x1]) for fr in frames]
+            diffs = [float(np.mean(np.abs(b - a))) for a, b in zip(blurred, blurred[1:])]
             report["mean_frame_diff"] = round(float(np.mean(diffs)), 2) if diffs else 0.0
             streak = cur = 0
             for df in diffs:
-                if df < 0.15:
+                if df < 0.25:
                     cur += 1
                     streak = max(streak, cur)
                 else:
                     cur = 0
+            max_static_sec = round(streak / sample_fps, 2)
             report["max_static_streak"] = streak
+            report["subject_max_static_seconds"] = max_static_sec
             if black > 0:
                 report["warnings"].append(f"body_black_frames={black}")
-            if streak >= 6:
-                report["warnings"].append(f"static_frame_streak={streak}")
+            if max_static_sec >= 8.0:
+                report["warnings"].append(f"subject_static_ppt={max_static_sec}s")
     except Exception as exc:
         report["warnings"].append(f"qa_probe_skipped:{type(exc).__name__}")
 

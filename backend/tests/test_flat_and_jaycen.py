@@ -347,3 +347,147 @@ def test_jaycen_15_tone_sfx_track_audible_and_arcade_cuts_silent():
     qst_cut_rms = float(np.sqrt(np.mean(qst_sfx[i0:i1] ** 2)))
     assert arc_cut_rms < 0.002, f"Expected silent arcade cut, got rms={arc_cut_rms:.4f}"
     assert qst_cut_rms > 0.005, f"Expected subtle quest cut whoosh, got rms={qst_cut_rms:.4f}"
+
+
+def test_jaycen_v5_preflight_eliminates_80s_ppt_and_rotates_skins():
+    """Verify preflight_pixel_storyboard splits an 80s 8-claim PPT monolith into dense <=8.5s acting beats,
+    rotates stage skins with zero consecutive repeats, caps narrative chapter_idx to 1..5, and fixes truncation."""
+    captions = []
+    t = 0.0
+    captions.append([0.0, 5.5, "孩子确诊重疾到底能赔多少？拿大黄蜂18号全能版算一笔账。"])
+    t = 5.5
+    captions.append([5.5, 11.5, "本次测算投保单：0岁宝宝、50万保额、终身保障、30年交。"])
+    t = 11.5
+    claims = [
+        "第一笔首次重疾赔付50万元，按基本保额百分之百给付。",
+        "第二笔少儿特疾额外赔付65万元，确诊白血病直接触发。",
+        "第三笔重疾增长金按保单年度累计，最高达到108%。",
+        "第四笔疾病关爱金核验是否在30岁前首次确诊触发。",
+        "第五笔恶性肿瘤重度拓展金，前提是之前确诊过原位癌。",
+        "第六笔白血病骨髓移植给付50万，定向覆盖移植治疗。",
+        "第七笔特疾移植医疗津贴按合同约定定额发放。",
+        "第八笔恶性肿瘤津贴持续治疗分三年赔付。",
+    ]
+    for c in claims:
+        # Each claim spans ~10s (2 caption rows of 5s each -> 80s total!)
+        captions.append([round(t, 2), round(t + 4.8, 2), c])
+        captions.append([round(t + 4.8, 2), round(t + 9.6, 2), f"这部分按合同条款逐项核对金额和触发条件。"])
+        t += 9.6
+    captions.append([round(t, 2), round(t + 8.0, 2), "第五层定额给付与报销分开算，大黄蜂18号3311.5元，青云卫7号4575元。"])
+    t += 8.0
+    captions.append([round(t, 2), round(t + 5.0, 2), "以上内容只是责任简述，最终给付以合同为准。"])
+    t += 5.0
+    captions.append([round(t, 2), round(t + 4.0, 2), "我是张总，保险经纪人。"])
+    total_dur = round(t + 4.0, 2)
+
+    # Deliberately simulate the old 12-beat PPT monolith (including an 80s single 'steps' beat!)
+    ppt_storyboard = {
+        "title": "孩子确诊重疾能赔多少",
+        "duration": total_dur,
+        "source": "ai_storyboard",
+        "chapters": [
+            {"n": 1, "title": "理赔算账", "start": 0.0},
+            {"n": 2, "title": "八笔责任", "start": 11.5},
+            {"n": 3, "title": "同口径比价", "start": 88.3},
+            {"n": 4, "title": "回看合同", "start": 96.3},
+        ],
+        "beats": [
+            {"start": 0.0, "end": 11.5, "layout": "hero", "stage_skin": "night_street", "headline": "孩子确诊重疾能赔多少", "text": captions[0][2]},
+            {
+                "start": 11.5, "end": 88.3, "layout": "steps", "stage_skin": "desk",
+                "headline": "八笔赔付逐项开账", "text": " ".join(claims),
+                "steps": [
+                    {"num": i + 1, "title": f"第{i + 1}笔", "detail": c[:20], "at": 11.5 + i * 9.6}
+                    for i, c in enumerate(claims)
+                ],
+            },
+            {"start": 88.3, "end": 96.3, "layout": "compare", "stage_skin": "desk", "headline": "定额给付与报销分开算", "text": captions[-3][2]},
+            {"start": 96.3, "end": 101.3, "layout": "warning", "stage_skin": "desk", "headline": "最终给付以合同为准", "text": captions[-2][2]},
+            {"start": 101.3, "end": total_dur, "layout": "summary", "stage_skin": "night_street", "headline": "我是张总", "text": captions[-1][2]},
+        ],
+    }
+
+    upgraded = jaycen_bridge.preflight_pixel_storyboard(
+        ppt_storyboard, captions, total_dur, variant="quest", title="孩子确诊重疾能赔多少",
+    )
+    beats = upgraded["beats"]
+    pf = upgraded["preflight"]
+    assert pf["passed"] is True
+    assert pf["splits_applied"] >= 8
+    assert len(beats) >= 14, f"Expected dense >=14 beats for {total_dur}s, got {len(beats)}"
+    assert pf["avg_shot_seconds"] <= 8.0
+    assert pf["max_shot_seconds"] <= 11.5
+    assert pf["distinct_skin_count"] >= 4
+
+    # Zero consecutive identical stage_skin across the entire video
+    for i in range(1, len(beats)):
+        assert beats[i]["stage_skin"] != beats[i - 1]["stage_skin"], f"Consecutive skin repeat at beat {i}: {beats[i]['stage_skin']}"
+    # Every beat carries narrative chapter_idx in 1..5 and acting directives
+    for b in beats:
+        assert 1 <= int(b["chapter_idx"]) <= 5
+        assert b.get("action") and b.get("actor_mood")
+
+    # Semantic cleaner must NEVER break numbers or leave awkward dangling truncation
+    assert jaycen_bridge._compact_value_text("3311.5元", 8) == "3311.5元"
+    assert not jaycen_bridge._clean("孩子确诊重疾到底能赔多少？拿大黄蜂18号全能版", 18).endswith("1")
+    assert not jaycen_bridge._clean("698%只在白血病触发", 7).endswith("在白")
+
+
+def test_jaycen_v5_all_variants_punch_opaque_namecard_and_strict_no_downgrade(monkeypatch, tmp_path):
+    """Verify 2x punch_crop across all 3 variants, opaque obsidian gold namecard on kraft paper,
+    non-occluding outro plaque above hero/blob faces, and strict RuntimeError if jaycen_ready() is False."""
+    import numpy as np
+    import pytest
+    from PIL import Image
+    from scripts import pixel_video
+
+    beat = {
+        "start": 0.0, "end": 6.5, "cue_at": 1.6, "chapter_idx": 2,
+        "stage_skin": "paper_kraft", "second_beat": "核清条款",
+        "headline": "三款重疾保费对比", "subline": "同口径测算保费差距",
+        "text": "大黄蜂18号3311.5元，大黄蜂17号4165元，青云卫7号4575元。",
+        "bars": [
+            {"label": "大黄蜂18号", "value": 3311.5, "max": 5000, "value_text": "3311.5元", "tone": "ok"},
+            {"label": "大黄蜂17号", "value": 4165, "max": 5000, "value_text": "4165元", "tone": "default"},
+            {"label": "青云卫7号", "value": 4575, "max": 5000, "value_text": "4575元", "tone": "warn"},
+        ],
+    }
+    persona = {"name": "张伟", "industry": "保险经纪人", "role": "保险经纪人"}
+
+    # All 3 variants must activate 2x punch_crop closeup on long beats (>= 5.0s)
+    for var in ("arcade", "quest", "console"):
+        b_wide = jaycen_bridge.render_jaycen_frame(var, "bars", "study", 1.0, 0.0, 6.5, 1.6, beat, (255, 190, 60), part=2, parts=20, persona=persona)
+        b_close = jaycen_bridge.render_jaycen_frame(var, "bars", "study", 3.6, 0.0, 6.5, 1.6, beat, (255, 190, 60), part=2, parts=20, persona=persona)
+        assert b_wide is not None and b_wide["punched"] is False
+        assert b_close is not None and b_close["punched"] is True
+
+    # On bright paper_kraft background, top-left gold namecard upper half must remain opaque dark obsidian (no washout!)
+    from pathlib import Path
+    px = pixel_video.load_engine(Path(__file__).resolve().parents[2], aspect_ratio="16:9")
+    b_kraft = jaycen_bridge.render_jaycen_frame("quest", "bars", "study", 1.2, 0.0, 6.5, 1.6, beat, (255, 190, 60), part=2, parts=20, persona=persona)
+    hi = b_kraft["lo"].resize((1920, 1080), Image.Resampling.NEAREST)
+    jaycen_bridge.apply_jaycen_hi(hi, b_kraft, 1.2)
+    pixel_video._draw_gold_namecard(px, hi, persona, 1.2)
+    # Sample upper obsidian strip inside namecard (between medallion and right border, strictly inside x1)
+    card_x1 = pixel_video._draw_gold_namecard(px, hi, persona, 1.2)
+    upper_strip = np.asarray(hi.crop((112, 78, min(card_x1 - 24, 240), 102)).convert("RGB"), dtype=np.float32)
+    assert float(upper_strip.mean()) < 90.0, f"Namecard top half washed out on bright kraft paper! mean={upper_strip.mean():.1f}"
+
+    # Outro plaque sits cleanly in upper sky (y=164..432), leaving seated protagonist/blob area (y=560..720) unobstructed!
+    b_outro = jaycen_bridge.render_jaycen_frame(
+        "quest", "summary", "street", 5.2, 3.0, 6.5, 4.0,
+        {"start": 3.0, "end": 6.5, "headline": "总结", "text": "我是张伟，保险经纪人。"},
+        (255, 190, 60), part=19, parts=20, persona=persona, outro_line="我是张伟，保险经纪人。",
+    )
+    hi_outro = b_outro["lo"].resize((1920, 1080), Image.Resampling.NEAREST)
+    before_faces = np.asarray(hi_outro.crop((320, 520, 1620, 740)).convert("RGB"), dtype=np.float32)
+    jaycen_bridge.apply_jaycen_hi(hi_outro, b_outro, 5.2)
+    after_faces = np.asarray(hi_outro.crop((320, 520, 1620, 740)).convert("RGB"), dtype=np.float32)
+    assert float(np.mean(np.abs(after_faces - before_faces))) < 0.5, "Outro plaque occluded seated protagonist/blob faces!"
+
+    # Strict anti-downgrade: 16:9 pixel render MUST fail fast if jaycen_ready() is False (zero silent PPT fallback!)
+    monkeypatch.setattr(pixel_video, "jaycen_ready", lambda: False)
+    manifest = tmp_path / "job.json"
+    manifest.write_text('{"title":"测试","body":"测试正文","variant":"quest","aspect_ratio":"16:9"}', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="严禁降级"):
+        pixel_video.render(manifest, Path(__file__).resolve().parents[2])

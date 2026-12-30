@@ -57,8 +57,13 @@ def test_renders_short_portrait_video_with_audio_and_both_cover_ratios(tmp_path,
     report = json.loads(report)
     video = next(stream for stream in report['streams'] if stream['codec_type'] == 'video')
     audio = next(stream for stream in report['streams'] if stream['codec_type'] == 'audio')
-    assert (video['codec_name'], video['width'], video['height'], audio['codec_name']) == ('h264', 720, 1280, 'aac')
+    assert (video['codec_name'], video['width'], video['height'], audio['codec_name']) == ('h264', 1920, 1080, 'aac')
     assert abs(float(report['format']['duration']) - 3.2) < 0.1
+    meta = json.loads((tmp_path / 'pixel-render.json').read_text(encoding='utf-8'))
+    assert meta['pixel_engine'] == 'jaycen-v5-acting-full'
+    assert meta['preflight']['passed'] is True
+    assert meta['qa']['fallback_frames'] == 0
+    assert meta['qa']['jaycen_coverage_pct'] == 100.0
 
     subprocess.run([python, '-c', '''
 from pathlib import Path

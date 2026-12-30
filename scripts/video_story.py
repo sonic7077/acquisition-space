@@ -45,10 +45,10 @@ RHETORICAL_ORDINAL_PREFIX_RE = re.compile(r'第\s*$')
 FORMULA_RE = re.compile(r'等于|减去|加上|除以|乘以|公式|计算|缺口|占比|换算|取决于|本质上就是')
 JOURNEY_RE = re.compile(r'从.+到|一步步|阶段|成长|过程|路径|规划|长远|未来|升级|闯关|突破|历程')
 DIALOGUE_RE = re.compile(r'有人问|很多人问|客户问|经常被问|你可能会想|不少朋友|大家常问|为什么.+呢|真的吗')
-STEP_INTRO_RE = re.compile(r'(?:做|看懂|记住|做好|分|以下|先看|给你|弄清楚|付款前有|主要有)?[二两三四五六2-9](?:件事|种结论|种情况|个步骤|个重点|道门|步|点|条|项)')
-STEP_ORDINAL_RE = re.compile(r'第\s*([一二三四五六七八九十\d]+)\s*([步点条种项件个]?)')
+STEP_INTRO_RE = re.compile(r'(?:做|看懂|记住|做好|分|以下|先看|给你|弄清楚|付款前有|主要有)?[二两三四五六七八九2-9](?:件事|种结论|种情况|个步骤|个重点|道门|笔|层|款|步|点|条|项)')
+STEP_ORDINAL_RE = re.compile(r'第\s*([一二三四五六七八九十\d]+)\s*([步点条种项件个笔层款]?)')
 EXPLICIT_STEP_START_RE = re.compile(
-    r'^(?:第\s*([一二三四五六七八九十\d]+)\s*([步点条种项件个]?)|步骤\s*([一二三四五六七八九十\d]+))'
+    r'^(?:第\s*([一二三四五六七八九十\d]+)\s*([步点条种项件个笔层款]?)|步骤\s*([一二三四五六七八九十\d]+))'
 )
 CN_NUM_MAP = {'一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10}
 NUM_TO_CN_MAP = {1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '七', 8: '八', 9: '九', 10: '十'}
@@ -419,10 +419,15 @@ def _map_rows_to_groups(rows: list[tuple[float, float, str]], body: str) -> list
     return result
 
 
-def group_captions(rows, *, pace: str | None = None, body: str = ''):
-    target_sec = 3.2 if pace == 'fast' else (10.0 if pace == 'slow' else TARGET_SHOT_SECONDS)
-    max_sec = 5.4 if pace == 'fast' else (16.5 if pace == 'slow' else MAX_SHOT_SECONDS)
-    min_para_sec = 1.6 if pace == 'fast' else (4.2 if pace == 'slow' else 3.2)
+def group_captions(rows, *, pace: str | None = None, body: str = '', pixel_v5: bool = False):
+    if pixel_v5:
+        target_sec = 3.2 if pace == 'fast' else (7.0 if pace == 'slow' else 4.8)
+        max_sec = 5.0 if pace == 'fast' else (9.5 if pace == 'slow' else 7.6)
+        min_para_sec = 1.6 if pace == 'fast' else (3.4 if pace == 'slow' else 2.2)
+    else:
+        target_sec = 3.2 if pace == 'fast' else (10.0 if pace == 'slow' else TARGET_SHOT_SECONDS)
+        max_sec = 5.4 if pace == 'fast' else (16.5 if pace == 'slow' else MAX_SHOT_SECONDS)
+        min_para_sec = 1.6 if pace == 'fast' else (4.2 if pace == 'slow' else 3.2)
     row_groups = _map_rows_to_groups(rows, body) if body else []
     groups = []
     group = []
@@ -449,10 +454,9 @@ def group_captions(rows, *, pace: str | None = None, body: str = ''):
             should_cut = False
             if is_outro_row and not OUTRO_RE.search(prev_text):
                 should_cut = True
-            elif is_new_explicit_step and elapsed >= 2.2:
-                # Cut cleanly right at explicit step boundaries (第一步 / 第二步 / 第三步)
-                # whenever the previous group is an intro or already holds a prior step >= 3.2s
-                if not prev_explicit_ords or elapsed >= 3.2 or projected > 9.5:
+            elif is_new_explicit_step and elapsed >= (1.8 if pixel_v5 else 2.2):
+                # Cut cleanly right at explicit step boundaries (第一步/第一笔 -> 第二步/第二笔 ...)
+                if pixel_v5 or not prev_explicit_ords or elapsed >= 3.2 or projected > 9.5:
                     should_cut = True
             elif (
                 not same_logical_group
@@ -471,6 +475,9 @@ def group_captions(rows, *, pace: str | None = None, body: str = ''):
             ):
                 # Cut cleanly when exiting an explicit step series into a new non-step paragraph (e.g. closing warning)
                 should_cut = True
+            elif pixel_v5 and (projected > max_sec or (elapsed >= target_sec and len(group) >= 1)):
+                # Jaycen v5 hard pacing guardrail: keep average shot <= 6s and NEVER drag a static beat > 8s!
+                should_cut = True
             elif same_logical_group or (is_step_cont and not row_groups and pace != 'fast'):
                 # Stay unified inside the same paragraph / step series until max_sec;
                 # if the very next row starts a NEW explicit step or NEW paragraph, keep this final 1-2s tail row
@@ -485,7 +492,9 @@ def group_captions(rows, *, pace: str | None = None, body: str = ''):
                     and cur_gid is not None
                     and row_groups[index + 1] != cur_gid
                 )
-                step_slack = 3.0 if (is_step_cont or next_changes_para or (prev_explicit_ords and next_starts_new_step)) else 0.0
+                step_slack = 0.0 if pixel_v5 else (
+                    3.0 if (is_step_cont or next_changes_para or (prev_explicit_ords and next_starts_new_step)) else 0.0
+                )
                 if projected > max_sec + step_slack:
                     should_cut = True
             else:
@@ -1116,11 +1125,11 @@ def _enrich_beat(beat: dict, index: int, total: int, title: str, prev_layout: st
         raw_cmp = beat.get('compare') if isinstance(beat.get('compare'), dict) else {}
         fb = _extract_compare(readable_text or clean_text, label)
         out['compare'] = {
-            'left_title': _clean_text(raw_cmp.get('left_title') or fb['left_title'])[:12],
-            'left_body': _clean_text(raw_cmp.get('left_body') or fb['left_body'])[:26],
-            'right_title': _clean_text(raw_cmp.get('right_title') or fb['right_title'])[:12],
-            'right_body': _clean_text(raw_cmp.get('right_body') or fb['right_body'])[:26],
-            'verdict': _clean_text(raw_cmp.get('verdict') or fb['verdict'])[:16],
+            'left_title': _clean_phrase_limit(str(raw_cmp.get('left_title') or fb['left_title']), 12, prefer_second_if_filler=False) or _clean_text(raw_cmp.get('left_title') or fb['left_title'])[:12],
+            'left_body': _clean_phrase_limit(str(raw_cmp.get('left_body') or fb['left_body']), 24, prefer_second_if_filler=False) or _clean_text(raw_cmp.get('left_body') or fb['left_body'])[:24],
+            'right_title': _clean_phrase_limit(str(raw_cmp.get('right_title') or fb['right_title']), 12, prefer_second_if_filler=False) or _clean_text(raw_cmp.get('right_title') or fb['right_title'])[:12],
+            'right_body': _clean_phrase_limit(str(raw_cmp.get('right_body') or fb['right_body']), 24, prefer_second_if_filler=False) or _clean_text(raw_cmp.get('right_body') or fb['right_body'])[:24],
+            'verdict': _clean_phrase_limit(str(raw_cmp.get('verdict') or fb['verdict']), 16, prefer_second_if_filler=False) or _clean_text(raw_cmp.get('verdict') or fb['verdict'])[:16],
         }
         out['points'] = [out['compare']['left_body'], out['compare']['right_body']]
     elif layout == 'bars':
@@ -1737,12 +1746,12 @@ def _chapter_title_for_beat(beat: dict, index: int, total: int, title: str) -> s
     return _clean_phrase_limit(beat.get('headline') or beat.get('label') or title, 10, prefer_second_if_filler=False)
 
 
-def build_storyboard(title, body, captions, duration, *, prompt: str = ''):
+def build_storyboard(title, body, captions, duration, *, prompt: str = '', pixel_v5: bool = False):
     if not isinstance(body, str) or not body.strip():
         raise ValueError('稿件没有可用于分镜的内容')
     options = _options_from_prompt(prompt)
     rows = caption_intervals(captions, duration)
-    groups = group_captions(rows, pace=options.get('pace'), body=body)
+    groups = group_captions(rows, pace=options.get('pace'), body=body, pixel_v5=pixel_v5)
     row_groups = _map_rows_to_groups(rows, body)
     row_to_gid = {id(r): gid for r, gid in zip(rows, row_groups)}
     beats = []
@@ -1770,7 +1779,8 @@ def build_storyboard(title, body, captions, duration, *, prompt: str = ''):
         enriched = _enrich_beat(base, index, total, title, prev_layout)
         beats.append(enriched)
         prev_layout = enriched['layout']
-    beats = _unify_paragraph_and_step_groups(beats, title, body, rows=rows)
+    if not pixel_v5:
+        beats = _unify_paragraph_and_step_groups(beats, title, body, rows=rows)
     beats = _sync_steps_to_captions(beats, rows)
 
     chapter_count = min(5, max(1, math.ceil(len(beats) / 2)))
@@ -1797,11 +1807,11 @@ def build_storyboard(title, body, captions, duration, *, prompt: str = ''):
     return apply_director_directives(storyboard, prompt, title=title) if prompt else storyboard
 
 
-def plan_storyboard(title: str, body: str, captions: list, *, prompt: str = '') -> dict:
+def plan_storyboard(title: str, body: str, captions: list, *, prompt: str = '', pixel_v5: bool = False) -> dict:
     duration = max((float(row[1]) for row in captions), default=3.0) if captions else 3.0
     return build_storyboard(
         title, body or title or '讲解内容', captions or [[0.0, duration, title or '讲解内容']], duration,
-        prompt=prompt,
+        prompt=prompt, pixel_v5=pixel_v5,
     )
 
 
@@ -1813,6 +1823,7 @@ def enrich_storyboard(
     *,
     duration: float | None = None,
     prompt: str = '',
+    pixel_v5: bool = False,
 ) -> dict:
     """Normalize LLM-directed storyboard into exact validated structure matching real audio duration."""
     captions_max = max((float(row[1]) for row in captions), default=3.0) if captions else 3.0
@@ -1828,6 +1839,7 @@ def enrich_storyboard(
             captions or [[0.0, effective_duration, title or '讲解内容']],
             effective_duration,
             prompt=prompt,
+            pixel_v5=pixel_v5,
         )
 
     enriched: list[dict] = []
@@ -1846,6 +1858,7 @@ def enrich_storyboard(
             captions or [[0.0, effective_duration, title or '讲解内容']],
             effective_duration,
             prompt=prompt,
+            pixel_v5=pixel_v5,
         )
 
     enriched.sort(key=lambda b: b['start'])
@@ -1864,7 +1877,8 @@ def enrich_storyboard(
             item['cue_at'] = item['start']
         else:
             item['cue_at'] = round(max(item['start'], min(max(item['start'], item['end'] - 0.01), float(cue_at))), 3)
-    enriched = _unify_paragraph_and_step_groups(enriched, title, body, rows=captions)
+    if not pixel_v5:
+        enriched = _unify_paragraph_and_step_groups(enriched, title, body, rows=captions)
     enriched = _sync_steps_to_captions(enriched, captions)
 
     chapters = []
@@ -1905,7 +1919,7 @@ def srt_time(seconds):
     return f'{hours:02}:{minutes:02}:{seconds:02},{millis:03}'
 
 
-def prepare_storyboard(directory: Path, payload: dict):
+def prepare_storyboard(directory: Path, payload: dict, *, pixel_v5: bool = False):
     wav_path = directory / 'narration.wav'
     with wave.open(str(wav_path), 'rb') as audio:
         duration = audio.getnframes() / audio.getframerate()
@@ -1926,11 +1940,12 @@ def prepare_storyboard(directory: Path, payload: dict):
             if isinstance(existing, dict) and str(existing.get('source', '')).startswith('ai_') and existing.get('beats'):
                 storyboard = enrich_storyboard(
                     existing, payload['title'], payload['body'], rows, duration=duration, prompt=prompt,
+                    pixel_v5=pixel_v5,
                 )
         except (OSError, ValueError):
             storyboard = None
     if storyboard is None:
-        storyboard = build_storyboard(payload['title'], payload['body'], rows, duration, prompt=prompt)
+        storyboard = build_storyboard(payload['title'], payload['body'], rows, duration, prompt=prompt, pixel_v5=pixel_v5)
     existing_path.write_text(json.dumps(storyboard, ensure_ascii=False), encoding='utf-8')
     write_subtitles(directory, duration, rows)
     return storyboard

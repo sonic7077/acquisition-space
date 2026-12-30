@@ -25,6 +25,7 @@ if __package__:
     from .jaycen_bridge import (
         apply_jaycen_hi,
         jaycen_ready,
+        preflight_pixel_storyboard,
         render_jaycen_frame,
         render_jaycen_scene_lo,
         run_jaycen_qa_check,
@@ -36,6 +37,7 @@ else:
     from jaycen_bridge import (
         apply_jaycen_hi,
         jaycen_ready,
+        preflight_pixel_storyboard,
         render_jaycen_frame,
         render_jaycen_scene_lo,
         run_jaycen_qa_check,
@@ -816,15 +818,16 @@ def _draw_gold_namecard(px, canvas, persona: dict | None, t: float) -> int:
 
     layer = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
     d = ImageDraw.Draw(layer)
-    # Soft outer golden luminous halo
-    d.rounded_rectangle((x0 - 6, y0 - 6, x1 + 6, y1 + 6), radius=18, fill=(255, 208, 78, 42))
-    d.rounded_rectangle((x0 - 3, y0 - 3, x1 + 3, y1 + 3), radius=15, fill=(255, 224, 128, 78))
-    # Luxury obsidian card body + top specular gold highlight sheen
-    d.rounded_rectangle((x0, y0, x1, y1), radius=13, fill=(18, 20, 30, 236))
-    d.rounded_rectangle((x0 + 2, y0 + 2, x1 - 2, y0 + card_h // 2), radius=11, fill=(255, 226, 138, 28))
+    # Soft outer dark drop shadow + warm golden luminous halo (keeps high contrast even on light cream/kraft paper!)
+    d.rounded_rectangle((x0 - 7, y0 - 7, x1 + 7, y1 + 7), radius=19, fill=(10, 14, 24, 118))
+    d.rounded_rectangle((x0 - 4, y0 - 4, x1 + 4, y1 + 4), radius=16, fill=(255, 214, 96, 92))
+    # Opaque luxury obsidian card body (never use semi-transparent draw over the same RGBA layer which overwrites alpha!)
+    d.rounded_rectangle((x0, y0, x1, y1), radius=13, fill=(14, 18, 28, 248))
+    # Subtle pre-blended top specular gold tint (keeps alpha=248 opaque so light paper NEVER bleeds through!)
+    d.rounded_rectangle((x0 + 2, y0 + 2, x1 - 2, y0 + card_h // 2), radius=11, fill=(32, 34, 44, 248))
     # Bright metallic gold outer border + warm champagne inner highlight line
     d.rounded_rectangle((x0, y0, x1, y1), radius=13, outline=(248, 200, 76, 255), width=3)
-    d.rounded_rectangle((x0 + 3, y0 + 3, x1 - 3, y1 - 3), radius=10, outline=(255, 242, 188, 175), width=1)
+    d.rounded_rectangle((x0 + 3, y0 + 3, x1 - 3, y1 - 3), radius=10, outline=(255, 242, 188, 195), width=1)
     # Left gold vertical bar + monogram medallion
     mx0 = x0 + 14
     my0 = y0 + (card_h - medallion) // 2
@@ -1033,18 +1036,21 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                     px.LW, px.LH = orig_dims
                 return _tint_and_fit_bg(px, raw_frame, variant, palette)
 
-            # True Jaycen v5 2-pass path for 16:9 (diegetic props + 1080p direct text + 2x punch_crop)
-            if landscape and jaycen_ready():
+            # True Jaycen v5 2-pass path for 16:9 (STRICT NO-DOWNGRADE: never silently fall back to legacy PPT cards!)
+            if landscape:
+                if not jaycen_ready():
+                    raise RuntimeError('Jaycen v5 像素渲染底座未就绪，已禁止降级为旧版 PPT 渲染')
                 bundle = render_jaycen_frame(
                     variant, layout, scene_bg, t, start, end, trigger, beat, accent,
                     part=index, parts=len(enriched_beats),
                     title=title, persona=persona, outro_line=effective_outro,
                 )
-                if bundle is not None:
-                    JAYCEN_FRAME_STATS['jaycen'] += 1
-                    last_jc[0] = (t, bundle)
-                    return bundle['lo']
-                JAYCEN_FRAME_STATS['fallback'] += 1
+                if bundle is None:
+                    JAYCEN_FRAME_STATS['fallback'] += 1
+                    raise RuntimeError(f'Jaycen v5 渲染异常（{variant}/{layout} @ {t:.2f}s），已禁止降级为旧版渲染')
+                JAYCEN_FRAME_STATS['jaycen'] += 1
+                last_jc[0] = (t, bundle)
+                return bundle['lo']
             last_jc[0] = None
 
             image = background.copy()
@@ -1108,9 +1114,10 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
             if t >= trigger:
                 px.sfx_at(trigger, sound)
 
-            # True Jaycen v5 16:9 high pass: crisp 1080p diegetic text + FK big_label + boss gold namecard only!
-            # ZERO floating legacy black PPT boxes and ZERO forbidden STAGE/SCORE corner badges.
-            if landscape and jaycen_ready():
+            # True Jaycen v5 16:9 high pass (STRICT NO-DOWNGRADE: ZERO legacy black PPT boxes & ZERO STAGE/SCORE badges!)
+            if landscape:
+                if not jaycen_ready():
+                    raise RuntimeError('Jaycen v5 像素渲染底座未就绪，已禁止降级为旧版 PPT 渲染')
                 cached = last_jc[0]
                 bundle = cached[1] if (cached is not None and abs(cached[0] - t) < 1e-4) else None
                 if bundle is None:
@@ -1119,13 +1126,14 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                         part=index, parts=len(enriched_beats),
                         title=title, persona=persona, outro_line=effective_outro,
                     )
-                if bundle is not None:
-                    apply_jaycen_hi(canvas, bundle, t)
-                    draw_variant_chrome(
-                        px, canvas, variant, accent, index, len(enriched_beats),
-                        t, start, trigger, focus, head_img, persona=persona, jaycen_v5=True,
-                    )
-                    return
+                if bundle is None:
+                    raise RuntimeError(f'Jaycen v5 叠加渲染异常（{variant}/{layout} @ {t:.2f}s），已禁止降级')
+                apply_jaycen_hi(canvas, bundle, t)
+                draw_variant_chrome(
+                    px, canvas, variant, accent, index, len(enriched_beats),
+                    t, start, trigger, focus, head_img, persona=persona, jaycen_v5=True,
+                )
+                return
 
             if landscape:
                 if layout == 'hero':
@@ -1606,6 +1614,8 @@ def render(manifest_path: Path, skill_dir: Path):
     options = render_options(spec.get('prompt', ''))
     aspect_ratio = normalize_aspect_ratio('pixel', spec.get('aspect_ratio') or options.get('aspect_ratio'))
     landscape = aspect_ratio == '16:9'
+    if landscape and not jaycen_ready():
+        raise RuntimeError('Jaycen v5 完整渲染底座（hongguo_kit/film_kit/scene_kit/character_kit/Zpix/BGM）未就绪，严禁降级渲染')
 
     px = load_engine(skill_dir, aspect_ratio=aspect_ratio)
     voice = directory / 'narration.wav'
@@ -1616,16 +1626,22 @@ def render(manifest_path: Path, skill_dir: Path):
     body = spec['body']
     variant = spec.get('variant', 'arcade')
     palette = {'warm': 2, 'cool': 1}.get(options.get('tone'), {'arcade': 0, 'console': 1, 'quest': 2}.get(variant, 0))
-    story = prepare_storyboard(directory, spec)
+    captions = read_caption_rows(directory / 'captions.json', duration)
+    story = prepare_storyboard(directory, spec, pixel_v5=landscape)
+    if landscape:
+        story = preflight_pixel_storyboard(
+            story, captions, duration, variant=variant, title=title, body=body, prompt=spec.get('prompt', ''),
+        )
+        (directory / 'storyboard.json').write_text(json.dumps(story, ensure_ascii=False), encoding='utf-8')
     persona = spec.get('owner_persona') or story.get('persona')
     beats = story['beats']
-    captions = read_caption_rows(directory / 'captions.json', duration)
     timeline = offline_timeline(px, skill_dir, voice, body, duration)
     (directory / 'pixel-render.json').write_text(json.dumps({
         'timing': 'offline_word_alignment' if timeline else 'measured_narration_segments',
-        'pixel_engine': 'pixkit+jaycen-v5' if jaycen_ready() else 'pixkit',
+        'pixel_engine': 'jaycen-v5-acting-full' if landscape else 'pixkit',
         'aspect_ratio': aspect_ratio,
         'storyboard_source': story.get('source', 'rule_storyboard'),
+        'preflight': story.get('preflight'),
         'resolution': f'{px.W}x{px.H}',
         'fps': px.FPS,
     }, ensure_ascii=False), encoding='utf-8')
@@ -1668,7 +1684,7 @@ def render(manifest_path: Path, skill_dir: Path):
     _write_jaycen_coverage(directory)
     if jc_active:
         qa_report = run_jaycen_qa_check(
-            output, duration, ffmpeg_bin=px.find_ffmpeg(), jaycen_stats=JAYCEN_FRAME_STATS,
+            output, duration, ffmpeg_bin=px.find_ffmpeg(), jaycen_stats=JAYCEN_FRAME_STATS, storyboard=story,
         )
         meta_path = directory / 'pixel-render.json'
         if meta_path.is_file():
@@ -1677,7 +1693,8 @@ def render(manifest_path: Path, skill_dir: Path):
             except Exception:
                 meta = {}
             meta['qa'] = qa_report
-            meta['pixel_engine'] = 'jaycen-v5-full'
+            meta['preflight'] = story.get('preflight')
+            meta['pixel_engine'] = 'jaycen-v5-acting-full'
             meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
     print('PROGRESS 95', flush=True)
     verify_render(directory, 'pixel', duration, covers=not spec.get('external_covers'), aspect_ratio=aspect_ratio)

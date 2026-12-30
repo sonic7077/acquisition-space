@@ -1357,16 +1357,49 @@ class Video:
         self.chapter_accent = chapter_accent or GOLD
         self.black = Image.new("RGBA", (W, H), (0, 0, 0, 255))
 
+    def _render_scene_canvas(self, scene_tuple, t_val):
+        _a, _b, flo, fhi = scene_tuple
+        lo = flo(t_val)
+        if self.use_vignette:
+            lo.alpha_composite(vignette())
+        hi = lo.resize((W, H), Image.NEAREST)
+        fhi(hi, t_val)
+        return hi
+
     def frame(self, t):
         hi = None
-        for a, b, flo, fhi in self.scenes:
-            if a <= t < b:
-                lo = flo(t)
-                if self.use_vignette:
-                    lo.alpha_composite(vignette())
-                hi = lo.resize((W, H), Image.NEAREST)
-                fhi(hi, t)
-                break
+        # Authentic Jaycen non-black scene transitions (push / vpush / dissolve) for quest & console;
+        # arcade stays pure silent hard cut (hard_cut=True). ZERO black dipping on cuts!
+        if self.jaycen_v5_chrome and not self.hard_cut and len(self.scenes) >= 2:
+            half_w = 0.13
+            for idx in range(len(self.scenes) - 1):
+                a1, b1, _, _ = self.scenes[idx]
+                a2, b2, _, _ = self.scenes[idx + 1]
+                cut_t = b1
+                if abs(t - cut_t) < half_w and (b1 - a1) >= 0.4 and (b2 - a2) >= 0.4:
+                    u = ease_out(clamp((t - (cut_t - half_w)) / (2.0 * half_w)))
+                    im1 = self._render_scene_canvas(self.scenes[idx], max(a1, cut_t - 0.01))
+                    im2 = self._render_scene_canvas(self.scenes[idx + 1], min(b2 - 0.01, cut_t + 0.01))
+                    mode = ("push", "vpush", "dissolve")[idx % 3]
+                    if mode == "push":
+                        dx = int(round(W * u))
+                        hi = Image.new("RGBA", (W, H), (0, 0, 0, 255))
+                        hi.paste(im1, (-dx, 0))
+                        hi.paste(im2, (W - dx, 0))
+                    elif mode == "vpush":
+                        dy = int(round(H * u))
+                        hi = Image.new("RGBA", (W, H), (0, 0, 0, 255))
+                        hi.paste(im1, (0, -dy))
+                        hi.paste(im2, (0, H - dy))
+                    else:
+                        hi = Image.blend(im1, im2, u)
+                    break
+
+        if hi is None:
+            for sc in self.scenes:
+                if sc[0] <= t < sc[1]:
+                    hi = self._render_scene_canvas(sc, t)
+                    break
         if hi is None:
             hi = self.black.copy()
         if self.chapters:
@@ -1378,7 +1411,7 @@ class Video:
         if t < self.caption_until:
             draw_caption(hi, t, self.captions, size=getattr(self, "sub_size", 50), y=getattr(self, "sub_y", None))
         fade_terms = [1 - prog(t, 0, 0.25 if self.hard_cut else 0.3), prog(t, self.duration - 0.5, 0.5)]
-        if not self.hard_cut:
+        if not self.hard_cut and not self.jaycen_v5_chrome:
             fade_terms.extend(clamp(1 - abs(t - c) / 0.1) for c in self.cuts)
         dark = max(fade_terms)
         if dark > 0.01:
