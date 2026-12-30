@@ -325,6 +325,12 @@ def _call_platform_llm(app, model_cfg: dict[str, Any], system_prompt: str, user_
             resp = client.post(endpoint, headers=headers, json=body)
             resp.raise_for_status()
             data = resp.json()
+        try:
+            from ..credits.ai_gateway import record_chat_response
+            record_chat_response(app, model=str(model_cfg["model"]), body=data,
+                                 action_key="non_billable_local_workshop", ref_kind="local_workshop")
+        except Exception:
+            pass
         choices = data.get("choices") or []
         if choices and isinstance(choices[0], dict):
             content = ((choices[0].get("message") or {}).get("content") or "").strip()

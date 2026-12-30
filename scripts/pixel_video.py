@@ -431,6 +431,24 @@ def word_align_ready(skill_dir: Path) -> bool:
     )
 
 
+JAYCEN_FRAME_STATS = {'jaycen': 0, 'fallback': 0, 'sidescroll': 0}
+
+
+def _write_jaycen_coverage(directory: Path) -> None:
+    """Persist real Jaycen v5 frame coverage into pixel-render.json so admins can audit full-version usage."""
+    meta_path = directory / 'pixel-render.json'
+    try:
+        meta = json.loads(meta_path.read_text(encoding='utf-8')) if meta_path.is_file() else {}
+    except (OSError, ValueError):
+        meta = {}
+    total = sum(JAYCEN_FRAME_STATS.values())
+    meta['jaycen_frames'] = dict(JAYCEN_FRAME_STATS)
+    meta['jaycen_coverage'] = round(JAYCEN_FRAME_STATS['jaycen'] / total, 4) if total else 0.0
+    if JAYCEN_FRAME_STATS['jaycen'] == 0:
+        meta['pixel_engine'] = 'pixkit'
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
+
+
 def offline_timeline(px, skill_dir, voice, body, duration):
     """Run local faster-whisper word alignment via scripts/transcribe.py when cached."""
     transcribe = find_transcribe_script(skill_dir)
@@ -956,9 +974,9 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
         prop_lo = sprite.resize((36, 36), Image.Resampling.NEAREST)
         icon_hi = sprite.resize((72, 72), Image.Resampling.NEAREST)
 
-        # Official pixkit.SideScroll for journey beats!
+        # Official pixkit.SideScroll for journey beats only when Jaycen v5 full version is unavailable
         sidescroll = None
-        if layout == 'journey':
+        if layout == 'journey' and not (landscape and jaycen_ready()):
             orig_dims = (px.LW, px.LH)
             px.LW, px.LH = 480, 270
             try:
@@ -988,6 +1006,7 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                 px.LW, px.LH = 480, 270
                 try:
                     raw_frame = sidescroll.lo(t, walking=True)
+                    JAYCEN_FRAME_STATS['sidescroll'] += 1
                     if beat.get('level_up') and t >= trigger:
                         px.level_up_beam(raw_frame, 130, t, trigger, ground=222)
                 finally:
@@ -1001,7 +1020,9 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                     part=index, parts=len(enriched_beats),
                 )
                 if jc_img is not None:
+                    JAYCEN_FRAME_STATS['jaycen'] += 1
                     return jc_img
+                JAYCEN_FRAME_STATS['fallback'] += 1
 
             image = background.copy()
             draw_lo = ImageDraw.Draw(image)
@@ -1582,7 +1603,10 @@ def render(manifest_path: Path, skill_dir: Path):
         use_vignette=False,
     )
     video.sub_y, video.sub_size, video.sub_max_w = sub_y, sub_size, sub_max_w
+    for _k in JAYCEN_FRAME_STATS:
+        JAYCEN_FRAME_STATS[_k] = 0
     video.render()
+    _write_jaycen_coverage(directory)
     print('PROGRESS 95', flush=True)
     verify_render(directory, 'pixel', duration, covers=not spec.get('external_covers'), aspect_ratio=aspect_ratio)
     print('PROGRESS 100', flush=True)

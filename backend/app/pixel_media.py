@@ -2739,6 +2739,10 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                     extra_meta['director_mode'] = render_meta['storyboard_source']
                 if render_meta.get('lanshu_engine'):
                     extra_meta['render_engine'] = render_meta['lanshu_engine']
+                elif render_meta.get('pixel_engine'):
+                    extra_meta['render_engine'] = f"{render_meta['pixel_engine']}_{render_meta.get('aspect_ratio', '16:9')}"
+                    if 'jaycen_coverage' in render_meta:
+                        extra_meta['jaycen_coverage'] = render_meta['jaycen_coverage']
                 elif render_meta.get('resolution'):
                     extra_meta['render_engine'] = f"pixkit_{render_meta.get('aspect_ratio', '16:9')}"
                 if render_meta.get('beats_source'):

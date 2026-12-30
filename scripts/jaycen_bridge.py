@@ -216,7 +216,7 @@ def _render_quest_v3(mods, layout: str, scene_bg: str, t: float, start: float, e
     SK = mods["SK"]
     MK = mods["MK"]
 
-    use_street = layout in ("hero", "compare", "dialogue", "summary", "warning") or scene_bg in ("hall", "stage", "city")
+    use_street = layout in ("hero", "compare", "dialogue", "summary", "warning", "journey") or scene_bg in ("hall", "stage", "city")
     u_in = MK.seg(t, start + 0.12, 0.55)
     u_trig = MK.seg(t, trigger, 0.65)
 
@@ -230,7 +230,7 @@ def _render_quest_v3(mods, layout: str, scene_bg: str, t: float, start: float, e
             FK.draw_policy(d, 240, 212, t, glow=u_trig, seal=(t >= trigger), seal_u=u_trig)
         elif layout in ("compare", "warning"):
             FK.premium_box(d, 240, 214, lid_open=u_trig, t=t)
-        if t >= trigger and layout in ("hero", "compare", "summary"):
+        if t >= trigger and layout in ("hero", "compare", "summary", "journey"):
             FK.flow_coins(d, [(126, 188), (240, 174), (356, 188)], t, trigger, end, n=5, speed=0.9, r=4)
         FK.dust(d, t)
         return img.convert("RGBA")

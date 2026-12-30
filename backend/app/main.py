@@ -4045,6 +4045,8 @@ def create_app(data_dir=None):
 
     from . import customer_corrections as customer_corrections_mod
     customer_corrections_mod.register(app, get_db, current, audit)
+    from . import ai_usage as ai_usage_mod
+    ai_usage_mod.register(app, get_db, current)
 
     from .integrations.routes import register
     register(app, get_db, current, audit)

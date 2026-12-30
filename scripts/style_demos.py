@@ -43,7 +43,7 @@ else:
 LOG = logging.getLogger(__name__)
 
 DEMO_VERSION = 'v4-full-20261220'
-PIXEL_DEMO_VERSION = 'v5-jaycen-20261230'
+PIXEL_DEMO_VERSION = 'v6-jaycen-full-20261230'
 FLAT_DEMO_VERSION = 'v2-flat-20261230'
 DEMO_DURATION = 6.6
 

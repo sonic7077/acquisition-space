@@ -23,6 +23,7 @@ import {
   MessagesSquare,
   Activity,
   Coins,
+  Gauge,
   MessageSquareText,
   FolderHeart,
   Briefcase,
@@ -73,6 +74,7 @@ import { type WriterPreference } from "./pages/MaterialWriterDialog";
 import SettingsPage from "./pages/SettingsPage";
 import PersonalSettingsPage from "./pages/PersonalSettingsPage";
 import CreditsAdminPage from "./pages/CreditsAdminPage";
+import AiUsagePage from "./pages/AiUsagePage";
 import SkillStudioPage from "./pages/SkillStudioPage";
 import WorkshopCreatePage from "./pages/WorkshopCreatePage";
 import MyCreditsPage from "./pages/MyCreditsPage";
@@ -173,6 +175,7 @@ const MANAGEMENT_GROUPS = [
       ["skill-studio", "Skill 准入中心", BrainCircuit],
       ["users", "用户管理", Users],
       ["credits", "积分管理", Coins],
+      ["ai-usage", "功能消耗面板", Gauge],
       ["settings", "系统设置", Settings],
       ["my-credits", "个人积分", Coins],
       ["my-settings", "个人配置", Settings],
@@ -1316,6 +1319,7 @@ export default function App() {
                       "my-settings": "仅对当前账号有效的个人配置、专属声音克隆、禅境数字人、登录密码修改与微信公众号接入，数据独立隔离。",
                       "my-credits": "查看当前可用积分、进行中冻结、消费与充值流水，以及个人凭证操作明细。",
                       credits: "全平台成员与操作项积分消耗统计、外部供应商只读余额对账与规则配置。",
+                      "ai-usage": "系统内全部 AI 功能的模型分配、调用次数与 Token 消耗，仅管理员可见。",
                       writers: "完善老板档案并生成老板说明书存入知识库，统一管理默认写手表达规则。",
                       "crm-overview": "掌控私域客户来源分布、S/A级高意向客户、今日待跟进清单与30天续保预警。",
                       "crm-resources": "从共享知识库收藏高频发客资料，一键复制发送给客户。",
@@ -1419,6 +1423,8 @@ export default function App() {
             <SettingsPage {...ctx} initialTab={selectedSettingsTab} />
           ) : page === "credits" ? (
             <CreditsAdminPage {...ctx} />
+          ) : page === "ai-usage" ? (
+            <AiUsagePage {...ctx} />
           ) : page === "workshop-create" ? (
             <WorkshopCreatePage {...ctx} />
           ) : page === "skill-studio" ? (

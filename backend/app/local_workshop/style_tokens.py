@@ -348,6 +348,12 @@ def _try_vlm_enhance(app, model_cfg: dict[str, Any] | None, image_bytes: bytes, 
             resp = client.post(endpoint, headers=headers, json=body)
             resp.raise_for_status()
             data = resp.json()
+        try:
+            from ..credits.ai_gateway import record_chat_response
+            record_chat_response(app, model=model_name, body=data,
+                                 action_key="non_billable_local_workshop_vision", ref_kind="local_workshop")
+        except Exception:
+            pass
         raw_text = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
         m = re.search(r"\{[\s\S]*\}", raw_text)
         if not m:

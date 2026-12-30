@@ -445,6 +445,12 @@ def main() -> int:
     match_mode = "exact" if args.exact else "fuzzy_tag_and_remark" if include_remark else "contains"
     wanted_pairs = [(w, w.strip().lower()) for w in wanted if w.strip()]
 
+    _group_src_re = re.compile(r'(?:来自)?群聊\s*["“「『\'](.*?)["”」』\']\s*(?:的|中的)?')
+
+    def _strip_group_source(remark: str) -> str:
+        """Drop WeChat auto source annotations like `群聊"XX VIP群"的小王` so group names never hit remark keywords."""
+        return _group_src_re.sub(' ', remark or '').strip()
+
     def _text_matches(candidate: str, kw_low: str) -> bool:
         c_low = candidate.strip().lower()
         if not c_low:
@@ -465,7 +471,8 @@ def main() -> int:
     for c in contacts:
         ctags = list(c["all_tags"])
         cremark = str(c.get("remark") or "").strip()
-        if not ctags and not (include_remark and cremark):
+        cremark_match = _strip_group_source(cremark)
+        if not ctags and not (include_remark and cremark_match):
             continue
         match_sources: list[str] = []
         remark_kw_hits: list[str] = []
@@ -485,10 +492,10 @@ def main() -> int:
             ]
             if tag_hits:
                 match_sources.append("tag")
-            if include_remark and cremark:
+            if include_remark and cremark_match:
                 remark_kw_hits = [
                     w_orig for w_orig, w_low in wanted_pairs
-                    if _text_matches(cremark, w_low)
+                    if _text_matches(cremark_match, w_low)
                 ]
                 if remark_kw_hits:
                     match_sources.append("remark")
