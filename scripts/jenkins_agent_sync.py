@@ -16,6 +16,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import http.client
 import http.cookiejar
 import json
 import os
@@ -488,6 +489,8 @@ def trigger_online_node_upgrades(
     server_url: str,
     admin_auth_file: Path | None,
     force_upgrade: bool = False,
+    retry_attempts: int = 8,
+    retry_delay: float = 2.0,
 ) -> dict[str, Any]:
     creds = parse_env_or_systemd_file(admin_auth_file) if admin_auth_file else {}
     username = (os.environ.get("ACQ_ADMIN_USERNAME") or creds.get("ADMIN_USERNAME") or "").strip()
@@ -516,7 +519,36 @@ def trigger_online_node_upgrades(
         with opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
 
-    _call("POST", "/api/auth/login", {"username": username, "password": password}, timeout=15)
+    def _is_transient_local_error(exc: Exception) -> bool:
+        if isinstance(exc, HTTPError):
+            return exc.code in (502, 503, 504)
+        return isinstance(exc, (URLError, ConnectionError, TimeoutError, http.client.HTTPException))
+
+    max_attempts = max(1, int(retry_attempts))
+    base_delay = max(0.0, float(retry_delay))
+
+    def _call_with_retry(
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        timeout: int = 20,
+    ) -> dict[str, Any]:
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return _call(method, path, payload, timeout=timeout)
+            except Exception as exc:
+                if not _is_transient_local_error(exc) or attempt >= max_attempts:
+                    raise
+                delay = min(8.0, base_delay * attempt)
+                log(
+                    f"Local backend {method} {path} transient failure "
+                    f"({attempt}/{max_attempts}): {exc}; retrying in {delay:.1f}s ..."
+                )
+                if delay > 0:
+                    time.sleep(delay)
+        raise RuntimeError(f"Unreachable retry state for {method} {path}")
+
+    _call_with_retry("POST", "/api/auth/login", {"username": username, "password": password}, timeout=15)
     if is_loopback_http:
         # When the local backend enables SECURE_COOKIE=1 behind an HTTPS reverse proxy,
         # CookieJar stores the session cookie with secure=True and omits it on loopback
@@ -527,7 +559,7 @@ def trigger_online_node_upgrades(
     skipped_nodes: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
     try:
-        nodes_resp = _call("GET", "/api/ops/nodes", timeout=15)
+        nodes_resp = _call_with_retry("GET", "/api/ops/nodes", timeout=15)
         nodes = nodes_resp.get("nodes") or []
         for node in nodes:
             if not isinstance(node, dict):

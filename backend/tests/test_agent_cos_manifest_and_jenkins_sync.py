@@ -10,6 +10,7 @@ import pytest
 from backend.app.local_workshop import packs
 from backend.app.operations.agent_installer import resolve_gui_installers
 from scripts import jenkins_agent_sync
+from scripts import upload_cos_installers
 
 
 def test_resolve_gui_installers_supports_pure_cos_manifest_without_local_binaries(tmp_path: Path) -> None:
@@ -411,4 +412,344 @@ def test_trigger_online_node_upgrades_sends_secure_cookie_on_loopback_http(tmp_p
     assert [item["id"] for item in res["upgraded"]] == ["n1"]
     assert seen["upgraded_ids"] == ["n1"]
     assert seen["logout"] is True
+
+
+def test_trigger_online_node_upgrades_retries_transient_connection_refused(tmp_path: Path) -> None:
+    from urllib.error import HTTPError, URLError
+    import io
+
+    auth_file = tmp_path / "admin-auth.env"
+    auth_file.write_text("ADMIN_USERNAME=admin\nADMIN_PASSWORD=secret\n", encoding="utf-8")
+
+    class _FakeResp:
+        def __init__(self, payload: dict) -> None:
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return self._raw
+
+    calls: list[str] = []
+    login_failures = [
+        URLError(ConnectionRefusedError(111, "Connection refused")),
+        URLError(ConnectionRefusedError(111, "Connection refused")),
+    ]
+    nodes_failures = [
+        HTTPError("http://127.0.0.1:8787/api/ops/nodes", 503, "Service Unavailable", {}, io.BytesIO(b"")),
+    ]
+
+    class _FakeOpener:
+        def open(self, req, timeout: int = 20):  # noqa: ANN001
+            path = req.full_url.split(":8787", 1)[-1]
+            calls.append(f"{req.get_method()} {path}")
+            if path == "/api/auth/login":
+                if login_failures:
+                    raise login_failures.pop(0)
+                return _FakeResp({"ok": True})
+            if path == "/api/ops/nodes":
+                if nodes_failures:
+                    raise nodes_failures.pop(0)
+                return _FakeResp({
+                    "nodes": [
+                        {
+                            "id": "n1",
+                            "name": "win-agent",
+                            "effective_status": "online",
+                            "supports_self_upgrade": True,
+                            "upgrade_available": True,
+                            "agent_version": "3.8.0",
+                        }
+                    ]
+                })
+            if path == "/api/ops/nodes/n1/upgrade":
+                return _FakeResp({"mode": "internal_self_upgrade", "target_version": "3.9.1", "message": "ok"})
+            if path == "/api/auth/logout":
+                return _FakeResp({"ok": True})
+            raise AssertionError(f"Unexpected path: {path}")
+
+    with (
+        patch.object(jenkins_agent_sync.urllib.request, "build_opener", return_value=_FakeOpener()),
+        patch.object(jenkins_agent_sync.time, "sleep") as mock_sleep,
+    ):
+        res = jenkins_agent_sync.trigger_online_node_upgrades(
+            server_url="http://127.0.0.1:8787",
+            admin_auth_file=auth_file,
+            retry_attempts=5,
+            retry_delay=0.1,
+        )
+
+    assert res["skipped"] is False
+    assert [item["id"] for item in res["upgraded"]] == ["n1"]
+    assert calls.count("POST /api/auth/login") == 3
+    assert calls.count("GET /api/ops/nodes") == 2
+    assert mock_sleep.call_count == 3
+
+    # Non-transient 401 should fail immediately without retrying.
+    auth_calls = 0
+
+    class _UnauthorizedOpener:
+        def open(self, req, timeout: int = 20):  # noqa: ANN001
+            nonlocal auth_calls
+            auth_calls += 1
+            raise HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b""))
+
+    with (
+        patch.object(jenkins_agent_sync.urllib.request, "build_opener", return_value=_UnauthorizedOpener()),
+        patch.object(jenkins_agent_sync.time, "sleep") as mock_sleep_401,
+    ):
+        with pytest.raises(HTTPError) as exc_info:
+            jenkins_agent_sync.trigger_online_node_upgrades(
+                server_url="http://127.0.0.1:8787",
+                admin_auth_file=auth_file,
+                retry_attempts=5,
+                retry_delay=0.1,
+            )
+    assert exc_info.value.code == 401
+    assert auth_calls == 1
+    mock_sleep_401.assert_not_called()
+
+
+def test_cos_v5_presign_includes_sorted_query_params_and_headers() -> None:
+    url = upload_cos_installers.cos_v5_presign(
+        scheme="https",
+        host="demo-123.cos.ap-beijing.myqcloud.com",
+        secret_id="AKID_TEST",
+        secret_key="SK_TEST",
+        method="PUT",
+        key="workshop-agent-installers/app.pkg",
+        sign_headers={"Content-Length": "2048"},
+        query_params={"uploadId": "uid-9", "partNumber": "2"},
+        now_ts=1700000000,
+    )
+    assert "uploadId=uid-9&partNumber=2&q-sign-algorithm=sha1" in url
+    assert "q-header-list=content-length%3Bhost" in url
+    assert "q-url-param-list=partnumber%3Buploadid" in url
+
+
+def test_cos_multipart_upload_retries_single_failed_part_and_merges(tmp_path: Path) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import hashlib
+    import threading
+    from urllib.parse import parse_qs, urlparse
+    import xml.etree.ElementTree as ET
+
+    objects: dict[str, bytes] = {}
+    multipart_parts: dict[str, dict[int, bytes]] = {}
+    part_attempts: dict[int, int] = {}
+    upload_order: list[str] = []
+
+    class MockCosHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            key = parsed.path.lstrip("/")
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length) if length else b""
+
+            if "uploads" in qs:
+                uid = f"upload-{len(multipart_parts) + 1}"
+                multipart_parts[uid] = {}
+                resp = f"<InitiateMultipartUploadResult><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>".encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+
+            if "uploadId" in qs:
+                uid = qs["uploadId"][0]
+                root = ET.fromstring(body.decode("utf-8"))
+                merged = bytearray()
+                for part_el in root.findall("Part"):
+                    pnum = int(part_el.findtext("PartNumber") or "0")
+                    merged.extend(multipart_parts[uid][pnum])
+                objects[key] = bytes(merged)
+                upload_order.append(key)
+                resp = b"<CompleteMultipartUploadResult><ETag>\"merged-etag\"</ETag></CompleteMultipartUploadResult>"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+
+            self.send_response(400)
+            self.end_headers()
+
+        def do_PUT(self) -> None:
+            parsed = urlparse(self.path)
+            key = parsed.path.lstrip("/")
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length) if length else b""
+
+            if "partNumber" in qs and "uploadId" in qs:
+                pnum = int(qs["partNumber"][0])
+                uid = qs["uploadId"][0]
+                part_attempts[pnum] = part_attempts.get(pnum, 0) + 1
+                # Inject 2 transient failures ONLY for part 2 to prove per-part retry isolation.
+                if pnum == 2 and part_attempts[pnum] <= 2:
+                    self.send_response(503)
+                    self.end_headers()
+                    self.wfile.write(b"transient cos hiccup")
+                    return
+                multipart_parts[uid][pnum] = body
+                etag = f'"{hashlib.md5(body).hexdigest()}"'
+                self.send_response(200)
+                self.send_header("ETag", etag)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            objects[key] = body
+            upload_order.append(key)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_HEAD(self) -> None:
+            key = urlparse(self.path).path.lstrip("/")
+            if key not in objects:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(objects[key])))
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockCosHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    # 2500 bytes split by 1024-byte part_size -> 3 parts (1024 + 1024 + 452)
+    payload_bytes = bytes((i * 31) % 256 for i in range(2500))
+    pkg_file = bundle_dir / "AcquisitionAgent-macOS-x64.pkg"
+    pkg_file.write_bytes(payload_bytes)
+    manifest_file = bundle_dir / "manifest.json"
+    manifest_file.write_text(
+        json.dumps({
+            "source_hash": "a1b2c3d4e5f60708",
+            "cos_bucket": "demo-bucket",
+            "cos_region": "ap-beijing",
+            "cos_prefix": "workshop-agent-installers",
+            "installers": {
+                "macos_x64": {
+                    "filename": "AcquisitionAgent-macOS-x64.pkg",
+                    "cos_object_key": "workshop-agent-installers/AcquisitionAgent-macOS-x64.pkg",
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    try:
+        with patch.object(upload_cos_installers.time, "sleep"):
+            res = upload_cos_installers.sync_bundle_to_cos(
+                bundle_dir=bundle_dir,
+                manifest_path=manifest_file,
+                secret_id="AKID_DEMO",
+                secret_key="SK_DEMO",
+                endpoint=f"http://127.0.0.1:{port}",
+                part_size=1024,
+                max_attempts=5,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert res["uploaded_keys"] == [
+        "workshop-agent-installers/AcquisitionAgent-macOS-x64.pkg",
+        "workshop-agent-installers/manifest.json",
+    ]
+    assert upload_order == [
+        "workshop-agent-installers/AcquisitionAgent-macOS-x64.pkg",
+        "workshop-agent-installers/manifest.json",
+    ]
+    assert objects["workshop-agent-installers/AcquisitionAgent-macOS-x64.pkg"] == payload_bytes
+    assert part_attempts == {1: 1, 2: 3, 3: 1}
+
+
+def test_cos_multipart_upload_aborts_on_unrecoverable_part_failure(tmp_path: Path) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from urllib.parse import parse_qs, urlparse
+
+    aborted: list[str] = []
+
+    class FailingCosHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            if "uploads" in qs:
+                resp = b"<InitiateMultipartUploadResult><UploadId>abort-me-1</UploadId></InitiateMultipartUploadResult>"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+            self.send_response(500)
+            self.end_headers()
+
+        def do_PUT(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length:
+                self.rfile.read(length)
+            qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            pnum = int(qs.get("partNumber", ["0"])[0])
+            if pnum == 1:
+                self.send_response(200)
+                self.send_header("ETag", '"etag-1"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(503)
+            self.end_headers()
+
+        def do_DELETE(self) -> None:
+            qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            if "uploadId" in qs:
+                aborted.append(qs["uploadId"][0])
+            self.send_response(204)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FailingCosHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    pkg_file = tmp_path / "broken.pkg"
+    pkg_file.write_bytes(b"x" * 2048)
+
+    uploader = upload_cos_installers.CosMultipartUploader(
+        bucket="demo-bucket",
+        region="ap-beijing",
+        secret_id="AKID_DEMO",
+        secret_key="SK_DEMO",
+        endpoint=f"http://127.0.0.1:{port}",
+        part_size=1024,
+        max_attempts=2,
+    )
+    try:
+        with patch.object(upload_cos_installers.time, "sleep"):
+            with pytest.raises(SystemExit, match="Failed to upload"):
+                uploader.upload_file(pkg_file, "workshop-agent-installers/broken.pkg", "application/octet-stream")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert aborted == ["abort-me-1"]
 
