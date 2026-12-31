@@ -64,7 +64,7 @@ type PixelJob = {
   aspect_ratio?: "16:9" | "9:16";
   quality?: "ai" | "refined";
   director_mode?: string;
-  learning?: { references: number; reused: number; tracks: number; disabled: boolean };
+  learning?: { references: number; reused: number; tracks: number; components?: number; disabled: boolean };
   director_brief?: { question: string; point: string; thread: string };
   render_engine?: string;
   beats_source?: string;
@@ -2110,7 +2110,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       )}
       {preview.learning && previewReady && (
         <div className="muted" style={{ marginBottom: 10, fontSize: 13 }}>
-          本次参考 {preview.learning.references} 个已采用版本，复用 {preview.learning.reused} 次动作，保存 {preview.learning.tracks} 条局部动画轨迹。
+          本次参考 {preview.learning.references} 个已采用版本，复用动作或组件 {preview.learning.reused} 次，保存 {preview.learning.tracks} 条独立轨迹、{preview.learning.components ?? 0} 个多部件组件。
           {preview.learning.disabled ? "此版已退出学习。" : preview.status === "attached" ? "本人其他稿件可参考此版。" : "关联后仅供本人其他稿件参考。"}
           <button type="button" disabled={busy} onClick={async () => {
             setBusy(true);

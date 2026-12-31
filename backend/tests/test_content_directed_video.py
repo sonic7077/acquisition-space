@@ -350,3 +350,33 @@ def test_vector_normalization_and_bounded_patch(monkeypatch):
     result = vd._request_validated_plan(None, validate=lambda x:x, system_prompt="", repair_layers=True)
     assert len(calls)==2
     assert result["acts"][0]["props"]["items"][0]["layers"][1][1]=="M0 0 L99 0 Z"
+
+
+def test_component_identity_and_parts(monkeypatch):
+    from copy import deepcopy
+    from backend.app.flat_learning import lesson_from_plan
+    from scripts.flat_runtime import check_component
+    part = dict(layers=[1],pivot=[40,60],track=[[0,0,0,0],[600,1,2,3]])
+    hero = dict(label='客户',anchor='客户',motion='rise',save_as='hero',
+                layers=[['ink','M20 20H70V80Z'],['gold','M30 30H60V70Z']],
+                parts=[part,dict(part,layers=[2],pivot=[60,40])],position=[500,480,280],link_to=2)
+    prop = dict(label='单据',anchor='单据',motion='slide',position=[1200,600,180],layers=hero['layers'])
+    repeat = dict(label='客户',anchor='客户',motion='rise',use='hero')
+    raw = dict(acts=[{'from':a,'to':a+6,'stage':'object_scene','props':dict(title='拿好单据',items=[h,prop])}
+                     for a,h in [(0,hero),(6,repeat)]])
+    monkeypatch.setattr(director,'llm_director_ready',lambda _:True)
+    monkeypatch.setattr(director,'_call_director_llm',lambda *a,**k:json.dumps(raw))
+    plan = director.direct_flat_storyboard(None,title='客户',body='客户单据客户单据',
+        captions=[[0,3,'客户'],[3,6,'单据'],[6,9,'客户'],[9,12,'单据']],duration=12)
+    first,second = [s['props']['items'][0] for s in plan['shots']]
+    assert second['layers']==first['layers'] and second['parts']==first['parts']
+    assert second['parts'] is not first['parts']
+    lesson = lesson_from_plan(plan)
+    assert len(lesson['components'])==1 and '客户' not in str(lesson)
+    for bad in [dict(part,layers=[1]),dict(part,layers=[3]),dict(part,pivot=[0,101])]:
+        with pytest.raises(ValueError):
+            check_component(dict(hero,parts=[part,bad]))
+    broken = deepcopy(plan)
+    broken['shots'][0]['props']['items'][0]['link_to']=1
+    with pytest.raises(ValueError,match='连线'):
+        require_flat_plan(broken,12)

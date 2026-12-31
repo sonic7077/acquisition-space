@@ -632,6 +632,7 @@ def job_view(row, *, db=None, viewer=None, app=None):
     if viewer is not None and payload.get('requested_by') == viewer.id and payload.get('flat_lesson'):
         view['learning'] = {**payload.get('learning_stats', {}),
                             'tracks': len(payload['flat_lesson']['tracks']),
+                            'components': len(payload['flat_lesson'].get('components', [])),
                             'disabled': bool(payload.get('learning_disabled'))}
     if viewer is not None:
         view['can_cancel'] = can_cancel_job(viewer, row)
