@@ -590,3 +590,106 @@ def test_jaycen_v5_polish_theme_props_no_arcade_night_street_metrics_and_no_trun
     )
     f_texts = "".join(t_item[2] for t_item in f_bundle["hk_texts"])
     assert "月领待遇还包含" in f_texts, f_texts
+
+
+def test_jaycen_v5_full_upstream_assets_preflight_qa_and_catalog_copy(tmp_path):
+    """Verify full official Jaycen v5 vendored files, official preflight & QA gates, and v5 catalog copy."""
+    import wave
+    import numpy as np
+    from pathlib import Path
+    from PIL import Image
+    from scripts import style_demos
+
+    up = Path(__file__).resolve().parents[2] / "scripts" / "jaycen_upstream"
+    for rel in (
+        "film_kit.py", "hongguo_kit.py", "scene_kit.py", "character_kit.py",
+        "chart_kit.py", "motion_kit.py", "audio_kit.py",
+        "preflight.py", "qa_check.py", "cover_kit.py", "caption_kit.py",
+        "align_cues.py", "build_narration.py", "regress_check.py",
+        "references/style-spec.md", "references/hongguo-acting.md", "references/pipeline.md",
+        "examples/ep01_film.py", "templates/episode/film.py",
+    ):
+        assert (up / rel).is_file(), f"Missing official Jaycen v5 file: {rel}"
+    assert jaycen_bridge.jaycen_ready() is True
+
+    # PIXEL_STYLES descriptions must reflect Jaycen v5 (no stale v3 copy)
+    for var, (name, desc) in video_schemes.PIXEL_STYLES.items():
+        assert "Jaycen v5" in desc, f"{var} ({name}) stale description: {desc}"
+        assert "v3" not in desc.lower(), f"{var} still mentions v3: {desc}"
+    assert style_demos.PIXEL_DEMO_VERSION == "v8-jaycen-v5-full-20261231"
+
+    # Official preflight PASS with 4-tuple (start, end, low, high) scenes
+    beats = [
+        {"start": 0.0, "end": 3.0, "stage_skin": "desk", "layout": "hero"},
+        {"start": 3.0, "end": 6.0, "stage_skin": "study", "layout": "bars"},
+    ]
+    cuts = [3.0]
+    chapters = [(0.0, "开场"), (3.0, "数据拆解")]
+    timed_subs = [(0.1, 2.9, [("核心规则先看清", None)]), (3.1, 5.9, [("柱状图对比保费", None)])]
+
+    def _moving_low(t: float):
+        v = int((t * 40) % 200) + 20
+        return Image.new("RGB", (480, 270), (v, (v + 60) % 255, 120))
+
+    scenes_4 = [(0.0, 3.0, _moving_low, lambda c, t: None), (3.0, 6.0, _moving_low, lambda c, t: None)]
+    pf_ok = jaycen_bridge.run_official_jaycen_preflight(
+        beats, cuts, chapters, timed_subs, 6.0, variant="arcade", scenes=scenes_4,
+    )
+    assert pf_ok["official_preflight"] is True
+    assert pf_ok["verdict"] == "PASS", pf_ok
+    assert pf_ok["errors"] == []
+    assert pf_ok["static_shots"] == []
+
+    # Official preflight FAIL on broken cuts / empty beats / crashing scene
+    pf_bad = jaycen_bridge.run_official_jaycen_preflight(
+        beats, [5.0, 2.0], chapters, timed_subs, 6.0, variant="arcade", sample_motion=False,
+    )
+    assert pf_bad["verdict"] == "FAIL"
+    assert len(pf_bad["errors"]) >= 2
+
+    def _broken_low(t: float):
+        raise ValueError("boom")
+
+    pf_crash = jaycen_bridge.run_official_jaycen_preflight(
+        beats, cuts, chapters, timed_subs, 6.0, variant="console",
+        scenes=[(0.0, 3.0, _broken_low, None), (3.0, 6.0, _moving_low, None)],
+    )
+    assert pf_crash["verdict"] == "FAIL"
+    assert any("渲染报错" in e for e in pf_crash["errors"])
+
+    # Official QA check catches missing video + fallback fatal gate + voice-subtitle alignment + Zpix glyphs
+    wav_path = tmp_path / "narration.wav"
+    sr = 16000
+    pcm = np.zeros(sr * 6, dtype=np.int16)
+    # Put voice activity right at 0.1s..2.5s and 3.1s..5.5s
+    t_seg = np.linspace(0.0, 2.4, int(sr * 2.4), endpoint=False)
+    tone = (np.sin(2.0 * np.pi * 240.0 * t_seg) * 12000).astype(np.int16)
+    pcm[int(0.1 * sr):int(0.1 * sr) + len(tone)] = tone
+    pcm[int(3.1 * sr):int(3.1 * sr) + len(tone)] = tone
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setparams((1, 2, sr, 0, "NONE", "not compressed"))
+        wf.writeframes(pcm.tobytes())
+
+    qa_missing = jaycen_bridge.run_jaycen_qa_check(
+        tmp_path / "does_not_exist.mp4", 6.0, jaycen_stats={"jaycen": 100, "fallback": 2},
+    )
+    assert qa_missing["official_qa"] is True
+    assert qa_missing["ok"] is False
+    assert any("降级帧" in e for e in qa_missing["fatal_errors"])
+    assert any("不存在" in e for e in qa_missing["fatal_errors"])
+
+    # Fake existing file to exercise Zpix glyph & VAD alignment without requiring a full encode
+    dummy_mp4 = tmp_path / "dummy.mp4"
+    dummy_mp4.write_bytes(b"")
+    qa_vad = jaycen_bridge.run_jaycen_qa_check(
+        dummy_mp4, 6.0,
+        jaycen_stats={"jaycen": 180, "fallback": 0},
+        timed_subs=timed_subs,
+        chapters=chapters,
+        persona={"name": "张伟", "role": "保险顾问"},
+        voice_path=wav_path,
+    )
+    assert qa_vad["zpix_missing_glyphs"] == []
+    assert qa_vad["voice_subtitle_max_offset_s"] is not None
+    assert qa_vad["voice_subtitle_max_offset_s"] <= 0.15
+    assert qa_vad["fatal_errors"] == []

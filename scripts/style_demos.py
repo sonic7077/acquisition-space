@@ -43,7 +43,7 @@ else:
 LOG = logging.getLogger(__name__)
 
 DEMO_VERSION = 'v4-full-20261220'
-PIXEL_DEMO_VERSION = 'v7-jaycen-true-v5-20261230'
+PIXEL_DEMO_VERSION = 'v8-jaycen-v5-full-20261231'
 FLAT_DEMO_VERSION = 'v2-flat-20261230'
 DEMO_DURATION = 6.6
 
@@ -282,7 +282,7 @@ def _make_pixel_demo(variant: str) -> tuple[str, str, list, dict]:
             },
             {
                 'start': b2, 'end': d, 'kind': 'close', 'layout': 'steps',
-                'headline': '三步跑通高咨询内容', 'label': '通关步骤',
+                'headline': '三步拿捏高咨询', 'label': '通关步骤',
                 'subline': '暖琥珀像素风，亲和力拉满', 'cue': '三步', 'cue_at': b2 + 0.4,
                 'keywords': ['三步', '获客'], 'motif': 'money', 'stamp': '任务达成', 'scene_bg': 'classroom',
                 'text': captions[2][2], 'steps': _STEPS_3,

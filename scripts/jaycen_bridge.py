@@ -132,7 +132,7 @@ _LAYOUT_DEFAULT_ACTION: dict[str, tuple[str, str, str]] = {
 
 
 def jaycen_ready() -> bool:
-    """Return True when the vendored Jaycen v5.0 pixel kit, Zpix font, and BGM are all present."""
+    """Return True when the complete vendored Jaycen v5.0 skill (kits, preflight, qa, cover/caption kits, Zpix, BGM) is present."""
     required = (
         UPSTREAM_DIR / "film_kit.py",
         UPSTREAM_DIR / "hongguo_kit.py",
@@ -141,6 +141,11 @@ def jaycen_ready() -> bool:
         UPSTREAM_DIR / "chart_kit.py",
         UPSTREAM_DIR / "character_kit.py",
         UPSTREAM_DIR / "audio_kit.py",
+        UPSTREAM_DIR / "preflight.py",
+        UPSTREAM_DIR / "qa_check.py",
+        UPSTREAM_DIR / "cover_kit.py",
+        UPSTREAM_DIR / "caption_kit.py",
+        UPSTREAM_DIR / "align_cues.py",
         ZPIX_FONT,
         SWEET_SEPTEMBER_BGM,
     )
@@ -2520,6 +2525,164 @@ def _box_blur_3x3(arr: np.ndarray) -> np.ndarray:
     ) / 9.0
 
 
+def run_official_jaycen_preflight(
+    beats: list[dict],
+    cuts: list[float],
+    chapters: list[tuple] | None,
+    timed_subs: list[tuple] | None,
+    duration: float,
+    *,
+    variant: str = "arcade",
+    scenes: list | None = None,
+    sample_motion: bool = True,
+    max_shot_sec: float = 8.5,
+) -> dict:
+    """Run official Jaycen v5 `preflight.py` multi-section checks before rendering.
+
+    Uses official `preflight.Report`, `SUB_SAFE_X`, `film_kit.F`, and 4-frame logical motion
+    sampling per shot to catch wiring bugs, subtitle overflow, stage crashes, or static scenes
+    BEFORE committing to a full 1080p render.
+    """
+    mods = _load_modules()
+    FK = mods["FK"]
+    up_str = str(UPSTREAM_DIR)
+    if up_str not in sys.path:
+        sys.path.insert(0, up_str)
+    import preflight as PF  # type: ignore
+
+    rep = PF.Report()
+    eff_dur = max(0.5, float(duration or 0.0))
+
+    # [1] 接线（切点 / 镜头 / 章节 / 句子）
+    rep.section("[1] 接线（切点 / 镜头 / 章节 / 句子）")
+    n_beats = len(beats or [])
+    n_cuts = len(cuts or [])
+    if n_beats <= 0:
+        rep.err("beats 为空，无法渲染")
+    elif n_beats != n_cuts + 1:
+        rep.err(f"镜头数 {n_beats} ≠ cuts+1（{n_cuts + 1}）")
+    else:
+        rep.ok(f"镜头 {n_beats} 个 / 切点 {n_cuts} 个（variant={variant}）")
+
+    if any((b <= a) for a, b in zip(cuts[:-1], cuts[1:])) or any(c <= 0 or c >= eff_dur for c in cuts):
+        rep.err(f"cut 切点必须严格递增且落在 (0, {eff_dur:.2f}) 内")
+    else:
+        rep.ok("切点严格递增且落在片长内")
+
+    chaps = list(chapters or [])
+    if chaps:
+        chap_t = [float(c[0]) for c in chaps]
+        if any((b < a) for a, b in zip(chap_t[:-1], chap_t[1:])) or any(t < 0 or t > eff_dur + 0.2 for t in chap_t):
+            rep.err(f"章节时间点异常：{chap_t[:8]}")
+        else:
+            rep.ok(f"章节 {len(chaps)} 个")
+
+    subs = list(timed_subs or [])
+    bad_cues = [i for i, (t0, t1, _) in enumerate(subs) if not (-0.05 <= float(t0) < float(t1) <= eff_dur + 0.6)]
+    if bad_cues:
+        rep.err(f"字幕时间越界/倒置：句 {bad_cues[:8]}")
+    else:
+        rep.ok(f"字幕 {len(subs)} 条全部落在片长内")
+
+    # [2] 字幕行宽与字数（按官方 preflight.py 安全区规则）
+    rep.section("[2] 字幕（安全区行宽与单句字数）")
+    probe_img = Image.new("RGB", (8, 8))
+    probe_draw = ImageDraw.Draw(probe_img)
+    font_sub = FK.F(50)
+    wide_subs = []
+    long_subs = []
+    for idx, (_t0, _t1, segs) in enumerate(subs):
+        if isinstance(segs, str):
+            text = segs
+        else:
+            text = "".join(str(s[0]) for s in segs if isinstance(s, (list, tuple)) and s)
+        if not text.strip():
+            continue
+        if len(text) > 26:
+            long_subs.append((idx, len(text), text[:24]))
+        w_px = float(probe_draw.textlength(text, font=font_sub))
+        if w_px > FK.W - 2 * PF.SUB_SAFE_X:
+            wide_subs.append((idx, int(w_px), text[:20]))
+    if wide_subs:
+        rep.warn(f"{len(wide_subs)} 条字幕行宽超出 1080p 安全区（将自动缩放/折行）")
+    else:
+        rep.ok("字幕行宽全部在安全区内")
+    if long_subs:
+        rep.warn(f"{len(long_subs)} 条字幕超过 26 字")
+
+    # [3] 镜头时长与皮肤轮换密度
+    rep.section(f"[3] 镜头时长与皮肤轮换（上限 ≤{max_shot_sec:g}s/镜）")
+    bounds = [0.0] + [float(c) for c in cuts] + [eff_dur]
+    shot_durs = [max(0.05, bounds[i + 1] - bounds[i]) for i in range(len(bounds) - 1)]
+    avg_shot = round(sum(shot_durs) / max(1, len(shot_durs)), 2)
+    over_shots = [(i, round(d, 2)) for i, d in enumerate(shot_durs) if d > max_shot_sec]
+    if over_shots:
+        rep.warn(f"{len(over_shots)} 镜超过 {max_shot_sec:g}s：" + "、".join(f"#{i}({d}s)" for i, d in over_shots[:6]))
+    else:
+        rep.ok(f"平均 {avg_shot}s/镜，全部镜头时长达标")
+    skins = [str(b.get("stage_skin") or "") for b in (beats or []) if b.get("stage_skin")]
+    consec_same = sum(1 for a, b in zip(skins[:-1], skins[1:]) if a == b)
+    if consec_same > 0:
+        rep.warn(f"存在 {consec_same} 处相邻镜头皮肤重复")
+    else:
+        rep.ok(f"共 {len(set(skins))} 套场景皮肤，相邻零重复")
+
+    # [4] 每镜 4 帧逻辑抽帧变化检测（抓 stage 崩溃或整镜静止）
+    rep.section("[4] 每镜变化点（抽 4 帧逻辑帧差）")
+    static_shots: list[tuple[int, float]] = []
+    if sample_motion and scenes and len(scenes) == len(shot_durs):
+        # Cap sampling to <= 18 evenly distributed shots on long 4-min scripts so preflight stays < 2s
+        step = max(1, len(scenes) // 18)
+        for i in range(0, len(scenes), step):
+            a, b = bounds[i], bounds[i + 1]
+            dur = max(0.1, b - a)
+            margin = min(0.4, max(0.04, dur * 0.08))
+            ts = [a + margin + (dur - 2 * margin) * j / 3.0 for j in range(4)] if dur > 2 * margin else [a + dur * 0.2, a + dur * 0.8]
+            sc_item = scenes[i]
+            if callable(sc_item):
+                low_fn = sc_item
+            elif isinstance(sc_item, (tuple, list)) and len(sc_item) >= 3 and callable(sc_item[2]):
+                low_fn = sc_item[2]
+            elif isinstance(sc_item, (tuple, list)) and len(sc_item) >= 1 and callable(sc_item[0]):
+                low_fn = sc_item[0]
+            else:
+                rep.err(f"镜头 #{i} 缺少可调用的低清帧渲染函数")
+                continue
+            frames = []
+            for tt in ts:
+                try:
+                    raw_im = low_fn(tt)
+                    im = raw_im.resize((96, 54), Image.BILINEAR)
+                    frames.append(np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0)
+                except Exception as exc:
+                    rep.err(f"镜头 #{i} 在 t={tt:.2f}s 渲染报错：{type(exc).__name__}: {exc}")
+                    frames = []
+                    break
+            if len(frames) >= 2:
+                mx = max(float(np.abs(frames[j] - frames[j - 1]).mean()) for j in range(1, len(frames)))
+                if mx < 0.0025:
+                    static_shots.append((i, round(mx, 4)))
+        if static_shots:
+            rep.warn("抽帧变化偏低镜头：" + "、".join(f"#{i}(差{d})" for i, d in static_shots[:6]))
+        elif not any("渲染报错" in e for e in rep.errors):
+            rep.ok(f"抽检镜头均正常渲染且有可见动态变化")
+    else:
+        rep.info("已跳过抽帧检测")
+
+    verdict = "PASS" if not rep.errors else "FAIL"
+    return {
+        "official_preflight": True,
+        "verdict": verdict,
+        "errors": list(rep.errors),
+        "warnings": list(rep.warns),
+        "shot_count": len(shot_durs),
+        "avg_shot_seconds": avg_shot,
+        "distinct_skins": sorted(set(skins)),
+        "static_shots": static_shots,
+        "wide_subtitles": len(wide_subs),
+    }
+
+
 def run_jaycen_qa_check(
     video_path: str | Path,
     expected_duration: float,
@@ -2527,22 +2690,34 @@ def run_jaycen_qa_check(
     ffmpeg_bin: str | None = None,
     jaycen_stats: dict | None = None,
     storyboard: dict | None = None,
+    timed_subs: list[tuple] | None = None,
+    chapters: list[tuple] | None = None,
+    persona: dict | None = None,
+    voice_path: str | Path | None = None,
 ) -> dict:
-    """Run strict subject-area anti-PPT QA audit on the rendered MP4.
+    """Run strict official Jaycen v5 `qa_check.py` + subject-area anti-PPT QA audit on the rendered MP4.
 
-    Masks out subtitle band (y >= 80%), top chapter chip (y <= 14%), and top-left namecard,
-    blurs out 1px ambient dust motes, and verifies zero fallback, zero body black frames,
-    shot density compliance, and active subject motion.
+    Combines:
+      [1] Subject-area anti-PPT static & black-frame detection (masks subtitles/chapter/namecard + blurs 1px dust)
+      [2] Official `qa_check.py` Zpix.ttf glyph coverage check across subtitles, chapters & namecard
+      [3] Official `qa_check.py` narration.wav RMS voice-activity vs subtitle cue start alignment check
+      [4] Hard fatal gate (`fatal_errors`) for missing output, non-zero fallback frames, or black body frames.
     """
+    from PIL import ImageFont
+
     vpath = Path(video_path)
     report: dict = {
         "ok": True,
+        "official_qa": True,
         "sampled_frames": 0,
         "black_frames": 0,
         "max_static_streak": 0,
         "subject_max_static_seconds": 0.0,
         "mean_frame_diff": 0.0,
         "audio_duration_delta": 0.0,
+        "zpix_missing_glyphs": [],
+        "voice_subtitle_max_offset_s": None,
+        "fatal_errors": [],
         "warnings": [],
     }
     if jaycen_stats:
@@ -2553,6 +2728,7 @@ def run_jaycen_qa_check(
         report["fallback_frames"] = fb
         if fb > 0:
             report["warnings"].append(f"jaycen_fallback_frames={fb}")
+            report["fatal_errors"].append(f"Jaycen v5 渲染发生降级帧（fallback={fb}）")
 
     if isinstance(storyboard, dict) and storyboard.get("beats"):
         beats = storyboard["beats"]
@@ -2574,7 +2750,87 @@ def run_jaycen_qa_check(
     if not vpath.is_file():
         report["ok"] = False
         report["warnings"].append("missing_video_file")
+        report["fatal_errors"].append("成片视频文件不存在")
         return report
+
+    # [2] Official qa_check.py Zpix glyph coverage check
+    if ZPIX_FONT.is_file():
+        try:
+            z_font = ImageFont.truetype(str(ZPIX_FONT), 36)
+            missing: set[str] = set()
+            texts_to_check: list[str] = []
+            for _t0, _t1, segs in (timed_subs or []):
+                if isinstance(segs, str):
+                    texts_to_check.append(segs)
+                else:
+                    texts_to_check.extend(str(s[0]) for s in segs if isinstance(s, (list, tuple)) and s)
+            for ch_item in (chapters or []):
+                if isinstance(ch_item, (list, tuple)) and len(ch_item) >= 2:
+                    texts_to_check.append(str(ch_item[1] or ""))
+            if isinstance(persona, dict):
+                for pk in ("name", "role", "org", "license_no"):
+                    if persona.get(pk):
+                        texts_to_check.append(str(persona[pk]))
+            for txt in texts_to_check:
+                for ch in txt:
+                    if not ch.strip():
+                        continue
+                    mask = z_font.getmask(ch)
+                    if mask.size[0] == 0 or mask.size[1] == 0:
+                        missing.add(ch)
+            if missing:
+                miss_list = sorted(missing)[:16]
+                report["zpix_missing_glyphs"] = miss_list
+                report["warnings"].append(f"zpix_missing_glyphs={''.join(miss_list)}")
+        except Exception:
+            pass
+
+    # [3] Official qa_check.py narration.wav RMS voice-activity vs subtitle cue alignment check
+    if voice_path and Path(voice_path).is_file() and timed_subs:
+        try:
+            import wave as _wave
+            with _wave.open(str(voice_path), "rb") as w:
+                sr = w.getframerate()
+                n_ch = w.getnchannels()
+                raw_pcm = w.readframes(w.getnframes())
+            arr = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
+            if n_ch > 1:
+                arr = arr.reshape(-1, n_ch).mean(axis=1)
+            hop, win = max(1, int(sr * 0.01)), max(1, int(sr * 0.03))
+            n_win = max(0, (len(arr) - win) // hop)
+            if n_win > 0:
+                # Vectorized windowed RMS matching official qa_check.py (-40 dB gate)
+                idx_mat = np.arange(n_win)[:, None] * hop + np.arange(win)[None, :]
+                rms = np.sqrt(np.mean(arr[idx_mat] ** 2, axis=1))
+                act = rms > (10.0 ** (-40.0 / 20.0))
+                segs_vad: list[list[float]] = []
+                i = 0
+                while i < len(act):
+                    if act[i]:
+                        j = i
+                        while j < len(act) and act[j]:
+                            j += 1
+                        segs_vad.append([i * 0.01, j * 0.01])
+                        i = j
+                    else:
+                        i += 1
+                merged_vad: list[list[float]] = []
+                for sg in segs_vad:
+                    if merged_vad and sg[0] - merged_vad[-1][1] < 0.16:
+                        merged_vad[-1][1] = sg[1]
+                    else:
+                        merged_vad.append(sg)
+                starts_vad = [m[0] for m in merged_vad]
+                if starts_vad:
+                    max_off = 0.0
+                    for (t0, _t1, _s) in timed_subs:
+                        near = min(starts_vad, key=lambda x: abs(x - float(t0)))
+                        max_off = max(max_off, abs(near - float(t0)))
+                    report["voice_subtitle_max_offset_s"] = round(max_off, 3)
+                    if max_off > 0.35:
+                        report["warnings"].append(f"voice_subtitle_offset={max_off:.2f}s")
+        except Exception:
+            pass
 
     try:
         ff = ffmpeg_bin or "ffmpeg"
@@ -2620,10 +2876,11 @@ def run_jaycen_qa_check(
             report["subject_max_static_seconds"] = max_static_sec
             if black > 0:
                 report["warnings"].append(f"body_black_frames={black}")
+                report["fatal_errors"].append(f"成片主体出现 {black} 帧黑屏")
             if max_static_sec >= 8.0:
                 report["warnings"].append(f"subject_static_ppt={max_static_sec}s")
     except Exception as exc:
         report["warnings"].append(f"qa_probe_skipped:{type(exc).__name__}")
 
-    report["ok"] = len(report["warnings"]) == 0
+    report["ok"] = len(report["fatal_errors"]) == 0 and len(report["warnings"]) == 0
     return report

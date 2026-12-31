@@ -29,6 +29,7 @@ if __package__:
         render_jaycen_frame,
         render_jaycen_scene_lo,
         run_jaycen_qa_check,
+        run_official_jaycen_preflight,
     )
     from .video_schemes import normalize_aspect_ratio, render_options, split_emphasis_terms
     from .video_story import _enrich_beat, prepare_storyboard
@@ -41,6 +42,7 @@ else:
         render_jaycen_frame,
         render_jaycen_scene_lo,
         run_jaycen_qa_check,
+        run_official_jaycen_preflight,
     )
     from video_schemes import normalize_aspect_ratio, render_options, split_emphasis_terms
     from video_story import _enrich_beat, prepare_storyboard
@@ -941,7 +943,7 @@ def draw_variant_chrome(px, canvas, variant, accent, part, parts, t, beat_start,
                                outline=(255, 232, 160, 180) if idx < done else None)
 
 
-def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis, timeline, persona=None, *, tone=None, pace=None, outro_line=''):
+def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis, timeline, persona=None, *, tone=None, pace=None, outro_line='', progress_ctrl=None):
     """Build official-grade pixel scenes supporting both 16:9 native and 9:16 portrait."""
     landscape = px.W > px.H
     backgrounds = build_stage_backgrounds(px, variant, palette, tone=tone)
@@ -1018,10 +1020,11 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
 
         def low(t):
             nonlocal progress
-            next_progress = int((20 + 68 * t / max(0.1, duration)) // 5) * 5
-            if next_progress > progress:
-                progress = next_progress
-                print(f'PROGRESS {progress}', flush=True)
+            if progress_ctrl is None or progress_ctrl.get('enabled', True):
+                next_progress = int((20 + 68 * t / max(0.1, duration)) // 5) * 5
+                if next_progress > progress:
+                    progress = next_progress
+                    print(f'PROGRESS {progress}', flush=True)
 
             # Journey uses real official SideScroll scrolling world when Jaycen v5 is unavailable
             if sidescroll is not None:
@@ -1648,11 +1651,13 @@ def render(manifest_path: Path, skill_dir: Path):
     if not spec.get('external_covers'):
         render_covers(px, directory, title, body, palette=palette, variant=variant, reference_title=generic_title)
     print('PROGRESS 20', flush=True)
+    progress_ctrl = {'enabled': False}
     scenes = game_scenes(
         px, beats, captions, duration, title, variant, palette,
         options.get('emphasis', ''), timeline, persona=persona,
         tone=options.get('tone'), pace=options.get('pace'),
         outro_line=spec.get('outro_line', ''),
+        progress_ctrl=progress_ctrl,
     )
     cuts = [beat['start'] for beat in beats[1:]]
     jc_active = landscape and jaycen_ready()
@@ -1660,13 +1665,29 @@ def render(manifest_path: Path, skill_dir: Path):
     sub_y = (px.H - 70) if landscape else 1188
     sub_max_w = px.W - (220 if landscape else 72)
     output = directory / 'video.mp4'
+    timed_subs = timed_subtitles(px, captions, beats, options.get('emphasis', ''), sub_size)
+    chaps = pixel_chapters(beats, story.get('chapters'), landscape=landscape)
+    official_pf = None
+    if jc_active:
+        official_pf = run_official_jaycen_preflight(
+            beats,
+            cuts,
+            chaps,
+            timed_subs,
+            duration,
+            variant=variant,
+            scenes=scenes,
+        )
+        if official_pf.get('errors'):
+            raise RuntimeError('Jaycen v5 官方预检未通过：' + '；'.join(official_pf['errors'][:4]))
+    progress_ctrl['enabled'] = True
     video = px.Video(
         scenes,
         duration,
-        timed_subtitles(px, captions, beats, options.get('emphasis', ''), sub_size),
+        timed_subs,
         str(voice),
         str(output),
-        chapters=pixel_chapters(beats, story.get('chapters'), landscape=landscape),
+        chapters=chaps,
         cuts=cuts,
         bgm=options.get('music', True),
         bgm_vol=.40,
@@ -1684,7 +1705,15 @@ def render(manifest_path: Path, skill_dir: Path):
     _write_jaycen_coverage(directory)
     if jc_active:
         qa_report = run_jaycen_qa_check(
-            output, duration, ffmpeg_bin=px.find_ffmpeg(), jaycen_stats=JAYCEN_FRAME_STATS, storyboard=story,
+            output,
+            duration,
+            ffmpeg_bin=px.find_ffmpeg(),
+            jaycen_stats=JAYCEN_FRAME_STATS,
+            storyboard=story,
+            timed_subs=timed_subs,
+            chapters=chaps,
+            persona=persona,
+            voice_path=voice,
         )
         meta_path = directory / 'pixel-render.json'
         if meta_path.is_file():
@@ -1694,8 +1723,11 @@ def render(manifest_path: Path, skill_dir: Path):
                 meta = {}
             meta['qa'] = qa_report
             meta['preflight'] = story.get('preflight')
+            meta['official_preflight'] = official_pf
             meta['pixel_engine'] = 'jaycen-v5-acting-full'
             meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
+        if qa_report.get('fatal_errors'):
+            raise RuntimeError('Jaycen v5 官方成片 QA 未通过：' + '；'.join(qa_report['fatal_errors'][:4]))
     print('PROGRESS 95', flush=True)
     verify_render(directory, 'pixel', duration, covers=not spec.get('external_covers'), aspect_ratio=aspect_ratio)
     print('PROGRESS 100', flush=True)

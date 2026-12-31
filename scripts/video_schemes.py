@@ -5,9 +5,9 @@ NARRATION_SPEED = 1.1
 
 # Local adaptations of the two upstream skills. Stable variant names are API identifiers.
 PIXEL_STYLES = {
-    'arcade': ('街机闯关', 'Jaycen v5 红果夜城像素表演：Zpix 像素字体、人物反应气泡、升牌木匾、金币闪星与广播级混音'),
-    'console': ('科技终端', 'Jaycen v3 交易所像素数据台：动态像素仪表盘/折线图/数据条、无扫线高对比与广播级混音'),
-    'quest': ('冒险图鉴', 'Jaycen v3 夜市账房与 RPG 地图：侧脸主角表演、表情黑团、保单印章、金币流与闯关卷轴'),
+    'arcade': ('街机闯关', 'Jaycen v5 完全体 · 红果夜城表演：6 套实景皮肤轮换（夜城/室内/城市/书桌/米纸/会议室）、字落实物、人物反应气泡、2× 特写硬切与 15 音色广播混音'),
+    'console': ('科技终端', 'Jaycen v5 完全体 · 交易所数据表演：5 套深青商务皮肤轮换（交易所/会议室/冷纸/城市/书桌）、chart_kit 动态数据图、分析师表演与 2× 聚焦特写'),
+    'quest': ('冒险图鉴', 'Jaycen v5 完全体 · 夜市 A 壳与账房剧场：夜市双椅主角+黑团表演、7 套暖调账房皮肤轮换、保单印章金币流、2× 特写与官方预检/QA 校验'),
 }
 LANSHU_STYLES = {
     'editorial': ('留白', '暖白纸与朱红重点，支持数据条、账单小票、印章与公式拆解'),
