@@ -616,6 +616,32 @@ def _content_brief(parsed, duration):
     return {key: brief[key].strip() for key in keys}
 
 
+def _recover_flat_boundaries(raw):
+    """Only close complete acts at an unquoted next-act boundary; never invent fields."""
+    text = raw.strip()
+    if not text.startswith('{') or len(text) > 400000:
+        return None
+    for _ in range(64):
+        try:
+            plan = json.loads(text)
+            return plan if isinstance(plan, dict) and isinstance(plan.get('acts'), list) else None
+        except json.JSONDecodeError as err:
+            i = err.pos
+            if i == len(text):
+                if not text.endswith(']}}'):
+                    return None
+                try:
+                    plan = json.loads(text + ']}')
+                except json.JSONDecodeError:
+                    return None
+                return plan if isinstance(plan, dict) and isinstance(plan.get('acts'), list) else None
+            if not re.match(r'\{\s*"from"\s*:', text[i:]) or not re.search(r'\]\s*\}\s*,\s*$', text[:i]):
+                return None
+            comma = text.rfind(',', 0, i)
+            text = text[:comma] + '}' + text[comma:]
+    return None
+
+
 def _repair_layers(app, parsed):
     from scripts.flat_runtime import normalize_layer
     problems, targets = [], []
@@ -677,6 +703,8 @@ def _request_validated_plan(app, *, validate, system_prompt, repair_layers=False
             raise ValueError('导演模型未返回分镜，请检查模型连接或额度')
         try:
             parsed = _extract_json_object(raw)
+            if repair_layers and not parsed:
+                parsed = _recover_flat_boundaries(raw)
             if not parsed:
                 raise ValueError('分镜 JSON 无效或被截断，请精简字段并覆盖完整时间轴')
             if repair_layers and not attempt:
