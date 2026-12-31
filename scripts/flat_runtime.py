@@ -941,8 +941,23 @@ def _sync_process(props, captions, start, end):
             check_motion_track(item["track"])
             if item["track"][-1][0] > round((end - times[pos]) * 1000):
                 raise ValueError("局部动作超出本幕剩余时间，请缩短动作")
-        if any(part["track"][-1][0] > round((end-times[pos])*1000) for part in item.get("parts", [])):
-            raise ValueError("部件动作超出本幕剩余时间")
+        if item.get("parts"):
+            remaining = round((end - start - round(times[pos] - start, 3))*1000)
+            parts = []
+            for number, part in enumerate(item["parts"], 1):
+                track = part["track"]
+                if track[-1][0] > remaining:
+                    if remaining < 100*(len(track)-1):
+                        raise ValueError(f"{start:g}秒幕第{len(items)+1}物件第{number}部件仅剩{remaining}毫秒，需提前锚点或减少关键帧")
+                    # Preserve all poses and their order, reserving 100 ms per interval.
+                    fitted = []
+                    for n, (ms,x,y,angle) in enumerate(track):
+                        earliest = fitted[-1][0]+100 if fitted else 0
+                        latest = remaining-100*(len(track)-1-n)
+                        fitted.append([max(earliest, min(latest, round(ms*remaining/track[-1][0]))),x,y,angle])
+                    part = {**part, "track": check_motion_track(fitted)}
+                parts.append(part)
+            item = {**item, "parts":parts}
         items.append({**item, "at": round(times[pos] - start, 3)})
     return {**props, "items": items}
 

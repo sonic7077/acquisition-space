@@ -380,3 +380,15 @@ def test_component_identity_and_parts(monkeypatch):
     broken['shots'][0]['props']['items'][0]['link_to']=1
     with pytest.raises(ValueError,match='连线'):
         require_flat_plan(broken,12)
+
+
+def test_parts_fit_remaining_speech_without_losing_poses():
+    from scripts.flat_runtime import _sync_process
+    track = [[0,0,0,0],[100,1,2,0],[3900,3,4,5],[4000,4,5,6]]
+    props = dict(items=[dict(anchor="问",parts=[dict(track=track)])])
+    out = _sync_process(props, [[2,3,"问"]],0,3)
+    assert out["items"][0]["parts"][0]["track"] == [
+        [0,0,0,0],[100,1,2,0],[900,3,4,5],[1000,4,5,6]]
+    assert track[-1][0]==4000
+    with pytest.raises(ValueError,match="仅剩"):
+        _sync_process(props, [[2.8,3,"问"]],0,3)
