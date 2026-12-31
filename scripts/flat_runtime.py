@@ -760,7 +760,55 @@ _DIRECTED_FIELDS = {
 }
 
 
-_VECTOR_PATH = re.compile(r"M(?:\s*\d{1,3}[\s,]+\d{1,3}\s*)(?:(?:[ML]\s*\d{1,3}[\s,]+\d{1,3}|Q\s*\d{1,3}(?:[\s,]+\d{1,3}){3}|Z)\s*)+")
+def normalize_layer(layer):
+    """Compile a bounded path grammar, never pass raw SVG through."""
+    from decimal import Decimal
+    if not isinstance(layer, list) or len(layer) != 2:
+        raise ValueError("需要[色名,路径]")
+    color, path = layer
+    if color not in ("ink", "teal", "gold", "coral", "white", "sky"):
+        raise ValueError("色名仅允许 ink teal gold coral white sky")
+    if not isinstance(path, str) or not 1 <= len(path) <= 1024:
+        raise ValueError("路径长度须为1至1024字符")
+    tokens = re.findall(r"[A-Za-z]|[-+]?[0-9.]+|[^ ,\t\r\n]", path)
+    if not tokens or tokens[0] not in ("M", "m"):
+        raise ValueError("路径须以M起笔")
+    x = y = sx = sy = Decimal(0)
+    out, i, cmd, drawn = [], 0, "", False
+    while i < len(tokens):
+        if tokens[i].isalpha():
+            cmd = tokens[i]
+            i += 1
+        op = cmd.upper()
+        if op == "Z":
+            out.append("Z")
+            x, y, cmd = sx, sy, ""
+            continue
+        count = {"M":2, "L":2, "H":1, "V":1, "Q":4, "C":6}.get(op)
+        if not count or i + count > len(tokens):
+            raise ValueError("仅支持M L H V Q C Z，须补齐坐标")
+        nums = tokens[i:i+count]
+        if any(not re.fullmatch(r"[-+]?(?:[0-9]{1,3}(?:\.[0-9]{1,4})?|\.[0-9]{1,4})", n) for n in nums):
+            raise ValueError("坐标缺失或含非法字符")
+        values = [Decimal(n) for n in nums]
+        i += count
+        if op in ("H", "V"):
+            values = [values[0], 0 if cmd.islower() else y] if op == "H" else [0 if cmd.islower() else x, values[0]]
+            op = "L"
+        if cmd.islower():
+            values = [v + (x if j % 2 == 0 else y) for j,v in enumerate(values)]
+        if any(v < 0 or v > 100 for v in values):
+            raise ValueError("绝对坐标超出0至100")
+        x, y = values[-2:]
+        if op == "M":
+            sx, sy, cmd = x, y, "l" if cmd == "m" else "L"
+        else:
+            drawn = True
+        out.append(op + " ".join(format(v.normalize(), "f") for v in values))
+    result = " ".join(out)
+    if not drawn or len(out) > 128 or len(result) > 1024:
+        raise ValueError("路径需有线段，展开后最多128条命令、1024字符")
+    return [color, result]
 
 
 def check_motion_track(track):
@@ -780,7 +828,7 @@ def _check_objects(props):
     items = props.get("items")
     if not isinstance(items, list) or not 2 <= len(items) <= 4:
         raise ValueError("实物动画需要2至4个有原文依据的物件")
-    for item in items:
+    for index, item in enumerate(items, 1):
         if (not isinstance(item, dict) or item.get("motion") not in ("rise", "slide", "swing", "pulse")
                 or not all(isinstance(item.get(k), str) and item[k].strip() for k in ("label", "anchor"))
                 or len(item["label"]) > 10):
@@ -790,13 +838,11 @@ def _check_objects(props):
             raise ValueError("每个物件需2至12层几何图形")
         if "track" in item:
             check_motion_track(item["track"])
-        for layer in layers:
-            if (not isinstance(layer, list) or len(layer) != 2
-                    or layer[0] not in ("ink", "teal", "gold", "coral", "white", "sky")
-                    or not isinstance(layer[1], str) or len(layer[1]) > 350
-                    or not _VECTOR_PATH.fullmatch(layer[1])
-                    or any(int(n) > 100 for n in re.findall(r"\d+", layer[1]))):
-                raise ValueError("实物图形只允许指定色名以及0至100整数坐标的绝对路径 M、L、Q、Z，每对坐标前都要写命令")
+        for n, layer in enumerate(layers):
+            try:
+                layers[n] = normalize_layer(layer)
+            except ValueError as exc:
+                raise ValueError(f"实物图形第{index}个物件第{n+1}层：{exc}") from None
 
 
 def _check_scene(stage, props):
