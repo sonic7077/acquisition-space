@@ -135,9 +135,12 @@ def test_correct_content_once_and_resume_without_duplicate_tts(tmp_path, monkeyp
         calls.append(kw)
         if len(calls) == 1:
             return '{"acts":[]}'
-        return json.dumps({"acts":[{"stage":"process_map", "from":0, "to":6,
-            "props":{"title":"手冲", "mode":"steps", "items":[
-                {"anchor":"打湿","label":"打湿滤纸"}, {"anchor":"注水","label":"缓慢注水"}]}}]})
+        assert "lecture_hall" not in kw["system_prompt"]
+        layers = [["ink","M10 20H90L50 80Z"],["sky","M30 30H70L50 60Z"]]
+        return json.dumps({"acts":[{"stage":"object_scene", "from":0, "to":6,
+            "props":{"title":"手冲","items":[
+                dict(anchor="打湿",label="打湿滤纸",motion="rise",layers=layers),
+                dict(anchor="注水",label="缓慢注水",motion="slide",layers=layers)]}}]})
     monkeypatch.setattr(media, "generate_minimax_narration", speak)
     monkeypatch.setattr(media, "llm_director_ready", lambda _: True)
     monkeypatch.setattr(director, "llm_director_ready", lambda _: True)
@@ -399,3 +402,11 @@ def test_only_complete_flat_act_boundaries_are_recoverable():
     assert [a['from'] for a in director._recover_flat_boundaries(bad)['acts']] == [0,4]
     assert director._recover_flat_boundaries(bad[:-3]) is None
     assert director._recover_flat_boundaries(bad+'<script>') is None
+
+
+def test_new_flat_jobs_reject_demo_sets_and_map_only_scripts():
+    for stage in ('service_window','money_table','lecture_hall','notice_board','night_desk','process_map'):
+        with pytest.raises(ValueError):
+            director.validate_flat_creation(dict(duration=8,shots=[{'stage':stage,'from':0,'to':8}]),'核对记录')
+    director.validate_flat_creation(dict(duration=8,shots=[
+        {'stage':'object_scene','from':0,'to':5},{'stage':'process_map','from':5,'to':8}]),'核对记录')

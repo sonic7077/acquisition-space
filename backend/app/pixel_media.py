@@ -3063,6 +3063,8 @@ def direct_video_inputs(app, work, payload, stage):
                 'calibration_of', 'calibration_feedback', 'calibration_round', 'calibration_history',
                 'calibration_focus_times',
             )}
+            if payload.get('scheme') == 'flat':
+                inputs['flat_scene_policy'] = 'drawn-scenes-1'
             signature = hashlib.sha256(json.dumps(
                 [inputs, captions, audio_duration, audio_digest], sort_keys=True, allow_nan=False,
             ).encode()).hexdigest()
@@ -3266,7 +3268,10 @@ def direct_video_inputs(app, work, payload, stage):
                 cached_plan = None
                 if resuming and flat_plan_path.is_file():
                     try:
-                        cached_plan = require_flat_plan(json.loads(flat_plan_path.read_text(encoding='utf-8')), audio_duration)
+                        from .video_director import validate_flat_creation
+                        candidate = require_flat_plan(json.loads(flat_plan_path.read_text(encoding='utf-8')), audio_duration)
+                        validate_flat_creation(candidate, payload.get('body'))
+                        cached_plan = candidate
                     except (OSError, ValueError, TypeError):
                         LOG.info('Discarding invalid flat plan for %s', work.name)
                 if not cached_plan:
