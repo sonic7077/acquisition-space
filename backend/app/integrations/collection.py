@@ -41,7 +41,14 @@ def upsert(db, kind, ip_id, owner, platform_id, payload):
         # Refresh source data while retaining local decisions and annotations.
         if kind == 'materials' and payload.get('keyword'):
             payload = {**payload, 'keywords': list(dict.fromkeys([*row.payload.get('keywords', []), payload['keyword']]))}
-        local = {k: v for k, v in row.payload.items() if k in ('status', 'intent', 'owner', 'next_followup', 'reply', 'reason', 'contactable', 'feishu_record_id', 'feishu_table_id', 'feishu_synced_at', 'manual_labels', 'demand_topics', 'demand_ips', 'enabled', 'is_own', 'tier', 'note')}
+        local = {k: v for k, v in row.payload.items() if k in ('status', 'intent', 'owner', 'next_followup', 'reply', 'reason', 'contactable', 'feishu_record_id', 'feishu_table_id', 'feishu_synced_at', 'manual_labels', 'demand_topics', 'demand_ips', 'enabled', 'is_own', 'tier', 'note', '_xhs_detail_fetched', '_xhs_ocr_detail_tried', 'ocr_status', 'ocr_text', 'ocr_pages', 'ocr_image_count', 'ocr_success_count', 'ocr_model', 'ocr_at', 'ocr_error')}
+        if kind == 'materials':
+            existing_imgs = [u for u in (row.payload.get('images') or []) if str(u or '').strip()] if isinstance(row.payload.get('images'), list) else []
+            incoming_imgs = [u for u in (payload.get('images') or []) if str(u or '').strip()] if isinstance(payload.get('images'), list) else []
+            if len(existing_imgs) > len(incoming_imgs):
+                local['images'] = existing_imgs
+                if not payload.get('cover') and existing_imgs:
+                    local['cover'] = existing_imgs[0]
         if kind == 'leads':
             local['manual_labels'] = labels(row.payload)['manual_labels']
             for k in ('content_type', 'intent'):

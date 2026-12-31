@@ -703,7 +703,14 @@ def register(app, get_db, current, audit):
         if not row or row.kind != 'materials' or (row.payload or {}).get('deleted_at'):
             raise HTTPException(404, '素材不存在')
         require_record(db, user, row)
-        _, refreshed, refresh_note = ensure_xhs_note_images(app, db, user.id, row, force_refresh=bool(refresh))
+        _, refreshed, refresh_note = ensure_xhs_note_images(
+            app,
+            db,
+            user.id,
+            row,
+            force_refresh=bool(refresh),
+            retry_single_image=True,
+        )
         row = db.get(Record, key) or row
         return _build_source_preview_response(app, db, row, refreshed=refreshed, refresh_note=refresh_note)
 

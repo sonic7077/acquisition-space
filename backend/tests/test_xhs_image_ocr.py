@@ -334,3 +334,153 @@ def test_writer_job_auto_runs_xhs_multi_image_ocr_and_caches_result(env, monkeyp
     assert vision_count == 3  # no duplicate Vision calls!
     assert len(writer_prompts) == 2
     assert '30岁夫妻+3岁娃，年度医疗险配置预算2680元' in writer_prompts[1]
+
+
+def test_xhs_source_preview_auto_hydrates_single_cover_nested_web_v3_and_upsert_preserves_images(env):
+    """Verify:
+    1. Opening `/source-preview` on a 1-cover searched XHS note auto-hydrates full carousel via fallback `web_v3/fetch_note_detail`;
+    2. Nested `items[0].note_card.image_list` with `url_multi_level` & list-shaped `data` unwrap cleanly without losing `xsec_token`;
+    3. Re-upserting the same note from search with only 1 cover NEVER overwrites the hydrated 4-image carousel;
+    4. Truly single-image notes return a clear `原帖仅含 1 张配图` confirmation message.
+    """
+    from backend.app.db import Record
+    from backend.app.integrations.collection import upsert
+
+    app, client, ip, _ = env
+    assert client.put('/api/settings', json={
+        'collection': {'enabled': True, 'base_url': 'https://api.tikhub.io', 'api_key': 'th-multi-key'},
+    }).is_success
+
+    # Seed a searched XHS material that currently only has 1 cover image stored in `images`
+    mat = client.post('/api/records/materials', json={
+        'ip_id': ip['id'],
+        'title': '卖保险客户从哪里来？6个经典方法',
+        'body': '保险拓客方式有很多，重在实践。',
+        'platform': '小红书',
+        'platform_id': '67f9b234000000001e009999',
+        'content_type': 'normal',
+        'cover': 'https://sns-img-bd.xhscdn.com/cover-1.webp',
+        'images': ['https://sns-img-bd.xhscdn.com/cover-1.webp'],
+        'status': 'pending_rewrite',
+    }).json()
+
+    # Seed a truly 1-image XHS note to verify honest confirmation message
+    mat_single = client.post('/api/records/materials', json={
+        'ip_id': ip['id'],
+        'title': '单图长文笔记',
+        'body': '正文很长但原帖只有一张封面图。',
+        'platform': '小红书',
+        'platform_id': '67f9b234000000001e008888',
+        'content_type': 'normal',
+        'cover': 'https://sns-img-bd.xhscdn.com/only-one.webp',
+        'images': ['https://sns-img-bd.xhscdn.com/only-one.webp'],
+        'status': 'pending_rewrite',
+    }).json()
+
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        # Note 1: app_v2/get_image_note_detail returns ONLY 1 cover (should NOT stop early!),
+        # then web_v3/fetch_note_detail returns nested items[0].note_card.image_list (4 images + xsec_token)
+        if '67f9b234000000001e009999' in url:
+            if 'get_image_note_detail' in url:
+                return httpx.Response(200, json={
+                    'code': 200,
+                    'data': [{
+                        'note_list': [{
+                            'id': '67f9b234000000001e009999',
+                            'type': 'normal',
+                            'title': '卖保险客户从哪里来？6个经典方法',
+                            'desc': '保险拓客方式有很多，重在实践。',
+                            'cover': {'url_default': 'https://sns-img-bd.xhscdn.com/cover-1.webp'},
+                        }],
+                    }],
+                }, request=request)
+            if 'web_v3/fetch_note_detail' in url:
+                return httpx.Response(200, json={
+                    'code': 200,
+                    'data': {
+                        'items': [{
+                            'id': '67f9b234000000001e009999',
+                            'xsec_token': 'ABc_xsec_token_v3',
+                            'note_card': {
+                                'note_id': '67f9b234000000001e009999',
+                                'title': '卖保险客户从哪里来？6个经典方法',
+                                'desc': '保险拓客方式有很多，重在实践，详见 4 张图完整拆解。',
+                                'type': 'normal',
+                                'image_list': [
+                                    {'url_default': 'https://sns-img-bd.xhscdn.com/slide-1.webp'},
+                                    {'url_multi_level': {'high': 'https://sns-img-bd.xhscdn.com/slide-2.webp'}},
+                                    {'info_list': [{'url': 'https://sns-img-bd.xhscdn.com/slide-3.webp'}]},
+                                    {'url_size_large': 'https://sns-img-bd.xhscdn.com/slide-4.webp'},
+                                ],
+                            },
+                        }],
+                    },
+                }, request=request)
+        # Note 2: both endpoints confirm only 1 image
+        if '67f9b234000000001e008888' in url:
+            return httpx.Response(200, json={
+                'code': 200,
+                'data': {
+                    'note_id': '67f9b234000000001e008888',
+                    'title': '单图长文笔记',
+                    'desc': '正文很长但原帖只有一张封面图。',
+                    'type': 'normal',
+                    'image_list': [{'url': 'https://sns-img-bd.xhscdn.com/only-one.webp'}],
+                },
+            }, request=request)
+        return httpx.Response(404, request=request)
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+
+    # 1. Opening `/source-preview` (without refresh=true!) automatically hydrates 4 slides via fallback web_v3!
+    res = client.get(f"/api/materials/{mat['id']}/source-preview")
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert len(body['images']) == 4
+    assert body['refreshed'] is True
+    assert body['has_xsec_token'] is True
+    assert 'xsec_token=ABc_xsec_token_v3' in body['source']
+    assert any('get_image_note_detail' in u for u in calls)
+    assert any('web_v3/fetch_note_detail' in u for u in calls)
+
+    # 2. Verify collection.upsert() re-search with 1 cover does NOT overwrite the 4 hydrated slides
+    with app.state.Session() as db:
+        row = db.get(Record, mat['id'])
+        assert row is not None and len(row.payload.get('images') or []) == 4
+        # Create an upsert-keyed row, hydrate 4 images on it, then upsert 1-image search result
+        u_row = upsert(db, 'materials', ip['id'], row.owner_id, '67f9b234000000001e009999', {
+            'platform': '小红书',
+            'platform_id': '67f9b234000000001e009999',
+            'title': '卖保险客户从哪里来？6个经典方法',
+            'images': [
+                'https://sns-img-bd.xhscdn.com/slide-1.webp',
+                'https://sns-img-bd.xhscdn.com/slide-2.webp',
+                'https://sns-img-bd.xhscdn.com/slide-3.webp',
+                'https://sns-img-bd.xhscdn.com/slide-4.webp',
+            ],
+            'ocr_text': '缓存OCR文本',
+            '_xhs_detail_fetched': True,
+        })
+        db.commit()
+        u_row_after = upsert(db, 'materials', ip['id'], row.owner_id, '67f9b234000000001e009999', {
+            'platform': '小红书',
+            'platform_id': '67f9b234000000001e009999',
+            'title': '卖保险客户从哪里来？6个经典方法',
+            'cover': 'https://sns-img-bd.xhscdn.com/cover-1.webp',
+            'images': ['https://sns-img-bd.xhscdn.com/cover-1.webp'],
+        })
+        db.commit()
+        assert len(u_row_after.payload['images']) == 4
+        assert u_row_after.payload['ocr_text'] == '缓存OCR文本'
+
+    # 3. Truly single-image note gives explicit confirmation message on refresh
+    res_s = client.get(f"/api/materials/{mat_single['id']}/source-preview?refresh=true")
+    assert res_s.status_code == 200, res_s.text
+    s_body = res_s.json()
+    assert len(s_body['images']) == 1
+    assert '原帖仅含 1 张配图' in s_body['refresh_note']
+

@@ -1134,8 +1134,6 @@ def extract_xhs_images(note: dict, *, limit: int = 18) -> list[str]:
     """Extract all carousel images for a Xiaohongshu note (upgraded to HTTPS, preferring webp/jpg over heif)."""
     if not isinstance(note, dict):
         return []
-    out: list[str] = []
-    seen: set[str] = set()
 
     def _pick_url_from_item(item: Any) -> str:
         if isinstance(item, str):
@@ -1146,9 +1144,16 @@ def extract_xhs_images(note: dict, *, limit: int = 18) -> list[str]:
         info_list = item.get('info_list')
         if isinstance(info_list, list):
             for info in info_list:
-                if isinstance(info, dict) and info.get('url'):
-                    cands.append(str(info['url']))
-        for k in ('url_size_large', 'url_default', 'original', 'url_pre', 'url', 'thumb_url'):
+                if isinstance(info, dict):
+                    for ik in ('url', 'url_default', 'url_pre'):
+                        if info.get(ik):
+                            cands.append(str(info[ik]))
+        multi = item.get('url_multi_level')
+        if isinstance(multi, dict):
+            for mk in ('high', 'origin', 'default', 'medium', 'low'):
+                if multi.get(mk):
+                    cands.append(str(multi[mk]))
+        for k in ('url_size_large', 'url_default', 'original', 'origin_url', 'url_pre', 'url', 'pic_url', 'thumb_url'):
             if item.get(k):
                 cands.append(str(item[k]))
         cleaned = [u for raw_u in cands if (u := upgrade_xhs_cover_url(raw_u))]
@@ -1159,22 +1164,38 @@ def extract_xhs_images(note: dict, *, limit: int = 18) -> list[str]:
                 return u
         return cleaned[0]
 
-    for list_key in ('images_list', 'image_list'):
-        imgs = note.get(list_key)
-        if isinstance(imgs, list) and imgs:
-            for entry in imgs:
-                u = _pick_url_from_item(entry)
-                if u and u not in seen:
-                    seen.add(u)
-                    out.append(u)
-                    if len(out) >= limit:
-                        return out
-            if out:
-                return out
+    # Inspect both the note itself and any nested note_card/note envelope, picking the richest list
+    search_dicts: list[dict] = [note]
+    for sub_k in ('note_card', 'note'):
+        sub_v = note.get(sub_k)
+        if isinstance(sub_v, dict) and sub_v:
+            search_dicts.append(sub_v)
+
+    best_out: list[str] = []
+    for src in search_dicts:
+        for list_key in ('images_list', 'image_list', 'images', 'image_info_list', 'pics', 'pic_list'):
+            imgs = src.get(list_key)
+            if isinstance(imgs, list) and imgs:
+                cur_out: list[str] = []
+                seen: set[str] = set()
+                for entry in imgs:
+                    u = _pick_url_from_item(entry)
+                    if u and u not in seen:
+                        seen.add(u)
+                        cur_out.append(u)
+                        if len(cur_out) >= limit:
+                            break
+                if len(cur_out) > len(best_out):
+                    best_out = cur_out
+                    if len(best_out) >= limit:
+                        return best_out
+
+    if best_out:
+        return best_out
     cov = extract_xhs_cover(note)
     if cov:
-        out.append(cov)
-    return out
+        return [cov]
+    return []
 
 
 def build_xhs_note_url(note_id: str, note: dict | None = None, raw: dict | None = None, fallback_url: str = '') -> tuple[str, str]:
@@ -1184,9 +1205,20 @@ def build_xhs_note_url(note_id: str, note: dict | None = None, raw: dict | None 
     nid = str(note_id or '').strip()
     token = ''
     xsec_source = ''
-    for obj in (raw, note):
-        if not isinstance(obj, dict):
+    extra_objs: list[dict] = []
+    for root in (raw, note):
+        if not isinstance(root, dict):
             continue
+        extra_objs.append(root)
+        for nest_k in ('items', 'note_list', 'data'):
+            nv = root.get(nest_k)
+            if isinstance(nv, dict):
+                extra_objs.append(nv)
+                if isinstance(nv.get('items'), list) and nv['items'] and isinstance(nv['items'][0], dict):
+                    extra_objs.append(nv['items'][0])
+            elif isinstance(nv, list) and nv and isinstance(nv[0], dict):
+                extra_objs.append(nv[0])
+    for obj in extra_objs:
         if not token:
             t = str(obj.get('xsec_token') or '').strip()
             if t:

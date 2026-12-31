@@ -91,11 +91,16 @@ def ensure_xhs_note_images(
     force_refresh: bool = False,
     retry_single_image: bool = False,
 ) -> tuple[list[str], bool, str]:
-    """Ensure a Xiaohongshu material has its full ordered carousel `images` list via TikHub detail API.
+    """Ensure a Xiaohongshu material has its full ordered carousel `images` list via multi-channel detail APIs.
+
+    Tries TikHub App V2 (`get_image_note_detail`), TikHub Web V3 (`fetch_note_detail` with `xsec_token`),
+    configured backup provider detail API (JustOneAPI / 302.ai), and finally `get_video_note_detail`.
+    Never stops early when the first endpoint returns <=1 image, and never shrinks an existing multi-image list.
 
     Returns `(image_urls, refreshed, note_message)`.
     """
-    from .link_import import XHS_IMAGE_DETAIL, _TikHubLinkClient, _parse_xhs_note
+    from . import backup_providers
+    from .link_import import XHS_IMAGE_DETAIL, XHS_WEB_DETAIL, _TikHubLinkClient, _parse_xhs_note
     from .transcript import XHS_DETAIL
 
     p = dict(row.payload or {})
@@ -116,39 +121,126 @@ def ensure_xhs_note_images(
     )
     if should_fetch:
         th = _TikHubLinkClient(app, db, user_id, '小红书多图详情拉取', str(p.get('title') or pid))
-        try:
-            if th.enabled:
-                fetched_mat = None
-                for ep in (XHS_IMAGE_DETAIL, XHS_DETAIL):
-                    try:
-                        data = th.request(ep, note_id=pid)
-                    except (IntegrationError, Exception):
-                        continue
-                    if isinstance(data, dict):
-                        cand_mat, _ = _parse_xhs_note(data, str(p.get('source') or ''))
-                        if cand_mat and (cand_mat.get('images') or cand_mat.get('body') or cand_mat.get('xsec_token')):
-                            fetched_mat = cand_mat
+        backup_ready, backup_provider, _ = backup_providers.backup_provider_ready(th.settings, 'xiaohongshu')
+        source_url = str(p.get('source') or '').strip()
+        xsec_tok = str(p.get('xsec_token') or '').strip()
+        is_video_note = str(p.get('content_type') or '').strip().lower() == 'video'
+
+        if not th.enabled and not backup_ready:
+            refresh_note = '管理员尚未启用采集服务，无法补拉小红书完整多图，当前展示采集时保存的封面。'
+        else:
+            best_mat: dict[str, Any] | None = None
+            best_imgs: list[str] = []
+            last_error = ''
+            any_succeeded = False
+
+            def _consider(raw_data: Any) -> bool:
+                nonlocal best_mat, best_imgs, any_succeeded
+                if not isinstance(raw_data, (dict, list)):
+                    return False
+                cand_mat, _ = _parse_xhs_note(
+                    raw_data if isinstance(raw_data, dict) else {'data': raw_data},
+                    source_url,
+                )
+                if not cand_mat:
+                    return False
+                cand_imgs = [str(u).strip() for u in (cand_mat.get('images') or []) if str(u or '').strip()]
+                if not (cand_imgs or cand_mat.get('body') or cand_mat.get('xsec_token')):
+                    return False
+                any_succeeded = True
+                if best_mat is None or len(cand_imgs) > len(best_imgs) or (
+                    len(cand_imgs) == len(best_imgs)
+                    and len(str(cand_mat.get('body') or '')) > len(str(best_mat.get('body') or ''))
+                ):
+                    best_mat = cand_mat
+                    best_imgs = cand_imgs
+                # Keep trying other channels unless we already obtained a true multi-image carousel (>=2)
+                return len(best_imgs) >= 2
+
+            try:
+                if th.enabled:
+                    tikhub_attempts: list[tuple[str, dict[str, Any]]] = [
+                        (XHS_IMAGE_DETAIL, {'note_id': pid}),
+                    ]
+                    web_params: dict[str, Any] = {'note_id': pid}
+                    if xsec_tok:
+                        web_params['xsec_token'] = xsec_tok
+                    tikhub_attempts.append((XHS_WEB_DETAIL, web_params))
+                    if is_video_note:
+                        tikhub_attempts.append((XHS_DETAIL, {'note_id': pid}))
+
+                    for ep, ep_params in tikhub_attempts:
+                        try:
+                            data = th.request(ep, **ep_params)
+                        except IntegrationError as exc:
+                            last_error = str(exc)
+                            continue
+                        except Exception as exc:
+                            last_error = f'{type(exc).__name__}'
+                            continue
+                        if _consider(data):
                             break
-                if fetched_mat:
-                    if fetched_mat.get('images'):
-                        p['images'] = [str(u).strip() for u in fetched_mat['images'] if str(u or '').strip()]
+
+                    # If image endpoints all failed completely on a non-video note, try XHS_DETAIL as last TikHub resort
+                    if not any_succeeded and not is_video_note:
+                        try:
+                            data = th.request(XHS_DETAIL, note_id=pid)
+                            _consider(data)
+                        except IntegrationError as exc:
+                            last_error = str(exc)
+                        except Exception as exc:
+                            last_error = f'{type(exc).__name__}'
+
+                # Fallback to configured backup provider (JustOneAPI / 302.ai) if still <= 1 image
+                if len(best_imgs) < 2 and backup_ready:
+                    try:
+                        b_key = app.state.secrets.decrypt(th.settings['backup_api_key_encrypted'])
+                        b_base = backup_providers.resolve_backup_base(th.settings, backup_provider)
+                        b_data = backup_providers.fetch_xhs_note_detail(
+                            th.http,
+                            backup_provider,
+                            b_base,
+                            b_key,
+                            pid,
+                            xsec_token=xsec_tok,
+                        )
+                        _consider(b_data)
+                    except IntegrationError as exc:
+                        last_error = str(exc)
+                    except Exception as exc:
+                        last_error = f'{type(exc).__name__}'
+
+                if best_mat:
+                    prev_count = len(existing_images)
+                    # Never shrink an existing multi-image gallery down to a single cover
+                    if best_imgs and (len(best_imgs) >= prev_count or prev_count <= 1):
+                        p['images'] = best_imgs
                         if not p.get('cover') and p['images']:
                             p['cover'] = p['images'][0]
-                    if fetched_mat.get('body') and len(str(fetched_mat['body'])) > len(str(p.get('body') or '')):
-                        p['body'] = fetched_mat['body']
-                    if fetched_mat.get('xsec_token'):
-                        p['xsec_token'] = fetched_mat['xsec_token']
-                        p['source'] = fetched_mat['source']
+                    if best_mat.get('body') and len(str(best_mat['body'])) > len(str(p.get('body') or '')):
+                        p['body'] = best_mat['body']
+                    if best_mat.get('xsec_token'):
+                        p['xsec_token'] = best_mat['xsec_token']
+                        p['source'] = best_mat['source']
                     p['_xhs_detail_fetched'] = True
                     if retry_single_image:
                         p['_xhs_ocr_detail_tried'] = True
                     row.payload = p
                     row.updated_at = now()
                     db.commit()
-                    refreshed = True
                     existing_images = list(p.get('images') or [])
+                    if len(existing_images) > prev_count or len(existing_images) >= 2:
+                        refreshed = True
+                        if force_refresh:
+                            refresh_note = f'已同步最新图文详情（共 {len(existing_images)} 张配图）。'
+                    else:
+                        refreshed = False
+                        refresh_note = '已核验小红书原笔记详情，该笔记原帖仅含 1 张配图（正文文字已在上方完整展示）。'
                 else:
-                    refresh_note = '小红书详情接口暂未返回额外多图，已使用采集时保存的原文与封面。'
+                    if last_error:
+                        refresh_note = f'补拉完整多图未成功（{last_error}），已保留采集时的原文与封面，可稍后重试。'
+                    else:
+                        refresh_note = '小红书详情接口暂未返回额外多图，已使用采集时保存的原文与封面。'
                     changed = False
                     if not p.get('_xhs_detail_fetched'):
                         p['_xhs_detail_fetched'] = True
@@ -159,9 +251,14 @@ def ensure_xhs_note_images(
                     if changed:
                         row.payload = p
                         db.commit()
-        except Exception:
-            refresh_note = '当前网络拉取小红书详情超时，已使用系统已保存的原文与封面。'
-        finally:
+            except Exception:
+                refresh_note = '当前网络拉取小红书详情超时，已使用系统已保存的原文与封面。'
+            finally:
+                try:
+                    th.http.close()
+                except Exception:
+                    pass
+        if not th.enabled and not backup_ready:
             try:
                 th.http.close()
             except Exception:

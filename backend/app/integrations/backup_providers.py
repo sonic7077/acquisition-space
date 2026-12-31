@@ -318,6 +318,56 @@ def _302ai_search(
     raise IntegrationError(f'302.ai 暂不支持平台 {platform}')
 
 
+def fetch_xhs_note_detail(
+    http: httpx.Client,
+    provider: str,
+    base_url: str,
+    api_key: str,
+    note_id: str,
+    *,
+    xsec_token: str = '',
+) -> dict[str, Any] | None:
+    """Fetch a single Xiaohongshu note's full detail (including all carousel images) via configured backup provider."""
+    nid = str(note_id or '').strip()
+    if not nid or not api_key:
+        return None
+    if provider == 'justoneapi':
+        headers = {'Accept': 'application/json'}
+        params: dict[str, Any] = {'token': api_key, 'noteId': nid}
+        if xsec_token:
+            params['xsecToken'] = xsec_token
+        resp = _justoneapi_get(
+            http,
+            base_url,
+            '/api/xiaohongshu/get-note-detail/v1',
+            headers=headers,
+            params=params,
+        )
+        if resp.status_code != 200:
+            raise IntegrationError(f'JustOneAPI 小红书详情返回 HTTP {resp.status_code}')
+        body = resp.json()
+        code = body.get('code')
+        if code not in (None, 0, 200):
+            _raise_justoneapi_business_error('小红书详情', code, body.get('message'))
+        data = body.get('data')
+        return data if isinstance(data, dict) else ({'data': data} if isinstance(data, list) else body)
+    if provider == '302ai':
+        headers = {'Authorization': f'Bearer {api_key}', 'Accept': 'application/json'}
+        params = {'note_id': nid}
+        if xsec_token:
+            params['xsec_token'] = xsec_token
+        resp = http.get(base_url + '/tools/xiaohongshu/app/get_note_info', headers=headers, params=params)
+        if resp.status_code != 200:
+            raise IntegrationError(f'302.ai 小红书详情返回 HTTP {resp.status_code}')
+        body = resp.json()
+        code = body.get('code')
+        if code not in (None, 0, 200):
+            raise IntegrationError(f'302.ai 小红书详情业务异常（代码 {code}）')
+        data = body.get('data')
+        return data if isinstance(data, dict) else ({'data': data} if isinstance(data, list) else body)
+    return None
+
+
 def search_backup_provider(
     http: httpx.Client,
     provider: str,

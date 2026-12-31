@@ -117,7 +117,12 @@ export default function MaterialSourceModal({
       if (res) {
         setData(res);
         if (forceRefresh) {
-          notify(res.refreshed ? '已同步最新图文详情与配图' : (res.refresh_note || '已刷新当前已保存的原文内容'));
+          notify(
+            res.refresh_note ||
+              (res.refreshed
+                ? `已同步最新图文详情（共 ${res.images.length} 张配图）`
+                : '已刷新当前已保存的原文内容'),
+          );
         }
       }
     } catch (e) {
