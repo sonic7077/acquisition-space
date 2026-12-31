@@ -142,6 +142,15 @@ def _dispose_app(app) -> None:
     state = getattr(app, 'state', None)
     if state is None:
         return
+    prep_threads = getattr(state, '_media_tree_prep_threads', None)
+    if isinstance(prep_threads, list):
+        for th in list(prep_threads):
+            try:
+                if th.is_alive():
+                    th.join(timeout=5.0)
+            except Exception:
+                pass
+        prep_threads.clear()
     credits_svc = getattr(state, 'credits', None)
     if credits_svc is not None:
         try:

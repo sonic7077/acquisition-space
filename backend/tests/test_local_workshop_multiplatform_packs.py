@@ -317,7 +317,7 @@ def test_other_packs_spec_asr_guard_and_role_aware_error_messages(monkeypatch, t
     assert packs.STANDARD_PACK_SPECS["pack-web-render"]["arch_scoped"] is False
     assert packs.STANDARD_PACK_SPECS["pack-fonts-cjk"]["arch_scoped"] is False
     assert packs.STANDARD_PACK_SPECS["pack-asr-local"]["optional_only"] is True
-    assert packs.STANDARD_PACK_SPECS["pack-asr-local"]["buildable"] is False
+    assert packs.STANDARD_PACK_SPECS["pack-asr-local"]["buildable"] is True
 
     # ai_escort must never put pack-asr-local into blocking required_packs
     sanitized = ai_escort.sanitize_escort_patch({"required_packs": ["pack-media-core", "pack-asr-local", "evil"]})

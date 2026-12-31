@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import sys
 import tarfile
+import time
 import wave
 
 import pytest
@@ -550,9 +551,19 @@ def test_skill_studio_refactor_and_unified_media_tree_flow(tmp_path: Path):
         node_data = create_node.json()["node"]
         assert node_data["execution_mode"] == "local_agent"
         assert node_data["timeline_scheme"] == "flat"
+        assert node_data["demo_status"] in ("preparing", "queued")
         assert node_data["demo_render_spec"]["width"] == 640
         assert node_data["demo_render_spec"]["height"] == 360
         assert node_data["demo_render_spec"]["fps"] == 12
+
+        # Wait for async cloud preparation to finish dispatching to thick client
+        deadline = time.monotonic() + 30.0
+        cur_node = node_data
+        while cur_node["demo_status"] == "preparing" and time.monotonic() < deadline:
+            time.sleep(0.15)
+            tree_poll = client.get(f"/api/media-studio/drafts/{draft_id}/tree?modality=video&version=1").json()
+            cur_node = next(n for n in tree_poll["nodes"] if n["node_id"] == node_data["node_id"])
+        assert cur_node["demo_status"] == "queued", cur_node.get("demo_error")
 
         # 5. Thick client executes Demo job
         assert agent.poll_once() is True
@@ -594,3 +605,749 @@ def test_video_multi_timestamp_comments_parsing_and_refine():
         {"sec": 12.5, "note": "这里画面切太快，希望多停留突出对比数字"},
         {"sec": 68.0, "note": "字体颜色可以更亮一点，并强调续保条件"},
     ]
+
+
+def test_async_timeline_node_preparing_non_blocking_and_export_guard(tmp_path: Path, monkeypatch):
+    """Verify timeline video node creation returns immediately in preparing state, blocks premature export, then dispatches."""
+    import threading
+    from backend.app.db import ExecutorNode, Record, User, now
+    from backend.app.local_workshop import media_tree as mt
+    from backend.app.main import create_app
+
+    app = create_app(tmp_path / "data")
+    ts = now()
+    node_id = "node-async-1"
+    draft_id = "draft-async-1"
+    secret = "vcat_async_test_secret_998877"
+    with app.state.Session.begin() as db:
+        admin = db.query(User).filter(User.role == "admin").first()
+        assert admin is not None
+        admin_id = admin.id
+        db.add(ExecutorNode(
+            id=node_id,
+            name="异步测试厚客户端",
+            node_scope="client_local",
+            owner_user_id=admin_id,
+            transport_mode="agent_relay",
+            secret_hash=hashlib.sha256(secret.encode()).hexdigest(),
+            status="online",
+            vcat_version="3.8.0",
+            last_heartbeat_at=ts,
+            capabilities_json={
+                "supports_local_workshop": True,
+                "local_port": 18899,
+                "platform_key": "macos_arm64",
+                "installed_packs": {"pack-media-core": {"version": "1.0.0"}, "pack-web-render": {"version": "1.0.0"}},
+            },
+        ))
+        db.add(Record(
+            id=draft_id,
+            kind="drafts",
+            owner_id=admin_id,
+            payload={
+                "title": "异步准备回归测试",
+                "cover": "异步准备回归测试",
+                "version": 1,
+                "skill": "short-video-writer",
+                "status": "approved",
+                "content": "这是一段用于测试异步准备与进度回写的口播稿件内容。",
+            },
+            created_at=ts,
+            updated_at=ts,
+        ))
+
+    started_ev = threading.Event()
+    release_ev = threading.Event()
+
+    def _fake_prepare(
+        app_arg,
+        db_arg,
+        user_arg,
+        *,
+        job_id,
+        scheme,
+        title,
+        body,
+        style_overlay,
+        render_spec,
+        node_info,
+        existing_timeline_bundle=None,
+        rebuild_storyboard=False,
+        progress_cb=None,
+    ):
+        if callable(progress_cb):
+            progress_cb("narrating", 35, "测试阶段：配音合成中")
+        started_ev.set()
+        release_ev.wait(timeout=5.0)
+        plan = {
+            "protocol_version": "v2",
+            "job_id": job_id,
+            "skill_id": f"workshop-timeline-video-{scheme}",
+            "pack_requirements": {},
+            "optional_packs": [],
+            "steps": [{"step_id": "render_video", "op": "render.timeline_video", "params": {"engine": scheme}}],
+        }
+        return plan, [], {"engine": scheme, "entry_html": "index.html", "bundle_job_id": job_id}
+
+    monkeypatch.setattr(mt, "_prepare_media_tree_timeline_plan", _fake_prepare)
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "admin", "password": "admin"}).status_code == 200
+        t0 = time.monotonic()
+        res = client.post(
+            f"/api/media-studio/drafts/{draft_id}/nodes",
+            json={"modality": "video", "draft_version": 1, "skill_id": "workshop-timeline-markmap"},
+        )
+        elapsed = time.monotonic() - t0
+        assert res.status_code == 200, res.text
+        assert elapsed < 2.0
+        node_data = res.json()["node"]
+        assert node_data["demo_status"] == "preparing"
+        assert node_data["timeline_scheme"] == "markmap"
+
+        assert started_ev.wait(timeout=3.0)
+        # Export must be rejected with 409 while still preparing
+        exp_premature = client.post(
+            f"/api/media-studio/nodes/{node_data['node_id']}/export-finals",
+            json={"preset_ids": ["channels_landscape_1080p"]},
+        )
+        assert exp_premature.status_code == 409
+
+        # Release background preparation -> node transitions to queued with demo_job_id
+        release_ev.set()
+        deadline = time.monotonic() + 5.0
+        cur = node_data
+        while cur["demo_status"] == "preparing" and time.monotonic() < deadline:
+            time.sleep(0.05)
+            tree = client.get(f"/api/media-studio/drafts/{draft_id}/tree?modality=video&version=1").json()
+            cur = next(n for n in tree["nodes"] if n["node_id"] == node_data["node_id"])
+        assert cur["demo_status"] == "queued"
+        assert cur["demo_job_id"]
+        assert cur["execution_mode"] == "local_agent"
+
+
+def test_heartbeat_liveness_and_local_queue_time_fields(tmp_path: Path):
+    """Verify 180s heartbeat tolerance, active-lease liveness, fast_keepalive heartbeat, and queue started_at/eta/finish fields."""
+    from datetime import datetime, timedelta, timezone
+    from executor import vcat_agent
+    from backend.app.db import AgentCommand, ExecutorNode, Record, User, now
+    from backend.app.local_workshop.service import list_workshop_nodes
+    from backend.app.main import create_app
+
+    app = create_app(tmp_path / "data")
+    node_id = "node-hb-queue-1"
+    secret = "vcat_hb_queue_secret_445566"
+    stale_150s = (datetime.now(timezone.utc) - timedelta(seconds=150)).isoformat()
+    stale_240s = (datetime.now(timezone.utc) - timedelta(seconds=240)).isoformat()
+    future_lease = (datetime.now(timezone.utc) + timedelta(minutes=8)).isoformat()
+    started_iso = (datetime.now(timezone.utc) - timedelta(seconds=42)).isoformat()
+    action_id = "workshop-ws-queue-time-1"
+
+    with app.state.Session.begin() as db:
+        admin = db.query(User).filter(User.role == "admin").first()
+        assert admin is not None
+        admin_id = admin.id
+        db.add(ExecutorNode(
+            id=node_id,
+            name="心跳保活验证节点",
+            node_scope="client_local",
+            owner_user_id=admin_id,
+            transport_mode="agent_relay",
+            secret_hash=hashlib.sha256(secret.encode()).hexdigest(),
+            status="online",
+            vcat_version="3.8.0",
+            last_heartbeat_at=stale_150s,
+            capabilities_json={"supports_local_workshop": True, "local_port": 18899},
+        ))
+        # 150s heartbeat age is within the 180s window -> still workshop_ready
+        nodes_150 = list_workshop_nodes(db, user=admin)
+        assert nodes_150 and nodes_150[0]["workshop_ready"] is True
+
+        # Even if heartbeat is 240s old, an active leased command keeps the node reachable
+        n_row = db.get(ExecutorNode, node_id)
+        assert n_row is not None
+        n_row.last_heartbeat_at = stale_240s
+        db.add(AgentCommand(
+            id="cmd-queue-time-1",
+            node_id=node_id,
+            action_id=action_id,
+            tool_name="skill_plan_run",
+            arguments_json={},
+            media_refs_json=[],
+            lane="skill_exec",
+            status="leased",
+            lease_until=future_lease,
+            created_at=started_iso,
+            updated_at=started_iso,
+        ))
+        db.add(Record(
+            id="ws-queue-time-1",
+            kind="workshop_jobs",
+            owner_id=admin_id,
+            payload={
+                "job_id": "ws-queue-time-1",
+                "action_id": action_id,
+                "command_id": "cmd-queue-time-1",
+                "skill_id": "workshop-timeline-markmap",
+                "skill_name": "思维导图视频",
+                "execution_mode": "client_hybrid",
+                "node_id": node_id,
+                "node_name": "心跳保活验证节点",
+                "status": "queued",
+                "stage": "queued",
+                "percent": 10,
+                "title": "队列时间展示测试",
+                "render_tier": "demo",
+                "render_spec": {"preset_label": "快速小样"},
+                "created_by": admin_id,
+                "created_at": started_iso,
+            },
+            created_at=started_iso,
+            updated_at=started_iso,
+        ))
+        db.flush()
+        nodes_leased = list_workshop_nodes(db, user=admin)
+        assert nodes_leased and nodes_leased[0]["workshop_ready"] is True
+        assert nodes_leased[0]["has_active_lease"] is True
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "admin", "password": "admin"}).status_code == 200
+        # Report progress via agent helper (auto-extracts eta_seconds from message)
+        agent = vcat_agent.VcatAgentRunner(
+            server_url="http://testserver",
+            mcp_url="http://127.0.0.1:19999/mcp",
+            mcp_token="",
+            state_dir=tmp_path / "agent_state_hb",
+            node_secret=secret,
+            node_id=node_id,
+            node_name="心跳保活验证节点",
+            local_port=18955,
+            server_http_client=client,
+        )
+        agent._report_progress(
+            action_id,
+            "rendering",
+            message="本机渲染 300/1000 帧（25.0 fps · 预计剩余 95s）",
+            percent=57,
+            extend_lease_sec=600,
+        )
+        # Fast keepalive heartbeat succeeds cleanly without blocking on account snapshot
+        hb_res = agent.heartbeat_once(fast_keepalive=True)
+        assert hb_res["ok"] is True
+
+        q = client.get("/api/admin/local-workshop/queue").json()
+        assert q.get("server_now")
+        assert len(q["running"]) == 1
+        item = q["running"][0]
+        assert item["job_id"] == "ws-queue-time-1"
+        assert item["started_at"] is not None
+        assert item["elapsed_sec"] is not None and item["elapsed_sec"] >= 0
+        assert item["eta_seconds"] is not None and 80 <= item["eta_seconds"] <= 96
+        assert item["estimated_finish_at"] is not None
+
+
+def test_pack_audio_assets_and_web_render_v12_build(tmp_path: Path):
+    """Verify pack-audio-assets (noarch), pack-web-render@1.2.0, and pack-asr-local buildable spec."""
+    from backend.app.local_workshop.packs import (
+        _build_audio_assets,
+        _build_web_render,
+        build_markmap_timeline_browser_js,
+    )
+
+    assert "pack-audio-assets" in STANDARD_PACK_SPECS
+    assert STANDARD_PACK_SPECS["pack-audio-assets"]["arch_scoped"] is False
+    assert STANDARD_PACK_SPECS["pack-audio-assets"]["buildable"] is True
+    assert STANDARD_PACK_SPECS["pack-web-render"]["default_version"] == "1.2.0"
+    assert STANDARD_PACK_SPECS["pack-asr-local"]["buildable"] is True
+
+    browser_js = build_markmap_timeline_browser_js()
+    assert "window.__buildMarkmapTimeline" in browser_js
+    assert "fs.readFileSync" not in browser_js
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    catalog = load_pack_catalog(data_dir)
+
+    st_aud, info_aud = _build_audio_assets(data_dir, catalog, force=True)
+    assert st_aud == "built"
+    assert isinstance(info_aud, dict)
+    aud_art = catalog["packs"]["pack-audio-assets"]["artifacts"]["noarch"]
+    aud_archive = data_dir / "plugin-packs" / aud_art["relative_path"]
+    assert aud_archive.is_file()
+    with tarfile.open(aud_archive, "r:gz") as tf:
+        names = set(tf.getnames())
+        assert "manifest.json" in names
+        assert "bgm/relax_science.m4a" in names
+        assert "sfx/render_sfx.py" in names
+        assert any(n.startswith("sfx/synth/") and n.endswith(".py") for n in names)
+
+    st_wr, _ = _build_web_render(data_dir, catalog, force=True)
+    assert st_wr == "built"
+    wr_art = catalog["packs"]["pack-web-render"]["artifacts"]["noarch"]
+    assert wr_art["version"] == "1.2.0"
+    wr_archive = data_dir / "plugin-packs" / wr_art["relative_path"]
+    with tarfile.open(wr_archive, "r:gz") as tf:
+        names = set(tf.getnames())
+        assert "markmap/build_timeline_browser.js" in names
+        assert "markmap/player_core.js" in names
+        manifest = json.loads(tf.extractfile("manifest.json").read().decode("utf-8"))
+        assert manifest["entries"]["markmap_build_timeline_js"] == "markmap/build_timeline_browser.js"
+        assert manifest["entries"]["markmap_player_core_js"] == "markmap/player_core.js"
+
+
+def test_client_preprocess_capability_negotiation_and_backward_compat(tmp_path: Path):
+    """Verify new clients get lightweight client_preprocess bundles while legacy clients get pre-mixed bundles."""
+    from backend.app.local_workshop.timeline_bundler import (
+        client_supports_preprocess,
+        prepare_timeline_bundle,
+    )
+
+    state_dir = tmp_path / "agent-state"
+    pm = sr.PluginManager(state_dir)
+    caps = sr.detect_host_capabilities(state_dir, pm)
+    assert set(caps["timeline_client_preprocess"]) >= {
+        "flat_audio",
+        "lanshu_asr",
+        "lanshu_audio",
+        "markmap_measure",
+        "markmap_audio",
+    }
+    assert isinstance(caps["asr_local_ready"], bool)
+    assert client_supports_preprocess(caps, "flat_audio") is True
+    assert client_supports_preprocess({}, "flat_audio") is False
+
+    # 1. New client -> client_preprocess=True (skips cloud SFX/mix, includes audio_spec.json + narration.m4a)
+    work_new = tmp_path / "flat-new"
+    work_new.mkdir(parents=True)
+    _make_silent_wav(work_new / "narration.wav", duration_sec=3.0)
+    (work_new / "captions.json").write_text(json.dumps([[0.0, 3.0, "能力协商测试：新客户端轻量打包"]]), encoding="utf-8")
+    spec = {"title": "能力协商测试", "body": "能力协商测试：新客户端轻量打包。", "prompt": ""}
+    new_bundle = prepare_timeline_bundle("flat", work_new, spec, node_info=caps)
+    assert new_bundle["client_preprocess"] is True
+    assert Path(new_bundle["audio_file"]).name == "narration.m4a"
+    with tarfile.open(new_bundle["bundle_archive"], "r:gz") as tf:
+        names = set(tf.getnames())
+        assert "audio_spec.json" in names
+        audio_spec = json.loads(tf.extractfile("audio_spec.json").read().decode("utf-8"))
+        assert audio_spec["engine"] == "flat"
+        assert audio_spec["enable_bgm"] is True
+
+    # Dispatch payload requests pack-audio-assets for flat client_preprocess
+    data_dir = tmp_path / "server-data"
+    data_dir.mkdir()
+    dispatch_new = build_timeline_dispatch_payload(
+        data_dir=data_dir,
+        job_id="job-flat-cp",
+        bundle_info=new_bundle,
+        node_info={
+            **caps,
+            "installed_packs": {"pack-media-core": {"version": "1.0.0"}, "pack-web-render": {"version": "1.2.0"}},
+            "system_browsers": [{"kind": "chrome", "eligible": True, "major": 135}],
+        },
+        generate_covers=False,
+        upload_to_server=False,
+    )
+    assert "pack-audio-assets" in dispatch_new["plan"]["optional_packs"]
+    assert any(p["pack_id"] == "pack-audio-assets" for p in dispatch_new["ensure_packs"])
+
+    # 2. Legacy client -> client_preprocess=False (pre-mixed mix.m4a, no audio_spec.json)
+    work_old = tmp_path / "flat-old"
+    work_old.mkdir(parents=True)
+    _make_silent_wav(work_old / "narration.wav", duration_sec=3.0)
+    (work_old / "captions.json").write_text(json.dumps([[0.0, 3.0, "旧客户端兼容测试"]]), encoding="utf-8")
+    old_bundle = prepare_timeline_bundle("flat", work_old, spec, node_info={})
+    assert old_bundle["client_preprocess"] is False
+    assert Path(old_bundle["audio_file"]).name == "mix.m4a"
+    with tarfile.open(old_bundle["bundle_archive"], "r:gz") as tf:
+        assert "audio_spec.json" not in set(tf.getnames())
+
+
+def test_flat_client_preprocess_real_cdp_mix_and_render(tmp_path: Path):
+    """End-to-end client-side Flat SFX synthesis + 3-track BGM ducking mix + Chrome CDP render."""
+    from backend.app.local_workshop.packs import _build_audio_assets
+
+    state_dir = tmp_path / "agent-state"
+    pm = sr.PluginManager(state_dir)
+    assets = sr.LocalAssetRegistry(state_dir)
+    runner = sr.SkillRunner(state_dir, pm, assets)
+    if runner._select_render_browser(min_major=120) is None:
+        pytest.skip("当前环境未检测到可用 Chrome/Edge (>=120)")
+    try:
+        runner._resolve_ffmpeg_for_timeline()
+    except RuntimeError:
+        pytest.skip("当前环境未检测到 FFmpeg")
+
+    # Build & install pack-audio-assets into client PluginManager
+    srv_data = tmp_path / "srv-data"
+    srv_data.mkdir()
+    catalog = load_pack_catalog(srv_data)
+    st_aud, _ = _build_audio_assets(srv_data, catalog, force=True)
+    assert st_aud == "built"
+    art = catalog["packs"]["pack-audio-assets"]["artifacts"]["noarch"]
+    archive_bytes = (srv_data / "plugin-packs" / art["relative_path"]).read_bytes()
+
+    class _FakeResp:
+        status_code = 200
+        headers = {"Content-Length": str(len(archive_bytes))}
+
+        def iter_bytes(self, chunk_size=65536):
+            yield archive_bytes
+
+    pm.install_pack(
+        pack_id="pack-audio-assets",
+        version=art["version"],
+        download_path="/fake",
+        expected_sha256=art["sha256"],
+        download_fn=lambda *a: _FakeResp(),
+    )
+
+    work = tmp_path / "flat-cp-real"
+    work.mkdir(parents=True)
+    _make_silent_wav(work / "narration.wav", duration_sec=3.0)
+    (work / "captions.json").write_text(
+        json.dumps([[0.0, 1.5, "本机合成拟真音效测试"], [1.5, 3.0, "背景音乐自动闪避混音"]]),
+        encoding="utf-8",
+    )
+    bundle_info = prepare_flat_bundle(
+        work,
+        {"title": "客户端混音实测", "body": "本机合成拟真音效测试，背景音乐自动闪避混音。", "prompt": ""},
+        client_preprocess=True,
+    )
+    assert bundle_info["client_preprocess"] is True
+    assert Path(bundle_info["audio_file"]).name == "narration.m4a"
+
+    plan = {
+        "protocol_version": "v2",
+        "job_id": "flat-cp-cdp",
+        "pack_requirements": {},
+        "steps": [
+            {
+                "step_id": "render_video",
+                "op": "render.timeline_video",
+                "params": {
+                    "engine": "flat",
+                    "render_tier": "demo",
+                    "bundle_archive": str(bundle_info["bundle_archive"]),
+                    "audio_file": str(bundle_info["audio_file"]),
+                    "entry_html": "index.html",
+                    "width": 640,
+                    "height": 360,
+                    "fps": 12,
+                    "max_frames": 8,
+                    "covers": {"enabled": False},
+                },
+            }
+        ],
+    }
+    res = runner.run_plan(
+        job_id="flat-cp-cdp",
+        plan=plan,
+        ensure_packs=[],
+        download_pack_fn=lambda *a, **k: None,
+        progress_cb=lambda *a: None,
+    )
+    assert res["metrics"]["client_preprocessed"] is True
+    assert res["metrics"]["audio_mixed_on_client"] is True
+    assert res["metrics"]["frame_count"] == 8
+    vid = next(o for o in res["outputs"] if o.get("role") == "video")
+    assert Path(vid["local_path"]).stat().st_size > 2048
+
+
+def test_lanshu_client_preprocess_whisper_alignment_and_cdp_seek_fix(tmp_path: Path):
+    """Verify whisper.cpp JSON parsing, client Lanshu word alignment + sound_bed mix, and GSAP circular seek_template CDP fix."""
+    # 1. Unit test whisper.cpp -ojf & -oj JSON parsing
+    ojf_words = sr._parse_whisper_cpp_json({
+        "transcription": [
+            {
+                "tokens": [
+                    {"text": "[_BEG_]", "offsets": {"from": 0, "to": 0}},
+                    {"text": "保险", "offsets": {"from": 100, "to": 450}},
+                    {"text": "收入", "offsets": {"from": 460, "to": 820}},
+                    {"text": "结构", "offsets": {"from": 850, "to": 1200}},
+                ]
+            }
+        ]
+    })
+    assert ojf_words == [[0.1, 0.45, "保险"], [0.46, 0.82, "收入"], [0.85, 1.2, "结构"]]
+
+    oj_words = sr._parse_whisper_cpp_json({
+        "transcription": [
+            {"timestamps": {"from": "00:00:00,200", "to": "00:00:01,000"}, "text": "核心原则"}
+        ]
+    })
+    assert len(oj_words) == 4
+    assert oj_words[0][0] == 0.2 and oj_words[-1][1] == 1.0
+
+    # 2. Full client preprocessing + real Chrome CDP render with circular GSAP-like timeline.time() return value
+    state_dir = tmp_path / "agent-state"
+    pm = sr.PluginManager(state_dir)
+    assets = sr.LocalAssetRegistry(state_dir)
+    runner = sr.SkillRunner(state_dir, pm, assets)
+    if runner._select_render_browser(min_major=120) is None:
+        pytest.skip("当前环境未检测到可用 Chrome/Edge (>=120)")
+    try:
+        runner._resolve_ffmpeg_for_timeline()
+    except RuntimeError:
+        pytest.skip("当前环境未检测到 FFmpeg")
+
+    # Install a synthetic pack-asr-local with a mock whisper_cli outputting -ojf JSON
+    fake_asr_dir = state_dir / "plugins" / "pack-asr-local" / "1.0.0"
+    (fake_asr_dir / "bin").mkdir(parents=True)
+    (fake_asr_dir / "models").mkdir(parents=True)
+    fake_model = fake_asr_dir / "models" / "ggml-tiny.bin"
+    fake_model.write_bytes(b"GGMLFAKE" * 32)
+    fake_cli = fake_asr_dir / "bin" / "whisper-cli"
+    fake_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "out_prefix = args[args.index('-of') + 1]\n"
+        "payload = {'transcription': [{'tokens': ["
+        "{'text': '[_BEG_]', 'offsets': {'from': 0, 'to': 0}},"
+        "{'text': '同样', 'offsets': {'from': 120, 'to': 380}},"
+        "{'text': '卖保险', 'offsets': {'from': 410, 'to': 880}},"
+        "{'text': '收入', 'offsets': {'from': 920, 'to': 1320}},"
+        "{'text': '差在哪', 'offsets': {'from': 1350, 'to': 1850}}"
+        "]}]}\n"
+        "with open(out_prefix + '.json', 'w', encoding='utf-8') as f:\n"
+        "    json.dump(payload, f, ensure_ascii=False)\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(0o755)
+    (fake_asr_dir / "manifest.json").write_text(
+        json.dumps({
+            "pack_id": "pack-asr-local",
+            "version": "1.0.0",
+            "entries": {"whisper_cli": "bin/whisper-cli", "model": "models/ggml-tiny.bin"},
+        }),
+        encoding="utf-8",
+    )
+    ledger = pm._load_ledger()
+    ledger.setdefault("packs", {}).setdefault("pack-asr-local", {})["1.0.0"] = {
+        "version": "1.0.0",
+        "dir": str(fake_asr_dir),
+        "sha256": "fake",
+        "entries": {"whisper_cli": "bin/whisper-cli", "model": "models/ggml-tiny.bin"},
+    }
+    pm._save_ledger(ledger)
+
+    # Create a minimal lanshu bundle whose window.__timelines.main.time(t) returns a circular object (like GSAP Timeline!)
+    bundle_dir = tmp_path / "lanshu-bundle"
+    (bundle_dir / "lib").mkdir(parents=True)
+    story = {
+        "title": "蓝书端侧高精度对齐测试",
+        "duration": 2.0,
+        "chapters": [{"n": 1, "key": "part-1", "title": "开篇", "start": 0.0, "end": 2.0}],
+        "lines": [
+            {
+                "i": 1,
+                "text": "同样卖保险收入差在哪",
+                "start": 0.0,
+                "end": 1.9,
+                "words": sr._lanshu_words_at("同样卖保险收入差在哪", 0.0, 1.9),
+                "visual": {"layout": "hero", "cue_at": 0.2},
+            }
+        ],
+    }
+    (bundle_dir / "lib" / "story.js").write_text(f"window.STORY = {json.dumps(story)};\n", encoding="utf-8")
+    (bundle_dir / "lanshu_preprocess.json").write_text(
+        json.dumps({
+            "engine": "lanshu",
+            "style": "editorial",
+            "kit": "v1-editorial",
+            "duration_sec": 2.0,
+            "enable_word_alignment": True,
+            "options": {"music": True},
+            "persona": None,
+            "beats": [],
+            "story": story,
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (bundle_dir / "index.html").write_text(
+        """<!doctype html><html><body style="margin:0;background:#16202a;color:#fff;font-size:48px;display:flex;align-items:center;justify-content:center;width:1920px;height:1080px;">
+        <div id="stage">INIT</div>
+        <script src="lib/story.js"></script>
+        <script>
+        const tl = { _t: 0, duration() { return 2.0; }, time(t) { this._t = t; document.getElementById('stage').textContent = 'T=' + t.toFixed(2) + ' W0=' + (window.STORY.lines[0].words[0][1]); return this; } };
+        tl.self = tl; // Circular reference that previously broke CDP Runtime.evaluate returnByValue!
+        window.__timelines = { main: tl };
+        </script></body></html>""",
+        encoding="utf-8",
+    )
+    voice_wav = _make_silent_wav(tmp_path / "lanshu_voice.wav", duration_sec=2.0)
+
+    plan = {
+        "protocol_version": "v2",
+        "job_id": "lanshu-cp-cdp",
+        "pack_requirements": {},
+        "steps": [
+            {
+                "step_id": "render_video",
+                "op": "render.timeline_video",
+                "params": {
+                    "engine": "lanshu",
+                    "render_tier": "demo",
+                    "bundle_dir": str(bundle_dir),
+                    "audio_file": str(voice_wav),
+                    "entry_html": "index.html",
+                    "width": 640,
+                    "height": 360,
+                    "fps": 12,
+                    "max_frames": 8,
+                    "covers": {"enabled": False},
+                },
+            }
+        ],
+    }
+    res = runner.run_plan(
+        job_id="lanshu-cp-cdp",
+        plan=plan,
+        ensure_packs=[],
+        download_pack_fn=lambda *a, **k: None,
+        progress_cb=lambda *a: None,
+    )
+    assert res["metrics"]["client_preprocessed"] is True
+    assert res["metrics"]["audio_mixed_on_client"] is True
+    assert res["metrics"]["word_alignment"] == "client_whisper_cpp_word_alignment"
+    assert res["metrics"]["frame_count"] == 8
+    # Confirm lib/story.js was updated with whisper word timestamps (first word at 0.12s instead of 0.0s!)
+    updated_story_js = (bundle_dir / "lib" / "story.js").read_text(encoding="utf-8")
+    assert "0.12" in updated_story_js
+    vid = next(o for o in res["outputs"] if o.get("role") == "video")
+    assert Path(vid["local_path"]).stat().st_size > 2048
+
+
+def test_markmap_client_preprocess_cdp_measure_v8_timeline_and_render(tmp_path: Path):
+    """Verify client-side Markmap Chrome CDP measure + Python storyboard + Chrome V8 build_timeline + player assembly + render."""
+    from backend.app.local_workshop.packs import build_markmap_timeline_browser_js
+
+    state_dir = tmp_path / "agent-state"
+    pm = sr.PluginManager(state_dir)
+    assets = sr.LocalAssetRegistry(state_dir)
+    runner = sr.SkillRunner(state_dir, pm, assets)
+    if runner._select_render_browser(min_major=120) is None:
+        pytest.skip("当前环境未检测到可用 Chrome/Edge (>=120)")
+    try:
+        runner._resolve_ffmpeg_for_timeline()
+    except RuntimeError:
+        pytest.skip("当前环境未检测到 FFmpeg")
+
+    # Build a synthetic mindmap.html with a real <markmap-view> shadowRoot SVG matching @markmap/cli cards DOM
+    bundle_dir = tmp_path / "mm-client-bundle"
+    bundle_dir.mkdir(parents=True)
+    outline_md = "---\ntitle: 测试导图\n---\n# 家庭医疗险三步选法\n## 第一看续保\n- 保证续保20年\n## 第二看外购药\n- 写进主险条款\n"
+    (bundle_dir / "outline.md").write_text(outline_md, encoding="utf-8")
+    (bundle_dir / "fonts.css").write_text("", encoding="utf-8")
+    (bundle_dir / "build_timeline_browser.js").write_text(build_markmap_timeline_browser_js(), encoding="utf-8")
+    (bundle_dir / "player_core.js").write_text(
+        "window.__duration = (window.__TIMELINE__ && window.__TIMELINE__.meta && window.__TIMELINE__.meta.videoDuration) || 3.0;\n"
+        "window.__seek = function(t) { document.body.dataset.t = String(t); };\n"
+        "window.__ready = true;\n",
+        encoding="utf-8",
+    )
+    (bundle_dir / "markmap_preprocess.json").write_text(
+        json.dumps({
+            "engine": "markmap",
+            "timing": {
+                "total": 4.0,
+                "sentences": [
+                    {
+                        "text": "家庭医疗险先看保证续保20年，再看外购药是否写进主险条款。",
+                        "start": 0.0,
+                        "end": 4.0,
+                        "clauses": [
+                            {"text": "家庭医疗险先看保证续保20年", "start": 0.0, "end": 2.0},
+                            {"text": "再看外购药是否写进主险条款", "start": 2.0, "end": 4.0},
+                        ],
+                    }
+                ],
+            },
+            "ai_plan": None,
+            "owner_persona": {"name": "测试顾问", "industry": "保险规划"},
+            "large_captions": False,
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (bundle_dir / "mindmap.html").write_text(
+        """<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;background:#faf8f4;">
+        <markmap-view></markmap-view>
+        <script>
+        (function(){
+          const mv = document.querySelector('markmap-view');
+          const sr = mv.attachShadow({ mode: 'open' });
+          const ns = 'http://www.w3.org/2000/svg';
+          const svg = document.createElementNS(ns, 'svg');
+          svg.setAttribute('width', '1920');
+          svg.setAttribute('height', '1080');
+          const topG = document.createElementNS(ns, 'g');
+          topG.setAttribute('transform', 'translate(0,0) scale(1)');
+          const items = [
+            ['n0', '家庭医疗险三步选法', 80, 460],
+            ['n1', '第一看续保', 420, 320],
+            ['n2', '保证续保20年', 740, 320],
+            ['n3', '第二看外购药', 420, 580],
+            ['n4', '写进主险条款', 740, 580],
+          ];
+          items.forEach(([id, txt, x, y]) => {
+            const g = document.createElementNS(ns, 'g');
+            g.setAttribute('data-node-id', id);
+            g.setAttribute('transform', `matrix(1 0 0 1 ${x} ${y})`);
+            const r = document.createElementNS(ns, 'rect');
+            r.setAttribute('x', '0'); r.setAttribute('y', '-24'); r.setAttribute('width', '240'); r.setAttribute('height', '48');
+            r.setAttribute('fill', '#fff'); r.setAttribute('stroke', '#333');
+            const t = document.createElementNS(ns, 'text');
+            t.setAttribute('x', '16'); t.setAttribute('y', '6'); t.setAttribute('font-size', '22');
+            t.textContent = txt;
+            g.appendChild(r); g.appendChild(t);
+            topG.appendChild(g);
+          });
+          svg.appendChild(topG);
+          sr.appendChild(svg);
+        })();
+        </script></body></html>""",
+        encoding="utf-8",
+    )
+    voice_wav = _make_silent_wav(tmp_path / "mm_voice.wav", duration_sec=4.0)
+
+    plan = {
+        "protocol_version": "v2",
+        "job_id": "mm-cp-cdp",
+        "pack_requirements": {},
+        "steps": [
+            {
+                "step_id": "render_video",
+                "op": "render.timeline_video",
+                "params": {
+                    "engine": "markmap",
+                    "render_tier": "demo",
+                    "bundle_dir": str(bundle_dir),
+                    "audio_file": str(voice_wav),
+                    "entry_html": "player.html",
+                    "width": 640,
+                    "height": 360,
+                    "fps": 12,
+                    "max_frames": 8,
+                    "covers": {"enabled": False},
+                },
+            }
+        ],
+    }
+    res = runner.run_plan(
+        job_id="mm-cp-cdp",
+        plan=plan,
+        ensure_packs=[],
+        download_pack_fn=lambda *a, **k: None,
+        progress_cb=lambda *a: None,
+    )
+    assert res["metrics"]["client_preprocessed"] is True
+    assert res["metrics"]["audio_mixed_on_client"] is True
+    assert res["metrics"]["frame_count"] == 8
+    player_html = bundle_dir / "player.html"
+    assert player_html.is_file()
+    html_text = player_html.read_text(encoding="utf-8")
+    assert "window.__LAYOUT__" in html_text
+    assert "window.__TIMELINE__" in html_text
+    assert "保证续保20年" in html_text
+    vid = next(o for o in res["outputs"] if o.get("role") == "video")
+    assert Path(vid["local_path"]).stat().st_size > 2048

@@ -53,7 +53,8 @@ LOG = logging.getLogger(__name__)
 
 JOB_KIND = "workshop_jobs"
 OUTPUT_KIND = "workshop_outputs"
-HEARTBEAT_ONLINE_WINDOW_SEC = 90.0
+HEARTBEAT_ONLINE_WINDOW_SEC = 180.0
+_ETA_FROM_DETAIL_RE = re.compile(r"预计剩余\s*(\d+)\s*s")
 
 
 def _iso_age_seconds(ts: str | None) -> float | None:
@@ -68,21 +69,31 @@ def _iso_age_seconds(ts: str | None) -> float | None:
         return None
 
 
-def serialize_workshop_node(node: ExecutorNode) -> dict[str, Any]:
+def serialize_workshop_node(
+    node: ExecutorNode,
+    *,
+    active_poll: bool = False,
+    has_active_lease: bool = False,
+) -> dict[str, Any]:
     caps = dict(node.capabilities_json or {})
     age_sec = _iso_age_seconds(node.last_heartbeat_at)
     is_reachable = (
         node.status != "revoked"
-        and age_sec is not None
-        and age_sec <= HEARTBEAT_ONLINE_WINDOW_SEC
+        and (
+            active_poll
+            or has_active_lease
+            or (age_sec is not None and age_sec <= HEARTBEAT_ONLINE_WINDOW_SEC)
+        )
     )
     installed_packs = caps.get("installed_packs") if isinstance(caps.get("installed_packs"), dict) else {}
     return {
         "id": node.id,
         "name": node.name,
-        "status": node.status,
+        "status": "online" if (is_reachable and node.status == "offline") else node.status,
         "workshop_ready": bool(is_reachable and caps.get("supports_local_workshop")),
         "reachable": is_reachable,
+        "active_poll": bool(active_poll),
+        "has_active_lease": bool(has_active_lease),
         "heartbeat_age_sec": round(age_sec, 1) if age_sec is not None else None,
         "agent_version": caps.get("agent_version") or "",
         "os_platform": caps.get("os_platform") or "",
@@ -101,14 +112,30 @@ def serialize_workshop_node(node: ExecutorNode) -> dict[str, Any]:
     }
 
 
-def list_workshop_nodes(db, user: User | None = None) -> list[dict[str, Any]]:
+def list_workshop_nodes(db, user: User | None = None, *, relay_bus=None) -> list[dict[str, Any]]:
     q = select(ExecutorNode).where(ExecutorNode.status != "revoked")
     if user is not None and user.role != "admin":
         q = q.where((ExecutorNode.owner_user_id == user.id) | (ExecutorNode.owner_user_id.is_(None)))
     rows = db.scalars(
         q.order_by(ExecutorNode.last_heartbeat_at.desc(), ExecutorNode.created_at.desc())
     ).all()
-    items = [serialize_workshop_node(n) for n in rows]
+    now_iso = now()
+    leased_node_ids = set(
+        db.scalars(
+            select(AgentCommand.node_id).where(
+                AgentCommand.status == "leased",
+                (AgentCommand.lease_until.is_(None)) | (AgentCommand.lease_until >= now_iso),
+            )
+        ).all()
+    )
+    items = [
+        serialize_workshop_node(
+            n,
+            active_poll=bool(relay_bus and relay_bus.is_long_polling(n.id)),
+            has_active_lease=(n.id in leased_node_ids),
+        )
+        for n in rows
+    ]
     items.sort(key=lambda x: (not x["workshop_ready"], not x["reachable"], x["heartbeat_age_sec"] or 999999))
     return items
 
@@ -840,6 +867,7 @@ def create_hybrid_workshop_job(
                 source_text=eff_text,
                 options=merged_options,
                 audio_source_path=audio_src_path,
+                node_info=node_info,
             )
         except RuntimeError as tl_exc:
             if tl_scheme == "lanshu" and "GSAP" in str(tl_exc):
@@ -1081,10 +1109,26 @@ def sync_workshop_job(db, job_row: Record) -> dict[str, Any]:
         if prog.get("detail") and prog.get("detail") != p.get("detail"):
             p["detail"] = str(prog["detail"])
             changed = True
+        raw_eta = prog.get("eta_seconds")
+        if raw_eta is None and prog.get("detail"):
+            m_eta = _ETA_FROM_DETAIL_RE.search(str(prog["detail"]))
+            if m_eta:
+                raw_eta = int(m_eta.group(1))
+        if raw_eta is not None:
+            eta_val = max(0, int(raw_eta))
+            eta_ts = str(prog.get("updated_at") or now())
+            if p.get("eta_seconds") != eta_val or p.get("eta_updated_at") != eta_ts:
+                p["eta_seconds"] = eta_val
+                p["eta_updated_at"] = eta_ts
+                changed = True
 
-    if cmd.status == "leased" and p.get("status") == "queued":
-        p["status"] = "running"
-        changed = True
+    if cmd.status == "leased":
+        if p.get("status") == "queued":
+            p["status"] = "running"
+            changed = True
+        if not p.get("started_at"):
+            p["started_at"] = cmd.updated_at or now()
+            changed = True
     elif cmd.status in ("succeeded", "failed", "unknown", "expired"):
         res = cmd.result_json if isinstance(cmd.result_json, dict) else {}
         if cmd.status == "succeeded" and res.get("ok"):
@@ -1614,8 +1658,37 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
         if jid:
             sched_by_job.setdefault(jid, []).append(sp)
 
+    now_dt = datetime.now(timezone.utc)
+    server_now_iso = now_dt.isoformat()
+
     def _compact(j: dict[str, Any], *, queue_pos: int | None = None) -> dict[str, Any]:
         spec = j.get("render_spec") or {}
+        st = str(j.get("status") or "queued")
+        pct = int(j.get("percent") or (100 if st == "succeeded" else 0))
+        started_at = j.get("started_at") or (j.get("created_at") if st == "running" else None)
+        elapsed_sec: int | None = None
+        if st == "running" and started_at:
+            age = _iso_age_seconds(started_at)
+            if age is not None:
+                elapsed_sec = int(age)
+        eta_sec: int | None = None
+        eta_updated_at = j.get("eta_updated_at")
+        if st == "running":
+            raw_eta = j.get("eta_seconds")
+            if raw_eta is None and j.get("detail"):
+                m_eta = _ETA_FROM_DETAIL_RE.search(str(j.get("detail")))
+                if m_eta:
+                    raw_eta = int(m_eta.group(1))
+            if raw_eta is not None:
+                eta_age = _iso_age_seconds(eta_updated_at) if eta_updated_at else 0.0
+                eta_sec = max(1, int(round(int(raw_eta) - (eta_age or 0.0)))) if int(raw_eta) > 0 else 0
+            elif elapsed_sec is not None and elapsed_sec >= 3 and 5 <= pct < 100:
+                eta_sec = max(1, int(round(elapsed_sec * (100 - pct) / float(pct))))
+        estimated_finish_at = (
+            (now_dt + timedelta(seconds=eta_sec)).isoformat()
+            if (st == "running" and eta_sec is not None)
+            else None
+        )
         return {
             "job_id": j.get("job_id"),
             "title": j.get("title") or j.get("skill_name") or "未命名任务",
@@ -1626,16 +1699,17 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
             "execution_mode": j.get("execution_mode") or "client_hybrid",
             "node_id": j.get("node_id") or "",
             "node_name": j.get("node_name") or "",
-            "status": j.get("status") or "queued",
+            "status": st,
             "stage_label": _human_stage_label(j),
-            "percent": int(j.get("percent") or (100 if j.get("status") == "succeeded" else 0)),
+            "detail": j.get("detail") or "",
+            "percent": pct,
             "render_tier": j.get("render_tier") or "final",
             "render_spec": spec,
             "preset_label": spec.get("preset_label") or ("快速预览" if j.get("render_tier") == "demo" else "正式成品"),
             "platform_preset": spec.get("platform_preset") or "",
             "primary_modality": j.get("primary_modality") or "image",
             "queue_position": queue_pos,
-            "can_cancel": j.get("status") in ("queued", "running"),
+            "can_cancel": st in ("queued", "running"),
             "parent_demo_job_id": j.get("parent_demo_job_id") or "",
             "revision_session_id": j.get("revision_session_id") or "",
             "revision_no": int(j.get("revision_no") or 0),
@@ -1643,6 +1717,11 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
             "outputs": j.get("outputs") or [],
             "scheduled_publishes": sched_by_job.get(str(j.get("job_id") or ""), []),
             "created_at": j.get("created_at"),
+            "started_at": started_at,
+            "elapsed_sec": elapsed_sec,
+            "eta_seconds": eta_sec,
+            "eta_updated_at": eta_updated_at,
+            "estimated_finish_at": estimated_finish_at,
             "finished_at": j.get("finished_at"),
             "error_message": j.get("error_message"),
         }
@@ -1652,6 +1731,7 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
     done_view = [_compact(j, queue_pos=None) for j in done_items]
 
     return {
+        "server_now": server_now_iso,
         "summary": {
             "active_total": len(running_view) + len(queued_view),
             "running_count": len(running_view),

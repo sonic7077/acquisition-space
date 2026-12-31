@@ -23,7 +23,7 @@ from sqlalchemy import select
 from ..db import AgentCommand, AgentPairCode, ExecutorNode, PlatformAccount, PublishAttempt, Record, now, uid
 from ..local_workshop.demo_storage import get_workshop_cos_client
 from ..local_workshop.packs import PACK_DOWNLOAD_SEMAPHORE, load_pack_catalog, parse_range_header, resolve_pack_artifact
-from .agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
+from .agent_installer import CURRENT_AGENT_VERSION, get_current_agent_package_meta, read_current_agent_script
 from .node_dedup import (
     collect_duplicate_nodes_for,
     find_legacy_offline_match,
@@ -83,6 +83,7 @@ class AgentProgressInput(BaseModel):
     downloaded_bytes: int | None = Field(default=None, ge=0)
     total_bytes: int | None = Field(default=None, ge=0)
     extend_lease_sec: int | None = Field(default=None, ge=60, le=1500)
+    eta_seconds: int | None = Field(default=None, ge=0, le=86400)
 
 
 class AgentResultInput(BaseModel):
@@ -362,6 +363,7 @@ def register_agent_routes(app):
                 merged_ids = merge_duplicate_nodes_into(db, node, extra_dups, reason="agent_register", ts=ts)
             pair.used_at = ts
             db.commit()
+            pkg_meta = get_current_agent_package_meta()
             result = {
                 "node_id": node.id,
                 "node_name": node.name,
@@ -373,6 +375,8 @@ def register_agent_routes(app):
                 "reused": bool(reused_node is not None),
                 "merged_old_nodes": len(merged_ids),
                 "revoked_old_nodes": len(revoked_ids),
+                "expected_agent_version": pkg_meta["version"],
+                "package_sha256": pkg_meta["sha256"],
             }
         for rid in [*revoked_ids, *notify_ids, *merged_ids]:
             relay_bus.notify_command(rid)
@@ -469,15 +473,19 @@ def register_agent_routes(app):
                             acc.login_checked_at = ts
                         synced_accounts += 1
             db.commit()
+            pkg_meta = get_current_agent_package_meta()
             res_body = {
                 "ok": True,
                 "node_id": row.id,
                 "node_name": row.name,
+                "owner_user_id": row.owner_user_id,
                 "status": row.status,
                 "machine_id": row.machine_id,
                 "merged_old_nodes": len(merged_ids),
                 "accounts_synced": synced_accounts,
                 "accounts_changed": status_changed,
+                "expected_agent_version": pkg_meta["version"],
+                "package_sha256": pkg_meta["sha256"],
             }
         for rid in merged_ids:
             relay_bus.notify_command(rid)
@@ -558,6 +566,7 @@ def register_agent_routes(app):
                 "detail": sanitize_summary(raw_detail) if raw_detail else "",
                 "downloaded_bytes": data.downloaded_bytes,
                 "total_bytes": data.total_bytes,
+                "eta_seconds": data.eta_seconds,
                 "updated_at": ts,
             }
             row.progress_json = progress_info

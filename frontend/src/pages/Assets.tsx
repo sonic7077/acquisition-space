@@ -1162,7 +1162,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
 
       {selectedDraft && media && (
         <Modal
-          className={`modal-wide media-studio-modal${isWechatDerivative || isTietuDraft ? " is-workbench-wide" : ""}`}
+          className="modal-wide media-studio-modal is-fullscreen"
           title={`${formatGenerateButtonLabel(selectedDraft.skill)} · ${selectedDraft.title || "未命名稿件"}`}
           onClose={closeUpload}
         >

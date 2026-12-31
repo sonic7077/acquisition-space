@@ -15,6 +15,7 @@ Provides:
 """
 from __future__ import annotations
 
+from array import array
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import base64
@@ -27,6 +28,7 @@ import mimetypes
 import os
 from pathlib import Path
 import platform
+import random
 import re
 import secrets
 import shutil
@@ -34,12 +36,14 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tarfile
 import threading
 import time
 from typing import Any, Callable
 from urllib.parse import unquote, urlparse
 import urllib.request
+import wave
 
 RUNNER_PROTOCOL_VERSION = "v2"
 
@@ -58,12 +62,20 @@ ALLOWED_ATOMIC_OPS = frozenset({
 
 TIMELINE_VIDEO_ENGINES = ("flat", "markmap", "lanshu")
 
+TIMELINE_CLIENT_PREPROCESS_CAPS = (
+    "flat_audio",
+    "lanshu_asr",
+    "lanshu_audio",
+    "markmap_measure",
+    "markmap_audio",
+)
+
 _TIMELINE_ENGINE_PRESETS: dict[str, dict[str, Any]] = {
     "flat": {
         "ready_expr": "window.__ready === true || Boolean(window.__bootError)",
         "boot_error_expr": "window.__bootError || ''",
         "duration_expr": "Number(window.TOTAL || window.__duration || 0)",
-        "seek_template": "window.renderAt({t})",
+        "seek_template": "(() => {{ window.renderAt({t}); return true; }})()",
         "warmup_frames": 1,
         "post_ready_wait_ms": 0,
         "frame_format": "jpeg",
@@ -79,7 +91,7 @@ _TIMELINE_ENGINE_PRESETS: dict[str, dict[str, Any]] = {
         "ready_expr": "window.__ready === true",
         "boot_error_expr": "",
         "duration_expr": "Number(window.__duration || 0)",
-        "seek_template": "window.__seek({t})",
+        "seek_template": "(() => {{ window.__seek({t}); return true; }})()",
         "warmup_frames": 1,
         "post_ready_wait_ms": 300,
         "frame_format": "jpeg",
@@ -95,7 +107,7 @@ _TIMELINE_ENGINE_PRESETS: dict[str, dict[str, Any]] = {
         "ready_expr": "Boolean(window.__timelines && window.__timelines.main)",
         "boot_error_expr": "",
         "duration_expr": "Number(window.__timelines && window.__timelines.main ? window.__timelines.main.duration() : 0)",
-        "seek_template": "window.__timelines.main.time({t})",
+        "seek_template": "(() => {{ window.__timelines.main.time({t}); return true; }})()",
         "warmup_frames": 1,
         "post_ready_wait_ms": 150,
         "frame_format": "jpeg",
@@ -989,6 +1001,78 @@ class LocalAssetRegistry:
             return p, entry
 
 
+def _find_host_whisper_cli_and_model() -> tuple[Path, Path] | None:
+    """Locate an optional host whisper.cpp binary + GGML model when pack-asr-local is not installed."""
+    cli_bin: Path | None = None
+    for cand in (
+        os.environ.get("ACQUISITION_WHISPER_CLI", "").strip(),
+        shutil.which("whisper-cli") or "",
+        shutil.which("whisper-cpp") or "",
+        "/opt/homebrew/bin/whisper-cli",
+        "/usr/local/bin/whisper-cli",
+    ):
+        if cand and Path(cand).expanduser().is_file():
+            cli_bin = Path(cand).expanduser().resolve()
+            break
+    if cli_bin is None:
+        return None
+    env_model = os.environ.get("ACQUISITION_WHISPER_MODEL", "").strip()
+    if env_model and Path(env_model).expanduser().is_file():
+        return cli_bin, Path(env_model).expanduser().resolve()
+    search_dirs = [
+        Path.home() / ".local" / "share" / "acquisition-space" / "whisper",
+        Path.home() / ".cache" / "whisper-cpp",
+        Path.home() / ".cache" / "whisper",
+        Path("/opt/homebrew/share/whisper-cpp"),
+        Path("/usr/local/share/whisper-cpp"),
+    ]
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for name in ("ggml-small.bin", "ggml-base.bin", "ggml-medium.bin", "ggml-tiny.bin", "ggml-small-q5_1.bin", "ggml-base-q5_1.bin"):
+            cand = d / name
+            if cand.is_file() and cand.stat().st_size > 1_000_000:
+                return cli_bin, cand.resolve()
+        for cand in sorted(d.glob("ggml-*.bin")):
+            if cand.is_file() and cand.stat().st_size > 1_000_000:
+                return cli_bin, cand.resolve()
+    return None
+
+
+def _find_cached_faster_whisper_model() -> Path | None:
+    """Locate an already-cached local faster-whisper snapshot without any network access."""
+    try:
+        import importlib.util
+
+        if importlib.util.find_spec("faster_whisper") is None:
+            return None
+    except Exception:
+        return None
+    cache_dirs: list[Path] = []
+    if os.environ.get("HF_HOME"):
+        cache_dirs.append(Path(os.environ["HF_HOME"]).expanduser() / "hub")
+    cache_dirs.append(Path.home() / ".local" / "share" / "acquisition-space" / "hf-cache" / "hub")
+    cache_dirs.append(Path.home() / ".cache" / "huggingface" / "hub")
+    for cache in cache_dirs:
+        if not cache.is_dir():
+            continue
+        for size in ("small", "base", "medium", "tiny"):
+            for snap in sorted(cache.glob(f"models--Systran--faster-whisper-{size}/snapshots/*")):
+                if (snap / "model.bin").is_file() and (snap / "config.json").is_file():
+                    return snap.resolve()
+    return None
+
+
+def _probe_local_asr_ready(plugin_mgr: PluginManager) -> bool:
+    if plugin_mgr.resolve_entry("pack-asr-local", "whisper_cli") and plugin_mgr.resolve_entry("pack-asr-local", "model"):
+        return True
+    if _find_host_whisper_cli_and_model() is not None:
+        return True
+    if _find_cached_faster_whisper_model() is not None:
+        return True
+    return False
+
+
 def detect_host_capabilities(state_dir: Path, plugin_mgr: PluginManager) -> dict[str, Any]:
     disk_free_gb = None
     try:
@@ -1005,6 +1089,8 @@ def detect_host_capabilities(state_dir: Path, plugin_mgr: PluginManager) -> dict
         "skill_runner_protocol": RUNNER_PROTOCOL_VERSION,
         "supported_ops": sorted(ALLOWED_ATOMIC_OPS),
         "timeline_video_engines": list(TIMELINE_VIDEO_ENGINES),
+        "timeline_client_preprocess": list(TIMELINE_CLIENT_PREPROCESS_CAPS),
+        "asr_local_ready": _probe_local_asr_ready(plugin_mgr),
         "platform_key": plat_key,
         "cpu_cores": os.cpu_count() or 2,
         "ram_gb": _detect_total_ram_gb(),
@@ -1066,6 +1152,1123 @@ def _wrap_text(draw, text: str, font, max_width: int, max_lines: int = 12) -> li
             if len(lines) >= max_lines:
                 return lines
     return lines or [""]
+
+
+_LANSHU_UNIT_RE = re.compile(r"[A-Za-z]+|\d+(?:\.\d+)?|[^\s]")
+_MARKMAP_MEASURE_JS = r"""(() => {
+  const mv = document.querySelector('markmap-view');
+  const sr = mv && mv.shadowRoot;
+  if (!sr) throw new Error('missing markmap-view shadowRoot');
+  const svg = sr.querySelector('svg');
+  const topG = svg && svg.querySelector(':scope > g');
+  if (!topG) throw new Error('missing markmap svg group');
+  topG.setAttribute('transform', 'translate(0,0) scale(1)');
+  const all = [...topG.querySelectorAll('g[data-node-id]')];
+  const nodes = all.filter(n => !(n.getAttribute('data-key') || '').startsWith('edge:'));
+  const rectOf = el => {
+    const b = el.getBoundingClientRect();
+    return { x: +b.x.toFixed(2), y: +b.y.toFixed(2), w: +b.width.toFixed(2), h: +b.height.toFixed(2) };
+  };
+  const glyphsOf = el => {
+    const out = [];
+    const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let tn;
+    while ((tn = w.nextNode())) {
+      const s = tn.textContent || '';
+      for (let k = 0; k < s.length; k++) {
+        const r = document.createRange();
+        r.setStart(tn, k);
+        r.setEnd(tn, k + 1);
+        const b = r.getBoundingClientRect();
+        out.push([s[k], +b.x.toFixed(1), +b.y.toFixed(1), +b.width.toFixed(1), +b.height.toFixed(1)]);
+      }
+    }
+    return out;
+  };
+  const out = nodes.map(n => {
+    const textEl = n.querySelector('text');
+    const rects = [...n.querySelectorAll(':scope > rect')];
+    const trAttr = n.getAttribute('transform') || '';
+    const tr = trAttr.match(/matrix\(1 0 0 1 ([\d.-]+) ([\d.-]+)\)/);
+    const glyphs = textEl ? glyphsOf(textEl) : [];
+    const joined = glyphs.map(g => g[0]).join('');
+    const txt = textEl ? (textEl.textContent || '') : '';
+    if (joined !== txt) {
+      throw new Error('glyph text mismatch: ' + JSON.stringify(joined) + ' vs ' + JSON.stringify(txt));
+    }
+    return {
+      id: n.getAttribute('data-node-id'),
+      text: txt,
+      anchor: tr ? { x: parseFloat(tr[1]), y: parseFloat(tr[2]) } : null,
+      textRect: textEl ? rectOf(textEl) : { x: 0, y: 0, w: 0, h: 0 },
+      cardRect: rects.length ? rectOf(rects[0]) : (textEl ? rectOf(textEl) : { x: 0, y: 0, w: 0, h: 0 }),
+      toggleRect: rects.length > 1 ? rectOf(rects[1]) : null,
+      cardStyle: rects.length ? (rects[0].getAttribute('style') || '') : '',
+      font: textEl && textEl.querySelector('tspan') ? (textEl.querySelector('tspan').style.fontSize || null) : null,
+      glyphs,
+    };
+  });
+  return { nodes: out };
+})()"""
+
+
+def _lanshu_words_at(text: str, start: float, end: float) -> list[list[Any]]:
+    units = _LANSHU_UNIT_RE.findall(str(text or ""))
+    if not units:
+        return []
+    weights = [
+        0.28 if not unit[0].isalnum() else min(4.0, max(1.0, len(unit) * 0.65))
+        for unit in units
+    ]
+    total = sum(weights) or 1.0
+    words: list[list[Any]] = []
+    elapsed = 0.0
+    for unit, weight in zip(units, weights):
+        words.append([unit, round(start + (end - start) * elapsed / total, 4)])
+        elapsed += weight
+    return words
+
+
+def _lanshu_align_line_words(text: str, start: float, end: float, whisper_words: list[list[Any]] | None) -> list[list[Any]]:
+    """Map word timestamps onto text units inside [start, end], falling back to weighted interpolation."""
+    if not whisper_words:
+        return _lanshu_words_at(text, start, end)
+    in_win = [w for w in whisper_words if start - 0.18 <= float(w[0]) < end + 0.12]
+    if len(in_win) < 2:
+        return _lanshu_words_at(text, start, end)
+    units = _LANSHU_UNIT_RE.findall(str(text or ""))
+    if not units:
+        return _lanshu_words_at(text, start, end)
+    char_times: list[float] = []
+    for w_start, w_end, w_text in in_win:
+        clean = re.sub(r"\s+", "", str(w_text or ""))
+        if not clean:
+            continue
+        ws = max(start, min(end - 0.01, float(w_start)))
+        we = max(ws, min(end, float(w_end)))
+        for idx, _ in enumerate(clean):
+            char_times.append(ws + (we - ws) * (idx / max(1, len(clean))))
+    if len(char_times) < max(2, len(units) // 3):
+        return _lanshu_words_at(text, start, end)
+    mapped: list[list[Any]] = []
+    n_chars = len(char_times)
+    n_units = len(units)
+    for idx, unit in enumerate(units):
+        pos = min(n_chars - 1, int(idx * n_chars / max(1, n_units)))
+        t = max(start, min(end - 0.005, char_times[pos]))
+        if mapped and t < mapped[-1][1]:
+            t = mapped[-1][1]
+        mapped.append([unit, round(t, 4)])
+    return mapped
+
+
+def _parse_whisper_ts_str(raw: str) -> float | None:
+    m = re.match(r"^\s*(\d+):(\d+):(\d+)[,.](\d+)\s*$", str(raw or ""))
+    if not m:
+        return None
+    hh, mm, ss, ms = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4).ljust(3, "0")[:3])
+    return hh * 3600.0 + mm * 60.0 + ss + ms / 1000.0
+
+
+def _parse_whisper_cpp_json(data: dict[str, Any]) -> list[list[Any]]:
+    """Parse whisper.cpp `-ojf` (full token timestamps) or `-oj` JSON into `[[start_s, end_s, text], ...]`."""
+    out: list[list[Any]] = []
+    items = data.get("transcription") or []
+    if not isinstance(items, list):
+        return out
+    special_re = re.compile(r"^\[_[A-Z0-9_]+_?\]$|^\[.*\]$")
+    for seg in items:
+        if not isinstance(seg, dict):
+            continue
+        tokens = seg.get("tokens")
+        if isinstance(tokens, list) and tokens:
+            for tok in tokens:
+                if not isinstance(tok, dict):
+                    continue
+                txt = str(tok.get("text") or "").strip()
+                if not txt or special_re.match(txt):
+                    continue
+                offs = tok.get("offsets") if isinstance(tok.get("offsets"), dict) else {}
+                ts = tok.get("timestamps") if isinstance(tok.get("timestamps"), dict) else {}
+                st = (float(offs["from"]) / 1000.0) if isinstance(offs.get("from"), (int, float)) else _parse_whisper_ts_str(ts.get("from"))
+                ed = (float(offs["to"]) / 1000.0) if isinstance(offs.get("to"), (int, float)) else _parse_whisper_ts_str(ts.get("to"))
+                if st is None:
+                    continue
+                if ed is None or ed <= st:
+                    ed = st + 0.08
+                out.append([round(st, 4), round(ed, 4), txt])
+            continue
+        txt = str(seg.get("text") or "").strip()
+        if not txt:
+            continue
+        offs = seg.get("offsets") if isinstance(seg.get("offsets"), dict) else {}
+        ts = seg.get("timestamps") if isinstance(seg.get("timestamps"), dict) else {}
+        st = (float(offs["from"]) / 1000.0) if isinstance(offs.get("from"), (int, float)) else _parse_whisper_ts_str(ts.get("from"))
+        ed = (float(offs["to"]) / 1000.0) if isinstance(offs.get("to"), (int, float)) else _parse_whisper_ts_str(ts.get("to"))
+        if st is None:
+            continue
+        if ed is None or ed <= st:
+            ed = st + 0.25
+        units = _LANSHU_UNIT_RE.findall(txt)
+        if len(units) <= 1:
+            out.append([round(st, 4), round(ed, 4), txt])
+        else:
+            step = (ed - st) / len(units)
+            for idx, u in enumerate(units):
+                out.append([round(st + idx * step, 4), round(st + (idx + 1) * step, 4), u])
+    out.sort(key=lambda item: (float(item[0]), float(item[1])))
+    return out
+
+
+def _synthesize_lanshu_sound_bed(path: Path, story: dict[str, Any], options: dict[str, Any], style: str = "editorial") -> Path:
+    """Pure-Python stdlib port of `scripts/lanshu_runtime.py:sound_bed` (zero numpy)."""
+    rate = 22050
+    duration = max(0.5, float(story.get("duration") or 5.0))
+    total_samples = max(1, math.ceil(rate * duration))
+    buf = [0.0] * total_samples
+
+    if options.get("music", True):
+        chords = {
+            "signal": ((130.81, 196.0, 246.94), (110.0, 164.81, 220.0), (146.83, 220.0, 261.63), (98.0, 146.83, 196.0)),
+            "comic": ((174.61, 220.0, 261.63), (196.0, 246.94, 293.66), (164.81, 196.0, 246.94), (146.83, 196.0, 220.0)),
+        }.get(style, ((130.81, 164.81, 196.0), (110.0, 130.81, 164.81), (146.83, 174.61, 220.0), (98.0, 123.47, 146.83)))
+        bar_sec = 2.8
+        tau = math.tau
+        sin = math.sin
+        exp = math.exp
+        n_chords = len(chords)
+        for idx in range(total_samples):
+            t = idx / rate
+            chord = chords[int(t // bar_sec) % n_chords]
+            phase = t % bar_sec
+            env = min(1.0, phase / 0.32, (bar_sec - phase) / 0.45, t / 0.2, (duration - t) / 0.5)
+            pad = (
+                0.55 * sin(tau * chord[0] * t)
+                + 0.30 * sin(tau * chord[1] * t)
+                + 0.22 * sin(tau * chord[2] * t)
+            )
+            pluck = exp(-7.5 * phase) * 0.45 * sin(tau * (chord[2] * 2.0) * t)
+            buf[idx] += 210.0 * env * (pad + pluck)
+
+    rng = random.Random(42)
+
+    def add_tone(at_sec: float, freq: float, dur_sec: float, amp: float, *, sweep: float = 1.0, noise: float = 0.0) -> None:
+        start_i = max(0, min(total_samples - 1, round(rate * at_sec)))
+        n = min(round(rate * dur_sec), total_samples - start_i)
+        denom = max(0.01, dur_sec)
+        decay = max(0.02, dur_sec * 0.32)
+        for off in range(n):
+            t = off / rate
+            env = min(1.0, t / 0.008) * math.exp(-t / decay)
+            f_now = freq * (1.0 + (sweep - 1.0) * (t / denom))
+            sig = math.sin(math.tau * f_now * t)
+            if noise > 0:
+                sig = (1.0 - noise) * sig + noise * (rng.random() * 2.0 - 1.0)
+            buf[start_i + off] += amp * env * sig
+
+    for ch in (story.get("chapters") or [])[1:]:
+        at = float(ch.get("start", 0.0))
+        if style in ("notebook", "paper", "drafting"):
+            add_tone(at, 920.0, 0.14, 520.0, sweep=0.65, noise=0.65)
+        elif style == "casefile":
+            add_tone(at, 130.0, 0.14, 1150.0, sweep=0.55, noise=0.25)
+        else:
+            add_tone(at, 523.25, 0.22, 680.0, sweep=1.12)
+
+    tone_map = {
+        "hero": 392.0, "compare": 466.0, "bars": 523.0, "number": 587.0,
+        "formula": 494.0, "steps": 523.0, "receipt": 440.0, "warning": 246.0,
+        "chalk": 620.0, "journey": 554.0, "dialogue": 440.0, "summary": 659.0,
+    }
+    for line in story.get("lines") or []:
+        visual = line.get("visual") or {}
+        layout = visual.get("layout") or visual.get("kind") or "chalk"
+        cue_at = visual.get("cue_at")
+        if not isinstance(cue_at, (int, float)) or not math.isfinite(cue_at):
+            cue_at = line.get("start", 0.0)
+        at = max(float(line.get("start", 0.0)), min(float(cue_at), float(line.get("end", 0.0))))
+        hz = tone_map.get(layout, 440.0)
+        if style == "chalkboard":
+            add_tone(at, 1180.0, 0.08, 620.0, sweep=0.8, noise=0.55)
+            add_tone(at + 0.07, 940.0, 0.07, 460.0, sweep=0.9, noise=0.6)
+        elif style == "casefile":
+            add_tone(at, 1450.0, 0.045, 720.0, noise=0.5)
+            if layout in ("warning", "compare", "summary"):
+                add_tone(at + 0.05, 115.0, 0.14, 1250.0, sweep=0.5, noise=0.2)
+        elif style == "notebook":
+            add_tone(at, 860.0, 0.11, 520.0, sweep=1.1, noise=0.45)
+        elif style == "comic":
+            add_tone(at, hz * 1.15, 0.15, 980.0, sweep=1.35 if layout != "warning" else 0.65)
+        elif style in ("signal", "reasoning"):
+            add_tone(at, hz * 1.25, 0.12, 740.0, sweep=1.08)
+        else:
+            add_tone(at, hz, 0.16, 780.0, sweep=1.04)
+
+    samples = array("h", (max(-32767, min(32767, round(v))) for v in buf))
+    with wave.open(str(path), "wb") as wf:
+        wf.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        wf.writeframes(samples.tobytes())
+    return path
+
+
+def _synthesize_markmap_audio_bed(
+    out_wav: Path,
+    timeline: dict[str, Any],
+    duration: float,
+    *,
+    use_sfx: bool,
+    use_bgm: bool,
+    sfx_gain: float = 1.0,
+    bgm_gain: float = 1.0,
+) -> Path | None:
+    """Zero-numpy pure-Python optional SFX + warm pad synthesizer for Markmap when explicitly enabled."""
+    if not use_sfx and not use_bgm:
+        return None
+    rate = 24000
+    total_samples = max(1, math.ceil(rate * max(0.5, duration)))
+    buf = [0.0] * total_samples
+    rng = random.Random(2026)
+
+    if use_bgm:
+        chords = (
+            (130.81, 164.81, 196.0),
+            (110.0, 130.81, 164.81),
+            (146.83, 174.61, 220.0),
+            (98.0, 123.47, 146.83),
+        )
+        bar_sec = 2.92
+        amp_bgm = 260.0 * max(0.0, float(bgm_gain))
+        for idx in range(total_samples):
+            t = idx / rate
+            chord = chords[int(t // bar_sec) % len(chords)]
+            phase = t % bar_sec
+            env = min(1.0, phase / 0.3, (bar_sec - phase) / 0.4, t / 0.25, (duration - t) / 0.6)
+            pad = (
+                0.55 * math.sin(math.tau * chord[0] * t)
+                + 0.30 * math.sin(math.tau * chord[1] * t)
+                + 0.20 * math.sin(math.tau * chord[2] * t)
+            )
+            buf[idx] += amp_bgm * env * pad
+
+    if use_sfx:
+        amp_sfx = 950.0 * max(0.0, float(sfx_gain))
+        for st in timeline.get("strokes") or []:
+            if not isinstance(st, dict):
+                continue
+            t0 = float(st.get("t0") or 0.0)
+            t1 = float(st.get("t1") or (t0 + 0.45))
+            dur = max(0.08, min(1.6, t1 - t0))
+            kind = str(st.get("kind") or "")
+            start_i = max(0, min(total_samples - 1, round(rate * t0)))
+            n = min(round(rate * dur), total_samples - start_i)
+            if kind == "sticky":
+                n_pop = min(round(rate * 0.095), total_samples - start_i)
+                for off in range(n_pop):
+                    t = off / rate
+                    freq = 215.0 * math.exp(-t * 24.0) + 92.0
+                    env = min(1.0, t / 0.004) * math.exp(-t * 36.0)
+                    buf[start_i + off] += amp_sfx * 1.4 * env * math.sin(math.tau * freq * t)
+            else:
+                freq_base = 1120.0 if kind == "highlight" else 1850.0
+                for off in range(n):
+                    t = off / rate
+                    env = min(1.0, t / 0.015, max(0.0, (dur - t) / 0.03))
+                    grain = 0.72 + 0.28 * abs(math.sin(math.tau * 11.0 * t))
+                    sig = 0.55 * (rng.random() * 2.0 - 1.0) + 0.45 * math.sin(math.tau * freq_base * t)
+                    buf[start_i + off] += amp_sfx * 0.55 * env * grain * sig
+
+    samples = array("h", (max(-32767, min(32767, round(v))) for v in buf))
+    with wave.open(str(out_wav), "wb") as wf:
+        wf.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        wf.writeframes(samples.tobytes())
+    return out_wav
+
+
+def _mm_strip_inline_md(text: str) -> str:
+    s = str(text or "").strip()
+    s = re.sub(r"`([^`]+)`", r"\1", s)
+    s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
+    s = re.sub(r"\*([^*]+)\*", r"\1", s)
+    s = re.sub(r"__([^_]+)__", r"\1", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _parse_markmap_outline_md(md_text: str) -> list[dict[str, Any]]:
+    """Exact pure-Python port of `measure.mjs` outline tree parser."""
+    lines = str(md_text or "").splitlines()
+    has_fm = any(ln.strip() == "---" for ln in lines[:6])
+    in_fm = False
+    fm_done = not has_fm
+    outline: list[dict[str, Any]] = []
+    last_heading_depth = 0
+    for raw in lines:
+        if not fm_done and raw.strip() == "---":
+            in_fm = not in_fm
+            if not in_fm:
+                fm_done = True
+            continue
+        if in_fm or not fm_done:
+            continue
+        m_h = re.match(r"^(#{1,6})\s+(.*)$", raw)
+        if m_h:
+            last_heading_depth = len(m_h.group(1)) - 1
+            outline.append({"raw": m_h.group(2).strip(), "depth": last_heading_depth})
+            continue
+        m_l = re.match(r"^(\s*)[-*]\s+(.*)$", raw)
+        if m_l:
+            indent = len(m_l.group(1).replace("\t", "  ")) // 2
+            outline.append({"raw": m_l.group(2).strip(), "depth": last_heading_depth + 1 + indent})
+    stack: list[dict[str, Any]] = []
+    for i, item in enumerate(outline):
+        item["i"] = i
+        while stack and stack[-1]["depth"] >= item["depth"]:
+            stack.pop()
+        item["parent"] = stack[-1]["i"] if stack else -1
+        stack.append(item)
+    return outline
+
+
+def _mm_pick_kw(node_text: str) -> str | None:
+    txt = str(node_text or "").strip()
+    if len(txt) <= 4:
+        return None
+    m_num = re.search(r"\d+(?:\.\d+)?\s*(?:万|亿|元|块|天|年|岁|倍|%|成|层|步|项|种|条)", txt)
+    if m_num and 2 <= len(m_num.group(0)) <= 7:
+        return m_num.group(0)
+    m_q = re.search(r'[“"「]([^”"」]{2,6})[”"」]', txt)
+    if m_q:
+        return m_q.group(1)
+    for sep in ("：", ":", "≠", "="):
+        if sep in txt:
+            tail = txt.split(sep, 1)[1].strip()
+            if 2 <= len(tail) <= 6:
+                return tail
+    clean_chunks = [c for c in re.split(r"[，,。！？!?\s：:、/（）()\"“”]+", txt) if 2 <= len(c) <= 6]
+    if clean_chunks:
+        return clean_chunks[-1]
+    return txt[:4]
+
+
+def _mm_subtree_indices(nodes: list[dict[str, Any]], root_idx: int) -> list[int]:
+    out: list[int] = []
+    stack = [root_idx]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop(0)
+        if cur in seen or not (0 <= cur < len(nodes)):
+            continue
+        seen.add(cur)
+        out.append(cur)
+        for ch in nodes[cur].get("children") or []:
+            stack.append(int(ch))
+    return sorted(out)
+
+
+def _mm_anchor_seconds(at: dict[str, Any], timing: dict[str, Any]) -> float:
+    if "t" in at and at["t"] is not None:
+        return float(at["t"])
+    if "endMinus" in at and at["endMinus"] is not None:
+        return max(0.0, float(timing.get("total") or 6.0) - float(at["endMinus"]))
+    sents = timing.get("sentences") or []
+    if not sents:
+        return 0.0
+    s_idx = max(0, min(len(sents) - 1, int(at.get("s") or 0)))
+    clauses = sents[s_idx].get("clauses") or []
+    if not clauses:
+        return float(sents[s_idx].get("start") or 0.0)
+    c_idx = max(0, min(len(clauses) - 1, int(at.get("c") or 0)))
+    cl = clauses[c_idx]
+    frac = float(at.get("frac") or 0.0)
+    off = float(at.get("off") or 0.0)
+    return max(0.0, float(cl.get("start") or 0.0) + frac * (float(cl.get("end") or 0.0) - float(cl.get("start") or 0.0)) + off)
+
+
+def _mm_estimate_stroke_dur(stroke: dict[str, Any]) -> float:
+    if stroke.get("dur") is not None:
+        return float(stroke["dur"])
+    kind = stroke.get("kind", "")
+    txt = str(stroke.get("text") or "")
+    if kind == "sticky":
+        return 0.16 + max(0.5, min(1.8, 0.18 + 0.28 * len(txt)))
+    if kind == "brace":
+        return 0.95 + (max(0.4, min(1.4, 0.18 + 0.28 * len(txt))) if txt else 0.0)
+    if kind == "label":
+        return max(0.6, min(1.6, 0.25 + 0.28 * len(txt)))
+    if kind == "circle":
+        return 0.95 if stroke.get("kw") else 1.25
+    if kind in ("underline", "strike", "arrow"):
+        return 0.85
+    if kind == "highlight":
+        return 0.6
+    if kind in ("mark", "num"):
+        return 0.65
+    return 0.9
+
+
+def _mm_flatten_timing_clauses(timing: dict[str, Any]) -> list[dict[str, Any]]:
+    clauses: list[dict[str, Any]] = []
+    for s_idx, sent in enumerate(timing.get("sentences") or []):
+        raw_cls = sent.get("clauses") or []
+        if not raw_cls and sent.get("text"):
+            raw_cls = [{
+                "text": sent.get("text") or "",
+                "start": float(sent.get("start") or 0.0),
+                "end": float(sent.get("end") or 0.5),
+            }]
+        for c_idx, cl in enumerate(raw_cls):
+            txt = str(cl.get("text") or "").strip()
+            st = float(cl.get("start") or 0.0)
+            ed = float(cl.get("end") or (st + 0.4))
+            if ed <= st:
+                ed = st + 0.25
+            clauses.append({"s": s_idx, "c": c_idx, "start": st, "end": ed, "dur": ed - st, "text": txt})
+    clauses.sort(key=lambda x: (x["start"], x["end"]))
+    return clauses
+
+
+def _mm_cjk_ngrams(text: str) -> tuple[set[str], set[str], set[str]]:
+    clean = re.sub(r"[\s，,。！？!?;；：:、/（）()\"“”'‘’\-—·•\[\]【】《》]+", "", str(text or "")).lower()
+    nums = set(re.findall(r"\d+(?:\.\d+)?", clean))
+    chars = set(clean)
+    bigrams = {clean[i : i + 2] for i in range(len(clean) - 1)} if len(clean) >= 2 else set()
+    return chars, bigrams, nums
+
+
+def _mm_text_overlap_score(clause_text: str, target_text: str) -> float:
+    if not clause_text or not target_text:
+        return 0.0
+    c_ch, c_bi, c_num = _mm_cjk_ngrams(clause_text)
+    t_ch, t_bi, t_num = _mm_cjk_ngrams(target_text)
+    if not c_ch or not t_ch:
+        return 0.0
+    score = 0.0
+    if c_num and t_num:
+        score += 4.0 * len(c_num & t_num)
+    if c_bi and t_bi:
+        score += 2.6 * len(c_bi & t_bi)
+    score += 0.35 * len(c_ch & t_ch)
+    return score / max(1.0, math.sqrt(len(t_ch) / 8.0))
+
+
+def _mm_align_groups_to_clauses(
+    group_texts: list[str],
+    group_weights: list[float],
+    clauses: list[dict[str, Any]],
+    window_start: float,
+    window_end: float,
+) -> list[tuple[float, float, list[dict[str, Any]]]]:
+    k = len(group_texts)
+    if k == 0:
+        return []
+    win_span = max(0.8, window_end - window_start)
+    win_clauses = [cl for cl in clauses if cl["end"] > window_start + 0.05 and cl["start"] < window_end - 0.05]
+    m = len(win_clauses)
+    if m < k:
+        w_sum = sum(max(1.0, w) for w in group_weights) or float(k)
+        out: list[tuple[float, float, list[dict[str, Any]]]] = []
+        cur = window_start
+        for i in range(k):
+            seg = win_span * (max(1.0, group_weights[i]) / w_sum)
+            nxt = window_end if i == k - 1 else min(window_end, cur + seg)
+            seg_cls = [cl for cl in win_clauses if cl["start"] >= cur - 0.05 and cl["start"] < nxt]
+            out.append((cur, nxt, seg_cls))
+            cur = nxt
+        return out
+
+    w_sum = sum(max(1.0, w) for w in group_weights) or float(k)
+    expected_centers: list[float] = []
+    acc = 0.0
+    for w in group_weights:
+        ww = max(1.0, w)
+        expected_centers.append((acc + ww * 0.5) / w_sum)
+        acc += ww
+    scores: list[list[float]] = []
+    for g in range(k):
+        row = []
+        for j, cl in enumerate(win_clauses):
+            pos_frac = (j + 0.5) / m
+            prior = max(0.0, 1.0 - abs(pos_frac - expected_centers[g]) * 1.4) * 0.9
+            row.append(_mm_text_overlap_score(cl["text"], group_texts[g]) + prior)
+        scores.append(row)
+
+    neg_inf = -1e18
+    dp = [[neg_inf] * (m + 1) for _ in range(k + 1)]
+    parent = [[0] * (m + 1) for _ in range(k + 1)]
+    dp[0][0] = 0.0
+    prefix = [[0.0] * (m + 1) for _ in range(k)]
+    for g in range(k):
+        for j in range(m):
+            prefix[g][j + 1] = prefix[g][j] + scores[g][j]
+    for g in range(1, k + 1):
+        for end_j in range(g, m - (k - g) + 1):
+            best_val = neg_inf
+            best_prev = g - 1
+            for start_j in range(g - 1, end_j):
+                val = dp[g - 1][start_j] + (prefix[g - 1][end_j] - prefix[g - 1][start_j])
+                if val > best_val:
+                    best_val = val
+                    best_prev = start_j
+            dp[g][end_j] = best_val
+            parent[g][end_j] = best_prev
+    bounds: list[tuple[int, int]] = []
+    cur_end = m
+    for g in range(k, 0, -1):
+        st_j = parent[g][cur_end]
+        bounds.append((st_j, cur_end))
+        cur_end = st_j
+    bounds.reverse()
+
+    aligned: list[tuple[float, float, list[dict[str, Any]]]] = []
+    for g, (a, b) in enumerate(bounds):
+        seg_cls = win_clauses[a:b]
+        t_start = window_start if g == 0 else max(window_start, seg_cls[0]["start"] - 0.18)
+        t_end = window_end if g == k - 1 else min(window_end, win_clauses[b]["start"] - 0.18 if b < m else window_end)
+        if t_end <= t_start + 0.6:
+            t_end = min(window_end, t_start + 0.6)
+        aligned.append((t_start, t_end, seg_cls))
+    return aligned
+
+
+def _mm_short_semantic_tag(text: str, *, fallback: str = "重点", max_len: int = 6) -> str:
+    s = _mm_strip_inline_md(text)
+    s = re.sub(r"^[一二三四五六七八九十\d]+[、.．:：\s]+", "", s).strip()
+    if not s:
+        return fallback
+    for sep in ("：", ":", "，", ",", "；", ";", "、", "—", " "):
+        if sep in s:
+            parts = [p.strip() for p in s.split(sep) if 2 <= len(p.strip()) <= max_len]
+            if parts:
+                return parts[0][:max_len]
+    if 2 <= len(s) <= max_len:
+        return s
+    return s[:max_len]
+
+
+def _mm_pick_contextual_sticky(node_text: str, clause_text: str, is_last_chapter: bool) -> str:
+    for src in (node_text, clause_text):
+        m_num = re.search(r"\d+(?:\.\d+)?\s*(?:万|亿|元|块|天|年|岁|倍|%|成|层|步|项|种)", str(src or ""))
+        if m_num:
+            phrase = _mm_short_semantic_tag(str(src), fallback=m_num.group(0), max_len=6)
+            if len(phrase) >= 2:
+                return phrase
+    tag = _mm_short_semantic_tag(node_text, fallback="", max_len=6)
+    if len(tag) >= 2:
+        return tag
+    return _mm_short_semantic_tag(clause_text, fallback="核心结论" if is_last_chapter else "记住这句", max_len=6)
+
+
+def _mm_sanitize_and_solve_storyboard(
+    raw_sb: dict[str, Any],
+    layout: dict[str, Any],
+    timing: dict[str, Any],
+    *,
+    owner_persona: dict[str, Any] | None = None,
+    large_captions: bool = False,
+) -> dict[str, Any]:
+    nodes = layout.get("nodes") or []
+    n_nodes = len(nodes)
+    total = float(timing.get("total") or 6.0)
+
+    raw_shots = raw_sb.get("shots") if isinstance(raw_sb.get("shots"), list) else []
+    shots: list[dict[str, Any]] = []
+    for idx, sh in enumerate(raw_shots):
+        if not isinstance(sh, dict):
+            continue
+        fit = sh.get("fit")
+        if fit != "all":
+            if not isinstance(fit, list):
+                continue
+            valid_fit = sorted({int(x) for x in fit if isinstance(x, int) and 0 <= x < n_nodes})
+            if not valid_fit:
+                continue
+            fit = valid_fit
+        at = sh.get("at") if isinstance(sh.get("at"), dict) else {"t": 0.0}
+        t_val = 0.0 if idx == 0 else _mm_anchor_seconds(at, timing)
+        dur = 0.0 if idx == 0 else max(0.45, min(1.4, float(sh.get("dur") or 0.95)))
+        shots.append({"at": {"t": round(t_val, 3)}, "fit": fit, "dur": round(dur, 2), "_t": t_val})
+
+    if not shots:
+        shots = [{"at": {"t": 0.0}, "fit": "all", "dur": 0.0, "_t": 0.0}]
+    else:
+        shots[0]["at"] = {"t": 0.0}
+        shots[0]["dur"] = 0.0
+        shots[0]["_t"] = 0.0
+    dedup_shots = [shots[0]]
+    for sh in sorted(shots[1:], key=lambda x: x["_t"]):
+        if sh["_t"] >= dedup_shots[-1]["_t"] + 1.15 and sh["_t"] < total - 0.35:
+            dedup_shots.append(sh)
+    if total >= 4.5 and dedup_shots[-1]["fit"] != "all":
+        end_t = max(dedup_shots[-1]["_t"] + 1.1, total - 1.35)
+        if end_t < total - 0.25:
+            dedup_shots.append({"at": {"t": round(end_t, 3)}, "fit": "all", "dur": 1.05, "_t": end_t})
+    shots = dedup_shots
+
+    valid_kinds = {"circle", "underline", "highlight", "mark", "num", "label", "brace", "arrow", "strike", "sticky"}
+    kw_kinds = {"circle", "underline", "highlight", "strike"}
+    raw_strokes = raw_sb.get("strokes") if isinstance(raw_sb.get("strokes"), list) else []
+    cleaned_strokes: list[dict[str, Any]] = []
+    for idx, st in enumerate(raw_strokes):
+        if not isinstance(st, dict):
+            continue
+        kind = str(st.get("kind") or "").strip()
+        if kind not in valid_kinds:
+            continue
+        item = dict(st)
+        if kind == "arrow":
+            fr, to = item.get("from"), item.get("to")
+            if not (isinstance(fr, int) and isinstance(to, int) and 0 < fr < n_nodes and 0 < to < n_nodes and fr != to):
+                continue
+            item.pop("targets", None)
+            item.pop("kw", None)
+        else:
+            targets = item.get("targets")
+            if not isinstance(targets, list):
+                continue
+            valid_t = [int(x) for x in targets if isinstance(x, int) and 0 <= x < n_nodes]
+            if not valid_t:
+                continue
+            item["targets"] = valid_t if kind == "brace" else [valid_t[0]]
+            if kind in kw_kinds and item.get("kw"):
+                kw_str = str(item["kw"]).strip()
+                node_txt = str(nodes[item["targets"][0]].get("text") or "")
+                if len(item["targets"]) == 1 and kw_str and kw_str in node_txt:
+                    item["kw"] = kw_str
+                else:
+                    item.pop("kw", None)
+            else:
+                item.pop("kw", None)
+        if kind == "mark":
+            if item.get("shape") not in ("cross", "check", "star"):
+                item["shape"] = "check"
+        elif kind == "num":
+            item["digit"] = str(item.get("digit") or "1")[:2]
+        elif kind in ("label", "sticky"):
+            txt = _mm_strip_inline_md(item.get("text") or "")[:14]
+            if not txt:
+                continue
+            item["text"] = txt
+        elif kind == "brace" and item.get("text"):
+            item["text"] = _mm_strip_inline_md(item.get("text") or "")[:8]
+
+        at = item.get("at") if isinstance(item.get("at"), dict) else {"t": 0.5}
+        t0 = _mm_anchor_seconds(at, timing)
+        item["at"] = {"t": round(t0, 3)}
+        item["seed"] = int(item.get("seed") or (101 + idx * 7))
+        item["_t0"] = t0
+        cleaned_strokes.append(item)
+
+    cleaned_strokes.sort(key=lambda x: x["_t0"])
+    final_strokes: list[dict[str, Any]] = []
+    prev_end = 0.0
+    for st in cleaned_strokes:
+        t0 = max(st["_t0"], prev_end + 0.08)
+        shot_idx = 0
+        for si, sh in enumerate(shots):
+            if sh["_t"] <= t0:
+                shot_idx = si
+        next_shot_t = shots[shot_idx + 1]["_t"] if shot_idx + 1 < len(shots) else (total + 0.85)
+        avail = next_shot_t - t0 - 0.12
+        est_dur = _mm_estimate_stroke_dur(st)
+        if avail < 0.38:
+            continue
+        safe_dur = round(min(est_dur, max(0.32, avail - 0.05)), 2)
+        st["at"] = {"t": round(t0, 3)}
+        st["dur"] = safe_dur
+        prev_end = t0 + safe_dur
+        st.pop("_t0", None)
+        final_strokes.append(st)
+
+    badge: dict[str, Any] | bool = False
+    if isinstance(owner_persona, dict):
+        p_name = str(owner_persona.get("name") or "").strip()
+        p_role = str(owner_persona.get("industry") or owner_persona.get("role") or "").strip()
+        if p_name:
+            badge = {
+                "enabled": True,
+                "name": p_name[:12],
+                "role": p_role[:16],
+                "org": "",
+                "license_no": "",
+                "pos": "bottom-left",
+                "left": 40,
+                "bottom": 34,
+            }
+
+    sub_size = 48 if large_captions else 42
+    return {
+        "subtitles": {"enabled": True, "size": sub_size, "bottom": 34},
+        "badge": badge,
+        "audio": {"bgm": False, "sfx": False},
+        "shots": [{k: v for k, v in sh.items() if not k.startswith("_")} for sh in shots],
+        "strokes": final_strokes,
+    }
+
+
+def _build_markmap_storyboard_from_layout(
+    layout: dict[str, Any],
+    timing: dict[str, Any],
+    *,
+    ai_plan: dict[str, Any] | None = None,
+    owner_persona: dict[str, Any] | None = None,
+    large_captions: bool = False,
+) -> dict[str, Any]:
+    """Standalone client-side port of `scripts/markmap_runtime.py:build_storyboard_from_layout`."""
+    nodes = layout.get("nodes") or []
+    total = float(timing.get("total") or 6.0)
+    if ai_plan and isinstance(ai_plan.get("shots"), list) and ai_plan["shots"]:
+        return _mm_sanitize_and_solve_storyboard(
+            ai_plan, layout, timing, owner_persona=owner_persona, large_captions=large_captions
+        )
+
+    chapters = [n["i"] for n in nodes if n.get("depth") == 1]
+    if not chapters and len(nodes) > 1:
+        chapters = [1]
+
+    shots: list[dict[str, Any]] = [{"at": {"t": 0.0}, "fit": "all", "dur": 0.0}]
+    strokes: list[dict[str, Any]] = []
+    if not chapters:
+        return _mm_sanitize_and_solve_storyboard(
+            {"shots": shots, "strokes": strokes},
+            layout,
+            timing,
+            owner_persona=owner_persona,
+            large_captions=large_captions,
+        )
+
+    clauses = _mm_flatten_timing_clauses(timing)
+    if clauses and total >= 8.0:
+        first_end = clauses[0]["end"]
+        intro_hold = min(2.4, max(0.85, min(first_end, total * 0.10)))
+        outro_hold = min(2.0, max(1.15, total * 0.06))
+    else:
+        intro_hold = min(1.3, max(0.65, total * 0.12))
+        outro_hold = min(1.5, max(0.95, total * 0.14))
+    body_start = intro_hold
+    body_end = max(body_start + 1.5, total - outro_hold)
+
+    if nodes:
+        root_kw = _mm_pick_kw(nodes[0].get("text", ""))
+        strokes.append({
+            "kind": "highlight",
+            "targets": [0],
+            **({"kw": root_kw} if root_kw else {}),
+            "at": {"t": round(min(0.22, intro_hold * 0.25), 3)},
+            "dur": round(min(0.72, max(0.4, intro_hold - 0.35)), 2),
+        })
+
+    ch_subtrees = [_mm_subtree_indices(nodes, cid) for cid in chapters]
+    ch_texts = [" ".join(str(nodes[i].get("text") or "") for i in sub) for sub in ch_subtrees]
+    ch_weights = [float(max(1, len([i for i in sub if not (nodes[i].get("children") or [])]))) for sub in ch_subtrees]
+    aligned_chapters = _mm_align_groups_to_clauses(ch_texts, ch_weights, clauses, body_start, body_end)
+
+    neg_re = re.compile(r"不赔|拒保|免责|坑|误区|错|别|不要|警惕|风险|无效|套路|亏|踩雷|白花|盲目")
+    strike_re = re.compile(r"误区|以为|错|别|不要|盲目|随便|白花|以为能|全赔|合并买")
+    pos_re = re.compile(r"正确|建议|推荐|达标|必看|首选|稳|提升|翻倍|省钱|保障|保证续保|分开|独立|划算")
+    star_re = re.compile(r"核心|关键|重点|结论|总结|原则|前提|第一|底线|本质|最重要")
+    cause_re = re.compile(r"所以|因此|导致|结果|决定|对应|从而|意味着|换句话说|等于")
+
+    total_spoken_chars = sum(len(cl["text"]) for cl in clauses) or 1
+    avg_cps = total_spoken_chars / max(1.0, total)
+    pace_scale = max(0.72, min(1.15, 4.6 / max(2.5, avg_cps)))
+
+    circle_budget = max(2, int(round(total / 10.5)))
+    circles_used = 0
+    sticky_budget = max(2, min(5, len(chapters)))
+    stickies_used = 0
+    brace_budget = max(1, min(4, len(chapters)))
+    braces_used = 0
+    arrow_budget = max(1, min(4, len(chapters)))
+    arrows_used = 0
+    label_budget = max(2, min(5, len(chapters)))
+    labels_used = 0
+    last_kind = "highlight"
+    numbered_nodes: set[int] = set()
+    numbered_digits_by_parent: dict[int, set[int]] = {}
+    mid_pan_after = (len(chapters) // 2 - 1) if (total >= 24.0 and len(chapters) >= 4) else -1
+
+    def _schedule_strokes_for_segment(
+        seg_fit: list[int],
+        seg_start: float,
+        seg_end: float,
+        seg_clauses: list[dict[str, Any]],
+        *,
+        ch_idx: int,
+        c_pos: int,
+        is_last_ch: bool,
+    ) -> None:
+        nonlocal circles_used, stickies_used, braces_used, arrows_used, labels_used, last_kind
+        seg_dur = seg_end - seg_start
+        if seg_dur < 1.1:
+            return
+        candidates = [i for i in seg_fit if i != 0]
+        leaves = [i for i in candidates if i != ch_idx and not (nodes[i].get("children") or [])]
+        mid_nodes = [i for i in candidates if i != ch_idx and (nodes[i].get("children") or [])]
+        pool = leaves or mid_nodes or [ch_idx]
+
+        min_gap = max(1.45, min(2.35, 1.95 * pace_scale))
+        anchor_slots: list[tuple[float, float, str]] = []
+        cursor_t = seg_start + 0.55
+        if seg_clauses:
+            for cl in seg_clauses:
+                st_t = max(cursor_t, cl["start"] + 0.06)
+                if st_t > seg_end - 0.55:
+                    break
+                if anchor_slots and st_t - anchor_slots[-1][0] < min_gap:
+                    continue
+                cl_span = max(0.55, min(cl["dur"], seg_end - st_t - 0.15))
+                anchor_slots.append((st_t, cl_span, cl["text"]))
+                cursor_t = st_t + min_gap
+        if not anchor_slots and seg_dur >= 1.4:
+            est_n = max(1, min(len(pool) + 1, int(seg_dur // max(2.2, min_gap + 0.4))))
+            step = (seg_dur - 0.75) / max(1, est_n)
+            for k_i in range(est_n):
+                at_t = seg_start + 0.52 + k_i * step
+                if at_t < seg_end - 0.5:
+                    anchor_slots.append((at_t, min(1.4, step * 0.7), ""))
+
+        visited_nodes: list[int] = []
+        siblings_by_parent: dict[int, list[int]] = {}
+        for nid in pool:
+            par = int(nodes[nid].get("parent", -1))
+            if par not in siblings_by_parent:
+                if 0 <= par < len(nodes):
+                    raw_children = [
+                        int(cid) for cid in (nodes[par].get("children") or [])
+                        if 0 <= int(cid) < len(nodes) and not (nodes[int(cid)].get("children") or [])
+                    ]
+                    if raw_children:
+                        siblings_by_parent[par] = raw_children
+                        continue
+                siblings_by_parent[par] = []
+            if nid not in siblings_by_parent[par]:
+                siblings_by_parent[par].append(nid)
+
+        for slot_i, (at_t, cl_span, cl_txt) in enumerate(anchor_slots):
+            best_nid = pool[slot_i % len(pool)]
+            best_sc = -1.0
+            for idx_in_pool, cand_nid in enumerate(pool):
+                ntxt = str(nodes[cand_nid].get("text") or "")
+                sc = _mm_text_overlap_score(cl_txt, ntxt) if cl_txt else 0.0
+                if cand_nid not in visited_nodes:
+                    sc += 1.2
+                expected_idx = (slot_i / max(1, len(anchor_slots))) * max(1, len(pool) - 1)
+                sc += max(0.0, 0.45 - 0.12 * abs(idx_in_pool - expected_idx))
+                if sc > best_sc:
+                    best_sc = sc
+                    best_nid = cand_nid
+
+            prev_nid = visited_nodes[-1] if visited_nodes else None
+            visited_nodes.append(best_nid)
+            ntxt = str(nodes[best_nid].get("text") or "")
+            combined_txt = f"{ntxt} {cl_txt}"
+            kw = _mm_pick_kw(ntxt)
+            par_id = int(nodes[best_nid].get("parent", -1))
+            sibs = siblings_by_parent.get(par_id, [])
+
+            stroke: dict[str, Any] | None = None
+            used_digits = numbered_digits_by_parent.get(par_id, set())
+            if (
+                len(sibs) >= 3
+                and best_nid in sibs[:3]
+                and best_nid not in numbered_nodes
+                and (sibs.index(best_nid) + 1) not in used_digits
+                and (slot_i > 0 or c_pos % 2 == 1)
+                and last_kind != "num"
+            ):
+                digit = sibs.index(best_nid) + 1
+                numbered_nodes.add(best_nid)
+                numbered_digits_by_parent.setdefault(par_id, set()).add(digit)
+                stroke = {"kind": "num", "targets": [best_nid], "digit": str(digit), "at": {"t": round(at_t, 3)}}
+            elif strike_re.search(combined_txt) and last_kind != "strike":
+                stroke = {"kind": "strike", "targets": [best_nid], **({"kw": kw} if kw else {}), "at": {"t": round(at_t, 3)}}
+            elif neg_re.search(combined_txt) and last_kind != "mark_cross":
+                stroke = {"kind": "mark", "shape": "cross", "targets": [best_nid], "at": {"t": round(at_t, 3)}}
+            elif (
+                arrows_used < arrow_budget
+                and prev_nid is not None
+                and prev_nid != best_nid
+                and prev_nid > 0
+                and best_nid > 0
+                and last_kind != "arrow"
+                and (cause_re.search(cl_txt) or (slot_i == len(anchor_slots) - 1 and len(pool) >= 2))
+            ):
+                arrows_used += 1
+                stroke = {"kind": "arrow", "from": prev_nid, "to": best_nid, "at": {"t": round(at_t, 3)}}
+            elif (
+                braces_used < brace_budget
+                and len(sibs) >= 2
+                and slot_i >= 1
+                and slot_i == len(anchor_slots) - 1
+                and last_kind != "brace"
+            ):
+                braces_used += 1
+                par_txt = str(nodes[par_id].get("text") or "") if 0 <= par_id < len(nodes) else ""
+                brace_lbl = _mm_short_semantic_tag(par_txt, fallback=_mm_short_semantic_tag(ntxt, fallback="同组要点", max_len=5), max_len=5)
+                stroke = {
+                    "kind": "brace",
+                    "targets": sorted(sibs[:min(3, len(sibs))]),
+                    "side": "right",
+                    "text": brace_lbl,
+                    "size": 19,
+                    "at": {"t": round(at_t, 3)},
+                }
+            elif circles_used < circle_budget and re.search(r"\d", ntxt) and last_kind != "circle":
+                circles_used += 1
+                stroke = {"kind": "circle", "targets": [best_nid], **({"kw": kw} if kw else {}), "at": {"t": round(at_t, 3)}}
+            elif star_re.search(combined_txt) and last_kind != "mark_star":
+                stroke = {"kind": "mark", "shape": "star", "targets": [best_nid], "at": {"t": round(at_t, 3)}}
+            elif pos_re.search(combined_txt) and last_kind != "mark_check":
+                stroke = {"kind": "mark", "shape": "check", "targets": [best_nid], "at": {"t": round(at_t, 3)}}
+            elif stickies_used < sticky_budget and (slot_i == len(anchor_slots) - 1 or is_last_ch) and last_kind != "sticky":
+                stickies_used += 1
+                sticky_txt = _mm_pick_contextual_sticky(ntxt, cl_txt, is_last_ch)
+                stroke = {
+                    "kind": "sticky",
+                    "targets": [best_nid],
+                    "text": sticky_txt,
+                    "place": "right",
+                    "size": 20,
+                    "at": {"t": round(at_t, 3)},
+                }
+            elif labels_used < label_budget and slot_i % 3 == 2 and last_kind != "label":
+                labels_used += 1
+                lbl_txt = _mm_short_semantic_tag(cl_txt or ntxt, fallback="关键点", max_len=5)
+                stroke = {
+                    "kind": "label",
+                    "targets": [best_nid],
+                    "text": lbl_txt,
+                    "place": "right",
+                    "size": 19,
+                    "at": {"t": round(at_t, 3)},
+                }
+            else:
+                palette_cycle = [
+                    "underline",
+                    "highlight",
+                    "circle" if circles_used < circle_budget else "mark_star",
+                    "mark_check",
+                    "label" if labels_used < label_budget else "underline",
+                ]
+                chosen = next((k for k in palette_cycle if k != last_kind), "underline")
+                if chosen == "circle":
+                    circles_used += 1
+                    stroke = {"kind": "circle", "targets": [best_nid], **({"kw": kw} if kw else {}), "at": {"t": round(at_t, 3)}}
+                elif chosen == "highlight":
+                    stroke = {"kind": "highlight", "targets": [best_nid], **({"kw": kw} if kw else {}), "at": {"t": round(at_t, 3)}}
+                elif chosen == "mark_star":
+                    stroke = {"kind": "mark", "shape": "star", "targets": [best_nid], "at": {"t": round(at_t, 3)}}
+                elif chosen == "mark_check":
+                    stroke = {"kind": "mark", "shape": "check", "targets": [best_nid], "at": {"t": round(at_t, 3)}}
+                elif chosen == "label":
+                    labels_used += 1
+                    stroke = {
+                        "kind": "label",
+                        "targets": [best_nid],
+                        "text": _mm_short_semantic_tag(ntxt, fallback="划重点", max_len=5),
+                        "place": "right",
+                        "size": 19,
+                        "at": {"t": round(at_t, 3)},
+                    }
+                else:
+                    stroke = {"kind": "underline", "targets": [best_nid], **({"kw": kw} if kw else {}), "at": {"t": round(at_t, 3)}}
+
+            if stroke:
+                est = _mm_estimate_stroke_dur(stroke) * pace_scale
+                clause_cap = max(0.38, min(1.35, cl_span * 0.78))
+                stroke["dur"] = round(max(0.34, min(est, clause_cap)), 2)
+                strokes.append(stroke)
+                last_kind = f"mark_{stroke['shape']}" if stroke["kind"] == "mark" else stroke["kind"]
+
+    for c_pos, ch_idx in enumerate(chapters):
+        sub_ids = ch_subtrees[c_pos]
+        ch_start, ch_end, ch_clauses = aligned_chapters[c_pos]
+        ch_dur = ch_end - ch_start
+        is_last_ch = c_pos == len(chapters) - 1
+
+        sub_groups = [
+            int(gid)
+            for gid in (nodes[ch_idx].get("children") or [])
+            if 0 <= int(gid) < len(nodes) and len(_mm_subtree_indices(nodes, int(gid))) >= 2
+        ]
+        if ch_dur >= 9.5 and len(sub_groups) >= 2:
+            ov_dur = min(2.6, max(1.6, ch_dur * 0.20))
+            ov_end = ch_start + ov_dur
+            shots.append({"at": {"t": round(ch_start, 3)}, "fit": sub_ids, "dur": round(0.82 * pace_scale, 2)})
+            ch_kw = _mm_pick_kw(str(nodes[ch_idx].get("text") or ""))
+            strokes.append({
+                "kind": "underline",
+                "targets": [ch_idx],
+                **({"kw": ch_kw} if ch_kw else {}),
+                "at": {"t": round(ch_start + 0.45, 3)},
+                "dur": round(min(0.75, max(0.4, ov_dur - 0.65)), 2),
+            })
+            last_kind = "underline"
+            sg_subtrees = [_mm_subtree_indices(nodes, gid) for gid in sub_groups]
+            sg_texts = [" ".join(str(nodes[i].get("text") or "") for i in sg) for sg in sg_subtrees]
+            sg_weights = [float(max(1, len(sg))) for sg in sg_subtrees]
+            aligned_sg = _mm_align_groups_to_clauses(sg_texts, sg_weights, ch_clauses, ov_end, ch_end)
+            for sg_idx, (sg_start, sg_end, sg_cls) in enumerate(aligned_sg):
+                fit_ids = sorted({ch_idx, *sg_subtrees[sg_idx]})
+                shots.append({"at": {"t": round(sg_start, 3)}, "fit": fit_ids, "dur": round(0.78 * pace_scale, 2)})
+                _schedule_strokes_for_segment(
+                    fit_ids,
+                    sg_start,
+                    sg_end,
+                    sg_cls,
+                    ch_idx=ch_idx,
+                    c_pos=c_pos,
+                    is_last_ch=is_last_ch and sg_idx == len(aligned_sg) - 1,
+                )
+        else:
+            shots.append({"at": {"t": round(ch_start, 3)}, "fit": sub_ids, "dur": round((0.78 if total < 12 else 0.88) * pace_scale, 2)})
+            _schedule_strokes_for_segment(
+                sub_ids, ch_start, ch_end, ch_clauses, ch_idx=ch_idx, c_pos=c_pos, is_last_ch=is_last_ch
+            )
+
+        if c_pos == mid_pan_after and c_pos + 1 < len(chapters):
+            next_ch_start = aligned_chapters[c_pos + 1][0]
+            recap_t = max(ch_end - 1.5, ch_start + 1.5)
+            if next_ch_start - recap_t >= 1.25:
+                shots.append({"at": {"t": round(recap_t, 3)}, "fit": "all", "dur": 0.88})
+
+    shots.append({"at": {"t": round(max(0.5, total - outro_hold), 3)}, "fit": "all", "dur": 1.0})
+    return _mm_sanitize_and_solve_storyboard(
+        {"shots": shots, "strokes": strokes},
+        layout,
+        timing,
+        owner_persona=owner_persona,
+        large_captions=large_captions,
+    )
+
+
+def _assemble_markmap_player_html(
+    mindmap_html: str,
+    layout: dict[str, Any],
+    timeline: dict[str, Any],
+    player_core_js: str,
+    font_css: str,
+) -> str:
+    """Pure-Python equivalent of `scripts/markmap_upstream/scripts/build_player.mjs`."""
+    html = str(mindmap_html or "")
+    if font_css and "</head>" in html:
+        html = html.replace("</head>", f'<style id="mm-local-fonts">{font_css}</style>\n</head>', 1)
+    safe_layout = json.dumps(layout, ensure_ascii=False).replace("</script", "<\\/script")
+    safe_timeline = json.dumps(timeline, ensure_ascii=False).replace("</script", "<\\/script")
+    safe_font_css = json.dumps(font_css, ensure_ascii=False).replace("</script", "<\\/script")
+    safe_core = str(player_core_js).replace("</script", "<\\/script")
+    inject = (
+        f'\n<script id="layout-data" type="application/json">{safe_layout}</script>'
+        f'\n<script id="timeline-data" type="application/json">{safe_timeline}</script>'
+        "\n<script>\n"
+        "window.__LAYOUT__ = JSON.parse(document.getElementById('layout-data').textContent);\n"
+        "window.__TIMELINE__ = JSON.parse(document.getElementById('timeline-data').textContent);\n"
+        f"window.__MARKMAP_FONT_CSS__ = {safe_font_css};\n"
+        "</script>\n"
+        f"<script>{safe_core}</script>\n"
+    )
+    if "</body>" not in html:
+        raise RuntimeError("思维导图 mindmap.html 缺少 </body> 标签")
+    return html.replace("</body>", inject + "</body>", 1)
 
 
 class SkillRunner:
@@ -1255,6 +2458,10 @@ class SkillRunner:
                         "browser_kind": sout.get("browser_kind"),
                         "render_elapsed_sec": sout.get("render_elapsed_sec"),
                         "avg_fps": sout.get("avg_fps"),
+                        "client_preprocessed": bool(sout.get("client_preprocessed", False)),
+                        "audio_mixed_on_client": bool(sout.get("audio_mixed_on_client", False)),
+                        "word_alignment": sout.get("word_alignment"),
+                        "preprocess_elapsed_sec": sout.get("preprocess_elapsed_sec"),
                     }
                     break
             progress_cb("completed", 100, f"本机执行完成（耗时 {elapsed}s）")
@@ -2477,6 +3684,663 @@ class SkillRunner:
             registered.append(reg)
         return registered
 
+    def _render_flat_sfx_client(
+        self,
+        scratch_dir: Path,
+        actions: list[dict[str, Any]],
+        duration: float,
+        cancel_ev: threading.Event,
+    ) -> Path | None:
+        """Synthesize Flat Vector SFX WAV locally using `pack-audio-assets` pure-Python `render_sfx.py`."""
+        renderer_path: Path | None = None
+        pack_dirs: list[Path] = []
+        resolved = self.plugin_mgr.resolve_entry("pack-audio-assets", "flat_sfx_renderer")
+        if resolved:
+            _, renderer_path = resolved
+            pack_dirs = [renderer_path.parents[1]]
+        else:
+            repo_cand = Path(__file__).resolve().parent.parent / "scripts" / "flat_upstream" / "sfx" / "render_sfx.py"
+            if repo_cand.is_file():
+                renderer_path = repo_cand
+        if renderer_path is None or not renderer_path.is_file():
+            return None
+
+        normalized: list[dict[str, Any]] = []
+        for a in actions or []:
+            if not isinstance(a, dict):
+                continue
+            at_sec = float(a.get("at_sec") if "at_sec" in a else a.get("t", -1))
+            if not (0.0 <= at_sec <= max(0.1, duration - 0.05)):
+                continue
+            act_name = str(a.get("action") or "soft_click")
+            entry: dict[str, Any] = {"action": act_name, "at_sec": round(at_sec, 3)}
+            if act_name == "whoosh":
+                entry["direction"] = a.get("direction") if a.get("direction") in ("ltr", "rtl") else "ltr"
+                entry["duration_sec"] = float(a.get("duration_sec") or 0.45)
+            normalized.append(entry)
+        if not normalized:
+            return None
+
+        actions_path = scratch_dir / "client_flat_actions.json"
+        sfx_wav = scratch_dir / "client_flat_sfx.wav"
+        actions_path.write_text(
+            json.dumps({"duration_sec": round(float(duration), 3), "actions": normalized}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        self._check_cancelled(cancel_ev)
+        env = self.plugin_mgr.isolated_env(pack_dirs) if pack_dirs else None
+        try:
+            res = subprocess.run(
+                [sys.executable, str(renderer_path), str(actions_path), "--out", str(sfx_wav)],
+                cwd=str(renderer_path.parent),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=90,
+                check=False,
+                env=env,
+                **_subprocess_kwargs(low_priority=True),
+            )
+            if res.returncode == 0 and sfx_wav.is_file() and sfx_wav.stat().st_size > 1024:
+                return sfx_wav
+        except Exception:
+            pass
+        return None
+
+    def _mix_flat_audio_client(
+        self,
+        *,
+        voice_audio: Path,
+        sfx_wav: Path | None,
+        bgm_file: Path | None,
+        duration: float,
+        out_m4a: Path,
+        ffmpeg_bin: Path,
+        ffmpeg_pack_dirs: list[Path],
+        cancel_ev: threading.Event,
+        enable_bgm: bool,
+    ) -> Path:
+        """Run 3-track broadcast mix (voice + ducked BGM + ducked SFX + alimiter) locally on client."""
+        dur = max(0.5, float(duration))
+        pack_dir = ffmpeg_pack_dirs[0] if ffmpeg_pack_dirs else ffmpeg_bin.parent
+        tmp_m4a = out_m4a.with_suffix(".m4a.tmp")
+        has_bgm = bool(enable_bgm and bgm_file and bgm_file.is_file())
+        has_sfx = bool(sfx_wav and sfx_wav.is_file())
+
+        if not has_bgm:
+            if has_sfx:
+                fc = (
+                    "[0:a]aformat=channel_layouts=mono,pan=stereo|c0=c0|c1=c0,asplit=2[v_sc][v_mix];"
+                    "[1:a]volume=0.6[s0];"
+                    "[s0][v_sc]sidechaincompress=threshold=0.03:ratio=5:attack=12:release=280[s_duck];"
+                    "[v_mix][s_duck]amix=inputs=2:normalize=0:duration=first,alimiter=limit=0.891:level=disabled[aout]"
+                )
+                args = [
+                    "-y", "-v", "error", "-i", str(voice_audio), "-i", str(sfx_wav),
+                    "-filter_complex", fc, "-map", "[aout]",
+                ]
+            else:
+                args = [
+                    "-y", "-v", "error", "-i", str(voice_audio),
+                    "-af", "aformat=channel_layouts=mono,pan=stereo|c0=c0|c1=c0,alimiter=limit=0.891:level=disabled",
+                ]
+        else:
+            fade_in = min(1.5, dur * 0.15)
+            fade_out = min(4.0, dur * 0.25)
+            fade_st = max(0.0, dur - fade_out)
+            if dur <= 140.0:
+                bgm_chain = f"[1:a]atrim=0:{dur + 0.3:.3f},asetpts=PTS-STARTPTS"
+            elif dur <= 282.0:
+                bgm_chain = (
+                    "[1:a]atrim=0:142,asplit=2[b1][b2];"
+                    "[b1][b2]acrossfade=d=1.5:c1=tri:c2=tri,"
+                    f"atrim=0:{dur + 0.3:.3f},asetpts=PTS-STARTPTS"
+                )
+            elif dur <= 422.5:
+                bgm_chain = (
+                    "[1:a]atrim=0:142,asplit=3[b1][b2][b3];"
+                    "[b1][b2]acrossfade=d=1.5:c1=tri:c2=tri[b12];"
+                    "[b12][b3]acrossfade=d=1.5:c1=tri:c2=tri,"
+                    f"atrim=0:{dur + 0.3:.3f},asetpts=PTS-STARTPTS"
+                )
+            else:
+                bgm_chain = (
+                    "[1:a]atrim=0:142,asplit=4[b1][b2][b3][b4];"
+                    "[b1][b2]acrossfade=d=1.5:c1=tri:c2=tri[b12];"
+                    "[b12][b3]acrossfade=d=1.5:c1=tri:c2=tri[b123];"
+                    "[b123][b4]acrossfade=d=1.5:c1=tri:c2=tri,"
+                    f"atrim=0:{dur + 0.3:.3f},asetpts=PTS-STARTPTS"
+                )
+            bgm_chain += f",afade=t=in:st=0:d={fade_in:.2f},afade=t=out:st={fade_st:.2f}:d={fade_out:.2f},volume=-9dB[bgm_raw];"
+            if has_sfx:
+                fc = (
+                    "[0:a]aformat=channel_layouts=mono,pan=stereo|c0=c0|c1=c0,asplit=3[v_bgm][v_sfx][v_mix];"
+                    + bgm_chain
+                    + "[bgm_raw][v_bgm]sidechaincompress=threshold=0.03:ratio=5:attack=20:release=420[bgm_duck];"
+                    + "[2:a]volume=0.6[sfx_raw];"
+                    + "[sfx_raw][v_sfx]sidechaincompress=threshold=0.03:ratio=5:attack=12:release=280[sfx_duck];"
+                    + "[v_mix][bgm_duck][sfx_duck]amix=inputs=3:normalize=0:duration=first,alimiter=limit=0.891:level=disabled[aout]"
+                )
+                args = [
+                    "-y", "-v", "error", "-i", str(voice_audio), "-i", str(bgm_file), "-i", str(sfx_wav),
+                    "-filter_complex", fc, "-map", "[aout]",
+                ]
+            else:
+                fc = (
+                    "[0:a]aformat=channel_layouts=mono,pan=stereo|c0=c0|c1=c0,asplit=2[v_bgm][v_mix];"
+                    + bgm_chain
+                    + "[bgm_raw][v_bgm]sidechaincompress=threshold=0.03:ratio=5:attack=20:release=420[bgm_duck];"
+                    + "[v_mix][bgm_duck]amix=inputs=2:normalize=0:duration=first,alimiter=limit=0.891:level=disabled[aout]"
+                )
+                args = [
+                    "-y", "-v", "error", "-i", str(voice_audio), "-i", str(bgm_file),
+                    "-filter_complex", fc, "-map", "[aout]",
+                ]
+
+        args.extend([
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+            "-t", f"{dur:.3f}", "-movflags", "+faststart", "-f", "ipod", str(tmp_m4a),
+        ])
+        res = self._run_ffmpeg(args, ffmpeg_bin=ffmpeg_bin, pack_dir=pack_dir, cancel_ev=cancel_ev, timeout=180)
+        if res.returncode != 0 or not tmp_m4a.is_file():
+            raise RuntimeError(f"本机平涂音频混音失败: {(res.stderr or '')[-300:]}")
+        tmp_m4a.replace(out_m4a)
+        return out_m4a
+
+    def _client_preprocess_flat(
+        self,
+        *,
+        bundle_dir: Path,
+        voice_audio: Path | None,
+        scratch_dir: Path,
+        ffmpeg_bin: Path,
+        ffmpeg_pack_dirs: list[Path],
+        cancel_ev: threading.Event,
+        progress_cb: Callable[[str, int, str], None] | None = None,
+    ) -> tuple[Path | None, dict[str, Any]]:
+        spec_path = bundle_dir / "audio_spec.json"
+        if not spec_path.is_file() or voice_audio is None or not voice_audio.is_file():
+            return voice_audio, {"client_preprocessed": False, "audio_mixed_on_client": False}
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        if str(spec.get("engine") or "flat").lower() != "flat":
+            return voice_audio, {"client_preprocessed": False, "audio_mixed_on_client": False}
+
+        if progress_cb:
+            progress_cb("rendering", 39, "本机正在合成拟真音效与三轨混音（平涂矢量）...")
+        duration = float(spec.get("duration_sec") or 5.0)
+        enable_bgm = bool(spec.get("enable_bgm", True))
+        actions = spec.get("actions") if isinstance(spec.get("actions"), list) else []
+        sfx_wav = self._render_flat_sfx_client(scratch_dir, actions, duration, cancel_ev)
+
+        bgm_file: Path | None = None
+        if enable_bgm:
+            bgm_res = self.plugin_mgr.resolve_entry("pack-audio-assets", "flat_bgm")
+            if bgm_res and bgm_res[1].is_file():
+                bgm_file = bgm_res[1]
+            else:
+                repo_bgm = Path(__file__).resolve().parent.parent / "scripts" / "flat_upstream" / "bgm" / "relax_science.m4a"
+                if repo_bgm.is_file():
+                    bgm_file = repo_bgm
+
+        out_m4a = scratch_dir / "client_flat_mix.m4a"
+        self._mix_flat_audio_client(
+            voice_audio=voice_audio,
+            sfx_wav=sfx_wav,
+            bgm_file=bgm_file,
+            duration=duration,
+            out_m4a=out_m4a,
+            ffmpeg_bin=ffmpeg_bin,
+            ffmpeg_pack_dirs=ffmpeg_pack_dirs,
+            cancel_ev=cancel_ev,
+            enable_bgm=enable_bgm,
+        )
+        return out_m4a, {
+            "client_preprocessed": True,
+            "audio_mixed_on_client": True,
+            "sfx_enabled": bool(sfx_wav and sfx_wav.is_file()),
+            "bgm_enabled": bool(enable_bgm and bgm_file and bgm_file.is_file()),
+        }
+
+    def _run_client_local_word_alignment(
+        self,
+        *,
+        voice_audio: Path,
+        duration: float,
+        scratch_dir: Path,
+        ffmpeg_bin: Path,
+        ffmpeg_pack_dirs: list[Path],
+        cancel_ev: threading.Event,
+    ) -> tuple[list[list[Any]] | None, str]:
+        """Run local Whisper word alignment (`pack-asr-local` -> host `whisper-cli` -> cached `faster_whisper`)."""
+        pack_dir = ffmpeg_pack_dirs[0] if ffmpeg_pack_dirs else ffmpeg_bin.parent
+        wav16k = scratch_dir / "asr_align_16k.wav"
+
+        cli_bin: Path | None = None
+        model_path: Path | None = None
+        asr_pack_dirs: list[Path] = []
+        p_cli = self.plugin_mgr.resolve_entry("pack-asr-local", "whisper_cli")
+        p_mod = self.plugin_mgr.resolve_entry("pack-asr-local", "model")
+        if p_cli and p_mod:
+            cli_bin = p_cli[1]
+            model_path = p_mod[1]
+            asr_pack_dirs = [cli_bin.parents[1]]
+        else:
+            host_pair = _find_host_whisper_cli_and_model()
+            if host_pair:
+                cli_bin, model_path = host_pair
+
+        if cli_bin and model_path and cli_bin.is_file() and model_path.is_file():
+            conv = self._run_ffmpeg(
+                ["-y", "-v", "error", "-i", str(voice_audio), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav16k)],
+                ffmpeg_bin=ffmpeg_bin,
+                pack_dir=pack_dir,
+                cancel_ev=cancel_ev,
+                timeout=90,
+            )
+            if conv.returncode == 0 and wav16k.is_file():
+                out_prefix = scratch_dir / "whisper_align"
+                env = self.plugin_mgr.isolated_env(asr_pack_dirs) if asr_pack_dirs else None
+                for flag_args in (["-ml", "1", "-ojf"], ["-oj"]):
+                    self._check_cancelled(cancel_ev)
+                    json_out = Path(f"{out_prefix}.json")
+                    json_out.unlink(missing_ok=True)
+                    cmd = [str(cli_bin), "-m", str(model_path), "-l", "zh", *flag_args, "-of", str(out_prefix), "-f", str(wav16k)]
+                    try:
+                        proc = subprocess.run(
+                            cmd,
+                            capture_output=True,
+                            text=True,
+                            errors="replace",
+                            timeout=max(120, min(360, int(duration * 3))),
+                            check=False,
+                            env=env,
+                            **_subprocess_kwargs(low_priority=True),
+                        )
+                        if proc.returncode == 0 and json_out.is_file():
+                            parsed = json.loads(json_out.read_text(encoding="utf-8", errors="replace"))
+                            words = _parse_whisper_cpp_json(parsed)
+                            if len(words) >= 2:
+                                return words, "client_whisper_cpp_word_alignment"
+                    except Exception:
+                        continue
+
+        fw_model = _find_cached_faster_whisper_model()
+        if fw_model is not None:
+            try:
+                if not wav16k.is_file():
+                    self._run_ffmpeg(
+                        ["-y", "-v", "error", "-i", str(voice_audio), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav16k)],
+                        ffmpeg_bin=ffmpeg_bin,
+                        pack_dir=pack_dir,
+                        cancel_ev=cancel_ev,
+                        timeout=90,
+                    )
+                if wav16k.is_file():
+                    from faster_whisper import WhisperModel  # type: ignore
+
+                    model = WhisperModel(str(fw_model), device="cpu", compute_type="int8", local_files_only=True)
+                    segments, _ = model.transcribe(str(wav16k), language="zh", word_timestamps=True, vad_filter=False)
+                    words: list[list[Any]] = []
+                    for seg in segments:
+                        for w in (getattr(seg, "words", None) or []):
+                            txt = str(getattr(w, "word", "") or "").strip()
+                            if txt:
+                                words.append([round(float(w.start), 4), round(float(w.end), 4), txt])
+                    if len(words) >= 2:
+                        return words, "client_faster_whisper_word_alignment"
+            except Exception:
+                pass
+
+        return None, "measured_narration_segments"
+
+    def _client_preprocess_lanshu(
+        self,
+        *,
+        bundle_dir: Path,
+        voice_audio: Path | None,
+        scratch_dir: Path,
+        ffmpeg_bin: Path,
+        ffmpeg_pack_dirs: list[Path],
+        cancel_ev: threading.Event,
+        progress_cb: Callable[[str, int, str], None] | None = None,
+    ) -> tuple[Path | None, dict[str, Any]]:
+        prep_path = bundle_dir / "lanshu_preprocess.json"
+        if not prep_path.is_file() or voice_audio is None or not voice_audio.is_file():
+            return voice_audio, {"client_preprocessed": False, "audio_mixed_on_client": False}
+        prep = json.loads(prep_path.read_text(encoding="utf-8"))
+        story = prep.get("story") if isinstance(prep.get("story"), dict) else None
+        if not story:
+            return voice_audio, {"client_preprocessed": False, "audio_mixed_on_client": False}
+
+        options = prep.get("options") if isinstance(prep.get("options"), dict) else {}
+        style = str(prep.get("style") or "editorial")
+        kit = str(prep.get("kit") or "v1-editorial")
+        beats = prep.get("beats") if isinstance(prep.get("beats"), list) else []
+        persona = prep.get("persona")
+        story_duration = float(story.get("duration") or prep.get("duration_sec") or 5.0)
+        word_alignment_mode = "measured_narration_segments"
+
+        if prep.get("enable_word_alignment", True):
+            if progress_cb:
+                progress_cb("rendering", 38, "本机正在执行蓝书高精度逐字对齐（Whisper）...")
+            aligned_words, word_alignment_mode = self._run_client_local_word_alignment(
+                voice_audio=voice_audio,
+                duration=story_duration,
+                scratch_dir=scratch_dir,
+                ffmpeg_bin=ffmpeg_bin,
+                ffmpeg_pack_dirs=ffmpeg_pack_dirs,
+                cancel_ev=cancel_ev,
+            )
+            if aligned_words:
+                for line in story.get("lines") or []:
+                    if not isinstance(line, dict):
+                        continue
+                    txt = str(line.get("text") or "")
+                    st = float(line.get("start") or 0.0)
+                    ed = float(line.get("end") or st + 0.1)
+                    line["words"] = _lanshu_align_line_words(txt, st, ed, aligned_words)
+                story_js_path = bundle_dir / "lib" / "story.js"
+                if story_js_path.parent.is_dir():
+                    with story_js_path.open("w", encoding="utf-8") as stream:
+                        for var_name, value in (
+                            ("STORY", story),
+                            ("ACQUISITION_BEATS", beats),
+                            ("ACQUISITION_OPTIONS", options),
+                            ("ACQUISITION_STYLE", kit),
+                            ("ACQUISITION_PERSONA", persona),
+                        ):
+                            stream.write(f"window.{var_name} = {json.dumps(value, allow_nan=False)};\n")
+
+        if progress_cb:
+            progress_cb("rendering", 40, "本机正在合成蓝书氛围音效与混音...")
+        sfx_wav = scratch_dir / "client_lanshu_sfx.wav"
+        _synthesize_lanshu_sound_bed(sfx_wav, story, options, style=style)
+        out_m4a = scratch_dir / "client_lanshu_mix.m4a"
+        tmp_m4a = out_m4a.with_suffix(".m4a.tmp")
+        pack_dir = ffmpeg_pack_dirs[0] if ffmpeg_pack_dirs else ffmpeg_bin.parent
+        res = self._run_ffmpeg(
+            [
+                "-y", "-v", "error", "-xerror", "-nostdin",
+                "-i", str(voice_audio), "-i", str(sfx_wav),
+                "-filter_complex",
+                "[0:a]asetpts=PTS-STARTPTS,apad[voice];[1:a]asetpts=PTS-STARTPTS[bed];"
+                "[voice][bed]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:latency=1[audio]",
+                "-map", "[audio]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                "-t", f"{story_duration:.3f}", "-movflags", "+faststart", "-f", "ipod", str(tmp_m4a),
+            ],
+            ffmpeg_bin=ffmpeg_bin,
+            pack_dir=pack_dir,
+            cancel_ev=cancel_ev,
+            timeout=180,
+        )
+        if res.returncode != 0 or not tmp_m4a.is_file():
+            raise RuntimeError(f"本机蓝书混音失败: {(res.stderr or '')[-300:]}")
+        tmp_m4a.replace(out_m4a)
+        return out_m4a, {
+            "client_preprocessed": True,
+            "audio_mixed_on_client": True,
+            "word_alignment": word_alignment_mode,
+        }
+
+    def _client_preprocess_markmap(
+        self,
+        *,
+        bundle_dir: Path,
+        http_port: int,
+        browser_bin: str,
+        is_portable_shell: bool,
+        prefer_gpu: bool,
+        voice_audio: Path | None,
+        scratch_dir: Path,
+        ffmpeg_bin: Path,
+        ffmpeg_pack_dirs: list[Path],
+        cancel_ev: threading.Event,
+        progress_cb: Callable[[str, int, str], None] | None = None,
+    ) -> tuple[str, Path | None, float | None, dict[str, Any]]:
+        prep_path = bundle_dir / "markmap_preprocess.json"
+        if not prep_path.is_file() or (bundle_dir / "player.html").is_file():
+            return "player.html", voice_audio, None, {"client_preprocessed": False, "audio_mixed_on_client": False}
+
+        prep = json.loads(prep_path.read_text(encoding="utf-8"))
+        mindmap_path = bundle_dir / "mindmap.html"
+        outline_path = bundle_dir / "outline.md"
+        if not mindmap_path.is_file() or not outline_path.is_file():
+            raise RuntimeError("思维导图轻量舞台包缺少 mindmap.html 或 outline.md")
+
+        outline = _parse_markmap_outline_md(outline_path.read_text(encoding="utf-8"))
+        if not outline:
+            raise RuntimeError("思维导图 outline.md 解析节点为空")
+        timing = prep.get("timing") if isinstance(prep.get("timing"), dict) else {"total": 6.0, "sentences": []}
+        font_css_path = bundle_dir / "fonts.css"
+        font_css = font_css_path.read_text(encoding="utf-8") if font_css_path.is_file() else ""
+
+        # Locate build_timeline_browser.js & player_core.js (bundle first, then pack-web-render)
+        bt_path = bundle_dir / "build_timeline_browser.js"
+        if not bt_path.is_file():
+            bt_res = (
+                self.plugin_mgr.resolve_entry("pack-web-render", "markmap_build_timeline_js")
+                or self.plugin_mgr.resolve_entry("pack-web-render", "markmap_build_timeline")
+            )
+            if bt_res and bt_res[1].is_file():
+                bt_path = bt_res[1]
+        if not bt_path.is_file():
+            raise RuntimeError("缺少思维导图时间轴构建脚本 build_timeline_browser.js（请更新 pack-web-render）")
+
+        pc_path = bundle_dir / "player_core.js"
+        if not pc_path.is_file():
+            pc_res = (
+                self.plugin_mgr.resolve_entry("pack-web-render", "markmap_player_core_js")
+                or self.plugin_mgr.resolve_entry("pack-web-render", "markmap_player_core")
+            )
+            if pc_res and pc_res[1].is_file():
+                pc_path = pc_res[1]
+        if not pc_path.is_file():
+            raise RuntimeError("缺少思维导图播放器脚本 player_core.js（请更新 pack-web-render）")
+
+        if progress_cb:
+            progress_cb("rendering", 38, "本机正在用浏览器测量思维导图节点与逐字坐标...")
+
+        min_nodes = min(3, max(1, len(outline)))
+        measure_profile = scratch_dir / f"cdp-mm-measure-{secrets.token_hex(4)}"
+        m_proc: subprocess.Popen | None = None
+        m_cdp: _MinimalCDPClient | None = None
+        try:
+            m_proc, m_cdp = self._launch_cdp_browser(
+                browser_bin=browser_bin,
+                is_portable_shell=is_portable_shell,
+                width=1920,
+                height=1080,
+                profile_dir=measure_profile,
+                use_gpu=prefer_gpu,
+                cancel_ev=cancel_ev,
+            )
+            m_cdp.call("Page.enable", {}, timeout=15.0)
+            m_cdp.call("Runtime.enable", {}, timeout=15.0)
+            m_cdp.call(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": 1920, "height": 1080, "deviceScaleFactor": 1, "mobile": False},
+                timeout=15.0,
+            )
+            m_cdp.call("Page.navigate", {"url": f"http://127.0.0.1:{http_port}/mindmap.html"}, timeout=30.0)
+
+            wait_deadline = time.monotonic() + 25.0
+            while time.monotonic() < wait_deadline:
+                self._check_cancelled(cancel_ev)
+                try:
+                    ready = m_cdp.eval_value(
+                        f"(() => {{ const v = document.querySelector('markmap-view'); const sr = v && v.shadowRoot; return Boolean(sr && sr.querySelectorAll('g[data-node-id]').length >= {min_nodes}); }})()",
+                        await_promise=False,
+                        timeout=8.0,
+                    )
+                    if ready:
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.12)
+            else:
+                raise RuntimeError("思维导图 mindmap.html DOM 渲染超时 (>25s)")
+
+            if font_css:
+                inject_css_js = (
+                    f"(() => {{ const css = {json.dumps(font_css)}; "
+                    "if (!document.getElementById('mm-head-fonts')) { const s = document.createElement('style'); s.id = 'mm-head-fonts'; s.textContent = css; (document.head || document.documentElement).appendChild(s); } "
+                    "const sr = document.querySelector('markmap-view')?.shadowRoot; "
+                    "if (sr && !sr.querySelector('#mm-local-fonts')) { const st = document.createElement('style'); st.id = 'mm-local-fonts'; st.textContent = css; sr.appendChild(st); } "
+                    "return true; })()"
+                )
+                m_cdp.eval_value(inject_css_js, await_promise=False, timeout=10.0)
+
+            try:
+                m_cdp.eval_value("document.fonts ? document.fonts.ready.then(() => true) : true", await_promise=True, timeout=15.0)
+            except Exception:
+                pass
+            time.sleep(0.45)
+
+            measured = m_cdp.eval_value(_MARKMAP_MEASURE_JS, await_promise=False, timeout=25.0)
+            measured_nodes = (measured or {}).get("nodes") if isinstance(measured, dict) else None
+            if not isinstance(measured_nodes, list) or len(measured_nodes) != len(outline):
+                raise RuntimeError(
+                    f"思维导图节点测量数量不一致 (outline={len(outline)}, dom={len(measured_nodes or [])})"
+                )
+
+            nodes: list[dict[str, Any]] = []
+            for idx, o in enumerate(outline):
+                mn = measured_nodes[idx]
+                nodes.append({
+                    "i": idx,
+                    "id": mn.get("id"),
+                    "text": mn.get("text"),
+                    "depth": o["depth"],
+                    "parent": o["parent"],
+                    "children": [x["i"] for x in outline if x["parent"] == idx],
+                    "anchor": mn.get("anchor"),
+                    "font": mn.get("font"),
+                    "cardRect": mn.get("cardRect"),
+                    "textRect": mn.get("textRect"),
+                    "toggleRect": mn.get("toggleRect"),
+                    "glyphs": mn.get("glyphs") or [],
+                })
+
+            min_x, min_y, max_x, max_y = 1e9, 1e9, -1e9, -1e9
+            for n in nodes:
+                r = n["cardRect"]
+                min_x = min(min_x, float(r["x"]))
+                min_y = min(min_y, float(r["y"]))
+                max_x = max(max_x, float(r["x"]) + float(r["w"]))
+                max_y = max(max_y, float(r["y"]) + float(r["h"]))
+                tr = n.get("toggleRect")
+                if isinstance(tr, dict):
+                    min_x = min(min_x, float(tr["x"]))
+                    min_y = min(min_y, float(tr["y"]))
+                    max_x = max(max_x, float(tr["x"]) + float(tr["w"]))
+                    max_y = max(max_y, float(tr["y"]) + float(tr["h"]))
+            layout = {
+                "viewport": {"w": 1920, "h": 1080},
+                "source": "dist/mindmap.html",
+                "theme": "cards",
+                "bounds": {"x": min_x, "y": min_y, "w": max_x - min_x, "h": max_y - min_y},
+                "nodes": nodes,
+            }
+
+            if progress_cb:
+                progress_cb("rendering", 40, "本机正在生成思维导图镜头轨迹与笔迹时间轴...")
+
+            storyboard = _build_markmap_storyboard_from_layout(
+                layout,
+                timing,
+                ai_plan=prep.get("ai_plan") if isinstance(prep.get("ai_plan"), dict) else None,
+                owner_persona=prep.get("owner_persona") if isinstance(prep.get("owner_persona"), dict) else None,
+                large_captions=bool(prep.get("large_captions", False)),
+            )
+
+            # Evaluate build_timeline_browser.js inside Chrome V8 (zero Node.js required on client!)
+            bt_code = bt_path.read_text(encoding="utf-8")
+            m_cdp.eval_value(f"(() => {{ {bt_code}\n return typeof window.__buildMarkmapTimeline === 'function'; }})()", await_promise=False, timeout=15.0)
+            tl_expr = (
+                f"(() => window.__buildMarkmapTimeline("
+                f"{json.dumps(layout, ensure_ascii=False)}, "
+                f"{json.dumps(timing, ensure_ascii=False)}, "
+                f"{json.dumps(storyboard, ensure_ascii=False)}))()"
+            )
+            timeline = m_cdp.eval_value(tl_expr, await_promise=False, timeout=25.0)
+            if not isinstance(timeline, dict) or not isinstance(timeline.get("meta"), dict):
+                raise RuntimeError("本机 V8 构建思维导图 timeline.json 返回格式无效")
+        finally:
+            if m_cdp:
+                m_cdp.close()
+            _kill_process_tree(m_proc)
+            shutil.rmtree(measure_profile, ignore_errors=True)
+
+        player_html = _assemble_markmap_player_html(
+            mindmap_path.read_text(encoding="utf-8"),
+            layout,
+            timeline,
+            pc_path.read_text(encoding="utf-8"),
+            font_css,
+        )
+        (bundle_dir / "player.html").write_text(player_html, encoding="utf-8")
+        video_dur = float(timeline["meta"].get("videoDuration") or timing.get("total") or 6.0)
+
+        out_audio = voice_audio
+        audio_mixed = False
+        if voice_audio is not None and voice_audio.is_file():
+            audio_cfg = timeline["meta"].get("audioCfg") if isinstance(timeline["meta"].get("audioCfg"), dict) else {}
+            use_sfx = bool(audio_cfg.get("sfx", False))
+            use_bgm = bool(audio_cfg.get("bgm", False))
+            pack_dir = ffmpeg_pack_dirs[0] if ffmpeg_pack_dirs else ffmpeg_bin.parent
+            mix_m4a = scratch_dir / "client_markmap_mix.m4a"
+            tmp_m4a = mix_m4a.with_suffix(".m4a.tmp")
+            if use_sfx or use_bgm:
+                bed_wav = _synthesize_markmap_audio_bed(
+                    scratch_dir / "client_markmap_bed.wav",
+                    timeline,
+                    video_dur,
+                    use_sfx=use_sfx,
+                    use_bgm=use_bgm,
+                    sfx_gain=float(audio_cfg.get("sfxGain", 1.0)),
+                    bgm_gain=float(audio_cfg.get("bgmGain", 1.0)),
+                )
+                mix_res = self._run_ffmpeg(
+                    [
+                        "-y", "-v", "error", "-i", str(voice_audio), "-i", str(bed_wav),
+                        "-filter_complex",
+                        "[0:a]aformat=channel_layouts=mono,pan=stereo|c0=c0|c1=c0,apad[v];"
+                        "[1:a]asetpts=PTS-STARTPTS[b];"
+                        "[v][b]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]",
+                        "-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                        "-t", f"{video_dur:.3f}", "-movflags", "+faststart", "-f", "ipod", str(tmp_m4a),
+                    ],
+                    ffmpeg_bin=ffmpeg_bin,
+                    pack_dir=pack_dir,
+                    cancel_ev=cancel_ev,
+                    timeout=120,
+                )
+            else:
+                mix_res = self._run_ffmpeg(
+                    [
+                        "-y", "-v", "error", "-i", str(voice_audio),
+                        "-af", "aformat=channel_layouts=mono,pan=stereo|c0=c0|c1=c0,apad",
+                        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                        "-t", f"{video_dur:.3f}", "-movflags", "+faststart", "-f", "ipod", str(tmp_m4a),
+                    ],
+                    ffmpeg_bin=ffmpeg_bin,
+                    pack_dir=pack_dir,
+                    cancel_ev=cancel_ev,
+                    timeout=120,
+                )
+            if mix_res.returncode == 0 and tmp_m4a.is_file():
+                tmp_m4a.replace(mix_m4a)
+                out_audio = mix_m4a
+                audio_mixed = True
+
+        return "player.html", out_audio, video_dur, {
+            "client_preprocessed": True,
+            "audio_mixed_on_client": audio_mixed,
+            "nodes": len(nodes),
+            "shots": len(timeline.get("shots") or []),
+            "strokes": len(timeline.get("strokes") or []),
+        }
+
     def _op_render_timeline_video(
         self,
         job_id: str,
@@ -2515,8 +4379,8 @@ class SkillRunner:
             raise RuntimeError(f"混音音频文件不存在: {audio_path}")
 
         entry_html = str(params.get("entry_html") or "index.html").lstrip("/")
-        if ".." in Path(entry_html).parts or not (bundle_dir / entry_html).is_file():
-            raise RuntimeError(f"舞台入口页面不存在: {entry_html}")
+        if ".." in Path(entry_html).parts:
+            raise RuntimeError(f"非法舞台入口页面路径: {entry_html}")
 
         fonts_dir: Path | None = None
         fw_resolved = self.plugin_mgr.resolve_pack_dir("pack-fonts-web")
@@ -2559,62 +4423,106 @@ class SkillRunner:
         post_ready_wait_ms = int(preset_cfg["post_ready_wait_ms"])
 
         http_server, http_port, _http_thread = _start_timeline_http_server(bundle_dir, fonts_dir)
-        page_url = f"http://127.0.0.1:{http_port}/{entry_html}"
         prefer_gpu = not current_platform_key().startswith("linux")
         if params.get("force_disable_gpu"):
             prefer_gpu = False
 
         ff_env = self.plugin_mgr.isolated_env(ffmpeg_pack_dirs) if ffmpeg_pack_dirs else None
         out_mp4 = output_dir / ("demo-preview.mp4" if is_demo else "video.mp4")
-        t_render_start = time.monotonic()
 
-        def _boot_page(cdp: _MinimalCDPClient, *, check_blank: bool = False) -> tuple[float, bool]:
-            cdp.call("Page.enable", {}, timeout=15.0)
-            cdp.call("Runtime.enable", {}, timeout=15.0)
-            cdp.call(
-                "Emulation.setDeviceMetricsOverride",
-                {"width": canvas_w, "height": canvas_h, "deviceScaleFactor": 1, "mobile": False},
-                timeout=15.0,
-            )
-            cdp.call("Page.navigate", {"url": page_url}, timeout=30.0)
-            ready_deadline = time.monotonic() + 30.0
-            while time.monotonic() < ready_deadline:
-                self._check_cancelled(cancel_ev)
+        preprocess_info: dict[str, Any] = {"client_preprocessed": False, "audio_mixed_on_client": False}
+        preprocess_duration_hint: float | None = None
+        t_prep_start = time.monotonic()
+        try:
+            # Stage 0: Optional client-side engine preprocessing (offloaded from cloud!)
+            if engine == "flat" and (bundle_dir / "audio_spec.json").is_file():
+                audio_path, preprocess_info = self._client_preprocess_flat(
+                    bundle_dir=bundle_dir,
+                    voice_audio=audio_path,
+                    scratch_dir=scratch_dir,
+                    ffmpeg_bin=ffmpeg_bin,
+                    ffmpeg_pack_dirs=ffmpeg_pack_dirs,
+                    cancel_ev=cancel_ev,
+                    progress_cb=progress_cb,
+                )
+            elif engine == "lanshu" and (bundle_dir / "lanshu_preprocess.json").is_file():
+                audio_path, preprocess_info = self._client_preprocess_lanshu(
+                    bundle_dir=bundle_dir,
+                    voice_audio=audio_path,
+                    scratch_dir=scratch_dir,
+                    ffmpeg_bin=ffmpeg_bin,
+                    ffmpeg_pack_dirs=ffmpeg_pack_dirs,
+                    cancel_ev=cancel_ev,
+                    progress_cb=progress_cb,
+                )
+            elif engine == "markmap" and (bundle_dir / "markmap_preprocess.json").is_file() and not (bundle_dir / "player.html").is_file():
+                entry_html, audio_path, preprocess_duration_hint, preprocess_info = self._client_preprocess_markmap(
+                    bundle_dir=bundle_dir,
+                    http_port=http_port,
+                    browser_bin=browser_bin,
+                    is_portable_shell=is_portable_shell,
+                    prefer_gpu=prefer_gpu,
+                    voice_audio=audio_path,
+                    scratch_dir=scratch_dir,
+                    ffmpeg_bin=ffmpeg_bin,
+                    ffmpeg_pack_dirs=ffmpeg_pack_dirs,
+                    cancel_ev=cancel_ev,
+                    progress_cb=progress_cb,
+                )
+            preprocess_elapsed = round(time.monotonic() - t_prep_start, 2) if preprocess_info.get("client_preprocessed") else 0.0
+
+            if not (bundle_dir / entry_html).is_file():
+                raise RuntimeError(f"舞台入口页面不存在: {entry_html}")
+
+            page_url = f"http://127.0.0.1:{http_port}/{entry_html}"
+            t_render_start = time.monotonic()
+
+            def _boot_page(cdp: _MinimalCDPClient, *, check_blank: bool = False) -> tuple[float, bool]:
+                cdp.call("Page.enable", {}, timeout=15.0)
+                cdp.call("Runtime.enable", {}, timeout=15.0)
+                cdp.call(
+                    "Emulation.setDeviceMetricsOverride",
+                    {"width": canvas_w, "height": canvas_h, "deviceScaleFactor": 1, "mobile": False},
+                    timeout=15.0,
+                )
+                cdp.call("Page.navigate", {"url": page_url}, timeout=30.0)
+                ready_deadline = time.monotonic() + 30.0
+                while time.monotonic() < ready_deadline:
+                    self._check_cancelled(cancel_ev)
+                    try:
+                        if bool(cdp.eval_value(ready_expr, await_promise=True, timeout=10.0)):
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.12)
+                else:
+                    raise RuntimeError(f"时间轴舞台 ({engine}) 初始化超时 (>30s)")
+
+                if boot_error_expr:
+                    boot_err = str(cdp.eval_value(boot_error_expr, await_promise=False, timeout=10.0) or "").strip()
+                    if boot_err:
+                        raise RuntimeError(f"时间轴舞台 ({engine}) 启动异常: {boot_err[:240]}")
+
                 try:
-                    if bool(cdp.eval_value(ready_expr, await_promise=True, timeout=10.0)):
-                        break
+                    cdp.eval_value("document.fonts ? document.fonts.ready.then(() => true) : true", await_promise=True, timeout=15.0)
                 except Exception:
                     pass
-                time.sleep(0.12)
-            else:
-                raise RuntimeError(f"时间轴舞台 ({engine}) 初始化超时 (>30s)")
+                if post_ready_wait_ms > 0:
+                    time.sleep(post_ready_wait_ms / 1000.0)
 
-            if boot_error_expr:
-                boot_err = str(cdp.eval_value(boot_error_expr, await_promise=False, timeout=10.0) or "").strip()
-                if boot_err:
-                    raise RuntimeError(f"时间轴舞台 ({engine}) 启动异常: {boot_err[:240]}")
+                blank_detected = False
+                if warmup_frames > 0:
+                    cdp.eval_value(seek_template.format(t=f"{0.0:.6f}"), await_promise=False, timeout=15.0)
+                    shot_res = cdp.call("Page.captureScreenshot", {"format": "png", "fromSurface": True}, timeout=25.0)
+                    warm_bytes = base64.b64decode(shot_res.get("data") or "")
+                    if check_blank and (len(warm_bytes) < 512 or self._is_frame_pure_black(warm_bytes)):
+                        blank_detected = True
 
-            try:
-                cdp.eval_value("document.fonts ? document.fonts.ready.then(() => true) : true", await_promise=True, timeout=15.0)
-            except Exception:
-                pass
-            if post_ready_wait_ms > 0:
-                time.sleep(post_ready_wait_ms / 1000.0)
+                dur_val = float(cdp.eval_value(duration_expr, await_promise=False, timeout=10.0) or 0.0)
+                if dur_val <= 0.05:
+                    dur_val = float(preprocess_duration_hint or params.get("duration_sec") or 5.0)
+                return dur_val, blank_detected
 
-            blank_detected = False
-            if warmup_frames > 0:
-                cdp.eval_value(seek_template.format(t=f"{0.0:.6f}"), await_promise=False, timeout=15.0)
-                shot_res = cdp.call("Page.captureScreenshot", {"format": "png", "fromSurface": True}, timeout=25.0)
-                warm_bytes = base64.b64decode(shot_res.get("data") or "")
-                if check_blank and (len(warm_bytes) < 512 or self._is_frame_pure_black(warm_bytes)):
-                    blank_detected = True
-
-            dur_val = float(cdp.eval_value(duration_expr, await_promise=False, timeout=10.0) or 0.0)
-            if dur_val <= 0.05:
-                dur_val = float(params.get("duration_sec") or 5.0)
-            return dur_val, blank_detected
-
-        try:
             # Probe duration & verify GPU rendering works on this host (fallback to software if blank/crash)
             effective_gpu = prefer_gpu
             probed_duration = float(params.get("duration_sec") or 0.0)
@@ -2936,6 +4844,10 @@ class SkillRunner:
                 "browser_kind": "portable_headless_shell" if is_portable_shell else "host_browser",
                 "render_elapsed_sec": render_elapsed,
                 "avg_fps": round(frame_count / max(0.01, render_elapsed), 2),
+                "client_preprocessed": bool(preprocess_info.get("client_preprocessed", False)),
+                "audio_mixed_on_client": bool(preprocess_info.get("audio_mixed_on_client", False)),
+                "word_alignment": preprocess_info.get("word_alignment"),
+                "preprocess_elapsed_sec": preprocess_elapsed,
                 "registered_outputs": registered,
             }
         finally:

@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import threading
 import time
 from typing import Any
 
@@ -616,6 +617,7 @@ def _prepare_media_tree_timeline_plan(
     node_info: dict[str, Any] | None,
     existing_timeline_bundle: dict[str, Any] | None = None,
     rebuild_storyboard: bool = False,
+    progress_cb: Any = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     """Build or reuse a browser-timeline bundle + Execution Plan for Unified Media Studio."""
     from .render_profiles import DEMO_PROFILE_SPEC
@@ -668,6 +670,8 @@ def _prepare_media_tree_timeline_plan(
             source_text=body,
             options=ov,
             audio_source_path=audio_src,
+            node_info=node_info,
+            progress_cb=progress_cb,
         )
         bundle_job_id = job_id
 
@@ -702,6 +706,7 @@ def _prepare_media_tree_timeline_plan(
         "duration_sec": float(bundle_info.get("duration_sec") or 5.0),
         "cover_title": str(bundle_info.get("cover_title") or title),
         "cover_at_sec": bundle_info.get("cover_at_sec"),
+        "client_preprocess": bool(bundle_info.get("client_preprocess", False)),
         "bundle_job_id": bundle_job_id,
     }
     return plan, list(dispatch["media_refs"]), saved_bundle
@@ -924,12 +929,253 @@ def _dispatch_plan_to_local_agent(
     return job_payload
 
 
-def _pick_best_online_agent(db, user: User) -> ExecutorNode | None:
-    nodes = list_workshop_nodes(db, user=user)
+_PREP_SEMAPHORE = threading.Semaphore(4)
+
+
+def _pick_best_online_agent(db, user: User, *, relay_bus=None) -> ExecutorNode | None:
+    nodes = list_workshop_nodes(db, user=user, relay_bus=relay_bus)
     best = next((n for n in nodes if n.get("workshop_ready")), None)
     if not best:
         return None
     return db.get(ExecutorNode, best["id"])
+
+
+def _update_tree_node_fields(app, node_id: str, patch: dict[str, Any]) -> None:
+    """Apply a short-lived transactional update onto a media tree node record."""
+    try:
+        with app.state.Session() as bg_db:
+            row = bg_db.get(Record, node_id)
+            if not row or row.kind != TREE_NODE_KIND:
+                return
+            cur = dict(row.payload or {})
+            cur.update(patch)
+            ts = now()
+            cur["updated_at"] = ts
+            row.payload = cur
+            flag_modified(row, "payload")
+            row.updated_at = ts
+            bg_db.commit()
+    except Exception:
+        LOG.warning("更新媒体工作台节点进度失败: node_id=%s", node_id, exc_info=True)
+
+
+def _start_async_timeline_node_prep(
+    app,
+    *,
+    user_id: str,
+    node_id: str,
+    job_id: str,
+    draft_id: str,
+    version_label: str,
+    modality: str,
+    effective_skill_id: str,
+    skill_name: str,
+    tl_scheme: str,
+    title: str,
+    body: str,
+    manifest: dict[str, Any],
+    style_overlay: dict[str, Any],
+    demo_spec: dict[str, Any],
+    force_server_fallback: bool,
+    existing_timeline_bundle: dict[str, Any] | None = None,
+    rebuild_storyboard: bool = False,
+    deferred_semantic_feedback: str = "",
+    ts_comment_count: int = 0,
+    is_refine: bool = False,
+) -> threading.Thread:
+    """Run cloud TTS / AI storyboard / timeline bundling & dispatch asynchronously in a background thread."""
+
+    def _worker() -> None:
+        with _PREP_SEMAPHORE:
+            last_prog_ts = [0.0]
+            last_prog_pct = [-1]
+
+            def _progress_cb(stage: str, pct: int, label: str) -> None:
+                now_m = time.monotonic()
+                clean_pct = max(5, min(95, int(pct)))
+                if clean_pct != last_prog_pct[0] or (now_m - last_prog_ts[0]) >= 1.5:
+                    last_prog_pct[0] = clean_pct
+                    last_prog_ts[0] = now_m
+                    _update_tree_node_fields(
+                        app,
+                        node_id,
+                        {
+                            "demo_status": "preparing",
+                            "demo_stage": stage,
+                            "demo_stage_label": label,
+                            "demo_percent": clean_pct,
+                        },
+                    )
+
+            try:
+                eff_manifest = copy.deepcopy(manifest)
+                eff_change_summary: str | None = None
+                eff_ai_invoked: bool | None = None
+
+                if deferred_semantic_feedback.strip():
+                    _progress_cb("semantic_refine", 10, "AI 正在解析修改意见并调整文案结构…")
+                    with app.state.Session() as sem_db:
+                        eff_manifest, csum, ai_used = _apply_semantic_adjustment(
+                            app,
+                            sem_db,
+                            eff_manifest,
+                            deferred_semantic_feedback,
+                        )
+                    eff_ai_invoked = bool(ai_used or ts_comment_count > 0)
+                    if is_refine:
+                        eff_change_summary = (
+                            f"✨ 按 {ts_comment_count} 处时间点意见优化：{csum}"
+                            if ts_comment_count > 0
+                            else f"✨ AI 语义微调：{csum}"
+                        )
+                    else:
+                        eff_change_summary = csum
+
+                with app.state.Session() as prep_db:
+                    bg_user = prep_db.get(User, user_id)
+                    if not bg_user:
+                        raise RuntimeError("发起任务的用户不存在")
+                    relay_bus = getattr(app.state, "relay_bus", None)
+                    hint_agent = None if force_server_fallback else _pick_best_online_agent(prep_db, bg_user, relay_bus=relay_bus)
+                    node_info_hint = serialize_workshop_node(hint_agent) if hint_agent is not None else {}
+                    plan, media_refs, saved_tl_bundle = _prepare_media_tree_timeline_plan(
+                        app,
+                        prep_db,
+                        bg_user,
+                        job_id=job_id,
+                        scheme=tl_scheme,
+                        title=str(eff_manifest.get("title") or title or "讲解视频"),
+                        body=str(eff_manifest.get("source_text") or body or ""),
+                        style_overlay=style_overlay,
+                        render_spec=demo_spec,
+                        node_info=node_info_hint,
+                        existing_timeline_bundle=existing_timeline_bundle,
+                        rebuild_storyboard=rebuild_storyboard,
+                        progress_cb=_progress_cb,
+                    )
+
+                # Re-check best online agent right before dispatch so long prep never dispatches to a stale node
+                with app.state.Session() as disp_db:
+                    bg_user = disp_db.get(User, user_id)
+                    if not bg_user:
+                        raise RuntimeError("发起任务的用户不存在")
+                    relay_bus = getattr(app.state, "relay_bus", None)
+                    best_agent = None if force_server_fallback else _pick_best_online_agent(disp_db, bg_user, relay_bus=relay_bus)
+                    if best_agent is not None:
+                        job_payload = _dispatch_plan_to_local_agent(
+                            app,
+                            disp_db,
+                            bg_user,
+                            node=best_agent,
+                            plan=plan,
+                            title=f"{eff_manifest.get('title') or title} · 小样 {version_label}",
+                            skill_id=effective_skill_id,
+                            skill_name=skill_name,
+                            render_spec=demo_spec,
+                            modality=modality,
+                            draft_id=draft_id,
+                            tree_node_id=node_id,
+                            media_refs=media_refs,
+                        )
+                        patch: dict[str, Any] = {
+                            "timeline_bundle": saved_tl_bundle,
+                            "content_manifest": eff_manifest,
+                            "execution_mode": "local_agent",
+                            "agent_node_id": best_agent.id,
+                            "agent_node_name": best_agent.name,
+                            "agent_local_port": int((best_agent.capabilities_json or {}).get("local_port") or 18899),
+                            "demo_job_id": job_payload["job_id"],
+                            "demo_status": "queued",
+                            "demo_stage": "queued",
+                            "demo_stage_label": f"已派发本机【{best_agent.name}】排队渲染",
+                            "demo_percent": 12,
+                            "demo_error": None,
+                        }
+                        if eff_change_summary is not None:
+                            patch["change_summary"] = eff_change_summary
+                        if eff_ai_invoked is not None:
+                            patch["ai_invoked"] = eff_ai_invoked
+                        row = disp_db.get(Record, node_id)
+                        if row and row.kind == TREE_NODE_KIND:
+                            cur = dict(row.payload or {})
+                            cur.update(patch)
+                            ts_done = now()
+                            cur["updated_at"] = ts_done
+                            row.payload = cur
+                            flag_modified(row, "payload")
+                            row.updated_at = ts_done
+                        disp_db.commit()
+                        return
+
+                # Server fallback runs outside DB session so SQLite is never locked during render
+                _update_tree_node_fields(
+                    app,
+                    node_id,
+                    {
+                        "timeline_bundle": saved_tl_bundle,
+                        "content_manifest": eff_manifest,
+                        "execution_mode": "server_fallback",
+                        "demo_status": "preparing",
+                        "demo_stage": "rendering",
+                        "demo_stage_label": "本机端离线，正在云端兜底渲染小样…",
+                        "demo_percent": 90,
+                    },
+                )
+                demo_outputs, demo_elapsed_ms = _execute_plan_server_fallback(
+                    app.state.data_dir,
+                    node_id=node_id,
+                    run_id="demo",
+                    plan=plan,
+                    media_refs=media_refs,
+                )
+                done_patch: dict[str, Any] = {
+                    "timeline_bundle": saved_tl_bundle,
+                    "content_manifest": eff_manifest,
+                    "execution_mode": "server_fallback",
+                    "agent_node_id": "",
+                    "agent_node_name": "",
+                    "demo_job_id": "",
+                    "demo_status": "succeeded",
+                    "demo_stage": "completed",
+                    "demo_stage_label": "云端兜底小样已生成",
+                    "demo_percent": 100,
+                    "demo_elapsed_ms": demo_elapsed_ms,
+                    "demo_outputs": demo_outputs,
+                    "demo_error": None,
+                }
+                if eff_change_summary is not None:
+                    done_patch["change_summary"] = eff_change_summary
+                if eff_ai_invoked is not None:
+                    done_patch["ai_invoked"] = eff_ai_invoked
+                _update_tree_node_fields(app, node_id, done_patch)
+            except Exception as exc:
+                LOG.warning("后台准备时间轴小样失败: node_id=%s err=%s", node_id, exc, exc_info=True)
+                _update_tree_node_fields(
+                    app,
+                    node_id,
+                    {
+                        "demo_status": "failed",
+                        "demo_stage": "failed",
+                        "demo_stage_label": "云端准备失败",
+                        "demo_percent": 0,
+                        "demo_error": f"云端准备失败：{str(exc)[:300]}",
+                    },
+                )
+
+    t = threading.Thread(
+        target=_worker,
+        daemon=True,
+        name=f"media-tree-prep-{node_id[:10]}",
+    )
+    tracked = getattr(app.state, "_media_tree_prep_threads", None)
+    if not isinstance(tracked, list):
+        tracked = []
+        app.state._media_tree_prep_threads = tracked
+    # Prune finished threads before appending
+    tracked[:] = [th for th in tracked if th.is_alive()]
+    tracked.append(t)
+    t.start()
+    return t
 
 
 def _sync_tree_node_state(db, row: Record) -> dict[str, Any]:
@@ -1275,7 +1521,9 @@ def register_media_tree_routes(app, get_db, current, audit):
             (draft_skill, mod),
             "douyin_portrait_1080p" if mod == "video" else "xhs_cards_3x4",
         )
-        best_agent = _pick_best_online_agent(db, user)
+        relay_bus = getattr(app.state, "relay_bus", None)
+        ws_nodes = list_workshop_nodes(db, user=user, relay_bus=relay_bus)
+        active_agent_info = next((n for n in ws_nodes if n.get("workshop_ready")), None)
         brand_visual = get_user_brand_visual(db, user)
         templates = _list_unified_templates(app, db, user, mod)
 
@@ -1293,7 +1541,7 @@ def register_media_tree_routes(app, get_db, current, audit):
             },
             "modality": mod,
             "nodes": nodes,
-            "active_agent": serialize_workshop_node(best_agent) if best_agent else None,
+            "active_agent": active_agent_info,
             "presets": presets,
             "default_preset_id": default_preset_id,
             "brand_visual": brand_visual,
@@ -1363,12 +1611,21 @@ def register_media_tree_routes(app, get_db, current, audit):
         overlay.setdefault("theme", "arcade" if mod == "video" else "bone_vermilion")
 
         manifest = _build_initial_content_manifest(title=title, body=body, modality=mod, max_items=5)
+        tl_scheme = _resolve_timeline_scheme_for_skill(db, effective_skill_id) if mod == "video" else None
+        if tl_scheme:
+            overlay["aspect_ratio"] = "16:9"
         ai_invoked = False
         change_summary = "首次生成极轻小样"
+        deferred_semantic_fb = ""
         if req.custom_instructions.strip():
             overlay["custom_instructions"] = req.custom_instructions.strip()[:500]
             if not is_visual_only_feedback(req.custom_instructions):
-                manifest, change_summary, ai_invoked = _apply_semantic_adjustment(app, db, manifest, req.custom_instructions)
+                if tl_scheme:
+                    deferred_semantic_fb = req.custom_instructions.strip()
+                    ai_invoked = True
+                    change_summary = "首次生成（云端异步准备配音与分镜）"
+                else:
+                    manifest, change_summary, ai_invoked = _apply_semantic_adjustment(app, db, manifest, req.custom_instructions)
             else:
                 delta, csum = parse_feedback_to_overlay_delta(req.custom_instructions, base_skill={"id": effective_skill_id})
                 if delta.get("style_tokens"):
@@ -1383,46 +1640,95 @@ def register_media_tree_routes(app, get_db, current, audit):
         version_label = _next_version_label(existing, "")
         node_id = f"mtn-{uid()[:12]}"
         job_id = f"ws-{uid()[:12]}"
-        tl_scheme = _resolve_timeline_scheme_for_skill(db, effective_skill_id) if mod == "video" else None
-        if tl_scheme:
-            overlay["aspect_ratio"] = "16:9"
         demo_spec = resolve_render_spec(
             render_tier="demo",
             modality="video" if mod == "video" else "image",
             deck_format=str(overlay.get("deck_format") or "xhs_3x4"),
             aspect_ratio="16:9" if tl_scheme else str(overlay.get("aspect_ratio") or "9:16"),
         )
-        best_agent = None if req.force_server_fallback else _pick_best_online_agent(db, user)
-        node_info_hint = serialize_workshop_node(best_agent) if best_agent is not None else {}
-        media_refs: list[dict[str, Any]] = []
-        saved_tl_bundle: dict[str, Any] | None = None
-        if tl_scheme:
-            plan, media_refs, saved_tl_bundle = _prepare_media_tree_timeline_plan(
-                app,
-                db,
-                user,
-                job_id=job_id,
-                scheme=tl_scheme,
-                title=title,
-                body=body,
-                style_overlay=overlay,
-                render_spec=demo_spec,
-                node_info=node_info_hint,
-            )
-        else:
-            plan = _compile_plan_from_manifest(
-                job_id=job_id,
-                modality=mod,
-                skill_id=effective_skill_id,
-                content_manifest=manifest,
-                style_overlay=overlay,
-                render_spec=demo_spec,
-            )
+        relay_bus = getattr(app.state, "relay_bus", None)
+        best_agent = None if req.force_server_fallback else _pick_best_online_agent(db, user, relay_bus=relay_bus)
         palette = derive_semantic_palette(
             str(overlay.get("brand_primary_color") or "#226448"),
             tone_mode=str(overlay.get("brand_surface_mode") or "light"),
         )
         ts = now()
+
+        if tl_scheme:
+            # Non-blocking fast return: prepare cloud TTS + AI director + timeline bundle in background thread
+            payload = {
+                "node_id": node_id,
+                "parent_node_id": "",
+                "version_label": version_label,
+                "draft_id": draft_id,
+                "draft_version": eff_ver,
+                "modality": mod,
+                "skill_id": chosen_skill_id or effective_skill_id,
+                "effective_skill_id": effective_skill_id,
+                "skill_name": skill_name,
+                "timeline_scheme": tl_scheme,
+                "timeline_bundle": None,
+                "channel_type": "initial",
+                "ai_invoked": ai_invoked,
+                "tts_reused": False,
+                "execution_mode": "local_agent" if best_agent is not None else "server_fallback",
+                "agent_node_id": best_agent.id if best_agent is not None else "",
+                "agent_node_name": best_agent.name if best_agent is not None else "",
+                "agent_local_port": int((best_agent.capabilities_json or {}).get("local_port") or 18899) if best_agent is not None else 18899,
+                "feedback_text": req.custom_instructions.strip(),
+                "change_summary": change_summary,
+                "content_manifest": manifest,
+                "style_overlay": overlay,
+                "palette": palette,
+                "demo_render_spec": demo_spec,
+                "demo_job_id": "",
+                "demo_status": "preparing",
+                "demo_stage": "preparing",
+                "demo_stage_label": "正在云端准备配音、分镜与舞台资源…",
+                "demo_percent": 5,
+                "demo_elapsed_ms": 0,
+                "demo_outputs": [],
+                "demo_error": None,
+                "final_exports": [],
+                "saved_template_id": "",
+                "created_by": user.id,
+                "created_at": ts,
+                "updated_at": ts,
+            }
+            db.add(Record(id=node_id, kind=TREE_NODE_KIND, owner_id=user.id, payload=payload, created_at=ts, updated_at=ts))
+            db.commit()
+            audit(db, user, f"统一媒体工作台异步准备小样 ({mod} {version_label})", node_id)
+            _start_async_timeline_node_prep(
+                app,
+                user_id=user.id,
+                node_id=node_id,
+                job_id=job_id,
+                draft_id=draft_id,
+                version_label=version_label,
+                modality=mod,
+                effective_skill_id=effective_skill_id,
+                skill_name=skill_name,
+                tl_scheme=tl_scheme,
+                title=title,
+                body=body,
+                manifest=manifest,
+                style_overlay=overlay,
+                demo_spec=demo_spec,
+                force_server_fallback=bool(req.force_server_fallback),
+                deferred_semantic_feedback=deferred_semantic_fb,
+            )
+            return {"node": payload, "nodes": _list_draft_tree_nodes(db, draft_id, eff_ver, mod)}
+
+        media_refs: list[dict[str, Any]] = []
+        saved_tl_bundle: dict[str, Any] | None = None
+        plan = _compile_plan_from_manifest(
+            job_id=job_id,
+            modality=mod,
+            skill_id=effective_skill_id,
+            content_manifest=manifest,
+            style_overlay=overlay,
+            render_spec=demo_spec,
+        )
 
         if best_agent is not None:
             job_payload = _dispatch_plan_to_local_agent(
@@ -1520,6 +1826,8 @@ def register_media_tree_routes(app, get_db, current, audit):
         change_summary: str,
         force_server_fallback: bool = False,
         rebuild_storyboard: bool = False,
+        deferred_semantic_feedback: str = "",
+        ts_comment_count: int = 0,
     ) -> dict[str, Any]:
         pp = dict(parent_row.payload or {})
         draft_id = str(pp["draft_id"])
@@ -1541,39 +1849,91 @@ def register_media_tree_routes(app, get_db, current, audit):
             deck_format=str(new_overlay.get("deck_format") or "xhs_3x4"),
             aspect_ratio="16:9" if tl_scheme else str(new_overlay.get("aspect_ratio") or "9:16"),
         )
-        best_agent = None if force_server_fallback else _pick_best_online_agent(db, user)
-        node_info_hint = serialize_workshop_node(best_agent) if best_agent is not None else {}
-        media_refs: list[dict[str, Any]] = []
-        saved_tl_bundle: dict[str, Any] | None = None
-        if tl_scheme:
-            plan, media_refs, saved_tl_bundle = _prepare_media_tree_timeline_plan(
-                app,
-                db,
-                user,
-                job_id=job_id,
-                scheme=tl_scheme,
-                title=str(new_manifest.get("title") or "讲解视频"),
-                body=str(new_manifest.get("source_text") or ""),
-                style_overlay=new_overlay,
-                render_spec=demo_spec,
-                node_info=node_info_hint,
-                existing_timeline_bundle=pp.get("timeline_bundle") if tts_reused else None,
-                rebuild_storyboard=rebuild_storyboard,
-            )
-        else:
-            plan = _compile_plan_from_manifest(
-                job_id=job_id,
-                modality=mod,
-                skill_id=effective_skill_id,
-                content_manifest=new_manifest,
-                style_overlay=new_overlay,
-                render_spec=demo_spec,
-            )
+        relay_bus = getattr(app.state, "relay_bus", None)
+        best_agent = None if force_server_fallback else _pick_best_online_agent(db, user, relay_bus=relay_bus)
         palette = derive_semantic_palette(
             str(new_overlay.get("brand_primary_color") or "#226448"),
             tone_mode=str(new_overlay.get("brand_surface_mode") or "light"),
         )
         ts = now()
+
+        if tl_scheme:
+            payload = {
+                "node_id": node_id,
+                "parent_node_id": parent_id,
+                "version_label": version_label,
+                "draft_id": draft_id,
+                "draft_version": eff_ver,
+                "modality": mod,
+                "timeline_scheme": tl_scheme,
+                "timeline_bundle": None,
+                "skill_id": pp.get("skill_id") or effective_skill_id,
+                "effective_skill_id": effective_skill_id,
+                "skill_name": pp.get("skill_name") or "",
+                "channel_type": channel_type,
+                "ai_invoked": ai_invoked,
+                "tts_reused": tts_reused,
+                "execution_mode": "local_agent" if best_agent is not None else "server_fallback",
+                "agent_node_id": best_agent.id if best_agent is not None else "",
+                "agent_node_name": best_agent.name if best_agent is not None else "",
+                "agent_local_port": int((best_agent.capabilities_json or {}).get("local_port") or 18899) if best_agent is not None else 18899,
+                "feedback_text": feedback_text,
+                "change_summary": change_summary,
+                "content_manifest": new_manifest,
+                "style_overlay": new_overlay,
+                "palette": palette,
+                "demo_render_spec": demo_spec,
+                "demo_job_id": "",
+                "demo_status": "preparing",
+                "demo_stage": "preparing",
+                "demo_stage_label": "正在云端重新编排分镜与打包…" if rebuild_storyboard else "正在准备时间轴渲染…",
+                "demo_percent": 5,
+                "demo_elapsed_ms": 0,
+                "demo_outputs": [],
+                "demo_error": None,
+                "final_exports": [],
+                "saved_template_id": "",
+                "created_by": user.id,
+                "created_at": ts,
+                "updated_at": ts,
+            }
+            db.add(Record(id=node_id, kind=TREE_NODE_KIND, owner_id=user.id, payload=payload, created_at=ts, updated_at=ts))
+            db.commit()
+            _start_async_timeline_node_prep(
+                app,
+                user_id=user.id,
+                node_id=node_id,
+                job_id=job_id,
+                draft_id=draft_id,
+                version_label=version_label,
+                modality=mod,
+                effective_skill_id=effective_skill_id,
+                skill_name=str(pp.get("skill_name") or ""),
+                tl_scheme=tl_scheme,
+                title=str(new_manifest.get("title") or "讲解视频"),
+                body=str(new_manifest.get("source_text") or ""),
+                manifest=new_manifest,
+                style_overlay=new_overlay,
+                demo_spec=demo_spec,
+                force_server_fallback=bool(force_server_fallback),
+                existing_timeline_bundle=pp.get("timeline_bundle") if tts_reused else None,
+                rebuild_storyboard=rebuild_storyboard,
+                deferred_semantic_feedback=deferred_semantic_feedback,
+                ts_comment_count=ts_comment_count,
+                is_refine=(channel_type == "semantic_refine"),
+            )
+            return payload
+
+        media_refs: list[dict[str, Any]] = []
+        saved_tl_bundle: dict[str, Any] | None = None
+        plan = _compile_plan_from_manifest(
+            job_id=job_id,
+            modality=mod,
+            skill_id=effective_skill_id,
+            content_manifest=new_manifest,
+            style_overlay=new_overlay,
+            render_spec=demo_spec,
+        )
 
         if best_agent is not None:
             job_payload = _dispatch_plan_to_local_agent(
@@ -1783,31 +2143,59 @@ def register_media_tree_routes(app, get_db, current, audit):
                 new_overlay["timestamp_comments"] = ts_comments
             base_prompt = str(new_overlay.get("prompt") or "").strip()
             new_overlay["prompt"] = f"{base_prompt}\n{fb}".strip() if base_prompt else fb
-            new_manifest, csum, ai_used = _apply_semantic_adjustment(
-                app,
-                db,
-                copy.deepcopy(pp.get("content_manifest") or {}),
-                fb,
+            eff_sid = str(pp.get("effective_skill_id") or pp.get("skill_id") or "")
+            is_tl_parent = bool(
+                str(pp.get("timeline_scheme") or "")
+                or (str(pp.get("modality") or "") == "video" and _resolve_timeline_scheme_for_skill(db, eff_sid))
             )
-            summary_label = (
-                f"✨ 按 {len(ts_comments)} 处时间点意见优化：{csum}"
-                if ts_comments
-                else f"✨ AI 语义微调：{csum}"
-            )
-            child = _spawn_child_node(
-                db,
-                user,
-                parent_row,
-                channel_type="semantic_refine",
-                ai_invoked=ai_used or bool(ts_comments),
-                tts_reused=True,
-                new_manifest=new_manifest,
-                new_overlay=new_overlay,
-                feedback_text=fb,
-                change_summary=summary_label,
-                force_server_fallback=req.force_server_fallback,
-                rebuild_storyboard=True,
-            )
+            if is_tl_parent:
+                summary_label = (
+                    f"✨ 按 {len(ts_comments)} 处时间点意见异步优化中…"
+                    if ts_comments
+                    else f"✨ AI 语义微调准备中：{fb[:28]}"
+                )
+                child = _spawn_child_node(
+                    db,
+                    user,
+                    parent_row,
+                    channel_type="semantic_refine",
+                    ai_invoked=True,
+                    tts_reused=True,
+                    new_manifest=copy.deepcopy(pp.get("content_manifest") or {}),
+                    new_overlay=new_overlay,
+                    feedback_text=fb,
+                    change_summary=summary_label,
+                    force_server_fallback=req.force_server_fallback,
+                    rebuild_storyboard=True,
+                    deferred_semantic_feedback=fb,
+                    ts_comment_count=len(ts_comments),
+                )
+            else:
+                new_manifest, csum, ai_used = _apply_semantic_adjustment(
+                    app,
+                    db,
+                    copy.deepcopy(pp.get("content_manifest") or {}),
+                    fb,
+                )
+                summary_label = (
+                    f"✨ 按 {len(ts_comments)} 处时间点意见优化：{csum}"
+                    if ts_comments
+                    else f"✨ AI 语义微调：{csum}"
+                )
+                child = _spawn_child_node(
+                    db,
+                    user,
+                    parent_row,
+                    channel_type="semantic_refine",
+                    ai_invoked=ai_used or bool(ts_comments),
+                    tts_reused=True,
+                    new_manifest=new_manifest,
+                    new_overlay=new_overlay,
+                    feedback_text=fb,
+                    change_summary=summary_label,
+                    force_server_fallback=req.force_server_fallback,
+                    rebuild_storyboard=True,
+                )
             audit(db, user, f"AI 语义微调小样 ({child['version_label']})", child["node_id"])
 
         return {
@@ -1825,6 +2213,8 @@ def register_media_tree_routes(app, get_db, current, audit):
         """0 AI Multi-Size Formal Export: reuses locked content_manifest + style_overlay at full platform/custom resolution."""
         row = _ensure_tree_node_access(db, user, node_id)
         p = _sync_tree_node_state(db, row)
+        if p.get("demo_status") == "preparing":
+            raise HTTPException(409, "小样仍在云端准备中，请等待准备完成后再导出高清正片")
         mod = str(p.get("modality") or "card")
         targets: list[tuple[str, dict[str, Any]]] = []
 
@@ -1862,7 +2252,8 @@ def register_media_tree_routes(app, get_db, current, audit):
             raise HTTPException(422, "请至少勾选 1 个正式成品规格或填写自定义尺寸")
 
         exports = list(p.get("final_exports") or [])
-        best_agent = None if req.force_server_fallback else _pick_best_online_agent(db, user)
+        relay_bus = getattr(app.state, "relay_bus", None)
+        best_agent = None if req.force_server_fallback else _pick_best_online_agent(db, user, relay_bus=relay_bus)
         created_exports: list[dict[str, Any]] = []
         ts = now()
 

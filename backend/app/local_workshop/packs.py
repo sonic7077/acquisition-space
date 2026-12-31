@@ -126,16 +126,27 @@ STANDARD_PACK_SPECS: dict[str, dict[str, Any]] = {
         "estimated_mb": 45,
         "tools": ["fonts.web", "render.timeline_video"],
     },
+    "pack-audio-assets": {
+        "pack_id": "pack-audio-assets",
+        "name": "端侧视频共享音效与 BGM 素材包（Audio Assets）",
+        "description": "跨平台 noarch 共享音频素材包，内置平涂矢量公共 BGM（relax_science.m4a）及纯 Python 标准库拟真音效合成器，一次下载供厚客户端本机混音复用，免云端 FFmpeg 算力。",
+        "default_version": "1.0.0",
+        "arch_scoped": False,
+        "buildable": True,
+        "optional_only": False,
+        "estimated_mb": 4,
+        "tools": ["audio.sfx_mix", "render.timeline_video"],
+    },
     "pack-web-render": {
         "pack_id": "pack-web-render",
         "name": "统一网页动效渲染包（阶段二）",
-        "description": "统一无头渲染驱动配置（跨平台 noarch，优先复用本机 Chrome/Edge >= 120；缺失时自动按需拉取便携浏览器内核）。",
-        "default_version": "1.1.0",
+        "description": "统一无头渲染驱动配置与 Markmap 浏览器端时间轴脚本（跨平台 noarch，优先复用本机 Chrome/Edge >= 120；缺失时自动按需拉取便携浏览器内核）。",
+        "default_version": "1.2.0",
         "arch_scoped": False,
         "buildable": True,
         "optional_only": False,
         "estimated_mb": 1,
-        "tools": ["render.html_snapshot", "render.html_frames", "render.timeline_video"],
+        "tools": ["render.html_snapshot", "render.html_frames", "render.timeline_video", "markmap.client_measure"],
     },
     "pack-browser-shell": {
         "pack_id": "pack-browser-shell",
@@ -151,13 +162,13 @@ STANDARD_PACK_SPECS: dict[str, dict[str, Any]] = {
     },
     "pack-asr-local": {
         "pack_id": "pack-asr-local",
-        "name": "本地语音转写包（可选增强）",
-        "description": "whisper.cpp 静态二进制 + 量化模型（阶段二可选增强；未安装时自动降级保留纯净 16kHz 音轨，不阻塞任务执行）。",
+        "name": "本地语音转写与高精度逐字对齐包（可选增强）",
+        "description": "whisper.cpp 静态二进制 + 量化语音模型（支持蓝书信息图端侧高精度逐字时间轴对齐与本地音视频转写；未安装时自动无缝降级为句级字宽插值，不阻塞执行）。",
         "default_version": "1.0.0",
         "arch_scoped": True,
-        "buildable": False,
+        "buildable": True,
         "optional_only": True,
-        "estimated_mb": 120,
+        "estimated_mb": 145,
         "tools": ["asr.transcribe", "asr.word_align"],
     },
 }
@@ -1073,6 +1084,211 @@ def _build_fonts_web(
     }
 
 
+def build_markmap_timeline_browser_js() -> str | None:
+    """Wrap upstream `scripts/markmap_upstream/scripts/build_timeline.mjs` into a pure-browser V8 function."""
+    repo_root = Path(__file__).resolve().parents[3]
+    src = repo_root / "scripts" / "markmap_upstream" / "scripts" / "build_timeline.mjs"
+    if not src.is_file():
+        return None
+    raw = src.read_text(encoding="utf-8")
+    start_marker = "const W = 1920, H = 1080, FPS = 30;"
+    end_marker = "fs.writeFileSync(path.join(rootDir, 'video', 'timeline.json')"
+    s_idx = raw.find(start_marker)
+    e_idx = raw.find(end_marker)
+    if s_idx < 0 or e_idx < 0 or e_idx <= s_idx:
+        return None
+    body = raw[s_idx:e_idx].strip()
+    return (
+        "// Auto-wrapped from scripts/markmap_upstream/scripts/build_timeline.mjs for zero-Node client Chrome CDP\n"
+        "window.__buildMarkmapTimeline = function(layout, timing, sb) {\n"
+        + body
+        + "\n  return timeline;\n};\n"
+    )
+
+
+def _build_audio_assets(
+    data_dir: Path,
+    catalog: dict[str, Any],
+    *,
+    force: bool = False,
+) -> tuple[str, dict[str, Any] | str]:
+    """Build cross-platform `pack-audio-assets` (noarch): shared BGM + pure-Python flat SFX renderer."""
+    root = packs_root(data_dir)
+    audio_pack = catalog["packs"]["pack-audio-assets"]
+    audio_ver = audio_pack["latest_version"]
+    audio_rel = f"pack-audio-assets/{audio_ver}/pack-audio-assets-{audio_ver}-noarch.tar.gz"
+    audio_archive = root / audio_rel
+    existing_art = (audio_pack.get("artifacts") or {}).get("noarch")
+    if not force and existing_art and (audio_archive.is_file() or existing_art.get("cos_object_key")):
+        return "skipped", f"pack-audio-assets@{audio_ver} (noarch)"
+
+    repo_root = Path(__file__).resolve().parents[3]
+    bgm_file = repo_root / "scripts" / "flat_upstream" / "bgm" / "relax_science.m4a"
+    sfx_dir = repo_root / "scripts" / "flat_upstream" / "sfx"
+    sfx_renderer = sfx_dir / "render_sfx.py"
+    entries: dict[str, str] = {}
+    asset_files: list[tuple[Path, str]] = []
+    if bgm_file.is_file():
+        entries["flat_bgm"] = "bgm/relax_science.m4a"
+        asset_files.append((bgm_file, "bgm/relax_science.m4a"))
+    if sfx_renderer.is_file():
+        entries["flat_sfx_renderer"] = "sfx/render_sfx.py"
+        asset_files.append((sfx_renderer, "sfx/render_sfx.py"))
+        synth_dir = sfx_dir / "synth"
+        if synth_dir.is_dir():
+            for py_f in sorted(synth_dir.glob("*.py")):
+                asset_files.append((py_f, f"sfx/synth/{py_f.name}"))
+    if not asset_files:
+        return "warning", "未找到平涂矢量共享 BGM 或音效合成脚本，跳过 pack-audio-assets 构建"
+
+    audio_archive.parent.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "pack_id": "pack-audio-assets",
+        "version": audio_ver,
+        "platform": "noarch",
+        "entries": entries,
+        "requires": [],
+        "conflicts": [],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    cache_identity = {
+        "pack_id": "pack-audio-assets",
+        "version": audio_ver,
+        "platform": "noarch",
+        "files": [(rel, _sha256_file(src)) for src, rel in asset_files],
+    }
+
+    def _write_audio_tar(tar: tarfile.TarFile) -> None:
+        _add_json_to_tar(tar, "manifest.json", manifest)
+        for src_p, arc_rel in asset_files:
+            tar.add(str(src_p), arcname=arc_rel)
+
+    digest, size_bytes = _materialize_tar_gz(
+        cache_identity=cache_identity,
+        target_archive=audio_archive,
+        write_tar=_write_audio_tar,
+    )
+    art = {
+        "version": audio_ver,
+        "platform": "noarch",
+        "filename": audio_archive.name,
+        "relative_path": audio_rel,
+        "sha256": digest,
+        "size_bytes": size_bytes,
+        "download_path": f"/internal/agents/plugin-packs/pack-audio-assets/{audio_ver}/noarch",
+    }
+    audio_pack.setdefault("artifacts", {})["noarch"] = art
+    audio_pack["ready"] = True
+    return "built", {
+        "pack_id": "pack-audio-assets",
+        "version": audio_ver,
+        "platform": "noarch",
+        "size_bytes": size_bytes,
+        "sha256": digest,
+    }
+
+
+def _build_asr_local_for_platform(
+    data_dir: Path,
+    catalog: dict[str, Any],
+    plat_key: str,
+    *,
+    force: bool = False,
+) -> tuple[str, dict[str, Any] | str]:
+    """Package host/cached whisper.cpp CLI + GGML quantized model into `pack-asr-local` when available."""
+    root = packs_root(data_dir)
+    asr_pack = catalog["packs"]["pack-asr-local"]
+    asr_ver = asr_pack["latest_version"]
+    asr_rel = f"pack-asr-local/{asr_ver}/pack-asr-local-{asr_ver}-{plat_key}.tar.gz"
+    asr_archive = root / asr_rel
+    existing_art = (asr_pack.get("artifacts") or {}).get(plat_key)
+    if not force and existing_art and (asr_archive.is_file() or existing_art.get("cos_object_key")):
+        return "skipped", f"pack-asr-local@{asr_ver} ({plat_key})"
+
+    if plat_key != current_host_platform_key():
+        return "warning", f"pack-asr-local 暂仅从同平台宿主机打包 ({plat_key})"
+
+    cli_cand: Path | None = None
+    for name in ("whisper-cli", "whisper-cpp", "whisper"):
+        found = shutil.which(name)
+        if found and Path(found).is_file():
+            cli_cand = Path(found).resolve()
+            break
+    if cli_cand is None:
+        return "warning", "宿主机未安装 whisper-cli（whisper.cpp），跳过 pack-asr-local 构建（未安装时端侧自动降级句级插值）"
+
+    model_cand: Path | None = None
+    search_dirs = [
+        Path(data_dir) / "asr-models",
+        Path.home() / ".cache" / "whisper.cpp",
+        Path.home() / ".cache" / "whisper",
+        Path("/opt/homebrew/share/whisper-cpp"),
+        Path("/usr/local/share/whisper-cpp"),
+    ]
+    for sdir in search_dirs:
+        if not sdir.is_dir():
+            continue
+        for pat in ("ggml-small*.bin", "ggml-base*.bin", "ggml-medium*.bin", "ggml-tiny*.bin"):
+            hits = sorted(sdir.glob(pat))
+            if hits:
+                model_cand = hits[0]
+                break
+        if model_cand is not None:
+            break
+    if model_cand is None or not model_cand.is_file():
+        return "warning", "未找到本地 GGML 量化语音模型（ggml-small/base.bin），跳过 pack-asr-local 构建"
+
+    asr_archive.parent.mkdir(parents=True, exist_ok=True)
+    bin_ext = ".exe" if plat_key.startswith("windows") else ""
+    cli_arc = f"bin/whisper-cli{bin_ext}"
+    model_arc = f"models/{model_cand.name}"
+    manifest = {
+        "pack_id": "pack-asr-local",
+        "version": asr_ver,
+        "platform": plat_key,
+        "entries": {"whisper_cli": cli_arc, "model": model_arc},
+        "requires": [],
+        "conflicts": [],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    cache_identity = {
+        "pack_id": "pack-asr-local",
+        "version": asr_ver,
+        "platform": plat_key,
+        "cli_sha": _sha256_file(cli_cand),
+        "model_sha": _sha256_file(model_cand),
+    }
+
+    def _write_asr_tar(tar: tarfile.TarFile) -> None:
+        _add_json_to_tar(tar, "manifest.json", manifest)
+        tar.add(str(cli_cand), arcname=cli_arc)
+        tar.add(str(model_cand), arcname=model_arc)
+
+    digest, size_bytes = _materialize_tar_gz(
+        cache_identity=cache_identity,
+        target_archive=asr_archive,
+        write_tar=_write_asr_tar,
+    )
+    art = {
+        "version": asr_ver,
+        "platform": plat_key,
+        "filename": asr_archive.name,
+        "relative_path": asr_rel,
+        "sha256": digest,
+        "size_bytes": size_bytes,
+        "download_path": f"/internal/agents/plugin-packs/pack-asr-local/{asr_ver}/{plat_key}",
+    }
+    asr_pack.setdefault("artifacts", {})[plat_key] = art
+    asr_pack["ready"] = True
+    return "built", {
+        "pack_id": "pack-asr-local",
+        "version": asr_ver,
+        "platform": plat_key,
+        "size_bytes": size_bytes,
+        "sha256": digest,
+    }
+
+
 def _build_web_render(
     data_dir: Path,
     catalog: dict[str, Any],
@@ -1089,13 +1305,22 @@ def _build_web_render(
         return "skipped", f"pack-web-render@{web_ver} (noarch)"
 
     web_archive.parent.mkdir(parents=True, exist_ok=True)
+    repo_root = Path(__file__).resolve().parents[3]
+    mm_tl_js = build_markmap_timeline_browser_js()
+    mm_player_core = repo_root / "scripts" / "markmap_upstream" / "scripts" / "player_core.js"
+    entries: dict[str, str] = {"driver_spec": "driver.json"}
+    if mm_tl_js:
+        entries["markmap_build_timeline_js"] = "markmap/build_timeline_browser.js"
+    if mm_player_core.is_file():
+        entries["markmap_player_core_js"] = "markmap/player_core.js"
+
     manifest = {
         "pack_id": "pack-web-render",
         "version": web_ver,
         "platform": "noarch",
         "min_browser_major": 120,
         "driver": "headless_chrome_cdp",
-        "entries": {"driver_spec": "driver.json"},
+        "entries": entries,
         "requires": ["pack-fonts-cjk"],
         "conflicts": [],
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -1118,11 +1343,21 @@ def _build_web_render(
         "version": web_ver,
         "platform": "noarch",
         "driver_cfg": driver_cfg,
+        "mm_tl_sha": hashlib.sha256(mm_tl_js.encode("utf-8")).hexdigest() if mm_tl_js else "",
+        "mm_core_sha": _sha256_file(mm_player_core) if mm_player_core.is_file() else "",
     }
 
     def _write_web_tar(tar: tarfile.TarFile) -> None:
         _add_json_to_tar(tar, "manifest.json", manifest)
         _add_json_to_tar(tar, "driver.json", driver_cfg)
+        if mm_tl_js:
+            raw_tl = mm_tl_js.encode("utf-8")
+            ti = tarfile.TarInfo(name="markmap/build_timeline_browser.js")
+            ti.size = len(raw_tl)
+            ti.mtime = 0
+            tar.addfile(ti, io.BytesIO(raw_tl))
+        if mm_player_core.is_file():
+            tar.add(str(mm_player_core), arcname="markmap/player_core.js")
 
     digest, size_bytes = _materialize_tar_gz(
         cache_identity=cache_identity,
@@ -1391,8 +1626,12 @@ def ensure_pack_artifact(
             status, _ = _build_fonts_cjk(data_dir, catalog, force=False)
         elif pack_id == "pack-fonts-web":
             status, _ = _build_fonts_web(data_dir, catalog, force=False)
+        elif pack_id == "pack-audio-assets":
+            status, _ = _build_audio_assets(data_dir, catalog, force=False)
         elif pack_id == "pack-web-render":
             status, _ = _build_web_render(data_dir, catalog, force=False)
+        elif pack_id == "pack-asr-local":
+            status, _ = _build_asr_local_for_platform(data_dir, catalog, eff_plat, force=False)
         else:
             status = "warning"
 
@@ -1470,6 +1709,15 @@ def bootstrap_host_packs(
     elif st_fw == "warning" and isinstance(info_fw, str):
         warnings.append(info_fw)
 
+    # 2c. pack-audio-assets (noarch, shared BGM + pure-Python SFX renderer for client-side mixing)
+    st_aa, info_aa = _build_audio_assets(data_dir, catalog, force=force)
+    if st_aa == "built" and isinstance(info_aa, dict):
+        built.append(info_aa)
+    elif st_aa == "skipped" and isinstance(info_aa, str):
+        skipped.append(info_aa)
+    elif st_aa == "warning" and isinstance(info_aa, str):
+        warnings.append(info_aa)
+
     # 3. pack-web-render (noarch)
     st_w, info_w = _build_web_render(data_dir, catalog, force=force)
     if st_w == "built" and isinstance(info_w, dict):
@@ -1478,6 +1726,13 @@ def bootstrap_host_packs(
         skipped.append(info_w)
     elif st_w == "warning" and isinstance(info_w, str):
         warnings.append(info_w)
+
+    # 3b. Optional pack-asr-local (whisper.cpp + GGML model on host if present; non-blocking)
+    st_asr, info_asr = _build_asr_local_for_platform(data_dir, catalog, host_plat, force=force)
+    if st_asr == "built" and isinstance(info_asr, dict):
+        built.append(info_asr)
+    elif st_asr == "skipped" and isinstance(info_asr, str):
+        skipped.append(info_asr)
 
     # 4. Optional pre-warm of portable chrome-headless-shell fallback (also built on-demand when bare node runs HTML skill)
     if include_browser_shell:

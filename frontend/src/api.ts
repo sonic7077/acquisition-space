@@ -5,6 +5,11 @@ export type Row = Record<string, any>;
 export type LocalAgentHealthProbe = {
   reachable: boolean;
   paired: boolean;
+  gateway_mode?: string | null;
+  shell_version?: string | null;
+  profile_id?: string | null;
+  owner_user_id?: string | null;
+  other_profiles_count?: number;
   node_id: string | null;
   node_name: string | null;
   hostname?: string | null;
@@ -34,6 +39,11 @@ export type RememberedLocalAgentHint = {
 const LOCAL_PROBE_STORAGE_KEY = "acq_last_local_probe_v1";
 const LOCAL_HINT_STORAGE_KEY = "acq_local_agent_hint_v1";
 
+function _userScopedKey(base: string, userId?: string | null): string {
+  const uid = String(userId || "").trim();
+  return uid ? `${base}:${uid}` : base;
+}
+
 export function normalizeOriginUrl(raw?: string | null): string {
   const s = String(raw || "").trim().replace(/\/+$/, "");
   if (!s) return "";
@@ -51,10 +61,12 @@ export function isDifferentServerOrigin(serverUrl?: string | null): boolean {
   return Boolean(target && current && target !== current);
 }
 
-export function getRememberedLocalAgentHint(): RememberedLocalAgentHint | null {
+export function getRememberedLocalAgentHint(userId?: string | null): RememberedLocalAgentHint | null {
   try {
     if (typeof localStorage === "undefined") return null;
-    const raw = localStorage.getItem(LOCAL_HINT_STORAGE_KEY);
+    const raw =
+      localStorage.getItem(_userScopedKey(LOCAL_HINT_STORAGE_KEY, userId)) ||
+      (userId ? null : localStorage.getItem(LOCAL_HINT_STORAGE_KEY));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as RememberedLocalAgentHint;
     if (parsed && parsed.installed) {
@@ -80,12 +92,14 @@ export function rememberLocalAgentPort(
     node_id?: string | null;
     node_name?: string | null;
     server_url?: string | null;
+    user_id?: string | null;
   },
 ): void {
   const validPort = Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 18899;
   try {
     if (typeof localStorage === "undefined") return;
-    const prev = getRememberedLocalAgentHint();
+    const scopedUid = extra?.user_id || activeProbeUserId || undefined;
+    const prev = getRememberedLocalAgentHint(scopedUid);
     const next: RememberedLocalAgentHint = {
       installed: true,
       last_port: validPort,
@@ -97,7 +111,7 @@ export function rememberLocalAgentPort(
           : (prev?.last_server_url ?? (typeof window !== "undefined" ? window.location.origin : null)),
       last_seen_at: Date.now(),
     };
-    localStorage.setItem(LOCAL_HINT_STORAGE_KEY, JSON.stringify(next));
+    localStorage.setItem(_userScopedKey(LOCAL_HINT_STORAGE_KEY, scopedUid), JSON.stringify(next));
   } catch {
     // ignore storage errors
   }
@@ -116,7 +130,7 @@ export function getCandidateLocalPorts(
     }
   };
   if (extraPort) pushPort(extraPort);
-  const hint = getRememberedLocalAgentHint();
+  const hint = getRememberedLocalAgentHint(currentUserId);
   if (hint?.last_port) pushPort(hint.last_port);
   const allNodes: Row[] = Array.isArray(nodesInfo?.nodes) ? nodesInfo!.nodes : [];
   const activeNodes = allNodes.filter((n) => n.status !== "revoked");
@@ -132,10 +146,10 @@ export function getCandidateLocalPorts(
   return result.slice(0, 4);
 }
 
-function loadPersistedLocalProbe(): LocalAgentHealthProbe | null {
+function loadPersistedLocalProbe(userId?: string | null): LocalAgentHealthProbe | null {
   try {
     if (typeof sessionStorage === "undefined") return null;
-    const raw = sessionStorage.getItem(LOCAL_PROBE_STORAGE_KEY);
+    const raw = sessionStorage.getItem(_userScopedKey(LOCAL_PROBE_STORAGE_KEY, userId));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as LocalAgentHealthProbe;
     if (parsed && parsed.reachable && parsed.paired && parsed.node_id) {
@@ -147,19 +161,21 @@ function loadPersistedLocalProbe(): LocalAgentHealthProbe | null {
   return null;
 }
 
-function savePersistedLocalProbe(probe: LocalAgentHealthProbe): void {
+function savePersistedLocalProbe(probe: LocalAgentHealthProbe, userId?: string | null): void {
   try {
     if (typeof sessionStorage === "undefined") return;
+    const key = _userScopedKey(LOCAL_PROBE_STORAGE_KEY, userId);
     if (probe.reachable && probe.paired && probe.node_id) {
-      sessionStorage.setItem(LOCAL_PROBE_STORAGE_KEY, JSON.stringify(probe));
+      sessionStorage.setItem(key, JSON.stringify(probe));
     } else {
-      sessionStorage.removeItem(LOCAL_PROBE_STORAGE_KEY);
+      sessionStorage.removeItem(key);
     }
   } catch {
     // ignore storage errors
   }
 }
 
+let activeProbeUserId: string | null = null;
 let cachedLocalProbe: LocalAgentHealthProbe | null = loadPersistedLocalProbe();
 let consecutiveProbeFailures = 0;
 let inflightLocalProbe: Promise<LocalAgentHealthProbe> | null = null;
@@ -209,9 +225,9 @@ export function subscribeLocalAgentProbe(
   };
 }
 
-function notifyLocalProbe(probe: LocalAgentHealthProbe) {
+function notifyLocalProbe(probe: LocalAgentHealthProbe, userId?: string | null) {
   cachedLocalProbe = probe;
-  savePersistedLocalProbe(probe);
+  savePersistedLocalProbe(probe, userId ?? activeProbeUserId);
   localProbeListeners.forEach((fn) => {
     try {
       fn(probe);
@@ -221,11 +237,13 @@ function notifyLocalProbe(probe: LocalAgentHealthProbe) {
   });
 }
 
-async function probeSingleLocalPort(port: number): Promise<LocalAgentHealthProbe | null> {
+async function probeSingleLocalPort(port: number, userId?: string | null): Promise<LocalAgentHealthProbe | null> {
   const ctrl = new AbortController();
   const timer = window.setTimeout(() => ctrl.abort(), 2400);
   try {
-    const resp = await fetch(`http://127.0.0.1:${port}/health`, {
+    const cleanUid = String(userId || "").trim();
+    const qs = cleanUid ? `?user_id=${encodeURIComponent(cleanUid)}` : "";
+    const resp = await fetch(`http://127.0.0.1:${port}/health${qs}`, {
       signal: ctrl.signal,
     });
     if (!resp.ok) return null;
@@ -240,6 +258,11 @@ async function probeSingleLocalPort(port: number): Promise<LocalAgentHealthProbe
     return {
       reachable: true,
       paired,
+      gateway_mode: typeof data.gateway_mode === "string" && data.gateway_mode.trim() ? data.gateway_mode.trim() : null,
+      shell_version: typeof data.shell_version === "string" && data.shell_version.trim() ? data.shell_version.trim() : null,
+      profile_id: typeof data.profile_id === "string" && data.profile_id.trim() ? data.profile_id.trim() : null,
+      owner_user_id: typeof data.owner_user_id === "string" && data.owner_user_id.trim() ? data.owner_user_id.trim() : null,
+      other_profiles_count: typeof data.other_profiles_count === "number" ? data.other_profiles_count : undefined,
       node_id: paired ? nodeId : null,
       node_name: typeof data.node_name === "string" && data.node_name.trim() ? data.node_name.trim() : null,
       hostname: typeof data.hostname === "string" && data.hostname.trim() ? data.hostname.trim() : null,
@@ -276,7 +299,16 @@ export async function probeLocalAgentHealth(
   force = false,
   port?: number,
   candidatePorts?: number[],
+  userId?: string | null,
 ): Promise<LocalAgentHealthProbe> {
+  const cleanUid = String(userId ?? activeProbeUserId ?? "").trim() || null;
+  const userChanged = cleanUid !== activeProbeUserId;
+  if (userChanged) {
+    activeProbeUserId = cleanUid;
+    cachedLocalProbe = loadPersistedLocalProbe(cleanUid);
+    inflightLocalProbe = null;
+  }
+  const effectiveForce = force || userChanged;
   const nowMs = Date.now();
   const ports: number[] = [];
   const addPort = (p?: number) => {
@@ -288,24 +320,24 @@ export async function probeLocalAgentHealth(
   if (Array.isArray(candidatePorts)) {
     for (const p of candidatePorts) addPort(p);
   }
-  const hint = getRememberedLocalAgentHint();
+  const hint = getRememberedLocalAgentHint(cleanUid);
   if (hint?.last_port) addPort(hint.last_port);
   if (cachedLocalProbe?.local_port) addPort(cachedLocalProbe.local_port);
   addPort(18899);
 
-  if (!force && cachedLocalProbe && cachedLocalProbe.probed_at > 0 && nowMs - cachedLocalProbe.probed_at < 5000) {
+  if (!effectiveForce && cachedLocalProbe && cachedLocalProbe.probed_at > 0 && nowMs - cachedLocalProbe.probed_at < 5000) {
     if (!port || cachedLocalProbe.local_port === port) {
       return cachedLocalProbe;
     }
   }
-  if (!force && inflightLocalProbe) {
+  if (!effectiveForce && inflightLocalProbe) {
     return inflightLocalProbe;
   }
   const runProbe = (async (): Promise<LocalAgentHealthProbe> => {
     let fallbackForeign: LocalAgentHealthProbe | null = null;
     try {
       for (const p of ports) {
-        const hit = await probeSingleLocalPort(p);
+        const hit = await probeSingleLocalPort(p, cleanUid);
         if (!hit) continue;
         const foreign = hit.paired && isDifferentServerOrigin(hit.server_url);
         if (!foreign) {
@@ -314,8 +346,9 @@ export async function probeLocalAgentHealth(
             node_id: hit.node_id,
             node_name: hit.node_name,
             server_url: hit.server_url,
+            user_id: cleanUid,
           });
-          notifyLocalProbe(hit);
+          notifyLocalProbe(hit, cleanUid);
           return hit;
         }
         if (!fallbackForeign) {
@@ -324,12 +357,12 @@ export async function probeLocalAgentHealth(
       }
       if (fallbackForeign) {
         consecutiveProbeFailures = 0;
-        notifyLocalProbe(fallbackForeign);
+        notifyLocalProbe(fallbackForeign, cleanUid);
         return fallbackForeign;
       }
       consecutiveProbeFailures += 1;
       // Debounce single transient timeout/jitter when we already have a confirmed reachable local agent
-      if (cachedLocalProbe?.reachable && !force && consecutiveProbeFailures < 2) {
+      if (cachedLocalProbe?.reachable && !effectiveForce && consecutiveProbeFailures < 2) {
         return cachedLocalProbe;
       }
       const probe: LocalAgentHealthProbe = {
@@ -345,7 +378,7 @@ export async function probeLocalAgentHealth(
         local_port: ports[0] || 18899,
         probed_at: Date.now(),
       };
-      notifyLocalProbe(probe);
+      notifyLocalProbe(probe, cleanUid);
       return probe;
     } finally {
       inflightLocalProbe = null;
