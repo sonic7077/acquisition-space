@@ -670,6 +670,7 @@ def _prepare_media_tree_timeline_plan(
             source_text=body,
             options=ov,
             audio_source_path=audio_src,
+            node_info=node_info,
             progress_cb=progress_cb,
         )
         bundle_job_id = job_id
@@ -705,6 +706,7 @@ def _prepare_media_tree_timeline_plan(
         "duration_sec": float(bundle_info.get("duration_sec") or 5.0),
         "cover_title": str(bundle_info.get("cover_title") or title),
         "cover_at_sec": bundle_info.get("cover_at_sec"),
+        "client_preprocess": bool(bundle_info.get("client_preprocess", False)),
         "bundle_job_id": bundle_job_id,
     }
     return plan, list(dispatch["media_refs"]), saved_bundle

@@ -2652,7 +2652,7 @@ def _try_render_timeline_via_client(
         stage('rendering', 43)
         if callable(write_detail):
             write_detail(f'云端正在准备舞台渲染包，即将派发本机【{node_name}】加速渲染...')
-        bundle_info = prepare_timeline_bundle(scheme, work, payload)
+        bundle_info = prepare_timeline_bundle(scheme, work, payload, node_info=client_info['node_info'])
         dispatch = build_timeline_dispatch_payload(
             data_dir=app.state.data_dir,
             job_id=job_id,

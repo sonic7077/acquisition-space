@@ -19,12 +19,46 @@ import tarfile
 from typing import Any
 import wave
 
-from .packs import STANDARD_PACK_SPECS, ensure_pack_artifact, load_pack_catalog
+from .packs import (
+    STANDARD_PACK_SPECS,
+    build_markmap_timeline_browser_js,
+    ensure_pack_artifact,
+    load_pack_catalog,
+)
 from .skills import audit_execution_plan
 
 LOG = logging.getLogger("acquisition.local_workshop.timeline_bundler")
 
 SUPPORTED_TIMELINE_SCHEMES = frozenset({"flat", "markmap", "lanshu"})
+
+
+def client_supports_preprocess(node_info: dict[str, Any] | None, capability: str) -> bool:
+    """Return True if the target thick client advertises the given client-side preprocessing capability."""
+    if not isinstance(node_info, dict):
+        return False
+    caps = node_info.get("timeline_client_preprocess")
+    if isinstance(caps, (list, tuple, set)):
+        return str(capability) in {str(c) for c in caps}
+    return False
+
+
+def _encode_raw_narration_m4a(src_wav: Path, dest_m4a: Path, ffmpeg_bin: str) -> Path:
+    """Fast single-pass mono AAC encode of raw narration WAV for client-side SFX synthesis & mixing."""
+    tmp = dest_m4a.with_suffix(".m4a.tmp")
+    subprocess.run(
+        [
+            ffmpeg_bin, "-y", "-v", "error", "-nostdin",
+            "-i", str(src_wav),
+            "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "1",
+            "-movflags", "+faststart",
+            "-f", "ipod",
+            str(tmp),
+        ],
+        check=True,
+        timeout=120,
+    )
+    tmp.replace(dest_m4a)
+    return dest_m4a
 
 
 def _sha256_file(path: Path) -> str:
@@ -103,8 +137,12 @@ def _font_import_css(font_keys: list[str] | tuple[str, ...]) -> str:
     return "\n".join(f'@import url("/__fonts__/{k}/index.css");' for k in seen) + "\n"
 
 
-def prepare_flat_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
-    """Stage compact Flat Vector bundle (plan + stagekit + engine, zero fonts/BGM) + pre-mixed `mix.m4a`."""
+def prepare_flat_bundle(work: Path, spec: dict[str, Any], *, client_preprocess: bool = False) -> dict[str, Any]:
+    """Stage compact Flat Vector bundle (plan + stagekit + engine, zero fonts/BGM).
+
+    When `client_preprocess=True`, cloud skips SFX synthesis and 3-track FFmpeg mixing, shipping
+    raw `narration.m4a` + `audio_spec.json` so the thick client runs SFX + BGM ducking locally.
+    """
     from scripts.flat_runtime import (
         ENGINE_DIR,
         STAGEKIT_DIR,
@@ -145,11 +183,17 @@ def prepare_flat_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
     )
 
     ffmpeg_bin = _resolve_ffmpeg_bin()
-    sfx_wav = _render_flat_sfx(work, plan.get("actions") or [], duration)
-    mix_wav = work / "_client_mix.wav"
-    _mix_flat_audio(work, voice_wav, sfx_wav, duration, mix_wav, ffmpeg_bin, enable_bgm=enable_bgm)
-    audio_m4a = _encode_wav_to_m4a(mix_wav, work / "mix.m4a", ffmpeg_bin)
-    mix_wav.unlink(missing_ok=True)
+    sfx_wav: Path | None = None
+    if client_preprocess:
+        audio_m4a = _encode_raw_narration_m4a(voice_wav, work / "narration.m4a", ffmpeg_bin)
+        sfx_enabled_meta = bool(plan.get("actions"))
+    else:
+        sfx_wav = _render_flat_sfx(work, plan.get("actions") or [], duration)
+        mix_wav = work / "_client_mix.wav"
+        _mix_flat_audio(work, voice_wav, sfx_wav, duration, mix_wav, ffmpeg_bin, enable_bgm=enable_bgm)
+        audio_m4a = _encode_wav_to_m4a(mix_wav, work / "mix.m4a", ffmpeg_bin)
+        mix_wav.unlink(missing_ok=True)
+        sfx_enabled_meta = bool(sfx_wav and sfx_wav.is_file())
 
     stage = work / "_client_flat_stage"
     shutil.rmtree(stage, ignore_errors=True)
@@ -165,6 +209,14 @@ def prepare_flat_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
         shutil.copyfile(ENGINE_DIR / "index.html", stage / "index.html")
         (stage / "fonts.css").write_text(_font_import_css(["sans"]), encoding="utf-8")
         (stage / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+        if client_preprocess:
+            audio_spec = {
+                "engine": "flat",
+                "duration_sec": round(duration, 3),
+                "enable_bgm": enable_bgm,
+                "actions": plan.get("actions") or [],
+            }
+            (stage / "audio_spec.json").write_text(json.dumps(audio_spec, ensure_ascii=False, indent=2), encoding="utf-8")
         bundle_meta = {
             "engine": "flat",
             "entry_html": "index.html",
@@ -174,8 +226,9 @@ def prepare_flat_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
             "height": 1080,
             "storyboard_source": plan.get("source", "rule_flat_plan"),
             "shots": len(plan.get("shots") or []),
-            "sfx_enabled": bool(sfx_wav and sfx_wav.is_file()),
+            "sfx_enabled": sfx_enabled_meta,
             "bgm_enabled": enable_bgm,
+            "client_preprocess": bool(client_preprocess),
             "font_keys": ["sans"],
         }
         (stage / "bundle_meta.json").write_text(json.dumps(bundle_meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -192,6 +245,7 @@ def prepare_flat_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
         "duration_sec": round(duration, 3),
         "cover_title": cover_title,
         "cover_at_sec": None,
+        "client_preprocess": bool(client_preprocess),
         "render_meta": {
             "lanshu_engine": "client_flat_stagekit",
             "storyboard_source": plan.get("source", "rule_flat_plan"),
@@ -199,15 +253,37 @@ def prepare_flat_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
             "aspect_ratio": "16:9",
             "fps": 30,
             "shots": len(plan.get("shots") or []),
-            "sfx_enabled": bool(sfx_wav and sfx_wav.is_file()),
+            "sfx_enabled": sfx_enabled_meta,
             "bgm_enabled": enable_bgm,
+            "client_preprocess": bool(client_preprocess),
             "duration": round(duration, 3),
         },
     }
 
 
-def prepare_markmap_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
-    """Run fast cloud Markmap build/measure/timeline/mix (~4s) and package single-file `player.html` + `mix.m4a`."""
+def _resolve_markmap_cli_only() -> tuple[Path, list[str], Path] | None:
+    """Resolve Markmap CLI + Node without requiring a cloud Chromium binary (for client_preprocess mode)."""
+    from scripts.lanshu_runtime import find_node_cli
+    from scripts.markmap_runtime import _find_markmap_bin, runtime_root, runtime_settings
+
+    full = runtime_settings()
+    if full:
+        return full[0], full[1], full[3]
+    root = runtime_root()
+    node_cli = find_node_cli()
+    mm_bin = _find_markmap_bin(root)
+    if root.is_dir() and node_cli and mm_bin and mm_bin.is_file():
+        return root, node_cli, mm_bin
+    return None
+
+
+def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preprocess: bool = False) -> dict[str, Any]:
+    """Build Markmap bundle for thick-client rendering.
+
+    When `client_preprocess=True`, cloud ONLY runs fast pure-JS `@markmap/cli` (~0.3s, zero browser!),
+    shipping `mindmap.html` + `outline.md` + `markmap_preprocess.json` + raw `narration.m4a` so the
+    thick client executes DOM measure, storyboard, Chrome V8 timeline build, player assembly & mix locally.
+    """
     from scripts.lanshu_runtime import find_tool, safe_environment
     from scripts.markmap_runtime import (
         MARKMAP_CLI_VERSION,
@@ -222,17 +298,129 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
     )
     from scripts.video_schemes import render_options
 
-    settings = runtime_settings()
-    if not settings or not runtime_ready():
-        raise RuntimeError("云端 Markmap 前置环境未就绪")
-    rt_root, node_cli, browser_path, markmap_bin = settings
-
     work = Path(work).resolve()
     narration_wav = work / "narration.wav"
     if not narration_wav.is_file():
         raise RuntimeError("缺少配音文件 narration.wav")
     captions_path = work / "captions.json"
     captions = json.loads(captions_path.read_text(encoding="utf-8")) if captions_path.is_file() else []
+
+    options = render_options(spec.get("prompt", ""))
+    cover_title = options.get("cover") or spec.get("title") or spec.get("generic_title") or spec.get("cover") or ""
+
+    if client_preprocess:
+        cli_tuple = _resolve_markmap_cli_only()
+        if not cli_tuple:
+            raise RuntimeError("云端 Markmap CLI 环境未就绪")
+        rt_root, node_cli, markmap_bin = cli_tuple
+        proj = work / "_client_markmap_light"
+        shutil.rmtree(proj, ignore_errors=True)
+        video_dir = proj / "video"
+        dist_dir = proj / "dist"
+        audio_dir = proj / "assets" / "audio"
+        for d in (video_dir, dist_dir, audio_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        try:
+            timing = captions_to_timing(captions, narration_wav, video_dir, audio_dir)
+            outline_file = work / "markmap_outline.md"
+            if outline_file.is_file() and outline_file.read_text(encoding="utf-8").strip():
+                outline_md = sanitize_outline_md(outline_file.read_text(encoding="utf-8"), fallback_title=spec.get("title") or "")
+                outline_source = "ai_markmap_outline"
+            else:
+                outline_md = build_default_outline(spec.get("title") or "", spec.get("body") or "", captions)
+                outline_source = "rule_markmap_outline"
+            (proj / "outline.md").write_text(outline_md, encoding="utf-8")
+
+            env = safe_environment()
+            markmap_cmd = [*node_cli, str(markmap_bin), str(proj / "outline.md"), "-o", str(dist_dir / "mindmap.html"), "--no-open"]
+            mm_res = subprocess.run(markmap_cmd, cwd=proj, env=env, capture_output=True, text=True, timeout=90)
+            if mm_res.returncode != 0 or not (dist_dir / "mindmap.html").is_file():
+                if outline_source == "ai_markmap_outline":
+                    outline_md = build_default_outline(spec.get("title") or "", spec.get("body") or "", captions)
+                    outline_source = "rule_markmap_outline_fallback"
+                    (proj / "outline.md").write_text(outline_md, encoding="utf-8")
+                    mm_res = subprocess.run(markmap_cmd, cwd=proj, env=env, capture_output=True, text=True, timeout=90)
+                if mm_res.returncode != 0 or not (dist_dir / "mindmap.html").is_file():
+                    raise RuntimeError(f"Markmap HTML 生成失败：{(mm_res.stderr or mm_res.stdout).strip()[-300:]}")
+
+            ai_plan = None
+            ai_plan_path = work / "markmap_storyboard_plan.json"
+            if ai_plan_path.is_file():
+                try:
+                    parsed = json.loads(ai_plan_path.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        ai_plan = parsed
+                except (OSError, ValueError):
+                    ai_plan = None
+
+            ffmpeg_path = find_tool("ffmpeg") or _resolve_ffmpeg_bin()
+            audio_m4a = _encode_raw_narration_m4a(narration_wav, work / "narration.m4a", str(ffmpeg_path))
+            est_duration = round(float(timing.get("total") or 6.0) + 0.85, 3)
+
+            stage = work / "_client_markmap_stage"
+            shutil.rmtree(stage, ignore_errors=True)
+            stage.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copyfile(dist_dir / "mindmap.html", stage / "mindmap.html")
+                (stage / "outline.md").write_text(outline_md, encoding="utf-8")
+                (stage / "fonts.css").write_text(_font_import_css(["sans", "long-cang", "xiaowei"]), encoding="utf-8")
+                (stage / "build_timeline_browser.js").write_text(build_markmap_timeline_browser_js(), encoding="utf-8")
+                shutil.copyfile(SOURCES / "scripts" / "player_core.js", stage / "player_core.js")
+                preprocess_payload = {
+                    "engine": "markmap",
+                    "timing": timing,
+                    "ai_plan": ai_plan,
+                    "owner_persona": spec.get("owner_persona") if isinstance(spec.get("owner_persona"), dict) else None,
+                    "large_captions": bool(options.get("large_captions", False)),
+                    "prompt": str(spec.get("prompt") or ""),
+                    "outline_source": outline_source,
+                }
+                (stage / "markmap_preprocess.json").write_text(
+                    json.dumps(preprocess_payload, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                bundle_meta = {
+                    "engine": "markmap",
+                    "entry_html": "player.html",
+                    "duration_sec": est_duration,
+                    "fps": 30,
+                    "width": 1920,
+                    "height": 1080,
+                    "client_preprocess": True,
+                    "font_keys": ["sans", "long-cang", "xiaowei"],
+                }
+                (stage / "bundle_meta.json").write_text(json.dumps(bundle_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+                archive = _pack_directory_to_tar_gz(stage, work / "timeline-bundle.tar.gz")
+            finally:
+                shutil.rmtree(stage, ignore_errors=True)
+        finally:
+            shutil.rmtree(proj, ignore_errors=True)
+
+        return {
+            "engine": "markmap",
+            "entry_html": "player.html",
+            "bundle_archive": archive,
+            "audio_file": audio_m4a,
+            "duration_sec": est_duration,
+            "cover_title": cover_title,
+            "cover_at_sec": None,
+            "client_preprocess": True,
+            "render_meta": {
+                "lanshu_engine": "client_markmap",
+                "markmap_cli": MARKMAP_CLI_VERSION,
+                "storyboard_source": outline_source,
+                "resolution": "1920x1080",
+                "aspect_ratio": "16:9",
+                "fps": 30,
+                "client_preprocess": True,
+                "duration": est_duration,
+            },
+        }
+
+    settings = runtime_settings()
+    if not settings or not runtime_ready():
+        raise RuntimeError("云端 Markmap 前置环境未就绪")
+    rt_root, node_cli, browser_path, markmap_bin = settings
 
     proj = work / "_client_markmap_proj"
     shutil.rmtree(proj, ignore_errors=True)
@@ -346,6 +534,7 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
                 "nodes": len(layout.get("nodes") or []),
                 "shots": len(timeline.get("shots") or []),
                 "strokes": len(timeline.get("strokes") or []),
+                "client_preprocess": False,
                 "font_keys": ["sans", "long-cang", "xiaowei"],
             }
             (stage / "bundle_meta.json").write_text(json.dumps(bundle_meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -355,8 +544,6 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
     finally:
         shutil.rmtree(proj, ignore_errors=True)
 
-    options = render_options(spec.get("prompt", ""))
-    cover_title = options.get("cover") or spec.get("title") or spec.get("generic_title") or spec.get("cover") or ""
     return {
         "engine": "markmap",
         "entry_html": "player.html",
@@ -365,6 +552,7 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
         "duration_sec": round(video_duration, 3),
         "cover_title": cover_title,
         "cover_at_sec": None,
+        "client_preprocess": False,
         "render_meta": {
             "lanshu_engine": "client_markmap",
             "markmap_cli": MARKMAP_CLI_VERSION,
@@ -375,13 +563,19 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
             "nodes": len(layout.get("nodes") or []),
             "shots": len(timeline.get("shots") or []),
             "strokes": len(timeline.get("strokes") or []),
+            "client_preprocess": False,
             "duration": round(video_duration, 3),
         },
     }
 
 
-def prepare_lanshu_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
-    """Prepare lightweight Lanshu (HyperFrames 10-style) web bundle (zero heavy fonts) + pre-mixed `mix.m4a`."""
+def prepare_lanshu_bundle(work: Path, spec: dict[str, Any], *, client_preprocess: bool = False) -> dict[str, Any]:
+    """Prepare lightweight Lanshu (HyperFrames 10-style) web bundle (zero heavy fonts).
+
+    When `client_preprocess=True`, cloud skips Whisper alignment, procedural `sound_bed()` synthesis,
+    and FFmpeg `amix`, shipping baseline `lib/story.js` + `lanshu_preprocess.json` + raw `narration.m4a`
+    so the thick client runs high-precision word alignment & sound-bed mixing locally.
+    """
     from scripts.lanshu_runtime import (
         SOURCES,
         STYLE_FONTS,
@@ -419,7 +613,7 @@ def prepare_lanshu_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
     captions = json.loads((work / "captions.json").read_text(encoding="utf-8"))
     title = str(spec.get("title") or "").strip()[:48]
     persona = spec.get("owner_persona") or (storyboard.get("persona") if isinstance(storyboard, dict) else None)
-    aligned_words = offline_lanshu_words(work, narration, narr_duration)
+    aligned_words = None if client_preprocess else offline_lanshu_words(work, narration, narr_duration)
     story = make_story(
         title,
         captions,
@@ -441,27 +635,30 @@ def prepare_lanshu_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
     if gsap_src is None:
         raise RuntimeError("云端缺少 Lanshu GSAP 运行资源，请先补齐视频运行环境")
 
-    # Pre-mix narration + procedural foley bed into compact mix.m4a
     ffmpeg_bin = _resolve_ffmpeg_bin()
-    sfx_wav = work / "_client_lanshu_sfx.wav"
-    sound_bed(sfx_wav, story, options, style=style)
-    mix_m4a = work / "mix.m4a"
-    tmp_m4a = mix_m4a.with_suffix(".m4a.tmp")
-    subprocess.run(
-        [
-            ffmpeg_bin, "-y", "-v", "error", "-xerror", "-nostdin",
-            "-i", str(narration), "-i", str(sfx_wav),
-            "-filter_complex",
-            "[0:a]asetpts=PTS-STARTPTS,apad[voice];[1:a]asetpts=PTS-STARTPTS[bed];"
-            "[voice][bed]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:latency=1[audio]",
-            "-map", "[audio]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-            "-t", f"{story_duration:.3f}", "-movflags", "+faststart", "-f", "ipod", str(tmp_m4a),
-        ],
-        check=True,
-        timeout=180,
-    )
-    tmp_m4a.replace(mix_m4a)
-    sfx_wav.unlink(missing_ok=True)
+    if client_preprocess:
+        audio_file = _encode_raw_narration_m4a(narration, work / "narration.m4a", ffmpeg_bin)
+    else:
+        sfx_wav = work / "_client_lanshu_sfx.wav"
+        sound_bed(sfx_wav, story, options, style=style)
+        mix_m4a = work / "mix.m4a"
+        tmp_m4a = mix_m4a.with_suffix(".m4a.tmp")
+        subprocess.run(
+            [
+                ffmpeg_bin, "-y", "-v", "error", "-xerror", "-nostdin",
+                "-i", str(narration), "-i", str(sfx_wav),
+                "-filter_complex",
+                "[0:a]asetpts=PTS-STARTPTS,apad[voice];[1:a]asetpts=PTS-STARTPTS[bed];"
+                "[voice][bed]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:latency=1[audio]",
+                "-map", "[audio]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                "-t", f"{story_duration:.3f}", "-movflags", "+faststart", "-f", "ipod", str(tmp_m4a),
+            ],
+            check=True,
+            timeout=180,
+        )
+        tmp_m4a.replace(mix_m4a)
+        sfx_wav.unlink(missing_ok=True)
+        audio_file = mix_m4a
 
     # Stage lightweight bundle referencing client `/__fonts__/`
     font_keys = ["sans", "serif", *STYLE_FONTS.get(style, ())]
@@ -529,10 +726,27 @@ def prepare_lanshu_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
             encoding="utf-8",
         )
         raw_html = (SOURCES / "kits" / kit / "index.html").read_text(encoding="utf-8")
-        # Strip <audio> tags inside browser render bundle since audio is already pre-mixed into mix.m4a
         rendered_html = local_html(raw_html, story_duration, narr_duration, style, font_css, options.get("large_captions", False))
         rendered_html = re.sub(r"<audio\b[^>]*>.*?</audio>", "", rendered_html, flags=re.S | re.I)
         (stage / "index.html").write_text(rendered_html, encoding="utf-8")
+
+        if client_preprocess:
+            lanshu_prep = {
+                "engine": "lanshu",
+                "style": style,
+                "kit": kit,
+                "duration_sec": round(story_duration, 3),
+                "narr_duration_sec": round(narr_duration, 3),
+                "enable_word_alignment": True,
+                "options": options,
+                "persona": persona,
+                "beats": storyboard.get("beats", []),
+                "story": story,
+            }
+            (stage / "lanshu_preprocess.json").write_text(
+                json.dumps(lanshu_prep, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
 
         # Optional lightweight validation when LLM authored custom_beats.js; fall back cleanly on syntax/runtime issue
         if beats_source == "ai_custom_beats" and settings is not None:
@@ -558,6 +772,7 @@ def prepare_lanshu_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
             "width": 1920,
             "height": 1080,
             "beats_source": beats_source,
+            "client_preprocess": bool(client_preprocess),
             "font_keys": font_keys,
         }
         (stage / "bundle_meta.json").write_text(json.dumps(bundle_meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -582,32 +797,56 @@ def prepare_lanshu_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
         "engine": "lanshu",
         "entry_html": "index.html",
         "bundle_archive": archive,
-        "audio_file": mix_m4a,
+        "audio_file": audio_file,
         "duration_sec": round(story_duration, 3),
         "cover_title": cover_title,
         "cover_at_sec": cover_at_sec,
+        "client_preprocess": bool(client_preprocess),
         "render_meta": {
             "lanshu_engine": "client_hyperframes",
             "beats_source": beats_source,
-            "timing": "offline_word_alignment" if aligned_words else "measured_narration_segments",
+            "timing": (
+                "client_word_alignment_pending"
+                if client_preprocess
+                else ("offline_word_alignment" if aligned_words else "measured_narration_segments")
+            ),
             "storyboard_source": storyboard.get("source", "rule_storyboard"),
             "style": style,
             "resolution": "1920x1080",
             "aspect_ratio": "16:9",
             "fps": 30,
+            "client_preprocess": bool(client_preprocess),
             "duration": round(story_duration, 3),
         },
     }
 
 
-def prepare_timeline_bundle(scheme: str, work: Path, spec: dict[str, Any]) -> dict[str, Any]:
+def prepare_timeline_bundle(
+    scheme: str,
+    work: Path,
+    spec: dict[str, Any],
+    *,
+    node_info: dict[str, Any] | None = None,
+    client_preprocess: bool | None = None,
+) -> dict[str, Any]:
     norm = str(scheme or "").strip().lower()
     if norm == "flat":
-        return prepare_flat_bundle(work, spec)
+        use_cp = client_supports_preprocess(node_info, "flat_audio") if client_preprocess is None else bool(client_preprocess)
+        return prepare_flat_bundle(work, spec, client_preprocess=use_cp)
     if norm == "markmap":
-        return prepare_markmap_bundle(work, spec)
+        use_cp = (
+            (client_supports_preprocess(node_info, "markmap_measure") and client_supports_preprocess(node_info, "markmap_audio"))
+            if client_preprocess is None
+            else bool(client_preprocess)
+        )
+        return prepare_markmap_bundle(work, spec, client_preprocess=use_cp)
     if norm == "lanshu":
-        return prepare_lanshu_bundle(work, spec)
+        use_cp = (
+            (client_supports_preprocess(node_info, "lanshu_audio") and client_supports_preprocess(node_info, "lanshu_asr"))
+            if client_preprocess is None
+            else bool(client_preprocess)
+        )
+        return prepare_lanshu_bundle(work, spec, client_preprocess=use_cp)
     raise ValueError(f"不支持的厚客户端时间轴视频方案: {scheme}")
 
 
@@ -702,6 +941,10 @@ def build_timeline_dispatch_payload(
         "pack-web-render": "^1.0.0",
     }
     optional_packs = ["pack-fonts-web", "pack-fonts-cjk"]
+    if engine == "flat" and bundle_info.get("client_preprocess"):
+        optional_packs.append("pack-audio-assets")
+    if engine == "lanshu" and bundle_info.get("client_preprocess"):
+        optional_packs.append("pack-asr-local")
     has_eligible_browser = any(
         isinstance(b, dict) and b.get("eligible")
         for b in (node_info.get("system_browsers") or [])
@@ -854,6 +1097,7 @@ def prepare_workshop_timeline_inputs(
     options: dict[str, Any] | None = None,
     audio_source_path: Path | None = None,
     progress_cb: Any = None,
+    node_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Prepare narration.wav, captions.json, optional AI storyboard, and lightweight bundle for Local Workshop."""
     from ..integrations import minimax_tts
@@ -975,6 +1219,6 @@ def prepare_workshop_timeline_inputs(
             pass
 
     _emit("bundling", 74, "正在打包渲染舞台资源与混音…")
-    bundle = prepare_timeline_bundle(scheme, work, spec)
+    bundle = prepare_timeline_bundle(scheme, work, spec, node_info=node_info)
     _emit("dispatching", 88, "云端准备完成，正在派发渲染…")
     return bundle

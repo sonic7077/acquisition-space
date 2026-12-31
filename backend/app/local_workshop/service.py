@@ -867,6 +867,7 @@ def create_hybrid_workshop_job(
                 source_text=eff_text,
                 options=merged_options,
                 audio_source_path=audio_src_path,
+                node_info=node_info,
             )
         except RuntimeError as tl_exc:
             if tl_scheme == "lanshu" and "GSAP" in str(tl_exc):
