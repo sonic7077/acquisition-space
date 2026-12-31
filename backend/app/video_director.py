@@ -1483,6 +1483,18 @@ def _flat_direction_rules(body, captions, calibration):
     return rules
 
 
+def validate_flat_creation(plan, body):
+    """Enforce new production rules without invalidating historical previews."""
+    drawn = 0.0
+    for index, shot in enumerate(plan['shots'], 1):
+        if shot['stage'] == 'object_scene':
+            drawn += shot['to'] - shot['from']
+        elif shot['stage'] != 'process_map':
+            raise ValueError(f'第{index}镜使用固定布景，请按本段口播以object_scene绘制主体和动作')
+    if str(body or '').strip() and drawn + .001 < plan['duration'] / 2:
+        raise ValueError('完整稿件至少一半时长需由object_scene绘制实物，不能整片换成流程图')
+
+
 def direct_flat_storyboard(
     app: Any,
     *,
@@ -1546,11 +1558,9 @@ def direct_flat_storyboard(
         '同幕横向中心距离至少为两者大小之和的一半加24。表达因果或传递时可用link_to指向另一个物件序号（从1起）。'
         'process_map：仅在实物难以讲清抽象关系时用于时间演变、因果、步骤或并列比较，props={title,mode:"timeline"|"cause"|"steps"|"compare",items:[{label,anchor}]}，'
         '2–4 项，label 是不超过 10 个字的要点，anchor 必须按顺序逐字摘自本幕原话，用于同步揭示，比较用两项。\n'
-        'service_window：交流或核验，props={sign,screen_top,screen_big,screen_sub,screen_wait,banner,doc_text,stamp,guide}。\n'
-        'money_table：只有真实三档金额才用，props={table_title,piles:[{label,amount,count}]}，三项不同，amount 为含单位的原文金额字符串，count 为1到5。\n'
-        'night_desk：演算或记录，props={calc_num,paper_title,paper_expr,paper_result}。\n'
-        'notice_board：正误辨析，props={board_title,ok_title,ok_sub,no_title,no_sub,chips:[三个不同短词]}。\n'
-        'lecture_hall：解释概念，props={banner,screen_title,opt1,opt2,note,podium_label}。\n'
+        '仅允许object_scene和process_map。完整文稿至少一半时长用object_scene现场绘制。'
+        '每幕先判断谁在做什么、哪个物件发生变化。用造型、位置和局部动作演示，不把原句贴到固定布景上。'
+        '跨幕尽量复用同一主体，按语义改变姿态；长稿用简洁轮廓节省路径。'
         '仅输出 JSON，格式 {"title":"...","topic":"...","acts":[{"from":0,"to":8,"stage":"...","pot":"要点","props":{}}]}。'
         '幕间无间隔，按字幕时间和语义分段，每幕建议6–12秒，最多16秒。可选 pot、punch、callout 仅限本段口播原词，不得写镜头说明。'
         f'{calibration_block}'
@@ -1563,7 +1573,7 @@ def direct_flat_storyboard(
             'body': body,
             'timeline': timeline_blocks,
             'direction_rules': rules,
-            'learned_sequences': [{'tags': e['tags'], 'stages': e['stages']} for e in examples],
+            'learned_sequences': [{'tags': e['tags'], 'stages': [stage for stage in e['stages'] if stage in ('object_scene','process_map')]} for e in examples],
             'motion_library': library, 'component_library': components,
             'director_prompt': prompt or '根据当前文案自主搭配场景和动作，随着叙述推进展示每个信息点。',
             'owner_persona': owner_persona,
@@ -1614,6 +1624,7 @@ def direct_flat_storyboard(
                     reused += 1
         plan = sanitize_flat_plan(parsed, title=title, body=body, captions=captions, duration=dur,
                                   owner_persona=owner_persona, strict=True)
+        validate_flat_creation(plan, body)
         plan['brief'] = brief
         plan['direction_rules'] = rules
         plan['learning_stats'] = {'references': len(examples), 'reused': reused}
