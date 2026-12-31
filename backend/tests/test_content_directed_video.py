@@ -392,3 +392,10 @@ def test_parts_fit_remaining_speech_without_losing_poses():
     assert track[-1][0]==4000
     with pytest.raises(ValueError,match="仅剩"):
         _sync_process(props, [[2.8,3,"问"]],0,3)
+
+
+def test_only_complete_flat_act_boundaries_are_recoverable():
+    bad = '{"acts":[{"from":0,"props":{"items":[]},{"from":4,"props":{"items":[]}}'
+    assert [a['from'] for a in director._recover_flat_boundaries(bad)['acts']] == [0,4]
+    assert director._recover_flat_boundaries(bad[:-3]) is None
+    assert director._recover_flat_boundaries(bad+'<script>') is None
