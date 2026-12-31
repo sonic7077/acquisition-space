@@ -588,35 +588,35 @@
   }
 }
 
-/* Fullscreen Short Video Studio enhancements */
-.modal.media-studio-modal.is-fullscreen .ums-workspace {
-  grid-template-columns: 264px minmax(0, 1fr);
-  gap: 16px;
+/* Wide centered Media Studio modal enhancements */
+.modal.media-studio-modal .ums-workspace {
+  grid-template-columns: 252px minmax(0, 1fr);
+  gap: 14px;
 }
 
 @media (max-width: 900px) {
-  .modal.media-studio-modal.is-fullscreen .ums-workspace {
+  .modal.media-studio-modal .ums-workspace {
     grid-template-columns: 1fr;
   }
 }
 
-.modal.media-studio-modal.is-fullscreen .ums-workspace > .ums-tree-col {
+.modal.media-studio-modal .ums-workspace > .ums-tree-col {
   position: sticky;
   top: 0;
-  max-height: calc(100dvh - 190px);
+  max-height: calc(90dvh - 210px);
 }
 
-.modal.media-studio-modal.is-fullscreen .ums-video-player {
-  max-height: min(460px, 50dvh);
+.modal.media-studio-modal .ums-video-player {
+  max-height: min(440px, 48dvh);
 }
 
-.modal.media-studio-modal.is-fullscreen .ums-cards-grid {
-  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
-  gap: 14px;
+.modal.media-studio-modal .ums-cards-grid {
+  grid-template-columns: repeat(auto-fill, minmax(172px, 1fr));
+  gap: 12px;
 }
 
-.modal.media-studio-modal.is-fullscreen .ums-preset-grid {
-  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+.modal.media-studio-modal .ums-preset-grid {
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
 }
 
 .ums-refine-hint-row {
