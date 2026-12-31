@@ -630,15 +630,17 @@ def database(path):
             ).fetchone()
             if pick:
                 conn.exec_driver_sql('UPDATE executor_nodes SET is_default = 1 WHERE id = ?', (pick[0],))
-        # Composite indexes for frequent kind + chronological notification / feed queries.
+        # Composite indexes for frequent kind + chronological notification / feed / worker status queries.
         conn.exec_driver_sql('CREATE INDEX IF NOT EXISTS ix_records_kind_updated_at ON records (kind, updated_at)')
         conn.exec_driver_sql('CREATE INDEX IF NOT EXISTS ix_records_kind_created_at ON records (kind, created_at)')
+        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_records_kind_status ON records (kind, json_extract(payload, '$.status'))")
 
     with engine.begin() as conn:
         if is_fresh_db:
             # 全新建库时 Base.metadata.create_all 已生成最新列结构，只需补充复合索引即可。
             conn.exec_driver_sql('CREATE INDEX IF NOT EXISTS ix_records_kind_updated_at ON records (kind, updated_at)')
             conn.exec_driver_sql('CREATE INDEX IF NOT EXISTS ix_records_kind_created_at ON records (kind, created_at)')
+            conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_records_kind_status ON records (kind, json_extract(payload, '$.status'))")
         else:
             _run_legacy_migrations(conn)
     if not is_memory:

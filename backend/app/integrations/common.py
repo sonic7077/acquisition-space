@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 import os
 from threading import get_ident
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, text
 from ..db import Record, User, uid, now, as_record, business_today
 from ..net_proxy import system_proxy_url
 from ..security import can_record
@@ -149,6 +149,18 @@ def pending(app):
 
 def claim_next(app):
     """Atomically reap expired integration runs and claim the next queued run for concurrent workers."""
+    # Lock-free read pre-check using literal json_extract expression so SQLite hits ix_records_kind_status (<0.1ms).
+    with app.state.Session() as probe_db:
+        has_work = probe_db.scalar(
+            select(Record.id)
+            .where(
+                Record.kind == 'collection_runs',
+                text("json_extract(payload, '$.status') IN ('queued', 'running')"),
+            )
+            .limit(1)
+        )
+    if not has_work:
+        return None
     with app.state.Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         current_ts = now()

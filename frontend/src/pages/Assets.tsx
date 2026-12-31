@@ -850,7 +850,12 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                         !mediaComplete(ch) &&
                         !ch.media_job?.active,
                     ).length +
-                    (parent.needs_media === true && !mediaComplete(parent) && !parent.media_job?.active ? 1 : 0);
+                    (parent.publish_derivative &&
+                      parent.needs_media === true &&
+                      !mediaComplete(parent) &&
+                      !parent.media_job?.active
+                      ? 1
+                      : 0);
                   const failedMediaCount =
                     parentChildren.filter((ch: Row) => ch.media_job?.status === "failed").length +
                     (parent.media_job?.status === "failed" ? 1 : 0);
@@ -875,15 +880,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                     parent.latest_child_approved_at &&
                       (!parent.approved_at || String(parent.latest_child_approved_at) > String(parent.approved_at)),
                   );
-                  const showParentMediaActions = Boolean(
-                    parent.media_status ||
-                      parent.media_job ||
-                      parent.publish_derivative ||
-                      (parentChildren.length === 0 &&
-                        !parent.read_only &&
-                        isDraftApproved(parent) &&
-                        parent.needs_media === true),
-                  );
+                  const showParentMediaActions = Boolean(parent.publish_derivative);
                   return (
                     <Fragment key={parent.id}>
                       <tr

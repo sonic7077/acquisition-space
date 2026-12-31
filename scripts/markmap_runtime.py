@@ -1393,6 +1393,134 @@ def _downgrade_to_internal_stroke(st: dict, nodes: list[dict], prefer: str = "un
     return out
 
 
+def _node_chapter_id(nodes: list[dict], nid: int) -> int:
+    """Return the depth-1 chapter ancestor ID for node `nid`, or -1 for root/invalid."""
+    cur = int(nid)
+    seen: set[int] = set()
+    while 0 <= cur < len(nodes) and cur not in seen:
+        seen.add(cur)
+        d = int(nodes[cur].get("depth") or 0)
+        if d == 1:
+            return cur
+        par = int(nodes[cur].get("parent", -1))
+        if par < 0:
+            break
+        cur = par
+    return -1
+
+
+def _subtree_node_ids(nodes: list[dict], root_id: int) -> list[int]:
+    out: list[int] = []
+    stack = [int(root_id)]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if not (0 <= cur < len(nodes)) or cur in seen:
+            continue
+        seen.add(cur)
+        out.append(cur)
+        children = [int(c) for c in (nodes[cur].get("children") or []) if 0 <= int(c) < len(nodes)]
+        for c in reversed(children):
+            stack.append(c)
+    return out
+
+
+def _chapter_focus_groups(nodes: list[dict]) -> list[dict]:
+    """Partition the mindmap into readable 3–10 card camera focus groups ordered by chapter."""
+    groups: list[dict] = []
+    chapters = [int(n["i"]) for n in nodes if int(n.get("depth") or 0) == 1]
+    for ch_id in chapters:
+        all_ids = _subtree_node_ids(nodes, ch_id)
+        if not all_ids:
+            continue
+        if len(all_ids) <= 10:
+            txt = " ".join(str(nodes[i].get("text") or "") for i in all_ids)
+            groups.append({"chapter_id": ch_id, "fit": sorted(all_ids), "text": txt})
+            continue
+        d2_children = [int(c) for c in (nodes[ch_id].get("children") or []) if 0 <= int(c) < len(nodes)]
+        if d2_children:
+            for d2 in d2_children:
+                sub = _subtree_node_ids(nodes, d2)
+                if len(sub) <= 9:
+                    fit = sorted({ch_id, *sub})
+                    txt = " ".join(str(nodes[i].get("text") or "") for i in fit)
+                    groups.append({"chapter_id": ch_id, "fit": fit, "text": txt})
+                else:
+                    rest = sub[1:]
+                    for start_k in range(0, len(rest), 7):
+                        fit = sorted({ch_id, d2, *rest[start_k : start_k + 7]})
+                        txt = " ".join(str(nodes[i].get("text") or "") for i in fit)
+                        groups.append({"chapter_id": ch_id, "fit": fit, "text": txt})
+        else:
+            rest = all_ids[1:]
+            for start_k in range(0, len(rest), 7):
+                fit = sorted({ch_id, *rest[start_k : start_k + 7]})
+                txt = " ".join(str(nodes[i].get("text") or "") for i in fit)
+                groups.append({"chapter_id": ch_id, "fit": fit, "text": txt})
+    return groups
+
+
+def _active_shot_index(shots: list[dict], t_sec: float) -> int:
+    idx = 0
+    for si, sh in enumerate(shots):
+        if float(sh.get("_t", 0.0)) <= t_sec + 1e-6:
+            idx = si
+    return idx
+
+
+def _clauses_text_in_window(clauses: list[dict], t0: float, t1: float) -> str:
+    return " ".join(
+        str(cl.get("text") or "")
+        for cl in clauses
+        if float(cl.get("end", 0.0)) > t0 + 0.02 and float(cl.get("start", 0.0)) < t1 - 0.02
+    ).strip()
+
+
+def _pick_clause_boundary(clauses: list[dict], lo: float, hi: float, target_t: float) -> float:
+    best = None
+    best_dist = 1e9
+    for cl in clauses:
+        cand = round(max(0.0, float(cl.get("start", 0.0)) - 0.18), 3)
+        if lo <= cand <= hi:
+            d = abs(cand - target_t)
+            if d < best_dist:
+                best_dist = d
+                best = cand
+    return best if best is not None else round(max(lo, min(hi, target_t)), 3)
+
+
+def _pick_best_in_frame_node(
+    fit_ids: list[int],
+    nodes: list[dict],
+    spoken_text: str,
+    *,
+    prefer_text: str = "",
+) -> int:
+    """Choose the best-matching visible card inside `fit_ids` (preferring detail/leaf cards over root)."""
+    cands = [i for i in fit_ids if 0 <= i < len(nodes) and int(nodes[i].get("depth") or 0) >= 1]
+    if not cands:
+        cands = [i for i in fit_ids if 0 <= i < len(nodes)]
+    if not cands:
+        return 0
+    best_nid = cands[0]
+    best_score = -1e9
+    for nid in cands:
+        ntxt = str(nodes[nid].get("text") or "")
+        depth = int(nodes[nid].get("depth") or 0)
+        is_leaf = not (nodes[nid].get("children") or [])
+        score = _text_overlap_score(spoken_text, ntxt)
+        if prefer_text:
+            score += 0.45 * _text_overlap_score(prefer_text, ntxt)
+        if depth >= 2:
+            score += 0.35
+        if is_leaf:
+            score += 0.25
+        if score > best_score:
+            best_score = score
+            best_nid = nid
+    return best_nid
+
+
 def _sanitize_and_solve_storyboard(
     raw_sb: dict,
     layout: dict,
@@ -1409,6 +1537,8 @@ def _sanitize_and_solve_storyboard(
     total = float(timing.get("total") or 6.0)
     opts = render_options(prompt)
     has_geometry = any(_node_rect(n) is not None for n in nodes)
+    clauses = _flatten_timing_clauses(timing)
+    focus_groups = _chapter_focus_groups(nodes)
 
     # 1. Sanitize shots
     raw_shots = raw_sb.get("shots") if isinstance(raw_sb.get("shots"), list) else []
@@ -1444,6 +1574,55 @@ def _sanitize_and_solve_storyboard(
         if end_t < total - 0.25:
             dedup_shots.append({"at": {"t": round(end_t, 3)}, "fit": "all", "dur": 1.05, "_t": end_t})
     shots = dedup_shots
+
+    # 1b. Hard Invariant #1 — Opening Panorama Guard (never freeze > 4.5s on overview when total >= 12s)
+    if total >= 12.0 and focus_groups and shots[0]["fit"] == "all":
+        open_cut_t = _pick_clause_boundary(clauses, 1.8, 4.3, 3.0)
+        if len(shots) >= 2 and shots[1]["fit"] != "all":
+            if 4.5 < shots[1]["_t"] <= 9.5:
+                shots[1]["_t"] = open_cut_t
+                shots[1]["at"] = {"t": round(open_cut_t, 3)}
+            elif shots[1]["_t"] > 9.5:
+                win_txt = _clauses_text_in_window(clauses, open_cut_t, min(shots[1]["_t"], open_cut_t + 9.0))
+                best_grp = max(
+                    focus_groups,
+                    key=lambda g: _text_overlap_score(win_txt, g["text"]) + (0.45 if g["chapter_id"] == focus_groups[0]["chapter_id"] else 0.0),
+                )
+                shots.insert(1, {"at": {"t": round(open_cut_t, 3)}, "fit": list(best_grp["fit"]), "dur": 0.85, "_t": open_cut_t})
+        else:
+            win_txt = _clauses_text_in_window(clauses, open_cut_t, min(total - 1.5, open_cut_t + 9.0))
+            best_grp = max(
+                focus_groups,
+                key=lambda g: _text_overlap_score(win_txt, g["text"]) + (0.45 if g["chapter_id"] == focus_groups[0]["chapter_id"] else 0.0),
+            )
+            shots.insert(1, {"at": {"t": round(open_cut_t, 3)}, "fit": list(best_grp["fit"]), "dur": 0.85, "_t": open_cut_t})
+
+    # 1c. Hard Invariant #2 — Anti-Stall Guard (auto-subdivide >10.5s stalled shot intervals)
+    if total >= 14.0 and len(focus_groups) >= 2:
+        for _ in range(12):
+            inserted = False
+            for si in range(len(shots)):
+                cur_sh = shots[si]
+                cur_t = float(cur_sh["_t"])
+                next_t = float(shots[si + 1]["_t"]) if si + 1 < len(shots) else total
+                if si == len(shots) - 1 and cur_sh["fit"] == "all":
+                    continue
+                if next_t - cur_t <= 10.5:
+                    continue
+                split_t = _pick_clause_boundary(clauses, cur_t + 4.5, next_t - 3.2, (cur_t + next_t) * 0.5)
+                if split_t < cur_t + 3.0 or next_t - split_t < 2.4:
+                    continue
+                win_txt = _clauses_text_in_window(clauses, split_t, min(next_t, split_t + 9.0))
+                cur_fit = cur_sh["fit"]
+                best_grp = max(
+                    focus_groups,
+                    key=lambda g: _text_overlap_score(win_txt, g["text"]) + (0.65 if g["fit"] != cur_fit else 0.0),
+                )
+                shots.insert(si + 1, {"at": {"t": round(split_t, 3)}, "fit": list(best_grp["fit"]), "dur": 0.85, "_t": split_t})
+                inserted = True
+                break
+            if not inserted:
+                break
 
     # 2. Validate strokes against real DOM layout & timing
     VALID_KINDS = {"circle", "underline", "highlight", "mark", "num", "label", "brace", "arrow", "strike", "sticky"}
@@ -1786,6 +1965,61 @@ def _sanitize_and_solve_storyboard(
                 clean_strokes.append(st)
         spatially_solved = clean_strokes
 
+    # 2e. Hard Invariant #3 — 100% In-Frame Stroke Enforcement (ZERO off-screen drawing!)
+    in_frame_strokes: list[dict] = []
+    for idx_f, st in enumerate(spatially_solved):
+        t0 = float(st.get("_t0", 0.0))
+        si = _active_shot_index(shots, t0)
+        sh = shots[si]
+        if sh["fit"] == "all":
+            in_frame_strokes.append(st)
+            continue
+        fit_set = set(sh["fit"])
+        t_ids = (
+            [int(st["from"]), int(st["to"])]
+            if st["kind"] == "arrow"
+            else [int(x) for x in (st.get("targets") or [])]
+        )
+        if t_ids and all(tid in fit_set for tid in t_ids):
+            in_frame_strokes.append(st)
+            continue
+
+        # Case A: stroke targets belong to the NEXT shot arriving within <= 1.25s -> snap right after arrival
+        if si + 1 < len(shots):
+            nxt_sh = shots[si + 1]
+            nxt_t = float(nxt_sh["_t"])
+            nxt_fit = nxt_sh["fit"]
+            if (
+                0.0 < (nxt_t - t0) <= 1.25
+                and (nxt_fit == "all" or (t_ids and all(tid in set(nxt_fit) for tid in t_ids)))
+            ):
+                new_t = round(nxt_t + 0.35, 3)
+                st = {**st, "_t0": new_t, "at": {"t": new_t}}
+                in_frame_strokes.append(st)
+                continue
+
+        # Case B: target(s) belong to the same chapter and expanding active fit keeps camera compact (<= 12 cards)
+        fit_chapters = {_node_chapter_id(nodes, fid) for fid in fit_set} - {-1}
+        target_chapters = {_node_chapter_id(nodes, tid) for tid in t_ids} - {-1}
+        expanded = fit_set | set(t_ids)
+        if t_ids and target_chapters and target_chapters.issubset(fit_chapters) and len(expanded) <= 12:
+            sh["fit"] = sorted(expanded)
+            in_frame_strokes.append(st)
+            continue
+
+        # Case C: cross-chapter hallucination -> re-anchor cleanly onto best-matching visible card in active shot!
+        spoken_win = _clauses_text_in_window(clauses, max(0.0, t0 - 1.0), t0 + 2.0)
+        best_nid = _pick_best_in_frame_node(
+            sh["fit"],
+            nodes,
+            spoken_win,
+            prefer_text=str(st.get("kw") or st.get("text") or ""),
+        )
+        pref_kind = "highlight" if (idx_f % 2 == 0) else "underline"
+        reanchored = _downgrade_to_internal_stroke({**st, "targets": [best_nid]}, nodes, prefer=pref_kind)
+        in_frame_strokes.append(reanchored)
+    spatially_solved = in_frame_strokes
+
     # 3. Anti-drift temporal collision & cross-shot solver (guarantee 0 WARN AND < 0.85s max drift!)
     spatially_solved.sort(key=lambda x: x["_t0"])
     final_strokes: list[dict] = []
@@ -1823,6 +2057,58 @@ def _sanitize_and_solve_storyboard(
         prev_end = t0 + safe_dur
         st.pop("_t0", None)
         final_strokes.append(st)
+
+    # 3b. Opening First-Stroke + No-Silent-Focus-Shot Guard (zero dead-air stretches!)
+    def _try_insert_card_stroke(t_cand: float, shot_idx: int, prefer_kind: str, seed_val: int) -> bool:
+        sh = shots[shot_idx]
+        next_t = float(shots[shot_idx + 1]["_t"]) if shot_idx + 1 < len(shots) else total
+        dur_val = round(min(0.65, max(0.36, next_t - t_cand - 0.22)), 2)
+        if t_cand < float(sh["_t"]) + 0.12 or t_cand + dur_val > next_t - 0.14:
+            return False
+        for existing in final_strokes:
+            et0 = float(existing["at"]["t"])
+            et1 = et0 + float(existing.get("dur") or 0.5)
+            if not (t_cand + dur_val + 0.08 <= et0 or t_cand >= et1 + 0.08):
+                return False
+        fit_ids = (
+            list(sh["fit"])
+            if sh["fit"] != "all"
+            else (list(focus_groups[0]["fit"]) if focus_groups else list(range(min(n_nodes, 6))))
+        )
+        spoken_win = _clauses_text_in_window(clauses, float(sh["_t"]), next_t)
+        nid = _pick_best_in_frame_node(fit_ids, nodes, spoken_win)
+        ntxt = str(nodes[nid].get("text") or "") if 0 <= nid < n_nodes else ""
+        kw = _pick_kw(ntxt)
+        entry: dict = {
+            "kind": prefer_kind,
+            "targets": [nid],
+            "at": {"t": round(t_cand, 3)},
+            "dur": dur_val,
+            "seed": seed_val,
+        }
+        if kw and kw in ntxt:
+            entry["kw"] = kw
+        final_strokes.append(entry)
+        return True
+
+    if total >= 12.0 and n_nodes >= 4 and len(shots) >= 2:
+        has_early = any(float(st["at"]["t"]) <= 5.2 for st in final_strokes)
+        if not has_early:
+            early_t = min(float(shots[1]["_t"]) + 0.45, 4.75)
+            _try_insert_card_stroke(early_t, 1, "highlight", 701)
+        for si in range(1, len(shots)):
+            sh = shots[si]
+            if sh["fit"] == "all":
+                continue
+            s_t = float(sh["_t"])
+            e_t = float(shots[si + 1]["_t"]) if si + 1 < len(shots) else total
+            if e_t - s_t < 4.5:
+                continue
+            has_in_shot = any(s_t <= float(st["at"]["t"]) < e_t for st in final_strokes)
+            if not has_in_shot:
+                cand_t = round(s_t + min(0.85, (e_t - s_t) * 0.25), 3)
+                _try_insert_card_stroke(cand_t, si, "underline" if (si % 2 == 0) else "highlight", 710 + si * 13)
+        final_strokes.sort(key=lambda x: float(x["at"]["t"]))
 
     # 4. Badge: strictly from owner_persona (supports full 3-line broker card & explicit on/off toggle)
     badge: dict | bool = False

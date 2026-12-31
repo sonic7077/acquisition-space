@@ -570,7 +570,7 @@ def _expand_act_to_shots(
     shot_no = shot_no_start
     out_shots: list[dict] = []
     out_actions: list[dict] = []
-    clean_pot = _clean_text(pot, 7) or "核心要点"
+    clean_pot = _clean_text(pot, 7) or ("" if stage in ("process_map", "object_scene") else "核心要点")
     clean_punch = _clean_text(punch, 6)
 
     # Stage-safe coordinates for transient wide-shot huazi (avoids signs, bulletin boards, screens & HUDs)
@@ -1075,6 +1075,12 @@ def sanitize_flat_plan(
                 pot = str(act.get("pot") or "").strip()
                 if len(pot) > 7 or pot not in act_text:
                     pot = ""
+                if not pot and isinstance(props, dict) and isinstance(props.get("items"), list):
+                    for it in props["items"]:
+                        anc = str((it or {}).get("anchor") or "").strip()
+                        if 2 <= len(anc) <= 7 and anc in act_text:
+                            pot = anc
+                            break
                 punch = punch if punch in act_text else ""
                 callout_txt = callout_txt if callout_txt in act_text else pot
             act_shots, act_actions, shot_no = _expand_act_to_shots(

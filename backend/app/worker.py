@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from .db import Record, User, live_record, now
 from .knowledge import verified_document
 from .demand_analysis import demand_current
@@ -257,6 +257,19 @@ def _claim_next_writer_job(app):
     stale_ops = []
     immediate_fail_op = None
     claimed = None
+    # Lock-free read pre-check using literal json_extract expression so SQLite hits ix_records_kind_status (<0.1ms).
+    with Session() as probe_db:
+        has_work = probe_db.scalar(
+            select(Record.id)
+            .where(
+                Record.kind == 'jobs',
+                text("json_extract(payload, '$.status') IN ('queued', 'running')"),
+            )
+            .limit(1)
+        )
+    if not has_work:
+        _write_heartbeat(app.state.data_dir)
+        return None
     with _CLAIM_THREAD_LOCK:
         with (app.state.data_dir / 'worker-claim.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

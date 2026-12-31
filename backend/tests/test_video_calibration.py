@@ -299,3 +299,121 @@ def test_analyze_video_for_calibration_sends_multimodal_frames_to_vision_llm(tmp
     image_parts = [p for p in user_content if isinstance(p, dict) and p.get('type') == 'image_url']
     assert len(image_parts) == diag['frame_count']
 
+
+def test_resolve_vision_candidates_prioritizes_multimodal_over_deepseek_flash(tmp_path):
+    from backend.app.video_director import _resolve_vision_candidates
+
+    app = create_app(tmp_path / 'vision_prio')
+    with TestClient(app) as client:
+        assert client.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'}).is_success
+        assert client.put('/api/settings', json={
+            'model': {
+                'enabled': True,
+                'base_url': 'https://api.apikey.fan/v1',
+                'model': 'gpt-6.2-sol',
+                'api_key': 'sk-gpt-test',
+            },
+            'vision': {
+                'enabled': True,
+                'base_url': 'https://api.apikey.fan/v1',
+                'model': 'deepseek-flash',
+                'api_key': 'sk-ds-test',
+            },
+        }).is_success
+    cands = _resolve_vision_candidates(app)
+    assert len(cands) == 2
+    assert cands[0]['model'] == 'gpt-6.2-sol'
+    assert cands[1]['model'] == 'deepseek-flash'
+
+
+def test_calibration_vision_retries_transient_timeout_and_honest_warning_on_failure(tmp_path):
+    import httpx
+    from PIL import Image
+    from backend.app.video_director import analyze_video_for_calibration
+    from scripts.pyav_media import encode_video_pyav
+
+    mp4 = tmp_path / 'retry.mp4'
+    encode_video_pyav([Image.new('RGB', (320, 180), (40, 80, 120))] * 15, 320, 180, 10, mp4)
+
+    attempts = {'count': 0}
+
+    def retry_then_ok(request: httpx.Request) -> httpx.Response:
+        attempts['count'] += 1
+        if attempts['count'] == 1:
+            raise httpx.ConnectTimeout('TLS handshake timeout')
+        reply = json.dumps({
+            'summary': '第2次重试连通视觉审片：开场静止过长',
+            'issues': [{'timecode': '00:01', 'type': '进度节奏', 'problem': '开场静止', 'fix': '提前切镜'}],
+            'global_adjustments': ['开场3秒内切入焦点'],
+            'segment_instructions': [{'from': 0.0, 'to': 1.5, 'action': '聚焦第一章节'}],
+        }, ensure_ascii=False)
+        return httpx.Response(200, json={'choices': [{'message': {'content': reply}}]})
+
+    app = create_app(tmp_path / 'vision_retry')
+    app.state.integration_transport = httpx.MockTransport(retry_then_ok)
+    with TestClient(app) as client:
+        assert client.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'}).is_success
+        assert client.put('/api/settings', json={
+            'model': {
+                'enabled': True,
+                'base_url': 'https://vision.example/v1',
+                'model': 'gpt-6.2-sol',
+                'api_key': 'sk-vis-retry',
+            },
+        }).is_success
+
+    diag_ok = analyze_video_for_calibration(
+        app,
+        video_path=mp4,
+        scheme='markmap',
+        variant='mindmap',
+        title='测试',
+        body='正文测试。',
+        captions=[[0.0, 1.5, '正文测试。']],
+        previous_plan={'shots': [], 'strokes': []},
+        feedback='前面没有变化',
+        duration=1.5,
+    )
+    assert attempts['count'] == 2
+    assert diag_ok['vision_used'] is True
+    assert diag_ok['audit_mode'] == 'vision'
+    assert diag_ok['vision_warning'] == ''
+
+    # Now verify total failure sets honest fallback_rules warning rather than pretending vision succeeded
+    def always_timeout(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout('proxy stalled')
+
+    app.state.integration_transport = httpx.MockTransport(always_timeout)
+    diag_fail = analyze_video_for_calibration(
+        app,
+        video_path=mp4,
+        scheme='markmap',
+        variant='mindmap',
+        title='测试',
+        body='正文测试。',
+        captions=[[0.0, 1.5, '正文测试。']],
+        previous_plan={'shots': [], 'strokes': []},
+        feedback='前面没有变化',
+        duration=1.5,
+    )
+    assert diag_fail['vision_used'] is False
+    assert diag_fail['audit_mode'] == 'fallback_rules'
+    assert '未连通' in diag_fail['summary'] or '超时' in diag_fail['vision_warning']
+    assert diag_fail['vision_warning']
+
+
+def test_copy_previous_plan_preserves_both_storyboard_json_and_markmap_outline_md(tmp_path):
+    from backend.app.pixel_media import _copy_previous_plan
+
+    src = tmp_path / 'src'
+    dst = tmp_path / 'dst'
+    src.mkdir()
+    dst.mkdir()
+    (src / 'markmap_storyboard_plan.json').write_text('{"shots":[],"strokes":[]}', encoding='utf-8')
+    (src / 'markmap_outline.md').write_text('# 主题\n## 第一章\n- 要点一\n## 第二章\n- 要点二\n', encoding='utf-8')
+    _copy_previous_plan(src, dst)
+    assert (dst / 'calibration_prev_plan.json').is_file()
+    assert (dst / 'calibration_prev_plan.md').is_file()
+    assert '第一章' in (dst / 'calibration_prev_plan.md').read_text(encoding='utf-8')
+
+

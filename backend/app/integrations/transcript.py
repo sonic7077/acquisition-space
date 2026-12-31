@@ -20,7 +20,7 @@ import wave
 
 from fastapi import HTTPException, Request
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from fastapi.responses import JSONResponse
 
 from ..db import Record, User, business_today, now
@@ -2053,6 +2053,18 @@ def run_next_transcript(app):
     if retry:
         sync_transcript(app, retry.id, retry.owner_id, retry.payload['material_id'], automatic=True)
         return True
+    # Lock-free read pre-check using literal json_extract expression so SQLite hits ix_records_kind_status (<0.1ms).
+    with app.state.Session() as probe_db:
+        has_work = probe_db.scalar(
+            select(Record.id)
+            .where(
+                Record.kind == 'material_transcript',
+                text("json_extract(payload, '$.status') IN ('queued', 'running')"),
+            )
+            .limit(1)
+        )
+    if not has_work:
+        return False
     with app.state.Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         current_ts = time.time()

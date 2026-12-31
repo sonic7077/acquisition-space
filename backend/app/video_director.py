@@ -1925,14 +1925,18 @@ def _call_calibration_vision_llm(
         return None, False, ''
 
     # Fallback: text-only calibration audit using previous storyboard + captions + user feedback
-    raw = _call_director_llm(
-        app,
-        system_prompt=system_prompt,
-        user_payload=user_text,
-        max_tokens=max_tokens,
-        temperature=0.2,
-        timeout=timeout,
-    )
+    try:
+        raw = _call_director_llm(
+            app,
+            system_prompt=system_prompt,
+            user_payload=user_text,
+            max_tokens=max_tokens,
+            temperature=0.2,
+            timeout=timeout,
+        )
+    except Exception as exc:
+        LOG.warning('Video calibration text fallback LLM failed (%s): %s', type(exc).__name__, str(exc)[:180])
+        raw = None
     cfg_model = str(integration_config(app, 'model').get('model') or '')
     return raw, False, cfg_model
 

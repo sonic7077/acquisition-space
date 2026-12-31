@@ -490,7 +490,7 @@ if (badge) {
 }
 // 名片高度与 player_core.js #certBadge 的排版一致：上下 padding 21 + 边框 3 + 三行(25/17/15px×1.25 + 间距)
 const badgeH = badge ? Math.ceil(24 + 25 * 1.25 + (badge.org ? 3 + 17 * 1.25 : 0) + (badge.license_no ? 2 + 15 * 1.25 : 0)) : 0;
-const subReserve = subEnabled ? Math.round(subBottom + subSize * 1.35 + 22 + 16) : 40;
+const subReserve = subEnabled ? Math.round(subBottom + subSize * 1.85 + 26 + 18) : 40;
 const badgeReserve = badge ? Math.ceil(badge.bottom + badgeH + 12) : 40;
 const view = { left: 130, right: 130, top: 40, bottom: Math.max(subReserve, badgeReserve) };
 const AVAIL_W = W - view.left - view.right, AVAIL_H = H - view.top - view.bottom, ZOOM_MAX = 2.5;

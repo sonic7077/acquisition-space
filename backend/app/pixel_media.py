@@ -7,8 +7,11 @@ import json
 import logging
 import os
 from pathlib import Path
+import random
+import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -19,7 +22,8 @@ import wave
 from fastapi import Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import OperationalError
 
 from .chanjing_person import effective_chanjing_settings, official_person, person_binding
 from .chanjing_voice import (
@@ -208,20 +212,51 @@ def _link_or_copy(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+_OUTLINE_REWRITE_RE = re.compile(
+    r'重写大纲|重新提炼|改大纲|改结构|导图结构|增删节点|新增章节|删除章节|删掉章节|重新分章|改卡片文字|卡片文字有误|节点文字|文字有错|重写导图'
+)
+
+
+def _calibration_requests_outline_rewrite(feedback: str) -> bool:
+    return bool(_OUTLINE_REWRITE_RE.search(str(feedback or '')))
+
+
+def _is_sqlite_lock_error(exc: BaseException) -> bool:
+    msg = str(exc or '').lower()
+    return 'locked' in msg or 'busy' in msg
+
+
+def _run_db_write_with_retry(fn, *, label: str = 'db write', attempts: int = 6, base_delay: float = 0.15):
+    """Execute a short SQLite write transaction with exponential backoff on transient database locks."""
+    in_pytest = bool(os.environ.get('PYTEST_CURRENT_TEST'))
+    max_tries = 2 if in_pytest else max(1, attempts)
+    for attempt in range(1, max_tries + 1):
+        try:
+            return fn()
+        except (OperationalError, sqlite3.OperationalError) as exc:
+            if not _is_sqlite_lock_error(exc) or attempt >= max_tries:
+                raise
+            delay = 0.01 if in_pytest else min(2.5, base_delay * (2 ** (attempt - 1)) + random.uniform(0.02, 0.12))
+            LOG.warning('Pixel media %s hit SQLite lock (attempt %d/%d); retrying in %.2fs', label, attempt, max_tries, delay)
+            sleep(delay)
+
+
 def _copy_previous_plan(source_work: Path, target_work: Path) -> None:
-    for fname, dst_name in (
-        ('markmap_storyboard_plan.json', 'calibration_prev_plan.json'),
-        ('flat_plan.json', 'calibration_prev_plan.json'),
-        ('storyboard.json', 'calibration_prev_plan.json'),
-        ('markmap_outline.md', 'calibration_prev_plan.md'),
-    ):
+    for fname in ('markmap_storyboard_plan.json', 'flat_plan.json', 'storyboard.json'):
         src = source_work / fname
         if src.is_file():
             try:
-                shutil.copy2(src, target_work / dst_name)
+                shutil.copy2(src, target_work / 'calibration_prev_plan.json')
                 break
             except OSError:
                 pass
+    # Copy markmap_outline.md independently so calibration can reuse exact node IDs even when storyboard JSON exists!
+    prev_outline = source_work / 'markmap_outline.md'
+    if prev_outline.is_file():
+        try:
+            shutil.copy2(prev_outline, target_work / 'calibration_prev_plan.md')
+        except OSError:
+            pass
     # Also preserve whisper_words.json when reusing audio so calibration skips re-running Whisper!
     ww = source_work / 'whisper_words.json'
     if ww.is_file():
@@ -3128,9 +3163,33 @@ def direct_video_inputs(app, work, payload, stage):
                     mm_style = 'clean'
                 mm_badge_enabled = payload.get('markmap_badge_enabled')
                 outline_path = work / 'markmap_outline.md'
+                prev_outline_path = work / 'calibration_prev_plan.md'
+                outline_reused = False
+                if (
+                    is_calibration
+                    and not payload.get('custom_outline_provided')
+                    and not (resuming and outline_path.is_file())
+                    and prev_outline_path.is_file()
+                    and not _calibration_requests_outline_rewrite(
+                        payload.get('calibration_feedback') or payload.get('prompt') or ''
+                    )
+                ):
+                    try:
+                        prev_md = prev_outline_path.read_text(encoding='utf-8').strip()
+                        prev_lines = [ln for ln in prev_md.splitlines() if ln.strip().startswith(('#', '-', '  -'))]
+                        prev_h2 = [ln for ln in prev_lines if ln.strip().startswith('## ')]
+                        if len(prev_lines) >= 5 and len(prev_h2) >= 2:
+                            outline_path.write_text(prev_md + '\n', encoding='utf-8')
+                            outline_reused = True
+                            LOG.info('Markmap calibration job %s: reusing previous markmap_outline.md to preserve node IDs', work.name)
+                    except OSError:
+                        outline_reused = False
+                if calibration_context is not None:
+                    calibration_context['outline_reused'] = outline_reused
                 keep_existing_outline = bool(
                     (resuming and outline_path.is_file())
                     or (payload.get('custom_outline_provided') and outline_path.is_file())
+                    or (outline_reused and outline_path.is_file())
                 )
                 if not keep_existing_outline:
                     mm_outline = direct_markmap_outline(
@@ -3537,6 +3596,18 @@ def run_once(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str | 
 
 
 def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str = 'local'):
+    # Lock-free read pre-check using literal json_extract expression so SQLite hits ix_records_kind_status (<0.1ms).
+    with app.state.Session() as probe_db:
+        has_work = probe_db.scalar(
+            select(Record.id)
+            .where(
+                Record.kind == KIND,
+                text("json_extract(payload, '$.status') IN ('queued', 'calibrating', 'narrating', 'presenting', 'rendering', 'covering')"),
+            )
+            .limit(1)
+        )
+    if not has_work:
+        return False
     credits_svc = getattr(app.state, 'credits', None)
     stale_video_ops = []
     settled_video_ops = []
@@ -3811,14 +3882,20 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
 
     def stage(status, progress):
         stop_message = None
-        with app.state.Session.begin() as db:
-            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-            row = db.get(Record, key)
-            if row.payload.get('cancel_requested'):
-                stop_message = row.payload.get('cancel_message') or '任务已被终止'
-            elif row.payload.get('lease_until') == lease and row.payload['progress'] < progress:
-                row.payload = {**row.payload, 'status': status, 'progress': progress}
-                row.updated_at = now()
+
+        def _write():
+            nonlocal stop_message
+            stop_message = None
+            with app.state.Session.begin() as db:
+                db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                row = db.get(Record, key)
+                if row.payload.get('cancel_requested'):
+                    stop_message = row.payload.get('cancel_message') or '任务已被终止'
+                elif row.payload.get('lease_until') == lease and row.payload['progress'] < progress:
+                    row.payload = {**row.payload, 'status': status, 'progress': progress}
+                    row.updated_at = now()
+
+        _run_db_write_with_retry(_write, label=f'stage({key[:8]},{status}:{progress})')
         if stop_message:
             raise RenderError(stop_message)
 
@@ -3842,66 +3919,83 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
         if not text or text == detail_state['text'] or monotonic() - detail_state['at'] < 8:
             return
         detail_state.update(at=monotonic(), text=text)
-        with app.state.Session.begin() as db:
-            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-            row = db.get(Record, key)
-            if row is not None and row.payload.get('lease_until') == lease:
-                row.payload = {**row.payload, 'render_detail': text}
-                row.updated_at = now()
+
+        def _write():
+            with app.state.Session.begin() as db:
+                db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                row = db.get(Record, key)
+                if row is not None and row.payload.get('lease_until') == lease:
+                    row.payload = {**row.payload, 'render_detail': text}
+                    row.updated_at = now()
+
+        try:
+            _run_db_write_with_retry(_write, label=f'detail({key[:8]})', attempts=3, base_delay=0.1)
+        except (OperationalError, sqlite3.OperationalError) as exc:
+            if _is_sqlite_lock_error(exc):
+                LOG.warning('Skipping cosmetic render_detail update for %s due to transient SQLite lock', key[:8])
+                return
+            raise
 
     def save_diagnosis(diag: dict):
         if not isinstance(diag, dict):
             return
-        with app.state.Session.begin() as db:
-            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-            row = db.get(Record, key)
-            if row is not None and row.payload.get('lease_until') == lease:
-                hist = list(row.payload.get('calibration_history') or [])
-                if hist and isinstance(hist[-1], dict):
-                    hist[-1] = {**hist[-1], 'summary': diag.get('summary') or ''}
-                row.payload = {
-                    **row.payload,
-                    'calibration_diagnosis': diag,
-                    'calibration_history': hist,
-                }
-                row.updated_at = now()
+
+        def _write():
+            with app.state.Session.begin() as db:
+                db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                row = db.get(Record, key)
+                if row is not None and row.payload.get('lease_until') == lease:
+                    hist = list(row.payload.get('calibration_history') or [])
+                    if hist and isinstance(hist[-1], dict):
+                        hist[-1] = {**hist[-1], 'summary': diag.get('summary') or ''}
+                    row.payload = {
+                        **row.payload,
+                        'calibration_diagnosis': diag,
+                        'calibration_history': hist,
+                    }
+                    row.updated_at = now()
+
+        _run_db_write_with_retry(_write, label=f'save_diagnosis({key[:8]})')
 
     def checkpoint(phase, state, task_id):
-        with app.state.Session.begin() as db:
-            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-            row = db.get(Record, key)
-            if row.payload.get('lease_until') != lease:
-                raise RenderError('生成任务已被更新，请核对数字人任务状态')
-            if state == 'submitting':
-                req_u = db.get(User, row.payload.get('requested_by'))
-                cur_cfg, _, _ = effective_chanjing_settings(db, req_u, app.state.secrets, agent=agent)
-                if not still_writable(db, row) or cur_cfg != frame_config:
-                    raise RenderError('稿件版本、权限或配置已变更，数字人服务未接收新的任务')
-                if personal_id:
-                    binding = person_binding(
-                        db, req_u, credentials, allow_system_fallback=(chanjing_cred_source == 'system'),
-                    ) if req_u else None
-                    if not binding or binding['id'] != personal_id:
-                        raise RenderError('数字人形象绑定已变更，数字人服务未接收新的任务')
-                if personal_voice_id:
-                    v_binding = voice_binding(db, req_u, credentials) if req_u else None
-                    if not v_binding or v_binding['id'] != personal_voice_id:
-                        raise RenderError('本人声音绑定已变更，数字人服务未接收新的任务')
-            values = dict(row.payload)
-            if state in ('submitting', 'submitted'):
-                values['cloud_pending'] = phase
-                values['cloud_task_id'] = task_id
-            else:
-                values.pop('cloud_pending', None)
-                values.pop('cloud_task_id', None)
-            if task_id:
-                values[phase + '_task_id'] = task_id
-            if (framevideo or transition) and state in ('submitting', 'submitted'):
-                values['cloud_app_id'] = credentials[0]
-            if (framevideo or transition) and phase == 'video' and state in ('completed', 'failed'):
-                values['cloud_video_state'] = state
-            row.payload = values
-            row.updated_at = now()
+        def _write():
+            with app.state.Session.begin() as db:
+                db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+                row = db.get(Record, key)
+                if row.payload.get('lease_until') != lease:
+                    raise RenderError('生成任务已被更新，请核对数字人任务状态')
+                if state == 'submitting':
+                    req_u = db.get(User, row.payload.get('requested_by'))
+                    cur_cfg, _, _ = effective_chanjing_settings(db, req_u, app.state.secrets, agent=agent)
+                    if not still_writable(db, row) or cur_cfg != frame_config:
+                        raise RenderError('稿件版本、权限或配置已变更，数字人服务未接收新的任务')
+                    if personal_id:
+                        binding = person_binding(
+                            db, req_u, credentials, allow_system_fallback=(chanjing_cred_source == 'system'),
+                        ) if req_u else None
+                        if not binding or binding['id'] != personal_id:
+                            raise RenderError('数字人形象绑定已变更，数字人服务未接收新的任务')
+                    if personal_voice_id:
+                        v_binding = voice_binding(db, req_u, credentials) if req_u else None
+                        if not v_binding or v_binding['id'] != personal_voice_id:
+                            raise RenderError('本人声音绑定已变更，数字人服务未接收新的任务')
+                values = dict(row.payload)
+                if state in ('submitting', 'submitted'):
+                    values['cloud_pending'] = phase
+                    values['cloud_task_id'] = task_id
+                else:
+                    values.pop('cloud_pending', None)
+                    values.pop('cloud_task_id', None)
+                if task_id:
+                    values[phase + '_task_id'] = task_id
+                if (framevideo or transition) and state in ('submitting', 'submitted'):
+                    values['cloud_app_id'] = credentials[0]
+                if (framevideo or transition) and phase == 'video' and state in ('completed', 'failed'):
+                    values['cloud_video_state'] = state
+                row.payload = values
+                row.updated_at = now()
+
+        _run_db_write_with_retry(_write, label=f'checkpoint({key[:8]},{phase}:{state})')
 
     for sop_id in settled_video_ops:
         if credits_svc is not None:
@@ -4082,106 +4176,112 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
         if op_cm is not None:
             op_cm.__exit__(None, None, None)
 
-    with app.state.Session.begin() as db:
-        db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-        row = db.get(Record, key)
-        if row.payload.get('lease_until') != lease:
+    def _finalize_job():
+        nonlocal error
+        with app.state.Session.begin() as db:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            row = db.get(Record, key)
+            if row.payload.get('lease_until') != lease:
+                return False
+            if row.payload.get('cancel_requested'):
+                error = row.payload.get('cancel_message') or '任务已被终止'
+            req_u_end = db.get(User, row.payload.get('requested_by'))
+            end_frame_cfg, _, end_frame_source = effective_chanjing_settings(
+                db, req_u_end, app.state.secrets, agent=agent,
+            ) if (framevideo or transition) else ({}, (), 'none')
+            generation_enabled = ((end_frame_source != 'none') if framevideo else settings(db).get('enabled'))
+            if (not still_writable(db, row) or (not cover_only and not local_recovery and not generation_enabled)
+                    or ((framevideo or transition) and not (cover_only or local_recovery) and end_frame_cfg != frame_config)
+                    or (using_minimax and not minimax_tts.minimax_ready(
+                        resolve_job_minimax_config(db, minimax_job_owner, minimax_job_scope, app.state.secrets),
+                        app.state.secrets,
+                    ))
+                    or (using_chanjing_audio and not resolve_chanjing_audio_credentials_for_job(
+                        db, minimax_job_owner, chanjing_audio_job_scope, app.state.secrets,
+                    ))
+                    or (cloning and clone_engine(settings(db)) != engine)):
+                error = '生成期间稿件版本、权限或配置已变化，请重新提交'
+            elif row.payload.get('reference_digest') and not matching_reference(app, db, row):
+                error = '个人参考音频已删除或更换，请重新提交'
+            if row.payload.get('cancel_requested'):
+                error = row.payload.get('cancel_message') or '任务已被终止'
+            if error:
+                row.payload = {k: v for k, v in row.payload.items() if k not in ('render_detail', 'cancel_requested', 'cancel_message', 'cancel_by')}
+                fail_job(row, work, error)
+            else:
+                render_meta = {}
+                for meta_name in ('flat-render.json', 'markmap-render.json', 'lanshu-render.json', 'pixel-render.json'):
+                    meta_file = work / meta_name
+                    if meta_file.is_file():
+                        try:
+                            parsed_meta = json.loads(meta_file.read_text(encoding='utf-8'))
+                            if isinstance(parsed_meta, dict):
+                                render_meta = parsed_meta
+                                break
+                        except (OSError, ValueError):
+                            pass
+                keep = {filename for filename, _ in OUTPUTS.values()} | set(CALIBRATION_ARTIFACTS)
+                if cover_error:
+                    keep.add(video_covers.CACHE_DIR)
+                clean_job_files(work, keep)
+                extra_meta = {}
+                if scheme in ('flat', 'pixel', 'lanshu') and not cover_only:
+                    plan_file = work / ('flat_plan.json' if scheme == 'flat' else 'storyboard.json')
+                    if plan_file.is_file():
+                        try:
+                            plan_data = json.loads(plan_file.read_text(encoding='utf-8'))
+                            if scheme == 'flat' and isinstance(plan_data, dict) and 'learning_stats' in plan_data:
+                                from .flat_learning import lesson_from_plan
+                                extra_meta['flat_lesson'] = lesson_from_plan(plan_data)
+                                extra_meta['learning_stats'] = plan_data['learning_stats']
+                            brief = plan_data.get('brief') if isinstance(plan_data, dict) else None
+                            keys = ('question', 'point', 'thread')
+                            if isinstance(brief, dict) and all(isinstance(brief.get(k), str) and brief[k] for k in keys):
+                                extra_meta['director_brief'] = {k: brief[k][:300] for k in keys}
+                        except (OSError, ValueError):
+                            LOG.info('Director brief unavailable for %s', work.name)
+                if render_meta:
+                    if render_meta.get('storyboard_source'):
+                        extra_meta['director_mode'] = render_meta['storyboard_source']
+                    if render_meta.get('lanshu_engine'):
+                        extra_meta['render_engine'] = render_meta['lanshu_engine']
+                    elif render_meta.get('pixel_engine'):
+                        extra_meta['render_engine'] = f"{render_meta['pixel_engine']}_{render_meta.get('aspect_ratio', '16:9')}"
+                        if 'jaycen_coverage' in render_meta:
+                            extra_meta['jaycen_coverage'] = render_meta['jaycen_coverage']
+                    elif render_meta.get('resolution'):
+                        extra_meta['render_engine'] = f"pixkit_{render_meta.get('aspect_ratio', '16:9')}"
+                    if render_meta.get('beats_source'):
+                        extra_meta['beats_source'] = render_meta['beats_source']
+                    if render_meta.get('timing'):
+                        extra_meta['word_timing'] = render_meta['timing']
+                    if render_meta.get('render_node_name'):
+                        extra_meta['render_node_name'] = render_meta['render_node_name']
+                    if render_meta.get('render_metrics'):
+                        extra_meta['render_metrics'] = render_meta['render_metrics']
+                    if isinstance(render_meta.get('qa'), dict):
+                        extra_meta['markmap_qa'] = render_meta['qa']
+                if not requested_covers:
+                    row.payload = {**row.payload, **extra_meta, 'cover_only': False, 'cover_error': None, 'cover_source': 'none'}
+                elif covers_reused_ready:
+                    row.payload = {
+                        **row.payload,
+                        **extra_meta,
+                        'cover_only': False,
+                        'cover_error': None,
+                        'cover_source': row.payload.get('cover_source') or 'image_api',
+                    }
+                elif payload['external_covers']:
+                    row.payload = {**row.payload, **extra_meta, 'cover_only': False, 'cover_error': cover_error,
+                                   'cover_source': None if cover_error else 'image_api'}
+                elif extra_meta:
+                    row.payload = {**row.payload, **extra_meta}
+                row.payload = {k: v for k, v in row.payload.items() if k != 'render_detail'}
+                finish(row, 'ready')
             return True
-        if row.payload.get('cancel_requested'):
-            error = row.payload.get('cancel_message') or '任务已被终止'
-        req_u_end = db.get(User, row.payload.get('requested_by'))
-        end_frame_cfg, _, end_frame_source = effective_chanjing_settings(
-            db, req_u_end, app.state.secrets, agent=agent,
-        ) if (framevideo or transition) else ({}, (), 'none')
-        generation_enabled = ((end_frame_source != 'none') if framevideo else settings(db).get('enabled'))
-        if (not still_writable(db, row) or (not cover_only and not local_recovery and not generation_enabled)
-                or ((framevideo or transition) and not (cover_only or local_recovery) and end_frame_cfg != frame_config)
-                or (using_minimax and not minimax_tts.minimax_ready(
-                    resolve_job_minimax_config(db, minimax_job_owner, minimax_job_scope, app.state.secrets),
-                    app.state.secrets,
-                ))
-                or (using_chanjing_audio and not resolve_chanjing_audio_credentials_for_job(
-                    db, minimax_job_owner, chanjing_audio_job_scope, app.state.secrets,
-                ))
-                or (cloning and clone_engine(settings(db)) != engine)):
-            error = '生成期间稿件版本、权限或配置已变化，请重新提交'
-        elif row.payload.get('reference_digest') and not matching_reference(app, db, row):
-            error = '个人参考音频已删除或更换，请重新提交'
-        if row.payload.get('cancel_requested'):
-            error = row.payload.get('cancel_message') or '任务已被终止'
-        if error:
-            row.payload = {k: v for k, v in row.payload.items() if k not in ('render_detail', 'cancel_requested', 'cancel_message', 'cancel_by')}
-            fail_job(row, work, error)
-        else:
-            render_meta = {}
-            for meta_name in ('flat-render.json', 'markmap-render.json', 'lanshu-render.json', 'pixel-render.json'):
-                meta_file = work / meta_name
-                if meta_file.is_file():
-                    try:
-                        parsed_meta = json.loads(meta_file.read_text(encoding='utf-8'))
-                        if isinstance(parsed_meta, dict):
-                            render_meta = parsed_meta
-                            break
-                    except (OSError, ValueError):
-                        pass
-            keep = {filename for filename, _ in OUTPUTS.values()} | set(CALIBRATION_ARTIFACTS)
-            if cover_error:
-                keep.add(video_covers.CACHE_DIR)
-            clean_job_files(work, keep)
-            extra_meta = {}
-            if scheme in ('flat', 'pixel', 'lanshu') and not cover_only:
-                plan_file = work / ('flat_plan.json' if scheme == 'flat' else 'storyboard.json')
-                if plan_file.is_file():
-                    try:
-                        plan_data = json.loads(plan_file.read_text(encoding='utf-8'))
-                        if scheme == 'flat' and isinstance(plan_data, dict) and 'learning_stats' in plan_data:
-                            from .flat_learning import lesson_from_plan
-                            extra_meta['flat_lesson'] = lesson_from_plan(plan_data)
-                            extra_meta['learning_stats'] = plan_data['learning_stats']
-                        brief = plan_data.get('brief') if isinstance(plan_data, dict) else None
-                        keys = ('question', 'point', 'thread')
-                        if isinstance(brief, dict) and all(isinstance(brief.get(k), str) and brief[k] for k in keys):
-                            extra_meta['director_brief'] = {k: brief[k][:300] for k in keys}
-                    except (OSError, ValueError):
-                        LOG.info('Director brief unavailable for %s', work.name)
-            if render_meta:
-                if render_meta.get('storyboard_source'):
-                    extra_meta['director_mode'] = render_meta['storyboard_source']
-                if render_meta.get('lanshu_engine'):
-                    extra_meta['render_engine'] = render_meta['lanshu_engine']
-                elif render_meta.get('pixel_engine'):
-                    extra_meta['render_engine'] = f"{render_meta['pixel_engine']}_{render_meta.get('aspect_ratio', '16:9')}"
-                    if 'jaycen_coverage' in render_meta:
-                        extra_meta['jaycen_coverage'] = render_meta['jaycen_coverage']
-                elif render_meta.get('resolution'):
-                    extra_meta['render_engine'] = f"pixkit_{render_meta.get('aspect_ratio', '16:9')}"
-                if render_meta.get('beats_source'):
-                    extra_meta['beats_source'] = render_meta['beats_source']
-                if render_meta.get('timing'):
-                    extra_meta['word_timing'] = render_meta['timing']
-                if render_meta.get('render_node_name'):
-                    extra_meta['render_node_name'] = render_meta['render_node_name']
-                if render_meta.get('render_metrics'):
-                    extra_meta['render_metrics'] = render_meta['render_metrics']
-                if isinstance(render_meta.get('qa'), dict):
-                    extra_meta['markmap_qa'] = render_meta['qa']
-            if not requested_covers:
-                row.payload = {**row.payload, **extra_meta, 'cover_only': False, 'cover_error': None, 'cover_source': 'none'}
-            elif covers_reused_ready:
-                row.payload = {
-                    **row.payload,
-                    **extra_meta,
-                    'cover_only': False,
-                    'cover_error': None,
-                    'cover_source': row.payload.get('cover_source') or 'image_api',
-                }
-            elif payload['external_covers']:
-                row.payload = {**row.payload, **extra_meta, 'cover_only': False, 'cover_error': cover_error,
-                               'cover_source': None if cover_error else 'image_api'}
-            elif extra_meta:
-                row.payload = {**row.payload, **extra_meta}
-            row.payload = {k: v for k, v in row.payload.items() if k != 'render_detail'}
-            finish(row, 'ready')
+
+    if not _run_db_write_with_retry(_finalize_job, label=f'finalize({key[:8]})'):
+        return True
     if credits_svc is not None and active_credits_op_id:
         credits_svc.settle_by_op_id(
             active_credits_op_id,

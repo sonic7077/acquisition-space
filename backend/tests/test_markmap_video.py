@@ -617,3 +617,85 @@ def test_markmap_custom_audio_outline_preview_and_deliverables_api(env, monkeypa
     assert client.get(f"/api/assets/pixel/{job['id']}/narration_srt?download=1").status_code == 200
     assert client.get(f"/api/assets/pixel/{job['id']}/markmap_outline?download=1").status_code == 200
 
+
+def test_markmap_solver_enforces_opening_cut_anti_stall_and_in_frame_strokes():
+    from scripts.markmap_runtime import _sanitize_and_solve_storyboard
+
+    # 3-chapter mindmap (nodes 0..12)
+    nodes = [
+        {"i": 0, "depth": 0, "parent": -1, "text": "居民养老险提前交2027", "children": [1, 5, 9]},
+        {"i": 1, "depth": 1, "parent": 0, "text": "一、先看是否开放", "children": [2, 3, 4]},
+        {"i": 2, "depth": 2, "parent": 1, "text": "2027年度缴费通道", "children": []},
+        {"i": 3, "depth": 2, "parent": 1, "text": "多数地区未提前开放", "children": []},
+        {"i": 4, "depth": 2, "parent": 1, "text": "以当地社保公告为准", "children": []},
+        {"i": 5, "depth": 1, "parent": 0, "text": "二、付款前核对四项", "children": [6, 7, 8]},
+        {"i": 6, "depth": 2, "parent": 5, "text": "参保人姓名与险种", "children": []},
+        {"i": 7, "depth": 2, "parent": 5, "text": "缴费年度选2027年", "children": []},
+        {"i": 8, "depth": 2, "parent": 5, "text": "确认缴费档次金额", "children": []},
+        {"i": 9, "depth": 1, "parent": 0, "text": "三、页面未显示怎么办", "children": [10, 11, 12]},
+        {"i": 10, "depth": 2, "parent": 9, "text": "未显示不代表不能交", "children": []},
+        {"i": 11, "depth": 2, "parent": 9, "text": "不要用其他年份顶替", "children": []},
+        {"i": 12, "depth": 2, "parent": 9, "text": "拨打12333核实口径", "children": []},
+    ]
+    timing = {
+        "total": 48.0,
+        "sentences": [
+            {"i": 0, "start": 0.0, "end": 6.0, "clauses": [
+                {"start": 0.0, "end": 2.8, "text": "居民养老险能提前交2027吗？"},
+                {"start": 2.8, "end": 6.0, "text": "先看当地2027年度缴费通道开放没。"},
+            ]},
+            {"i": 1, "start": 6.0, "end": 26.0, "clauses": [
+                {"start": 6.0, "end": 12.0, "text": "多数地区不会提前开放，以当地社保公告为准。"},
+                {"start": 12.0, "end": 19.0, "text": "付款前一定要核对参保人姓名与险种。"},
+                {"start": 19.0, "end": 26.0, "text": "再看缴费年度是不是2027年以及档次金额。"},
+            ]},
+            {"i": 2, "start": 26.0, "end": 48.0, "clauses": [
+                {"start": 26.0, "end": 34.0, "text": "如果支付宝页面未显示，不代表不能交。"},
+                {"start": 34.0, "end": 42.0, "text": "千万不要用其他年份顶替缴费。"},
+                {"start": 42.0, "end": 48.0, "text": "直接拨打12333核实当地口径。"},
+            ]},
+        ],
+    }
+    # Deliberately broken AI storyboard reproducing V1/V3 failures:
+    # - shots[1] delayed until 25.6s (25s frozen opening!)
+    # - stroke targeting node 11 while camera only fits [1,2,3,4] (off-screen!)
+    broken_sb = {
+        "shots": [
+            {"at": {"t": 0.0}, "fit": "all", "dur": 0.0},
+            {"at": {"t": 25.6}, "fit": [1, 2, 3, 4], "dur": 0.9},
+            {"at": {"t": 44.0}, "fit": "all", "dur": 1.0},
+        ],
+        "strokes": [
+            {"kind": "highlight", "targets": [11], "at": {"t": 27.5}},
+        ],
+    }
+    solved = _sanitize_and_solve_storyboard(broken_sb, {"nodes": nodes}, timing, markmap_style="clean")
+    shots = solved["shots"]
+    strokes = solved["strokes"]
+
+    # 1. Opening panorama MUST cut to a focus shot within <= 4.5s
+    assert len(shots) >= 4
+    assert shots[0]["fit"] == "all"
+    assert shots[1]["fit"] != "all"
+    assert shots[1]["at"]["t"] <= 4.5
+
+    # 2. First stroke MUST start within <= 5.2s and NO non-closing shot stalls > 10.5s
+    assert strokes and strokes[0]["at"]["t"] <= 5.2
+    for idx in range(len(shots)):
+        if idx == len(shots) - 1 and shots[idx]["fit"] == "all":
+            continue
+        end_t = shots[idx + 1]["at"]["t"] if idx + 1 < len(shots) else 48.0
+        assert (end_t - shots[idx]["at"]["t"]) <= 10.6, f"Shot {idx} stalled for {end_t - shots[idx]['at']['t']}s"
+
+    # 3. 100% of strokes MUST target nodes inside the active shot's visible `fit`!
+    for st in strokes:
+        st_t = st["at"]["t"]
+        active = shots[0]
+        for sh in shots:
+            if sh["at"]["t"] <= st_t + 1e-6:
+                active = sh
+        if active["fit"] != "all":
+            tids = [st["from"], st["to"]] if st["kind"] == "arrow" else st["targets"]
+            assert all(tid in active["fit"] for tid in tids), f"Off-screen stroke {st} outside {active}"
+
+
