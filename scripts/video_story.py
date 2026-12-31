@@ -40,6 +40,15 @@ NUMBER_RE = re.compile(
 CN_METRIC_RE = re.compile(
     r'(?:百分之([一二两三四五六七八九十百\d.]+)|([一二两三四五六七八九十百千万亿]+)\s*(个百分点|万元|亿元|千元|万块|千块|万|亿|元|块|倍|个月|天|年|岁|小时|分钟))'
 )
+CN_APPROX_METRIC_RE = re.compile(
+    r'(一两|两三|三四|四五|五六|六七|七八|八九)(十|百|千|万)?\s*(万元|亿元|千元|万块|千块|万|亿|元|块|倍|年|岁|个月)'
+)
+_CN_APPROX_MID: dict[str, float] = {
+    '一两': 1.5, '两三': 2.5, '三四': 3.5, '四五': 4.5,
+    '五六': 5.5, '六七': 6.5, '七八': 7.5, '八九': 8.5,
+}
+_CN_APPROX_SCALE: dict[str, float] = {'十': 10.0, '百': 100.0, '千': 1000.0, '万': 10000.0}
+_RATE_PERIOD_FOLLOW_RE = re.compile(r'^\s*(?:是|只要|只需|仅需|才|不过|要交|交|花|赔|领|给|约|大概|大约|左右|多)')
 RHETORICAL_QUANTIFIER_UNITS = {'次', '项', '条', '步', '件', '人', '份', '种', '个'}
 RHETORICAL_ORDINAL_PREFIX_RE = re.compile(r'第\s*$')
 FORMULA_RE = re.compile(r'等于|减去|加上|除以|乘以|公式|计算|缺口|占比|换算|取决于|本质上就是')
@@ -585,7 +594,10 @@ def _find_real_metrics(text: str) -> list[dict]:
             continue
         if unit in RHETORICAL_QUANTIFIER_UNITS and val <= 5:
             continue
-        if unit == '年' and val <= 1 and re.search(r'[这那每]$', text[max(0, s - 1):s]):
+        if unit in ('年', '天', '个月') and val <= 1 and (
+            re.search(r'[这那每过]$', text[max(0, s - 1):s])
+            or _RATE_PERIOD_FOLLOW_RE.search(text[e:e + 6])
+        ):
             continue
         num_val: int | float = int(val) if val.is_integer() else val
         occupied.append((s, e))
@@ -595,6 +607,26 @@ def _find_real_metrics(text: str) -> list[dict]:
             'value': num_val,
             'unit': unit,
             'display': m.group(0).strip(),
+        })
+
+    # Match Chinese approximate ranges like 两三百元 / 三四千块 / 一两万 BEFORE single CN_METRIC_RE
+    for m in CN_APPROX_METRIC_RE.finditer(text):
+        s, e = m.start(), m.end()
+        if _overlaps(s, e):
+            continue
+        pair_tok, scale_tok, unit = m.group(1), m.group(2), m.group(3)
+        base = _CN_APPROX_MID.get(pair_tok, 2.5)
+        scale = _CN_APPROX_SCALE.get(scale_tok or '', 1.0)
+        val = base * scale
+        num_val = int(val) if float(val).is_integer() else round(val, 1)
+        occupied.append((s, e))
+        found.append({
+            'start': s,
+            'end': e,
+            'value': num_val,
+            'unit': unit,
+            'display': m.group(0).strip(),
+            'approx': True,
         })
 
     for m in CN_METRIC_RE.finditer(text):
@@ -609,8 +641,11 @@ def _find_real_metrics(text: str) -> list[dict]:
         else:
             raw_tok, unit = m.group(2), m.group(3)
             val = _parse_cn_numeral(raw_tok)
-            # Ignore generic time/rhetorical phrases like 一年/一天/一岁/一个月 when preceded by 每/这/那/有/过
-            if val is not None and val <= 1 and unit in ('年', '天', '个月') and re.search(r'[这那每过]$', text[max(0, s - 1):s]):
+            # Ignore generic time/rate qualifiers like 一年是两三百元 / 一个月只要十九块 / 每年 / 这一天
+            if val is not None and val <= 1 and unit in ('年', '天', '个月') and (
+                re.search(r'[这那每过]$', text[max(0, s - 1):s])
+                or _RATE_PERIOD_FOLLOW_RE.search(text[e:e + 6])
+            ):
                 continue
         if val is None or val <= 0:
             continue
@@ -920,15 +955,28 @@ def _extract_steps(text: str, label: str, *, start_num: int = 1, group_rows: lis
     return out
 
 
+def _metric_priority(item: dict) -> tuple[int, int]:
+    """Rank headline metrics: money/percentage > multi-year/age >= 2 > generic 1-unit time."""
+    unit = str(item.get('unit') or '')
+    val = float(item.get('value') or 0)
+    if unit in ('万元', '亿元', '千元', '万块', '千块', '万', '亿', '元', '块', '%', '％', '个百分点', '倍'):
+        tier = 3
+    elif unit in ('岁', '年', '个月') and val >= 2:
+        tier = 2
+    else:
+        tier = 1
+    return (tier, -int(item.get('start', 0)))
+
+
 def _extract_metric(text: str, cue: str, label: str) -> dict:
     metrics = _find_real_metrics(text)
     if metrics:
-        first = metrics[0]
+        best = max(metrics, key=_metric_priority)
         return {
-            'value': first['value'],
+            'value': best['value'],
             'prefix': '',
-            'unit': first['unit'],
-            'display': first['display'],
+            'unit': best['unit'],
+            'display': best['display'],
             'caption': label[:18],
         }
     return {'value': 0, 'prefix': '', 'unit': '', 'display': label[:10] or cue[:10], 'caption': label[:18]}

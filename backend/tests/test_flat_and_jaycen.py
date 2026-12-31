@@ -491,3 +491,102 @@ def test_jaycen_v5_all_variants_punch_opaque_namecard_and_strict_no_downgrade(mo
     manifest.write_text('{"title":"测试","body":"测试正文","variant":"quest","aspect_ratio":"16:9"}', encoding="utf-8")
     with pytest.raises(RuntimeError, match="严禁降级"):
         pixel_video.render(manifest, Path(__file__).resolve().parents[2])
+
+
+def test_jaycen_v5_polish_theme_props_no_arcade_night_street_metrics_and_no_truncation():
+    """Verify all 5 polish refinements from video_(19).mp4 audit:
+    1) Non-medical topics (pension/finance) do NOT use medical red-cross / clinic windows; medical topics DO.
+    2) arcade & console NEVER receive night_street (empty chairs shell); quest still uses it.
+    3) steps reveals step #1 immediately on beat start (zero blank-desk frame) and keeps 5-6 char titles intact.
+    4) _find_real_metrics / _extract_metric parses '两三百元' & prioritizes money over '1年'; _short_stamp keeps '限条件'.
+    5) warning callout (28 chars) & formula sub (10 chars) render cleanly without cutting last character."""
+    from scripts import video_story
+
+    # 1) Topic detection & themed windows/badges
+    pension_beat = {
+        "start": 0.0, "end": 6.0, "cue_at": 1.6, "motif": "money", "stage_skin": "night_street",
+        "headline": "缴费档次拉大后差距明显", "subline": "基础养老金加个人账户",
+        "text": "如果每年缴费只有两三百元，年限达标不代表月领高。",
+        "flow": ["缴费档次低", "个人账户少", "月领金额低"],
+        "steps": [
+            {"num": 1, "title": "查缴费年限", "detail": "先查已经累计缴了多少年", "at": 0.9},
+            {"num": 2, "title": "看账户余额", "detail": "核对个人账户实际余额", "at": 2.4},
+            {"num": 3, "title": "问可补年份", "detail": "确认当地允许补缴的年份", "at": 4.0},
+        ],
+    }
+    medical_beat = {
+        "start": 0.0, "end": 6.0, "cue_at": 1.6, "motif": "health",
+        "headline": "住院报销先看医保", "text": "父母生病住院要先用医保报销再用百万医疗险。",
+    }
+    assert jaycen_bridge._is_medical_topic(pension_beat, "城乡居民养老保险补缴怎么算") is False
+    assert jaycen_bridge._is_medical_topic(medical_beat, "爸妈住院医疗险") is True
+
+    # 2) preflight_pixel_storyboard bans night_street for arcade & console, preserves for quest
+    raw_sb = {
+        "title": "城乡居民养老保险补缴怎么算",
+        "duration": 18.0,
+        "beats": [
+            {"start": 0.0, "end": 6.0, "layout": "hero", "stage_skin": "night_street", "headline": "居民养老补缴", "text": "城乡居民养老保险补缴怎么算"},
+            {"start": 6.0, "end": 12.0, "layout": "steps", "stage_skin": "night_street", "headline": "先查这三件事", "steps": pension_beat["steps"], "text": "查缴费年限 看账户余额 问可补年份"},
+            {"start": 12.0, "end": 18.0, "layout": "summary", "stage_skin": "night_street", "headline": "我是张总", "text": "我是张总 保险经纪人"},
+        ],
+    }
+    caps = [[0.0, 6.0, raw_sb["beats"][0]["text"]], [6.0, 12.0, raw_sb["beats"][1]["text"]], [12.0, 18.0, raw_sb["beats"][2]["text"]]]
+    arc_pf = jaycen_bridge.preflight_pixel_storyboard(raw_sb, caps, 18.0, variant="arcade", title=raw_sb["title"])
+    con_pf = jaycen_bridge.preflight_pixel_storyboard(raw_sb, caps, 18.0, variant="console", title=raw_sb["title"])
+    qst_pf = jaycen_bridge.preflight_pixel_storyboard(raw_sb, caps, 18.0, variant="quest", title=raw_sb["title"])
+    assert all(b["stage_skin"] != "night_street" for b in arc_pf["beats"])
+    assert all(b["stage_skin"] != "night_street" for b in con_pf["beats"])
+    assert any(b["stage_skin"] == "night_street" for b in qst_pf["beats"])
+
+    # 3) steps reveals step #1 right at t = start + 0.05 (even when steps[0]["at"] = 0.9!) & keeps full 5-char title
+    st_bundle = jaycen_bridge.render_jaycen_frame(
+        "arcade", "steps", "study", 0.05, 0.0, 6.0, 1.8, pension_beat, (255, 190, 60),
+        part=1, parts=6, title="城乡居民养老保险补缴怎么算",
+    )
+    assert st_bundle is not None
+    rendered_step_texts = [t_item[2] for t_item in st_bundle["hk_texts"]]
+    assert any("查缴费年限" in txt for txt in rendered_step_texts), f"5-char step title truncated or missing at t=0.05: {rendered_step_texts}"
+
+    # 4) Approximate Chinese money metric extraction & priority over '1年' + 3-char stamp preservation
+    ms = video_story._find_real_metrics("一年是两三百元，年限达标不代表月领高")
+    assert any(m["display"] == "两三百元" for m in ms), ms
+    best_m = video_story._extract_metric("一年是两三百元，年限达标不代表月领高", "", "按最低档缴费")
+    assert best_m["display"] == "两三百元", best_m
+    assert jaycen_bridge._short_stamp("限条件") == "限条件"
+    assert jaycen_bridge._short_stamp("防断缴") == "防断缴"
+    assert jaycen_bridge._rolling_metric_text(250, "两三百元", "元", 0.4) == "两三百元"
+
+    # 5) warning callout & formula sub preserve full copy without clipping last character
+    warn_beat = {
+        "start": 0.0, "end": 5.5, "cue_at": 1.4, "stamp": "限条件", "motif": "document",
+        "headline": "补缴政策有严格条件限制", "callout": "别把一次性补齐当成通用办法",
+        "text": "别把一次性补齐当成通用办法，各地政策有条件限制。",
+    }
+    w_bundle = jaycen_bridge.render_jaycen_frame(
+        "arcade", "warning", "city", 2.0, 0.0, 5.5, 1.4, warn_beat, (255, 190, 60),
+        part=2, parts=6, title="城乡居民养老保险补缴怎么算",
+    )
+    w_texts = "".join(t_item[2] for t_item in w_bundle["hk_texts"])
+    assert "通用办法" in w_texts, w_texts
+    assert "限条件" in w_texts, w_texts
+
+    form_beat = {
+        "start": 0.0, "end": 5.5, "cue_at": 1.4, "motif": "money",
+        "headline": "养老金怎么算出来", "subline": "基础养老金加个人账户除以139",
+        "formula": {
+            "parts": [
+                {"text": "基础养老金", "role": "term", "sub": "当地统一标准"},
+                {"text": "+", "role": "op", "sub": ""},
+                {"text": "个人账户", "role": "term", "sub": "月领待遇还包含"},
+                {"text": "=", "role": "op", "sub": ""},
+                {"text": "月领金额", "role": "res", "sub": "终身领取"},
+            ]
+        },
+    }
+    f_bundle = jaycen_bridge.render_jaycen_frame(
+        "arcade", "formula", "study", 2.0, 0.0, 5.5, 1.4, form_beat, (255, 190, 60),
+        part=3, parts=6, title="城乡居民养老保险补缴怎么算",
+    )
+    f_texts = "".join(t_item[2] for t_item in f_bundle["hk_texts"])
+    assert "月领待遇还包含" in f_texts, f_texts

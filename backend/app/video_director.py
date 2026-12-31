@@ -615,17 +615,18 @@ def direct_storyboard(
             f'2. 【Jaycen v5 表演密度铁律 — 严禁降配成 PPT】：\n'
             f'   - 全片总时长 {total_dur_sec:.1f} 秒，`beats` 必须完整覆盖 0 到 {total_dur_sec:.1f} 秒，并拆分为约 {target_beats} 镜（平均 **4.5–6.2 秒/镜**，单镜硬上限 **≤8.5 秒**）！\n'
             f'   - **严禁**把 20–80 秒的长段落或 4 项以上的列举（如“八笔赔付”“六大责任”）塞进 1 个静态 `steps` 镜！凡超过 2–3 项的列举，必须按口播顺次拆成多镜（每镜只演 1–2 项，保留真实序号 `num: 1..8`，绝不截断后半段），每镜切换道具/数字/对比/警示与场景皮肤。\n'
-            f'   - **严禁连续 2 镜使用相同的 `stage_skin`**；30 秒以上视频至少使用 **4–6 套不同场景皮肤**（从 `hongguo_night / interior / night_street / desk / paper_cream / paper_cool / paper_kraft / trading / city / boardroom / phone` 中按语境挑选，夜市 `night_street` 主要用于开场、避坑/问答与收尾）。\n'
+            f'   - **严禁连续 2 镜使用相同的 `stage_skin`**；30 秒以上视频至少使用 **4–6 套不同场景皮肤**（从 `hongguo_night / interior / desk / paper_cream / paper_cool / paper_kraft / trading / city / boardroom / phone` 中按语境挑选；`night_street` 夜市双椅舞台**仅限 `quest` 冒险图鉴**用于开场/避坑/问答/收尾，`arcade` 与 `console` 严禁使用 `night_street`）。\n'
             f'   - 每镜必须填表演调度字段：`stage_skin`（场景皮肤）、`action`（具体实物动作，如 `slam_coin`/`stamp_warn`/`flip_card`/`rise_signpost`/`open_vault`/`point_chart`/`shake_reject`/`compare_pk`/`walk_street`/`dialogue_qa`/`seal_policy`）、`actor_mood`（角色反应 `nod`/`shake`/`wave`/`point`/`stepback`/`jump`/`wallet`）、`second_beat`（4–10字完整短语，供 ≥5s 镜头中段触发第二拍闪星/特写）、`chapter_idx`（全片宏观章节 1–5，切勿填镜号）。\n'
-            f'   - 【数据零虚构铁律】：仅当该拍口播中真实出现 >= 2 个可比数值时才可使用 `layout="bars"`（数值与单位严格取自口播原句），仅当该拍真实出现核心数字时才可使用 `layout="number"`，严禁凭空编造比例或数据。\n'
-            f'   - 【完整短语零截断铁律】：`headline`（6–12字）、`subline`（8–18字）、`compare` 左右文案（各 ≤14字）、`steps[].detail`（8–18字）和 `chapters[].title`（4–8字）必须是**语义完整短句**，严禁半截断词、半截断数字（如 `拿大黄蜂1`、`3311.`、`698%只在白`）！\n'
+            f'   - 【数据零虚构铁律】：仅当该拍口播中真实出现 >= 2 个可比数值时才可使用 `layout="bars"`（数值与单位严格取自口播原句），仅当该拍真实出现核心数字时才可使用 `layout="number"`（优先抓取金额/保额/比例，如 `两三百元`/`50万`/`65%`，严禁拿 `1年`/`一个月` 等频率量词当主数字），严禁凭空编造比例或数据。\n'
+            f'   - 【完整短语零截断铁律】：`headline`（6–12字）、`subline`（8–18字）、`stamp`（2–4字完整印章，如 `限条件`/`避坑`/`防断缴`）、`compare` 左右文案（各 ≤14字）、`steps[].title`（3–5字）、`steps[].detail`（8–18字）和 `chapters[].title`（4–8字）必须是**语义完整短句**，严禁半截断词、半截断数字（如 `拿大黄蜂1`、`3311.`、`698%只在白`）！\n'
         )
+        default_hero_skin = 'night_street' if variant == 'quest' else ('trading' if variant == 'console' else 'hongguo_night')
         json_schema_hint = (
             '{"chapters":[{"title":"4-8字章名","start":0.0}],'
             '"recap_points":[{"title":"6-10字","text":"18字内总结"}],'
-            '"beats":[{"start":0.0,"end":5.2,"chapter_idx":1,"layout":"hero","stage_skin":"night_street",'
+            f'"beats":[{{"start":0.0,"end":5.2,"chapter_idx":1,"layout":"hero","stage_skin":"{default_hero_skin}",'
             '"action":"seal_policy","actor_mood":"wave","second_beat":"先算清这笔账","headline":"...","subline":"...",'
-            '"keywords":["原句词1","原句词2"],"cue":"原句词1","motif":"shield","stamp":"核心",'
+            '"keywords":["原句词1","原句词2"],"cue":"原句词1","motif":"money","stamp":"核心",'
             '"scene_bg":"city","text":"该拍合并原字幕", ...对应layout结构字段}]}'
         )
     else:
@@ -723,7 +724,11 @@ def direct_storyboard(
     forced_seg_layouts = set((parsed_directives.get('segment_layouts') or {}).values())
     forced_pref_layouts = set(parsed_directives.get('preferred_layouts') or [])
     user_asked_bars = 'bars' in forced_seg_layouts or 'bars' in forced_pref_layouts
-    from scripts.video_story import _find_real_metrics as _story_real_metrics
+    from scripts.video_story import (
+        _extract_metric as _story_extract_metric,
+        _find_real_metrics as _story_real_metrics,
+        _metric_priority as _story_metric_priority,
+    )
     for b in parsed['beats']:
         if not isinstance(b, dict):
             continue
@@ -734,9 +739,23 @@ def direct_storyboard(
                 b['layout'] = 'compare' if re.search(r'对比|比较|相比|区别|还是|不如', b_txt) else 'chalk'
                 b.pop('bars', None)
         elif b_ly == 'number':
-            if not _story_real_metrics(b_txt) and not re.search(r'\d+', b_txt):
+            real_ms = _story_real_metrics(b_txt)
+            if not real_ms and not re.search(r'\d+', b_txt):
                 b['layout'] = 'warning' if re.search(r'注意|避坑|别忘|不要|风险|误区', b_txt) else 'chalk'
                 b.pop('metric', None)
+            elif real_ms and isinstance(b.get('metric'), dict):
+                cur_m = b['metric']
+                cur_val = cur_m.get('value')
+                cur_unit = str(cur_m.get('unit') or '')
+                best_m = max(real_ms, key=_story_metric_priority)
+                # Upgrade trivial period-qualifier metrics like '1年'/'1个月' when real money/percent metric exists in text
+                if (
+                    isinstance(cur_val, (int, float))
+                    and cur_val <= 1
+                    and cur_unit in ('年', '天', '个月')
+                    and _story_metric_priority(best_m)[0] >= 3
+                ):
+                    b['metric'] = _story_extract_metric(b_txt, str(b.get('cue') or ''), str(b.get('headline') or ''))
 
     parsed['source'] = 'ai_refined_storyboard' if quality == 'refined' else 'ai_storyboard'
     enriched = enrich_storyboard(parsed, title, body, captions, prompt=prompt, pixel_v5=is_pixel)
