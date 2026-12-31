@@ -83,6 +83,7 @@ class AgentProgressInput(BaseModel):
     downloaded_bytes: int | None = Field(default=None, ge=0)
     total_bytes: int | None = Field(default=None, ge=0)
     extend_lease_sec: int | None = Field(default=None, ge=60, le=1500)
+    eta_seconds: int | None = Field(default=None, ge=0, le=86400)
 
 
 class AgentResultInput(BaseModel):
@@ -565,6 +566,7 @@ def register_agent_routes(app):
                 "detail": sanitize_summary(raw_detail) if raw_detail else "",
                 "downloaded_bytes": data.downloaded_bytes,
                 "total_bytes": data.total_bytes,
+                "eta_seconds": data.eta_seconds,
                 "updated_at": ts,
             }
             row.progress_json = progress_info

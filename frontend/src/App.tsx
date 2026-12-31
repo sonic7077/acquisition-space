@@ -218,6 +218,21 @@ const ACQUISITION_ONLY_PAGE_IDS = new Set([
   "help",
 ]);
 const getError = (e: unknown) => (e instanceof Error ? e.message : "操作失败");
+function formatClockHms(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function formatElapsedZh(totalSec: number): string {
+  const safe = Math.max(0, Math.floor(totalSec));
+  if (safe < 60) return `${safe}秒`;
+  const mins = Math.floor(safe / 60);
+  const remSec = safe % 60;
+  if (mins < 60) return `${mins}分${remSec}秒`;
+  const hrs = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  return `${hrs}小时${remMin}分${remSec}秒`;
+}
 function currentPage() {
   const hash = location.hash.slice(1).split("?")[0];
   if (hash === "needs" || hash === "leads") return "materials";
@@ -278,6 +293,8 @@ export default function App() {
     [execOpen, setExecOpen] = useState(false),
     [execViewScope, setExecViewScope] = useState<"mine" | "all">("mine"),
     [localRenderQueue, setLocalRenderQueue] = useState<Row | null>(null),
+    [queueNowMs, setQueueNowMs] = useState<number>(() => Date.now()),
+    queueServerOffsetMsRef = useRef<number>(0),
     [cancellingRenderId, setCancellingRenderId] = useState(""),
     [deployOpen, setDeployOpen] = useState(false),
     [tourOpen, setTourOpen] = useState(false),
@@ -822,7 +839,14 @@ export default function App() {
     if (!me) return;
     try {
       const q = await api<Row>("/admin/local-workshop/queue?limit=8", { cache: "no-store", retries: 0 });
+      if (q?.server_now) {
+        const srvMs = Date.parse(String(q.server_now));
+        if (Number.isFinite(srvMs)) {
+          queueServerOffsetMsRef.current = srvMs - Date.now();
+        }
+      }
       setLocalRenderQueue(q);
+      setQueueNowMs(Date.now());
     } catch {
       /* ignore when queue endpoint unavailable */
     }
@@ -838,6 +862,16 @@ export default function App() {
     }, intervalMs);
     return () => window.clearInterval(timer);
   }, [me, execOpen, localRenderQueue?.summary?.active_total, loadLocalRenderQueue]);
+
+  useEffect(() => {
+    const runningCount = Number(localRenderQueue?.summary?.running_count || 0);
+    if (!execOpen || runningCount <= 0) return;
+    setQueueNowMs(Date.now());
+    const tick = window.setInterval(() => {
+      setQueueNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(tick);
+  }, [execOpen, localRenderQueue?.summary?.running_count]);
 
   async function cancelLocalRenderJob(jobId: string) {
     if (cancellingRenderId) return;
@@ -1388,7 +1422,30 @@ export default function App() {
                                 进行中 {qSummary.running_count || 0} · 排队 {qSummary.queued_count || 0} · 已完成 {qSummary.completed_count || 0}
                               </span>
                             </div>
-                            {[...qRun, ...qWait].map((job: Row) => (
+                            {[...qRun, ...qWait].map((job: Row) => {
+                              const isRunning = String(job.status || "") === "running";
+                              const pct = Number(job.percent || 0);
+                              const rawStart = String(job.started_at || job.created_at || "");
+                              const startMs = rawStart ? Date.parse(rawStart) : NaN;
+                              const serverNowMs = queueNowMs + queueServerOffsetMsRef.current;
+                              const elapsedSec =
+                                isRunning && Number.isFinite(startMs)
+                                  ? Math.max(0, Math.floor((serverNowMs - startMs) / 1000))
+                                  : null;
+                              let estFinishText = "";
+                              if (isRunning) {
+                                const rawEst = job.estimated_finish_at ? Date.parse(String(job.estimated_finish_at)) : NaN;
+                                if (Number.isFinite(rawEst)) {
+                                  const displayEstMs = Math.max(queueNowMs + 1000, rawEst - queueServerOffsetMsRef.current);
+                                  estFinishText = `预计 ${formatClockHms(displayEstMs)} 完成`;
+                                } else if (elapsedSec !== null && elapsedSec >= 3 && pct >= 5 && pct < 100) {
+                                  const remSec = Math.max(1, Math.round((elapsedSec * (100 - pct)) / pct));
+                                  estFinishText = `预计 ${formatClockHms(queueNowMs + remSec * 1000)} 完成`;
+                                } else {
+                                  estFinishText = "预计计算中…";
+                                }
+                              }
+                              return (
                               <div
                                 key={String(job.job_id)}
                                 style={{
@@ -1417,11 +1474,36 @@ export default function App() {
                                 </div>
                                 <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "#475569" }}>
                                   <span>{job.stage_label || "渲染中"} · {job.preset_label || ""}</span>
-                                  <strong>{job.percent || 0}%</strong>
+                                  <strong>{pct}%</strong>
                                 </div>
-                                <progress value={Number(job.percent || 0)} max={100} style={{ width: "100%", height: 5 }} />
+                                <progress value={pct} max={100} style={{ width: "100%", height: 5 }} />
+                                {isRunning ? (
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      flexWrap: "wrap",
+                                      alignItems: "center",
+                                      justifyContent: "space-between",
+                                      gap: "4px 8px",
+                                      fontSize: 11,
+                                      color: "#64748b",
+                                      fontVariantNumeric: "tabular-nums",
+                                    }}
+                                  >
+                                    <span>
+                                      {Number.isFinite(startMs) ? `开始 ${formatClockHms(startMs)}` : "已开始"}
+                                      {elapsedSec !== null ? ` · 已执行 ${formatElapsedZh(elapsedSec)}` : ""}
+                                    </span>
+                                    <span style={{ color: "#0f766e", fontWeight: 600 }}>{estFinishText}</span>
+                                  </div>
+                                ) : Number.isFinite(startMs) ? (
+                                  <div style={{ fontSize: 11, color: "#64748b", fontVariantNumeric: "tabular-nums" }}>
+                                    提交于 {formatClockHms(startMs)} · 排队等待本机空闲
+                                  </div>
+                                ) : null}
                               </div>
-                            ))}
+                              );
+                            })}
                             {qDone.length > 0 ? (
                               <div style={{ display: "grid", gap: 5 }}>
                                 {qDone.map((job: Row) => (

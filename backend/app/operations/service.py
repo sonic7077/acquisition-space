@@ -387,7 +387,7 @@ def _format_elapsed(seconds: float) -> str:
 
 
 def _effective_node_status(n: ExecutorNode, *, active_poll: bool = False) -> str:
-    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat()
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat()
     if n.status == "revoked":
         return "revoked"
     if active_poll:

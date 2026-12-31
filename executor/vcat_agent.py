@@ -1950,6 +1950,12 @@ class VcatAgentRunner:
         self._throttled_gate = _PriorityMcpGate()
         self._mcp_pool: httpx.Client | None = None
         self._mcp_pool_lock = threading.Lock()
+        self._server_pool: httpx.Client | None = None
+        self._server_pool_base_url: str = ""
+        self._server_pool_lock = threading.Lock()
+        self._active_skill_jobs: int = 0
+        self._active_skill_jobs_lock = threading.Lock()
+        self._last_heartbeat_mono: float = 0.0
         self._server_client = server_http_client
         self._mcp_client = mcp_http_client
         self._vcat_home = vcat_home
@@ -2036,6 +2042,29 @@ class VcatAgentRunner:
     def _srv_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.node_secret}"}
 
+    def _get_server_pool(self) -> httpx.Client:
+        base = (self.server_url or "").strip().rstrip("/")
+        if self._server_pool is not None and self._server_pool_base_url == base:
+            return self._server_pool
+        with self._server_pool_lock:
+            if self._server_pool is not None and self._server_pool_base_url == base:
+                return self._server_pool
+            if self._server_pool is not None:
+                try:
+                    self._server_pool.close()
+                except Exception:
+                    pass
+                self._server_pool = None
+            self._server_pool = httpx.Client(
+                base_url=base,
+                timeout=30.0,
+                follow_redirects=False,
+                trust_env=False,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            )
+            self._server_pool_base_url = base
+            return self._server_pool
+
     def _get_server(
         self,
         path: str,
@@ -2045,8 +2074,8 @@ class VcatAgentRunner:
     ) -> httpx.Response:
         if self._server_client is not None:
             return self._server_client.get(path, headers=self._srv_headers(), params=params)
-        with httpx.Client(base_url=self.server_url, timeout=timeout, follow_redirects=False, trust_env=False) as c:
-            return c.get(path, headers=self._srv_headers(), params=params)
+        pool = self._get_server_pool()
+        return pool.get(path, headers=self._srv_headers(), params=params, timeout=timeout)
 
     def _post_server(
         self,
@@ -2058,8 +2087,8 @@ class VcatAgentRunner:
     ) -> httpx.Response:
         if self._server_client is not None:
             return self._server_client.post(path, headers=self._srv_headers(), json=json_body, params=params)
-        with httpx.Client(base_url=self.server_url, timeout=timeout, follow_redirects=False, trust_env=False) as c:
-            return c.post(path, headers=self._srv_headers(), json=json_body, params=params)
+        pool = self._get_server_pool()
+        return pool.post(path, headers=self._srv_headers(), json=json_body, params=params, timeout=timeout)
 
     def _report_progress(
         self,
@@ -2071,6 +2100,7 @@ class VcatAgentRunner:
         downloaded_bytes: int = 0,
         total_bytes: int = 0,
         extend_lease_sec: int = 300,
+        eta_seconds: int | None = None,
     ) -> None:
         if callable(self._on_tick):
             try:
@@ -2089,6 +2119,13 @@ class VcatAgentRunner:
             }
             if percent is not None:
                 body["percent"] = max(0, min(100, int(percent)))
+            eff_eta = eta_seconds
+            if eff_eta is None and message:
+                m_eta = re.search(r"预计剩余\s*(\d+)\s*s", str(message))
+                if m_eta:
+                    eff_eta = int(m_eta.group(1))
+            if eff_eta is not None and eff_eta >= 0:
+                body["eta_seconds"] = min(86400, int(eff_eta))
             self._post_server(
                 f"/internal/agents/commands/{action_id}/progress",
                 body,
@@ -2213,29 +2250,79 @@ class VcatAgentRunner:
             cancelled = self.skill_runner.cancel_job(str(raw_args.get("job_id") or "").strip())
             return {"cancelled": cancelled}
         if tool_name == "skill_plan_run":
-            resolved_args = self._resolve_media_for_mcp(action_id, raw_args, cmd.get("media_refs") or [])
-            job_id = str(resolved_args.get("job_id") or action_id)
-            plan = resolved_args.get("plan") or {}
-            ensure_packs = resolved_args.get("ensure_packs") or []
-            res = self.skill_runner.run_plan(
-                job_id=job_id,
-                plan=plan,
-                ensure_packs=ensure_packs,
-                download_pack_fn=self._download_pack_from_server,
-                progress_cb=lambda stage, pct, detail: self._report_progress(
+            with self._active_skill_jobs_lock:
+                self._active_skill_jobs += 1
+            stop_keepalive = threading.Event()
+            last_prog_lock = threading.Lock()
+            last_prog_state: dict[str, Any] = {
+                "stage": "rendering",
+                "pct": 10,
+                "detail": "本机正在执行渲染任务…",
+                "ts": time.monotonic(),
+            }
+
+            def _wrapped_progress(stage: str, pct: int, detail: str) -> None:
+                with last_prog_lock:
+                    last_prog_state["stage"] = stage
+                    last_prog_state["pct"] = pct
+                    last_prog_state["detail"] = detail
+                    last_prog_state["ts"] = time.monotonic()
+                self._report_progress(
                     action_id,
                     stage,
                     message=detail,
                     percent=pct,
                     extend_lease_sec=600,
-                ),
+                )
+
+            def _keep_workshop_alive() -> None:
+                while not stop_keepalive.wait(20.0):
+                    with last_prog_lock:
+                        stale = (time.monotonic() - float(last_prog_state["ts"])) >= 18.0
+                        cur_stage = str(last_prog_state["stage"])
+                        cur_pct = int(last_prog_state["pct"])
+                        cur_detail = str(last_prog_state["detail"])
+                    if stale:
+                        self._report_progress(
+                            action_id,
+                            cur_stage,
+                            message=cur_detail,
+                            percent=cur_pct,
+                            extend_lease_sec=600,
+                        )
+                        with last_prog_lock:
+                            last_prog_state["ts"] = time.monotonic()
+                    self.wake_heartbeat()
+
+            keepalive_t = threading.Thread(
+                target=_keep_workshop_alive,
+                daemon=True,
+                name=f"skill-keepalive-{action_id[:12]}",
             )
-            cloud_upload = raw_args.get("cloud_upload")
-            if isinstance(cloud_upload, dict) and cloud_upload.get("enabled"):
-                res["cloud_uploads"] = self._upload_workshop_artifacts(action_id, res, cloud_upload)
-            if res.get("installed_packs"):
-                self.wake_heartbeat()
-            return res
+            keepalive_t.start()
+            try:
+                resolved_args = self._resolve_media_for_mcp(action_id, raw_args, cmd.get("media_refs") or [])
+                job_id = str(resolved_args.get("job_id") or action_id)
+                plan = resolved_args.get("plan") or {}
+                ensure_packs = resolved_args.get("ensure_packs") or []
+                res = self.skill_runner.run_plan(
+                    job_id=job_id,
+                    plan=plan,
+                    ensure_packs=ensure_packs,
+                    download_pack_fn=self._download_pack_from_server,
+                    progress_cb=_wrapped_progress,
+                )
+                cloud_upload = raw_args.get("cloud_upload")
+                if isinstance(cloud_upload, dict) and cloud_upload.get("enabled"):
+                    res["cloud_uploads"] = self._upload_workshop_artifacts(action_id, res, cloud_upload)
+                if res.get("installed_packs"):
+                    self.wake_heartbeat()
+                return res
+            finally:
+                stop_keepalive.set()
+                keepalive_t.join(timeout=1.5)
+                with self._active_skill_jobs_lock:
+                    self._active_skill_jobs = max(0, self._active_skill_jobs - 1)
         raise RuntimeError(f"未识别的本机工坊工具: {tool_name}")
 
     def _upload_workshop_artifacts(
@@ -2468,6 +2555,14 @@ class VcatAgentRunner:
                 except Exception:
                     pass
                 self._mcp_pool = None
+        with self._server_pool_lock:
+            if self._server_pool is not None:
+                try:
+                    self._server_pool.close()
+                except Exception:
+                    pass
+                self._server_pool = None
+                self._server_pool_base_url = ""
 
     def _mcp_post(self, payload: dict[str, Any], notification: bool = False, timeout: float = 30.0) -> dict[str, Any]:
         headers = {
@@ -2546,7 +2641,7 @@ class VcatAgentRunner:
                     raise
             raise RuntimeError("MCP 工具调用重试失败")
 
-    def probe_local_mcp(self, *, reuse_session: bool = False) -> tuple[bool, dict[str, Any]]:
+    def probe_local_mcp(self, *, reuse_session: bool = False, timeout: float = 8.0) -> tuple[bool, dict[str, Any]]:
         host, port = _parse_mcp_host_port(self.mcp_url)
         token_configured = bool((self.mcp_token or "").strip())
         port_open = True if self._mcp_client is not None else _probe_tcp_port(host, port, timeout=0.6)
@@ -2580,13 +2675,14 @@ class VcatAgentRunner:
                 "tool_count": 0,
             }
 
+        eff_timeout = max(1.5, float(timeout))
         try:
             # Fast path: reuse live Mcp-Session-Id during periodic heartbeats without tearing down concurrent callers
             if reuse_session and self._mcp_session_id:
                 try:
                     tl = self._mcp_post(
                         {"jsonrpc": "2.0", "id": self._next_req_id(), "method": "tools/list", "params": {}},
-                        timeout=8.0,
+                        timeout=eff_timeout,
                     )
                     tools = (tl.get("result") or {}).get("tools") or []
                     self.last_mcp_ready = True
@@ -2618,10 +2714,10 @@ class VcatAgentRunner:
                             "clientInfo": {"name": "vcat-agent", "version": AGENT_VERSION},
                         },
                     },
-                    timeout=8.0,
+                    timeout=eff_timeout,
                 )
-                self._mcp_post({"jsonrpc": "2.0", "method": "notifications/initialized"}, notification=True, timeout=8.0)
-                tl = self._mcp_post({"jsonrpc": "2.0", "id": self._next_req_id(), "method": "tools/list", "params": {}}, timeout=8.0)
+                self._mcp_post({"jsonrpc": "2.0", "method": "notifications/initialized"}, notification=True, timeout=eff_timeout)
+                tl = self._mcp_post({"jsonrpc": "2.0", "id": self._next_req_id(), "method": "tools/list", "params": {}}, timeout=eff_timeout)
             tools = (tl.get("result") or {}).get("tools") or []
             self.last_mcp_ready = True
             self.last_mcp_port_open = True
@@ -2678,12 +2774,15 @@ class VcatAgentRunner:
         seen_uids: set[str] = set()
         page = 1
         page_size = 100
+        deadline = time.monotonic() + 5.0
         try:
             while page <= 10:
+                if time.monotonic() >= deadline:
+                    break
                 mcp_res = self._call_mcp_tool(
                     "vcat_list_accounts",
                     {"page": page, "pageSize": page_size},
-                    timeout=8.0,
+                    timeout=3.0,
                 )
                 if "error" in mcp_res:
                     return None, None
@@ -2735,16 +2834,22 @@ class VcatAgentRunner:
             return None, None
         return items, digest
 
-    def heartbeat_once(self) -> dict[str, Any]:
+    def heartbeat_once(self, *, fast_keepalive: bool = False) -> dict[str, Any]:
         if not self.node_secret or (not self.server_url and self._server_client is None):
             raise RuntimeError("本机执行端尚未完成配对")
-        ready, caps = self.probe_local_mcp(reuse_session=True)
+        ready, caps = self.probe_local_mcp(reuse_session=True, timeout=2.5 if fast_keepalive else 4.0)
         daemon_ok = detect_daemon_installed(self.state_dir)
         gui_hot_upgrade = (
             self.install_kind != "gui_app"
             or os.environ.get("ACQ_VCAT_HOT_UPGRADE_ENABLED") == "1"
         )
-        workshop_caps = self._collect_workshop_caps()
+        if fast_keepalive and self._cached_host_caps and self.plugin_manager:
+            workshop_caps = {
+                **self._cached_host_caps,
+                "installed_packs": self.plugin_manager.list_installed(),
+            }
+        else:
+            workshop_caps = self._collect_workshop_caps()
         caps = {
             **caps,
             **workshop_caps,
@@ -2771,14 +2876,14 @@ class VcatAgentRunner:
             "capabilities": caps,
         }
         snapshot_digest: str | None = None
-        if ready:
+        if ready and not fast_keepalive:
             snap_items, snapshot_digest = self._collect_account_snapshot_for_heartbeat()
             if snap_items:
                 payload["accounts_snapshot"] = snap_items
         if self._pending_name_sync and self.node_name:
             payload["node_name"] = self.node_name
         try:
-            resp = self._post_server("/internal/agents/heartbeat", payload)
+            resp = self._post_server("/internal/agents/heartbeat", payload, timeout=15.0)
             _raise_for_status(resp)
             data = resp.json()
         except httpx.HTTPStatusError as exc:
@@ -2796,6 +2901,7 @@ class VcatAgentRunner:
             self.last_heartbeat_error = f"心跳上报失败: {str(exc)[:160]}"
             raise
 
+        self._last_heartbeat_mono = time.monotonic()
         self.last_heartbeat_at = datetime.now(timezone.utc).isoformat()
         self.last_heartbeat_ok = True
         self.last_heartbeat_error = None
@@ -4894,7 +5000,11 @@ def start_background_heartbeat_thread(
             runner._hb_wake.clear()
             if runner.is_paired:
                 try:
-                    runner.heartbeat_once()
+                    fast_mode = bool(
+                        runner._active_skill_jobs > 0
+                        or (runner._last_heartbeat_mono > 0 and (time.monotonic() - runner._last_heartbeat_mono) >= 25.0)
+                    )
+                    runner.heartbeat_once(fast_keepalive=fast_mode)
                 except Exception as exc:
                     logger.warning("心跳上报异常: %s", exc)
             else:

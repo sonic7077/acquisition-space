@@ -28,11 +28,14 @@ interface TreeNode extends Row {
   version_label: string;
   modality: "video" | "card";
   skill_id: string;
+  effective_skill_id?: string;
   skill_name: string;
+  timeline_scheme?: string;
   channel_type: "initial" | "visual_restyle" | "semantic_refine";
   ai_invoked: boolean;
   tts_reused: boolean;
   execution_mode: "local_agent" | "server_fallback";
+  agent_node_id?: string;
   agent_node_name?: string;
   agent_local_port?: number;
   feedback_text?: string;
@@ -40,11 +43,36 @@ interface TreeNode extends Row {
   style_overlay: Row;
   palette?: Row;
   demo_status: string;
+  demo_stage?: string;
+  demo_stage_label?: string;
+  demo_error?: string;
   demo_percent?: number;
   demo_elapsed_ms?: number;
   demo_outputs: Row[];
   final_exports: Row[];
   saved_template_id?: string;
+}
+
+type LocalBrokenInfo = {
+  kind: "ticket" | "deleted" | "offline" | "unknown";
+  detail?: string;
+};
+
+const TIMELINE_VIDEO_SKILL_HINTS = [
+  "workshop-timeline-flat",
+  "workshop-timeline-markmap",
+  "workshop-timeline-lanshu",
+  "copy-flat-vector-video",
+  "copy-markmap-mindmap-video",
+  "copy-lanshu-explainer",
+];
+
+function isTimelineVideoNode(node: TreeNode | null): boolean {
+  if (!node || node.modality !== "video") return false;
+  const scheme = String(node.timeline_scheme || "").trim().toLowerCase();
+  if (scheme === "flat" || scheme === "markmap" || scheme === "lanshu") return true;
+  const sid = String(node.effective_skill_id || node.skill_id || "").trim().toLowerCase();
+  return TIMELINE_VIDEO_SKILL_HINTS.includes(sid) || sid.includes("timeline-");
 }
 
 interface TreeFlatRow {
@@ -75,9 +103,9 @@ function buildTreeOrder(nodes: TreeNode[]): TreeFlatRow[] {
 function resolveOutputSrc(output: Row, fallbackPort = 18899, localTicket = ""): string {
   if (output.preview_url) return String(output.preview_url);
   if (output.storage_mode === "local_path" && output.local_asset_id) {
+    if (!localTicket) return "";
     const port = Number(output.local_port || fallbackPort || 18899);
-    const qs = localTicket ? `?ticket=${encodeURIComponent(localTicket)}` : "";
-    return `http://127.0.0.1:${port}/local/workshop/preview/${encodeURIComponent(String(output.local_asset_id))}${qs}`;
+    return `http://127.0.0.1:${port}/local/workshop/preview/${encodeURIComponent(String(output.local_asset_id))}?ticket=${encodeURIComponent(localTicket)}`;
   }
   return "";
 }
@@ -143,8 +171,11 @@ export default function UnifiedMediaStudioPanel({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
-  const [brokenLocalUrls, setBrokenLocalUrls] = useState<Record<string, boolean>>({});
+  const [brokenLocalUrls, setBrokenLocalUrls] = useState<Record<string, LocalBrokenInfo>>({});
   const [localTicket, setLocalTicket] = useState("");
+  const [localTicketLoading, setLocalTicketLoading] = useState(false);
+  const [localTicketError, setLocalTicketError] = useState("");
+  const ticketRetryMapRef = useRef<Record<string, number>>({});
   const styleRefInputRef = useRef<HTMLInputElement>(null);
   const videoPlayerRef = useRef<HTMLVideoElement | null>(null);
   const refineTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -180,14 +211,134 @@ export default function UnifiedMediaStudioPanel({
     });
   }
 
+  const hasLocalPathOutputs = useMemo(
+    () =>
+      nodes.some(
+        (n) =>
+          (n.demo_outputs || []).some((o: Row) => o.storage_mode === "local_path" && Boolean(o.local_asset_id)) ||
+          (n.final_exports || []).some((e: Row) =>
+            (e.outputs || []).some((o: Row) => o.storage_mode === "local_path" && Boolean(o.local_asset_id)),
+          ),
+      ),
+    [nodes],
+  );
+
+  const preferredTicketNodeId = useMemo(() => {
+    if (treeData?.active_agent?.id) return String(treeData.active_agent.id);
+    const cur = nodes.find((n) => n.node_id === selectedNodeId) || nodes[nodes.length - 1];
+    if (cur?.agent_node_id) return String(cur.agent_node_id);
+    const withNode = nodes.find((n) => Boolean(n.agent_node_id));
+    return withNode?.agent_node_id ? String(withNode.agent_node_id) : "";
+  }, [treeData?.active_agent?.id, nodes, selectedNodeId]);
+
+  const requestLocalTicket = useCallback(
+    async (explicitNodeId?: string): Promise<string> => {
+      setLocalTicketLoading(true);
+      setLocalTicketError("");
+      const nid = explicitNodeId !== undefined ? explicitNodeId : preferredTicketNodeId;
+      try {
+        let res: Row | null = null;
+        if (nid) {
+          try {
+            res = await post("/ops/my-agent/local-ticket", { node_id: nid });
+          } catch {
+            res = await post("/ops/my-agent/local-ticket", {});
+          }
+        } else {
+          res = await post("/ops/my-agent/local-ticket", {});
+        }
+        const tk = String(res?.ticket || "").trim();
+        if (tk) {
+          setLocalTicket(tk);
+          setLocalTicketError("");
+          setBrokenLocalUrls((prev) => {
+            const next: Record<string, LocalBrokenInfo> = {};
+            for (const [k, v] of Object.entries(prev)) {
+              if (v.kind === "deleted") next[k] = v;
+            }
+            return next;
+          });
+          return tk;
+        }
+        setLocalTicketError("未能获取本机预览凭证");
+        return "";
+      } catch (err) {
+        setLocalTicketError(getError(err));
+        return "";
+      } finally {
+        setLocalTicketLoading(false);
+      }
+    },
+    [preferredTicketNodeId],
+  );
+
+  const shouldHoldLocalTicket = Boolean(treeData?.active_agent?.workshop_ready || hasLocalPathOutputs);
+
   useEffect(() => {
-    if (!treeData?.active_agent?.workshop_ready) return;
-    post("/ops/my-agent/local-ticket", {})
-      .then((res) => {
-        if (res?.ticket) setLocalTicket(String(res.ticket));
-      })
-      .catch(() => {});
-  }, [treeData?.active_agent?.workshop_ready]);
+    if (!shouldHoldLocalTicket) return;
+    void requestLocalTicket();
+    // Refresh before 120s server TTL expires so long previews never hit 403
+    const timer = window.setInterval(() => {
+      void requestLocalTicket();
+    }, 90000);
+    return () => window.clearInterval(timer);
+  }, [shouldHoldLocalTicket, requestLocalTicket]);
+
+  const handleLocalMediaError = useCallback(
+    async (out: Row, fallbackPort: number | undefined, failedSrc: string) => {
+      if (out.storage_mode !== "local_path" || !out.local_asset_id) {
+        setBrokenLocalUrls((prev) => ({ ...prev, [failedSrc]: { kind: "unknown" } }));
+        return;
+      }
+      const assetId = String(out.local_asset_id);
+      const port = Number(out.local_port || fallbackPort || 18899);
+      const probeUrl = `http://127.0.0.1:${port}/local/workshop/preview/${encodeURIComponent(assetId)}?probe=1${
+        localTicket ? `&ticket=${encodeURIComponent(localTicket)}` : ""
+      }`;
+      try {
+        const resp = await fetch(probeUrl, { cache: "no-store" });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.status === 403 || data?.reason === "ticket_expired") {
+          const retries = ticketRetryMapRef.current[assetId] || 0;
+          if (retries < 2) {
+            ticketRetryMapRef.current[assetId] = retries + 1;
+            const refreshed = await requestLocalTicket();
+            if (refreshed) return;
+          }
+          setBrokenLocalUrls((prev) => ({
+            ...prev,
+            [failedSrc]: { kind: "ticket", detail: String(data?.detail || "本机预览票据无效或已过期") },
+          }));
+          return;
+        }
+        if (resp.status === 404 || data?.reason === "file_deleted") {
+          setBrokenLocalUrls((prev) => ({
+            ...prev,
+            [failedSrc]: { kind: "deleted", detail: String(data?.detail || "本机文件已移动或删除") },
+          }));
+          return;
+        }
+        if (resp.ok && data?.exists) {
+          // File exists; likely transient load glitch — clear error on next retry
+          setBrokenLocalUrls((prev) => ({
+            ...prev,
+            [failedSrc]: { kind: "unknown", detail: "本机视频加载中断，请点击重试" },
+          }));
+          return;
+        }
+        setBrokenLocalUrls((prev) => ({
+          ...prev,
+          [failedSrc]: { kind: "unknown", detail: String(data?.detail || `HTTP ${resp.status}`) },
+        }));
+      } catch {
+        setBrokenLocalUrls((prev) => ({
+          ...prev,
+          [failedSrc]: { kind: "offline", detail: `无法连接本机执行端（127.0.0.1:${port}）` },
+        }));
+      }
+    },
+    [localTicket, requestLocalTicket],
+  );
 
   const loadTree = useCallback(
     async (silent = false) => {
@@ -232,8 +383,8 @@ export default function UnifiedMediaStudioPanel({
     () =>
       nodes.some(
         (n) =>
-          ["queued", "running"].includes(String(n.demo_status || "")) ||
-          (n.final_exports || []).some((e: Row) => ["queued", "running"].includes(String(e.status || ""))),
+          ["preparing", "queued", "running"].includes(String(n.demo_status || "")) ||
+          (n.final_exports || []).some((e: Row) => ["preparing", "queued", "running"].includes(String(e.status || ""))),
       ),
     [nodes],
   );
@@ -325,9 +476,11 @@ export default function UnifiedMediaStudioPanel({
       }
       setInitInstruction("");
       setNotice(
-        res?.node?.execution_mode === "local_agent"
-          ? `已派发本机节点【${res.node.agent_node_name || "本机端"}】极速生成小样 ${res.node.version_label}…`
-          : `已生成极轻小样 ${res?.node?.version_label || "v0"}（耗时 ${res?.node?.demo_elapsed_ms || 0}ms），可 0 AI 秒换肤或导出高清正片。`,
+        res?.node?.demo_status === "preparing"
+          ? `已提交云端异步准备分镜与配音（${res.node.version_label}），准备完毕后自动派发渲染…`
+          : res?.node?.execution_mode === "local_agent"
+            ? `已派发本机节点【${res.node.agent_node_name || "本机端"}】极速生成小样 ${res.node.version_label}…`
+            : `已生成极轻小样 ${res?.node?.version_label || "v0"}（耗时 ${res?.node?.demo_elapsed_ms || 0}ms），可 0 AI 秒换肤或导出高清正片。`,
       );
     } catch (err) {
       setError(getError(err));
@@ -400,9 +553,11 @@ export default function UnifiedMediaStudioPanel({
       }
       setRefineText("");
       setNotice(
-        res?.node?.ai_invoked
-          ? `✨ 已按语义意见生成新分支 ${res.node.version_label}`
-          : `⚡ 识别为纯视觉偏好，已自动走 0 AI 通道生成 ${res?.node?.version_label}（0 Token）`,
+        res?.node?.demo_status === "preparing"
+          ? `已提交云端异步准备新分支 ${res.node.version_label}，准备完毕后自动派发渲染…`
+          : res?.node?.ai_invoked
+            ? `✨ 已按语义意见生成新分支 ${res.node.version_label}`
+            : `⚡ 识别为纯视觉偏好，已自动走 0 AI 通道生成 ${res?.node?.version_label}（0 Token）`,
       );
     } catch (err) {
       setError(getError(err));
@@ -543,6 +698,7 @@ export default function UnifiedMediaStudioPanel({
   const curLayout = String(selectedNode?.style_overlay?.layout_archetype || treeData?.brand_visual?.layout_archetype || "editorial_framed");
   const curFontScale = Number(selectedNode?.style_overlay?.font_scale || 1.0);
   const curSafeArea = String(selectedNode?.style_overlay?.safe_area || "none");
+  const supportsBrandRestyle = !isTimelineVideoNode(selectedNode);
 
   return (
     <div className="ums-root">
@@ -606,7 +762,7 @@ export default function UnifiedMediaStudioPanel({
       ) : (
         <div className="ums-workspace">
           {/* Left Column: Demo Version Tree */}
-          <aside className="ums-tree-col" aria-label="小样版本树">
+          <div className="ums-tree-col" role="region" aria-label="小样版本树">
             <div className="ums-tree-head">
               <span>小样版本树 ({nodes.length})</span>
               <button
@@ -710,8 +866,10 @@ export default function UnifiedMediaStudioPanel({
                         {node.demo_status === "succeeded"
                           ? `${((node.demo_elapsed_ms || 0) / 1000).toFixed(2)}s`
                           : node.demo_status === "failed"
-                            ? "渲染失败"
-                            : "渲染中…"}
+                            ? "生成失败"
+                            : node.demo_status === "preparing"
+                              ? `${node.demo_stage_label || "云端准备中"} (${node.demo_percent || 5}%)`
+                              : `渲染中 (${node.demo_percent || 10}%)…`}
                       </span>
                       {readyFinals > 0 && <span style={{ color: "#15803d", fontWeight: 700 }}>已出 {readyFinals} 正片</span>}
                       {node.saved_template_id && <span style={{ color: "#b45309" }}>★ 已收藏</span>}
@@ -720,7 +878,7 @@ export default function UnifiedMediaStudioPanel({
                 );
               })}
             </div>
-          </aside>
+          </div>
 
           {/* Right Column: 3-Step Flow */}
           {selectedNode && (
@@ -730,7 +888,9 @@ export default function UnifiedMediaStudioPanel({
                 <div className="ums-step-head">
                   <span className="ums-step-title">
                     <span className="ums-step-num">1</span>
-                    预览确认 & 双通道微调（当前选中 {selectedNode.version_label}）
+                    {supportsBrandRestyle
+                      ? `预览确认 & 双通道微调（当前选中 ${selectedNode.version_label}）`
+                      : `预览确认 & 时间点微调（当前选中 ${selectedNode.version_label}）`}
                   </span>
                   <span className={`ums-pill ${selectedNode.ai_invoked ? "is-ai" : "is-zero-ai"}`}>
                     {selectedNode.ai_invoked ? "✨ 本节点已按需调 AI" : "⚡ 本节点 0 AI 消耗"}
@@ -762,24 +922,84 @@ export default function UnifiedMediaStudioPanel({
                   ))}
                 </div>
 
+                {/* Step 1 Body: In video mode, split preview & timestamp comments side-by-side on wide screens */}
+                <div className={modality === "video" ? "ums-step1-body is-video-split" : "ums-step1-body"}>
                 {/* Preview Stage */}
                 <div className="ums-preview-stage">
-                  {selectedNode.demo_status === "queued" || selectedNode.demo_status === "running" ? (
+                  {selectedNode.demo_status === "preparing" ||
+                  selectedNode.demo_status === "queued" ||
+                  selectedNode.demo_status === "running" ? (
                     <div style={{ display: "flex", alignItems: "center", gap: 8, padding: 14, fontSize: 12 }}>
                       <Loader2 size={16} className="spin" />
-                      正在本机渲染小样（{selectedNode.demo_percent || 15}%）…
+                      {selectedNode.demo_status === "preparing"
+                        ? `${selectedNode.demo_stage_label || "正在云端准备配音、分镜与舞台资源"}（${selectedNode.demo_percent || 5}%）…`
+                        : `正在本机渲染小样（${selectedNode.demo_percent || 15}%）…`}
                     </div>
+                  ) : selectedNode.demo_status === "failed" && activeOutputs.length === 0 ? (
+                    <p role="alert" className="error-text" style={{ margin: 0, fontSize: 12 }}>
+                      {selectedNode.demo_error || "小样生成失败，请检查配置或重试。"}
+                    </p>
                   ) : activeOutputs.length === 0 ? (
                     <p className="muted" style={{ margin: 0, fontSize: 12 }}>暂无可展示产物，请重新生成。</p>
                   ) : modality === "video" ? (
                     <div className="ums-video-stage">
                       {activeOutputs.map((out, i) => {
+                        const isLocalAsset = out.storage_mode === "local_path" && Boolean(out.local_asset_id);
                         const src = resolveOutputSrc(out, selectedNode.agent_local_port, localTicket);
-                        const isBroken = Boolean(brokenLocalUrls[src]);
-                        if (isBroken) {
+                        if (isLocalAsset && !src) {
+                          return localTicketError && !localTicketLoading ? (
+                            <div key={i} className="ums-local-error-box">
+                              <span>本机预览凭证获取失败：{localTicketError}</span>
+                              <button
+                                type="button"
+                                className="secondary"
+                                style={{ fontSize: 11, padding: "2px 8px", minHeight: 26 }}
+                                onClick={() => void requestLocalTicket()}
+                              >
+                                刷新凭证重试
+                              </button>
+                            </div>
+                          ) : (
+                            <div key={i} style={{ display: "flex", alignItems: "center", gap: 8, padding: 12, fontSize: 12 }}>
+                              <Loader2 size={15} className="spin" />
+                              正在获取本机播放凭证…
+                            </div>
+                          );
+                        }
+                        const broken = brokenLocalUrls[src];
+                        if (broken) {
+                          if (broken.kind === "deleted") {
+                            return (
+                              <div key={i} className="ums-local-error-box">
+                                <span>本机文件已移动或删除（{out.filename}），可重新 0 AI 导出</span>
+                              </div>
+                            );
+                          }
                           return (
-                            <div key={i} className="ums-pill is-fallback" style={{ borderRadius: 8 }}>
-                              本机文件已移动或删除（{out.filename}），可重新 0 AI 导出
+                            <div key={i} className="ums-local-error-box">
+                              <span>
+                                {broken.kind === "ticket"
+                                  ? "本机预览凭证已失效或未鉴权，请刷新凭证重试"
+                                  : broken.kind === "offline"
+                                    ? broken.detail || "无法连接本机执行端，请确认客户端已启动"
+                                    : broken.detail || `本机预览加载失败（${out.filename}）`}
+                              </span>
+                              <button
+                                type="button"
+                                className="secondary"
+                                style={{ fontSize: 11, padding: "2px 8px", minHeight: 26 }}
+                                onClick={() => {
+                                  if (out.local_asset_id) delete ticketRetryMapRef.current[String(out.local_asset_id)];
+                                  setBrokenLocalUrls((prev) => {
+                                    const next = { ...prev };
+                                    delete next[src];
+                                    return next;
+                                  });
+                                  void requestLocalTicket();
+                                }}
+                              >
+                                刷新重试
+                              </button>
                             </div>
                           );
                         }
@@ -788,6 +1008,7 @@ export default function UnifiedMediaStudioPanel({
                             <div key={i} className="ums-video-player-wrap">
                               <video
                                 ref={videoPlayerRef}
+                                key={src}
                                 className="ums-video-player"
                                 controls
                                 playsInline
@@ -804,7 +1025,7 @@ export default function UnifiedMediaStudioPanel({
                                   setVideoPaused(true);
                                   setVideoCurrentTime(e.currentTarget.currentTime || 0);
                                 }}
-                                onError={() => setBrokenLocalUrls((prev) => ({ ...prev, [src]: true }))}
+                                onError={() => void handleLocalMediaError(out, selectedNode.agent_local_port, src)}
                               />
                               <div className="ums-video-comment-bar">
                                 <span className="ums-video-time-pill">
@@ -842,7 +1063,7 @@ export default function UnifiedMediaStudioPanel({
                             <img
                               src={src}
                               alt={String(out.label || out.filename)}
-                              onError={() => setBrokenLocalUrls((prev) => ({ ...prev, [src]: true }))}
+                              onError={() => void handleLocalMediaError(out, selectedNode.agent_local_port, src)}
                             />
                             <span>{out.label || out.filename}</span>
                           </div>
@@ -852,14 +1073,26 @@ export default function UnifiedMediaStudioPanel({
                   ) : (
                     <div className="ums-cards-grid">
                       {activeOutputs.map((out, i) => {
+                        const isLocalAsset = out.storage_mode === "local_path" && Boolean(out.local_asset_id);
                         const src = resolveOutputSrc(out, selectedNode.agent_local_port, localTicket);
+                        if (isLocalAsset && !src) {
+                          return (
+                            <div key={i} className="ums-card-thumb" style={{ cursor: "default", padding: 12 }}>
+                              <span className="muted">{localTicketError ? "凭证获取失败" : "正在获取凭证…"}</span>
+                            </div>
+                          );
+                        }
                         return (
                           <div
                             key={i}
                             className="ums-card-thumb"
                             onClick={() => setLightbox({ src, alt: String(out.label || `第 ${i + 1} 页`) })}
                           >
-                            <img src={src} alt={String(out.label || `第 ${i + 1} 页`)} />
+                            <img
+                              src={src}
+                              alt={String(out.label || `第 ${i + 1} 页`)}
+                              onError={() => void handleLocalMediaError(out, selectedNode.agent_local_port, src)}
+                            />
                             <span>
                               {out.label || `第 ${i + 1} 页`}
                               {out.width && out.height ? ` · ${out.width}×${out.height}` : ""}
@@ -871,7 +1104,50 @@ export default function UnifiedMediaStudioPanel({
                   )}
                 </div>
 
-                {/* ⚡ 0 AI Instant Visual Restyle Strip */}
+                {/* Video mode: side-by-side timestamp comment & refine panel */}
+                {modality === "video" && (
+                  <div className="ums-refine-box is-video-side">
+                    <div className="ums-refine-hint-row">
+                      <span className="ums-refine-side-title">视频优化评论 / 时间点微调</span>
+                      {timestampCommentCount > 0 && (
+                        <span className="ums-ts-count-badge">已含 {timestampCommentCount} 条时间点意见</span>
+                      )}
+                    </div>
+                    <p className="ums-refine-side-desc">
+                      播放左侧小样并在需要调整处暂停，点击「加入修改说明」即可插入时间戳，支持换行添加多条意见。
+                    </p>
+                    <textarea
+                      ref={refineTextareaRef}
+                      className="ums-refine-textarea"
+                      rows={6}
+                      value={refineText}
+                      onChange={(e) => setRefineText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                          e.preventDefault();
+                          void handleRefine();
+                        }
+                      }}
+                      placeholder="输入修改意见，或暂停左侧视频后点击「加入修改说明」插入如“12.5秒附近修改意见: ”（支持多条换行，Ctrl/Cmd + Enter 提交）"
+                    />
+                    <div className="ums-refine-side-foot">
+                      <span className="muted" style={{ fontSize: 11 }}>Ctrl / Cmd + Enter 快速提交</span>
+                      <button
+                        type="button"
+                        className="secondary ums-refine-submit-btn"
+                        disabled={!refineText.trim() || Boolean(busyAction)}
+                        onClick={handleRefine}
+                      >
+                        {busyAction === "refine" ? <Loader2 size={14} className="spin" /> : <Wand2 size={14} />}
+                        生成新分支
+                      </button>
+                    </div>
+                  </div>
+                )}
+                </div>
+
+                {/* ⚡ 0 AI Instant Visual Restyle Strip (hidden for timeline engines flat/markmap/lanshu) */}
+                {supportsBrandRestyle && (
                 <div className="ums-restyle-bar">
                   <div className="ums-restyle-row" style={{ justifyContent: "space-between" }}>
                     <strong style={{ fontSize: 12, color: "#065f46", display: "inline-flex", alignItems: "center", gap: 5 }}>
@@ -898,11 +1174,11 @@ export default function UnifiedMediaStudioPanel({
                   <div className="ums-restyle-row">
                     <div className="ums-swatch-list" aria-label="主色调预设">
                       {colorPresets.map((cp: Row) => {
-                        const hex = String(cp.primary || cp.hex || "#226448");
+                        const hex = String(cp.primary_color || cp.primary || cp.hex || "#226448");
                         const active = curColor.toLowerCase() === hex.toLowerCase();
                         return (
                           <button
-                            key={hex}
+                            key={String(cp.id || hex)}
                             type="button"
                             className={`ums-swatch-btn${active ? " is-active" : ""}`}
                             style={{ background: hex }}
@@ -996,24 +1272,16 @@ export default function UnifiedMediaStudioPanel({
                     </div>
                   </div>
                 </div>
+                )}
 
-                {/* ✨ Dual-channel Natural Language Refine Input */}
+                {/* ✨ Dual-channel Natural Language Refine Input (card mode stacked below restyle bar) */}
+                {modality !== "video" && (
                 <div className="ums-refine-box">
-                  {modality === "video" && (
-                    <div className="ums-refine-hint-row">
-                      <span>
-                        视频优化评论：播放小样并暂停后点击「加入修改说明」，可在同一评论中添加多条时间点意见
-                      </span>
-                      {timestampCommentCount > 0 && (
-                        <span className="ums-ts-count-badge">已含 {timestampCommentCount} 条时间点意见</span>
-                      )}
-                    </div>
-                  )}
                   <div className="ums-refine-row">
                     <textarea
                       ref={refineTextareaRef}
                       className="ums-refine-textarea"
-                      rows={modality === "video" ? 3 : 2}
+                      rows={2}
                       value={refineText}
                       onChange={(e) => setRefineText(e.target.value)}
                       onKeyDown={(e) => {
@@ -1022,11 +1290,7 @@ export default function UnifiedMediaStudioPanel({
                           void handleRefine();
                         }
                       }}
-                      placeholder={
-                        modality === "video"
-                          ? "输入修改意见，或暂停上方视频后点击「加入修改说明」插入如“12.5秒附近修改意见: ”（支持多条换行，Ctrl/Cmd + Enter 提交）"
-                          : "基于当前分支继续微调（改色/字号自动走 0 AI；改文案/缩成3页/更犀利按需调 AI，Ctrl/Cmd + Enter 提交）"
-                      }
+                      placeholder="基于当前分支继续微调（改色/字号自动走 0 AI；改文案/缩成3页/更犀利按需调 AI，Ctrl/Cmd + Enter 提交）"
                     />
                     <button
                       type="button"
@@ -1039,6 +1303,7 @@ export default function UnifiedMediaStudioPanel({
                     </button>
                   </div>
                 </div>
+                )}
               </section>
 
               {/* Step 2: 0-AI Multi-Size Formal Export */}
@@ -1126,7 +1391,8 @@ export default function UnifiedMediaStudioPanel({
                   <button
                     type="button"
                     className="primary"
-                    disabled={pendingExportCount === 0 || Boolean(busyAction)}
+                    disabled={pendingExportCount === 0 || Boolean(busyAction) || selectedNode.demo_status === "preparing"}
+                    title={selectedNode.demo_status === "preparing" ? "小样仍在云端准备中，请准备完成后再导出正片" : undefined}
                     onClick={handleExportFinals}
                   >
                     {busyAction === "export" ? <Loader2 size={14} className="spin" /> : <Zap size={14} />}

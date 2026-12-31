@@ -853,6 +853,7 @@ def prepare_workshop_timeline_inputs(
     source_text: str,
     options: dict[str, Any] | None = None,
     audio_source_path: Path | None = None,
+    progress_cb: Any = None,
 ) -> dict[str, Any]:
     """Prepare narration.wav, captions.json, optional AI storyboard, and lightweight bundle for Local Workshop."""
     from ..integrations import minimax_tts
@@ -863,6 +864,13 @@ def prepare_workshop_timeline_inputs(
         direct_storyboard,
         generate_minimax_narration,
     )
+
+    def _emit(stage: str, pct: int, label: str) -> None:
+        if callable(progress_cb):
+            try:
+                progress_cb(stage, pct, label)
+            except Exception:
+                pass
 
     opts = dict(options or {})
     work = Path(work).resolve()
@@ -883,6 +891,7 @@ def prepare_workshop_timeline_inputs(
 
     # 1. Produce narration.wav & captions.json (uploaded audio -> MiniMax TTS -> offline speech-rate fallback)
     if audio_source_path is not None and Path(audio_source_path).is_file():
+        _emit("narrating", 20, "正在处理上传配音与字幕对齐…")
         ffmpeg_bin = _resolve_ffmpeg_bin()
         subprocess.run(
             [
@@ -899,13 +908,17 @@ def prepare_workshop_timeline_inputs(
         if not captions_path.is_file():
             _write_proportional_captions(spec["body"], dur, captions_path)
     elif not narration_wav.is_file() or not captions_path.is_file():
+        _emit("narrating", 18, "云端正在合成口播配音与字幕时间轴…")
         tts_done = False
         try:
             secrets = getattr(app.state, "secrets", None)
             if secrets is not None:
                 mm_cfg = resolve_job_minimax_config(db, user_id, "auto", secrets)
                 if minimax_tts.minimax_ready(mm_cfg, secrets):
-                    generate_minimax_narration(work, spec, mm_cfg, secrets, lambda *a, **k: None)
+                    def _tts_stage(_st: str, pct: int, *_rest: Any) -> None:
+                        _emit("narrating", min(44, max(18, int(pct))), "云端正在合成口播配音与字幕时间轴…")
+
+                    generate_minimax_narration(work, spec, mm_cfg, secrets, _tts_stage)
                     tts_done = narration_wav.is_file() and captions_path.is_file()
         except Exception:
             tts_done = False
@@ -914,9 +927,12 @@ def prepare_workshop_timeline_inputs(
             est_dur = max(4.0, min(600.0, round(char_count / 4.2, 2)))
             _write_silent_narration_wav(narration_wav, est_dur)
             _write_proportional_captions(spec["body"], est_dur, captions_path)
+    else:
+        _emit("narrating", 42, "已复用现有配音与字幕时间轴…")
 
     # 2. Optional AI storyboard/outline direction (falls back cleanly to deterministic builder if offline)
     if app is not None and captions_path.is_file():
+        _emit("directing", 50, "AI 导演正在编排分镜与动画时间轴…")
         try:
             captions = json.loads(captions_path.read_text(encoding="utf-8"))
             if scheme == "markmap" and not (work / "markmap_outline.md").is_file():
@@ -958,4 +974,7 @@ def prepare_workshop_timeline_inputs(
         except Exception:
             pass
 
-    return prepare_timeline_bundle(scheme, work, spec)
+    _emit("bundling", 74, "正在打包渲染舞台资源与混音…")
+    bundle = prepare_timeline_bundle(scheme, work, spec)
+    _emit("dispatching", 88, "云端准备完成，正在派发渲染…")
+    return bundle
