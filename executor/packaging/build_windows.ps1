@@ -36,6 +36,10 @@ if (Test-Path $WorkDir) { Remove-Item -Recurse -Force $WorkDir }
   --noconsole `
   --name "AcquisitionAgent" `
   --paths $ExecutorDir `
+  --add-data "$(Join-Path $ExecutorDir 'vcat_agent.py');." `
+  --add-data "$(Join-Path $ExecutorDir 'workbuddy_bridge.py');." `
+  --add-data "$(Join-Path $ExecutorDir 'skill_runtime.py');." `
+  --hidden-import "shell_supervisor" `
   --hidden-import "vcat_agent" `
   --hidden-import "workbuddy_bridge" `
   --hidden-import "skill_runtime" `

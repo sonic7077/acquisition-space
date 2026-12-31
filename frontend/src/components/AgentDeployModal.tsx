@@ -172,7 +172,8 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
           const ctrl = new AbortController();
           const timer = window.setTimeout(() => ctrl.abort(), 2200);
           try {
-            const resp = await fetch(`http://127.0.0.1:${p}/health`, { signal: ctrl.signal });
+            const uidQs = ctx.me?.id ? `?user_id=${encodeURIComponent(String(ctx.me.id))}` : "";
+            const resp = await fetch(`http://127.0.0.1:${p}/health${uidQs}`, { signal: ctrl.signal });
             if (!resp.ok) continue;
             const data = (await resp.json()) as Row;
             if (!data || data.agent_online !== true) continue;
@@ -365,6 +366,7 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
           server_url: window.location.origin,
           pair_code: pair.pair_code,
           node_name: effectiveLabel,
+          user_id: ctx.me?.id || undefined,
           mcp_token: mcpTokenInput.trim() || undefined,
           replace_node_id: replaceNodeId,
           force_rebind: true,
@@ -846,8 +848,9 @@ export default function AgentDeployModal({ ctx, onClose, onDone }: Props) {
                     <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
                       <CheckCircle2 size={15} color="#059669" />
                       <span>
-                        已检测到本机执行端运行中（v{localHealth?.agent_version || "?"}），
-                        {pairingBusy ? "正在自动完成配对…" : "请点击下方按钮完成配对"}
+                        {localHealth?.gateway_mode === "multi_profile" && (localHealth?.other_profiles_count || 0) > 0
+                          ? `已检测到本机多环境执行端运行中（另有 ${localHealth.other_profiles_count} 个环境保持独立在线），点击下方按钮接入当前环境与账号（互不影响）`
+                          : `已检测到本机执行端运行中（v${localHealth?.agent_version || "?"}），${pairingBusy ? "正在自动完成配对…" : "请点击下方按钮完成配对"}`}
                       </span>
                     </div>
                     <div className="button-row" style={{ flexWrap: "wrap" }}>

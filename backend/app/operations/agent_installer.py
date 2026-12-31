@@ -53,7 +53,7 @@ SUPPORTED_AGENT_OS: dict[str, dict[str, str]] = {
 
 DEFAULT_PROTOCOL_SCHEME = "acq-vcat-agent"
 DEFAULT_VCAT_DOWNLOAD_URL = "https://baoteyun.com/vcat"
-CURRENT_AGENT_VERSION = "3.8.0"
+CURRENT_AGENT_VERSION = "3.9.0"
 
 GUI_INSTALLER_SPECS: dict[str, dict[str, str]] = {
     "macos_arm64": {
@@ -357,8 +357,45 @@ def is_agent_version_outdated(ver: str | None) -> bool:
     return parse_agent_version(ver) < parse_agent_version(CURRENT_AGENT_VERSION)
 
 
+def is_agent_version_ahead(ver: str | None) -> bool:
+    if not ver or not str(ver).strip():
+        return False
+    return parse_agent_version(ver) > parse_agent_version(CURRENT_AGENT_VERSION)
+
+
 _WORKBUDDY_EMBED_MARKER = '_EMBEDDED_WORKBUDDY_BRIDGE_B64: str = ""  # __EMBED_WORKBUDDY_BRIDGE__'
 _SKILL_RUNTIME_EMBED_MARKER = '_EMBEDDED_SKILL_RUNTIME_B64: str = ""  # __EMBED_SKILL_RUNTIME__'
+_PACKAGE_META_CACHE: dict[str, Any] = {"sig": None, "version": CURRENT_AGENT_VERSION, "sha256": ""}
+
+
+def _executor_script_signature() -> tuple[tuple[str, int, int], ...]:
+    sig: list[tuple[str, int, int]] = []
+    for name in ("vcat_agent.py", "workbuddy_bridge.py", "skill_runtime.py"):
+        p = EXECUTOR_DIR / name
+        try:
+            st = p.stat()
+            sig.append((name, int(st.st_mtime_ns), int(st.st_size)))
+        except OSError:
+            sig.append((name, 0, 0))
+    return tuple(sig)
+
+
+def get_current_agent_package_meta() -> dict[str, str]:
+    """Return cached {version, sha256} for the current self-contained agent upgrade script."""
+    sig = _executor_script_signature()
+    if _PACKAGE_META_CACHE.get("sig") == sig and _PACKAGE_META_CACHE.get("sha256"):
+        return {
+            "version": CURRENT_AGENT_VERSION,
+            "sha256": str(_PACKAGE_META_CACHE["sha256"]),
+        }
+    try:
+        _, digest = read_current_agent_script()
+    except Exception:
+        digest = ""
+    _PACKAGE_META_CACHE["sig"] = sig
+    _PACKAGE_META_CACHE["version"] = CURRENT_AGENT_VERSION
+    _PACKAGE_META_CACHE["sha256"] = digest
+    return {"version": CURRENT_AGENT_VERSION, "sha256": digest}
 
 
 def read_current_agent_script() -> tuple[bytes, str]:

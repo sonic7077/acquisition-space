@@ -173,7 +173,8 @@ export default function AgentUpgradeModal({
           const ctrl = new AbortController();
           const timer = window.setTimeout(() => ctrl.abort(), 1600);
           try {
-            const resp = await fetch(`http://127.0.0.1:${p}/health`, { signal: ctrl.signal });
+            const uidQs = currentUserId ? `?user_id=${encodeURIComponent(currentUserId)}` : "";
+            const resp = await fetch(`http://127.0.0.1:${p}/health${uidQs}`, { signal: ctrl.signal });
             if (!resp.ok) continue;
             const data = (await resp.json()) as Row;
             if (!data || data.agent_online !== true) continue;
@@ -454,6 +455,7 @@ export default function AgentUpgradeModal({
           server_url: window.location.origin,
           pair_code: pair.pair_code,
           node_name: effectiveLabel,
+          user_id: currentUserId || undefined,
           mcp_token: mcpTokenInput.trim() || undefined,
           replace_node_id: replaceNodeId,
           force_rebind: true,
@@ -785,10 +787,28 @@ export default function AgentUpgradeModal({
                   <strong>{targetServerVersion ? `v${targetServerVersion}` : "旧版"}</strong>）。
                 </span>
               ) : pairedToDifferentServer ? (
-                <span style={{ color: "#92400e", display: "flex", alignItems: "center", gap: 6 }}>
-                  <ShieldAlert size={14} color="#d97706" style={{ flexShrink: 0 }} />
-                  检测到本机当前运行的执行端配对的是另一套服务（{localHealth?.server_url}），若在当前电脑安装请确认目标环境。
-                </span>
+                <div style={{ display: "grid", gap: 8 }}>
+                  <span style={{ color: "#92400e", display: "flex", alignItems: "center", gap: 6 }}>
+                    <ShieldAlert size={14} color="#d97706" style={{ flexShrink: 0 }} />
+                    检测到本机当前运行的执行端配对的是另一套服务（{localHealth?.server_url}），尚未配对到当前环境。
+                  </span>
+                  <div className="button-row" style={{ flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={pairingBusy}
+                      data-testid="upgrade-switch-env-pair-btn"
+                      onClick={triggerProtocolPair}
+                    >
+                      <ExternalLink size={13} />
+                      {pairingBusy ? "正在唤起配对…" : "切换到当前环境并配对"}
+                    </button>
+                  </div>
+                  <small className="muted">
+                    提示：升级安装多环境隔离版执行端（v3.9.0+）后，线上与测试环境及不同账号可同时在线，互不覆盖。
+                  </small>
+                  {pairMessage && <Notice>{pairMessage}</Notice>}
+                </div>
               ) : serverRelayMode ? (
                 <>
                   <div data-testid="server-relay-mode-notice" style={{ display: "grid", gap: 6, color: "#1e3a8a" }}>
