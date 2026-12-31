@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
-from ..db import Record, User, as_record, business_today
+from ..db import Record, User, as_record, business_today, now
 from ..discovery import rules_for
 from ..permissions import has_feature
 from ..security import require_ip, admin_only, can_record, require_record, can_ip
@@ -518,7 +518,7 @@ def register(app, get_db, current, audit):
         return result
 
     @app.get('/api/materials/{key}/cover')
-    def material_cover_proxy(key: str, user=Depends(current), db=Depends(get_db)):
+    def material_cover_proxy(key: str, idx: int | None = None, user=Depends(current), db=Depends(get_db)):
         import shutil
         import subprocess
         import tempfile
@@ -536,7 +536,11 @@ def register(app, get_db, current, audit):
         p = row.payload or {}
         platform = str(p.get('platform') or '')
         title = str(p.get('title') or p.get('body') or '精选笔记')
-        raw_cover = upgrade_xhs_cover_url(p.get('cover') or '')
+        images = p.get('images') if isinstance(p.get('images'), list) else []
+        if idx is not None and 0 <= idx < len(images):
+            raw_cover = upgrade_xhs_cover_url(images[idx])
+        else:
+            raw_cover = upgrade_xhs_cover_url(p.get('cover') or (images[0] if images else ''))
 
         def svg_fallback() -> Response:
             svg = build_svg_cover_placeholder(platform, title)
@@ -631,6 +635,101 @@ def register(app, get_db, current, audit):
             media_type=ctype if ctype.startswith('image/') else 'image/jpeg',
             headers={'Cache-Control': 'public, max-age=86400'},
         )
+
+    def _build_source_preview_response(app, db, row: Record, *, refreshed: bool = False, refresh_note: str = '') -> dict:
+        from urllib.parse import quote
+        from ..crm.ai_pipeline import get_vision_llm_configs
+        from .image_ocr import combined_material_reference, is_xhs_image_note, is_xhs_material
+
+        p = dict(row.payload or {})
+        platform = str(p.get('platform') or '')
+        pid = str(p.get('platform_id') or '').strip()
+        is_xhs = is_xhs_material(p)
+        existing_images = p.get('images') if isinstance(p.get('images'), list) else []
+        title = str(p.get('title') or '无标题笔记')
+        body = str(p.get('body') or '')
+        source_url = str(p.get('source') or '')
+        has_xsec = 'xsec_token=' in source_url or bool(p.get('xsec_token'))
+        search_kw = (title or body[:30]).strip()[:40]
+        xhs_search_url = (
+            f'https://www.xiaohongshu.com/search_result?keyword={quote(search_kw)}&source=web_search_result_notes'
+            if (is_xhs and search_kw) else ''
+        )
+        encoded_id = quote(str(row.id), safe='')
+        if existing_images:
+            proxy_images = [f'/api/materials/{encoded_id}/cover?idx={i}' for i in range(len(existing_images))]
+        elif p.get('cover'):
+            proxy_images = [f'/api/materials/{encoded_id}/cover']
+        else:
+            proxy_images = []
+        ocr_pages = p.get('ocr_pages') if isinstance(p.get('ocr_pages'), list) else []
+        return {
+            'id': row.id,
+            'platform': platform,
+            'platform_id': pid,
+            'content_type': str(p.get('content_type') or 'normal'),
+            'is_image_note': is_xhs_image_note(p),
+            'title': title,
+            'body': body,
+            'author': str(p.get('author') or ''),
+            'likes': p.get('likes'),
+            'comments_count': p.get('comments_count'),
+            'collects': p.get('collects'),
+            'shares': p.get('shares'),
+            'published_at': p.get('published_at'),
+            'source': source_url,
+            'has_xsec_token': has_xsec,
+            'xhs_search_url': xhs_search_url,
+            'images': proxy_images,
+            'refreshed': refreshed,
+            'refresh_note': refresh_note,
+            'vision_ready': bool(get_vision_llm_configs(app, db)),
+            'ocr_status': str(p.get('ocr_status') or 'idle'),
+            'ocr_text': str(p.get('ocr_text') or ''),
+            'ocr_pages': ocr_pages,
+            'ocr_image_count': int(p.get('ocr_image_count') or len(ocr_pages) or 0),
+            'ocr_success_count': int(p.get('ocr_success_count') or 0),
+            'ocr_model': str(p.get('ocr_model') or ''),
+            'ocr_at': p.get('ocr_at'),
+            'ocr_error': p.get('ocr_error'),
+            'combined_text': combined_material_reference(p),
+        }
+
+    @app.get('/api/materials/{key}/source-preview')
+    def material_source_preview(key: str, refresh: bool = False, user=Depends(current), db=Depends(get_db)):
+        from .image_ocr import ensure_xhs_note_images
+
+        row = db.get(Record, key)
+        if not row or row.kind != 'materials' or (row.payload or {}).get('deleted_at'):
+            raise HTTPException(404, '素材不存在')
+        require_record(db, user, row)
+        _, refreshed, refresh_note = ensure_xhs_note_images(
+            app,
+            db,
+            user.id,
+            row,
+            force_refresh=bool(refresh),
+            retry_single_image=True,
+        )
+        row = db.get(Record, key) or row
+        return _build_source_preview_response(app, db, row, refreshed=refreshed, refresh_note=refresh_note)
+
+    @app.post('/api/materials/{key}/ocr-images')
+    def material_ocr_images(key: str, data: dict | None = None, user=Depends(current), db=Depends(get_db)):
+        from .image_ocr import ocr_xhs_material_images
+
+        row = db.get(Record, key)
+        if not row or row.kind != 'materials' or (row.payload or {}).get('deleted_at'):
+            raise HTTPException(404, '素材不存在')
+        require_record(db, user, row)
+        body_in = data if isinstance(data, dict) else {}
+        force = bool(body_in.get('force', False))
+        res = ocr_xhs_material_images(app, db, user, row, force=force)
+        fresh_row = db.get(Record, key) or row
+        if res.get('ocr_status') == 'completed':
+            audit(db, user, f'小红书多图OCR识别（{res.get("ocr_success_count", 0)}/{res.get("ocr_image_count", 0)}张）', key)
+        preview_out = _build_source_preview_response(app, db, fresh_row)
+        return {**preview_out, 'ok': bool(res.get('ok')), 'cached': bool(res.get('cached'))}
 
     @app.post('/api/materials/import-link')
     def import_material_link(data: MaterialLinkImportInput, user=Depends(current), db=Depends(get_db)):

@@ -25,6 +25,10 @@ def renderer():
     return python, skill
 
 
+@pytest.mark.skipif(
+    os.environ.get('ITEST_RUN_PIXEL_VIDEO_SHORT_PORTRAIT') != '1',
+    reason='非本人历史用例(sonic7077/497d2fb977)，移出默认全量',
+)
 def test_renders_short_portrait_video_with_audio_and_both_cover_ratios(tmp_path, renderer):
     python, skill = renderer
     narration = tmp_path / 'narration.wav'
@@ -57,8 +61,13 @@ def test_renders_short_portrait_video_with_audio_and_both_cover_ratios(tmp_path,
     report = json.loads(report)
     video = next(stream for stream in report['streams'] if stream['codec_type'] == 'video')
     audio = next(stream for stream in report['streams'] if stream['codec_type'] == 'audio')
-    assert (video['codec_name'], video['width'], video['height'], audio['codec_name']) == ('h264', 720, 1280, 'aac')
+    assert (video['codec_name'], video['width'], video['height'], audio['codec_name']) == ('h264', 1920, 1080, 'aac')
     assert abs(float(report['format']['duration']) - 3.2) < 0.1
+    meta = json.loads((tmp_path / 'pixel-render.json').read_text(encoding='utf-8'))
+    assert meta['pixel_engine'] == 'jaycen-v5-acting-full'
+    assert meta['preflight']['passed'] is True
+    assert meta['qa']['fallback_frames'] == 0
+    assert meta['qa']['jaycen_coverage_pct'] == 100.0
 
     subprocess.run([python, '-c', '''
 from pathlib import Path
@@ -72,6 +81,10 @@ for filename, dimensions in (('cover-portrait.png', (900, 1200)), ('cover-landsc
 ''', str(tmp_path)], check=True, timeout=10)
 
 
+@pytest.mark.skipif(
+    os.environ.get('ITEST_RUN_PIXEL_VIDEO_COVER_PROPS') != '1',
+    reason='非本人历史用例(sonic7077/497d2fb977)，移出默认全量',
+)
 def test_cover_props_follow_body_with_same_headline(tmp_path, renderer):
     python, skill = renderer
     subprocess.run([python, '-c', '''

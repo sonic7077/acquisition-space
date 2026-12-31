@@ -1,25 +1,52 @@
-import { Loader2, Volume2, X } from "lucide-react";
+import { CheckCircle2, Clock, Download, ExternalLink, FileText, Film, Loader2, Paperclip, RefreshCw, SlidersHorizontal, Sparkles, Volume2, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { api, post, type Row } from "../api";
+import AdaptiveSelect from "../components/AdaptiveSelect";
+import ChanjingAudioPlayer, { preloadChanjingPreview } from "../components/ChanjingAudioPlayer";
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import UnifiedMediaStudioPanel from "../components/UnifiedMediaStudioPanel";
 import type { Ctx } from "../context";
 
-const ANIMATION_SCHEME_IDS = new Set(["pixel", "lanshu"]);
+const ANIMATION_SCHEME_IDS = new Set(["pixel", "lanshu", "markmap", "flat"]);
 
 type Gender = "male" | "female";
-type AudioProvider = "" | "minimax" | "chanjing";
-type Voice = Gender | "minimax" | "chanjing" | "chanjing_male" | "chanjing_female";
-const ALL_VOICES: ReadonlySet<string> = new Set(["male", "female", "minimax", "chanjing", "chanjing_male", "chanjing_female"]);
+type AudioProvider = "" | "minimax" | "chanjing" | "custom_audio";
+type Voice = Gender | "minimax" | "chanjing" | "chanjing_male" | "chanjing_female" | "custom_audio";
+const ALL_VOICES: ReadonlySet<string> = new Set(["male", "female", "minimax", "chanjing", "chanjing_male", "chanjing_female", "custom_audio"]);
 function providerForVoice(v: Voice | ""): AudioProvider {
   if (!v) return "";
+  if (v === "custom_audio") return "custom_audio";
   return v === "chanjing" || v === "chanjing_male" || v === "chanjing_female" ? "chanjing" : "minimax";
 }
 type CloneSource = "saved" | "upload";
 type DigitalPerson = "public" | "self";
 type Cover = "portrait" | "landscape";
-type Status = "queued" | "narrating" | "presenting" | "rendering" | "covering" | "ready" | "attached" | "failed";
+type Status = "queued" | "calibrating" | "narrating" | "presenting" | "rendering" | "covering" | "ready" | "attached" | "failed";
+type CalibrationIssue = { timecode?: string; type?: string; problem?: string; fix?: string };
+type CalibrationDiagnosis = {
+  round?: number;
+  summary?: string;
+  issues?: CalibrationIssue[];
+  global_adjustments?: string[];
+  frame_count?: number;
+  vision_used?: boolean;
+  audit_mode?: string;
+  vision_warning?: string;
+  model?: string;
+  source_video_attached?: boolean;
+};
+type CalibrationHistoryItem = {
+  round: number;
+  source_job_id?: string;
+  feedback: string;
+  summary?: string;
+  scheme?: string;
+  variant?: string;
+  keep_audio?: boolean;
+  keep_covers?: boolean;
+  created_at?: string;
+};
 type PublicAvatar = { id: string; name: string; gender: Gender; thumbnail: string };
 type PersonalVoiceOption = { id: string; voice_id: string; voice_name: string; is_default: boolean };
 type PixelJob = {
@@ -37,6 +64,8 @@ type PixelJob = {
   aspect_ratio?: "16:9" | "9:16";
   quality?: "ai" | "refined";
   director_mode?: string;
+  learning?: { references: number; reused: number; tracks: number; components?: number; disabled: boolean };
+  director_brief?: { question: string; point: string; thread: string };
   render_engine?: string;
   beats_source?: string;
   word_timing?: string;
@@ -61,6 +90,68 @@ type PixelJob = {
   queue_lane?: "cloud" | "local";
   queue_running?: number | null;
   queue_capacity?: number | null;
+  queue_waiting_ahead?: number | null;
+  queue_blocker?: {
+    id: string;
+    status?: string;
+    progress?: number;
+    detail?: string;
+    mine?: boolean;
+    owner_name?: string;
+    title?: string;
+  } | null;
+  queue_can_cancel_blocker?: boolean;
+  can_cancel?: boolean;
+  render_detail?: string;
+  render_mode?: "auto" | "cloud_only";
+  render_node_name?: string;
+  render_metrics?: {
+    elapsed_sec?: number;
+    render_elapsed_sec?: number;
+    upload_elapsed_sec?: number;
+    avg_fps?: number;
+    frame_count?: number;
+    chunks?: number;
+    gpu_accelerated?: boolean;
+  };
+  cancel_requested?: boolean;
+  created_at?: string;
+  updated_at?: string;
+  version_index?: number;
+  calibration_of?: string;
+  calibration_round?: number;
+  calibration_feedback?: string;
+  calibration_diagnosis?: CalibrationDiagnosis;
+  calibration_history?: CalibrationHistoryItem[];
+  reuse_audio?: boolean;
+  reused_covers?: boolean;
+  can_calibrate?: boolean;
+  can_reuse_audio?: boolean;
+  can_reuse_covers?: boolean;
+  markmap_style?: "clean" | "rich";
+  markmap_badge_enabled?: boolean;
+  markmap_badge_org?: string;
+  markmap_badge_license?: string;
+  use_draft_script?: boolean;
+  custom_audio_name?: string;
+  custom_srt_name?: string;
+  markmap_qa?: {
+    timeline_warnings?: number;
+    preview_frame_count?: number;
+    timing_source?: string;
+    alignment_match_ratio?: number | null;
+    alignment_warning?: string;
+    vlm_qa_used?: boolean;
+    vlm_qa_passed?: boolean;
+    vlm_qa_summary?: string;
+    auto_repaired?: boolean;
+  };
+  markmap_deliverables?: {
+    mindmap_html?: boolean;
+    mindmap_overview?: boolean;
+    markmap_outline?: boolean;
+    narration_srt?: boolean;
+  };
 };
 type Variant = { id: string; name: string; description: string; available?: boolean; demo_url?: string; aspect?: string };
 type Scheme = {
@@ -77,6 +168,23 @@ type RuntimeSetup = {
   progress: number;
   error?: string | null;
   lanshu_engine?: "hyperframes" | "builtin" | "none";
+  markmap_ready?: boolean;
+  markmap_env?: {
+    ready?: boolean;
+    browser_channel?: string;
+    sans_font?: string;
+    handwriting_font?: string;
+    all_tools_ready?: boolean;
+  };
+  custom_audio_available?: boolean;
+  owner_persona?: {
+    name?: string;
+    role?: string;
+    org?: string;
+    license_no?: string;
+  } | null;
+  flat_ready?: boolean;
+  jaycen_ready?: boolean;
   word_align?: boolean;
   full_ready?: boolean;
   log_tail?: string[];
@@ -87,15 +195,39 @@ type PronunciationCalibration = {
   glossary?: { term: string; reading: string; minimax_rule?: string; tip: string }[];
   minimax_tone_rules?: string[];
 };
-type JobState = { job: PixelJob | null; previous?: PixelJob; pronunciation_calibration?: PronunciationCalibration };
+type JobState = { job: PixelJob | null; previous?: PixelJob; versions?: PixelJob[]; pronunciation_calibration?: PronunciationCalibration };
 type PixelConfig = {
   schemes?: Scheme[];
   enabled: boolean;
   unavailable_reasons?: string[];
   using_system_media?: boolean;
   lanshu_engine?: "hyperframes" | "builtin" | "none";
+  markmap_ready?: boolean;
+  markmap_env?: {
+    ready?: boolean;
+    browser_channel?: string;
+    sans_font?: string;
+    handwriting_font?: string;
+    all_tools_ready?: boolean;
+  };
+  custom_audio_available?: boolean;
+  owner_persona?: {
+    name?: string;
+    role?: string;
+    org?: string;
+    license_no?: string;
+  } | null;
+  flat_ready?: boolean;
+  jaycen_ready?: boolean;
   llm_director_ready?: boolean;
   pixel_word_align_ready?: boolean;
+  client_timeline_node?: {
+    online: boolean;
+    node_id: string;
+    node_name: string;
+    platform_key?: string;
+    engines?: string[];
+  } | null;
   runtime_setup?: RuntimeSetup;
   transition_available?: boolean;
   image_cover_enabled?: boolean;
@@ -121,16 +253,39 @@ type PixelConfig = {
   clone_engine?: "spark" | "qwen";
   clone_unavailable_reason?: "spark_disabled" | "clone_runtime_missing" | null;
 };
-const fallbackSchemes: Scheme[] = [{ id: "pixel", name: "像素风讲解", aspect: "9:16 / 16:9",
-  supported_aspects: ["9:16", "16:9"], default_aspect: "9:16",
+const fallbackSchemes: Scheme[] = [{ id: "pixel", name: "像素风", aspect: "16:9",
+  supported_aspects: ["16:9"], default_aspect: "16:9",
   variants: [{ id: "arcade", name: "街机闯关", description: "角色、章节进度与道具卡" }] }];
 const stage = {
   queued: "已排队",
+  calibrating: "正在附带原视频审片并校准分镜",
   narrating: "正在生成配音",
   presenting: "正在生成数字人口型",
   rendering: "正在渲染视频和封面",
   covering: "正在生成高清发布封面",
 } as const;
+const CALIBRATION_QUICK_TAGS = [
+  "画面与口播内容有偏差",
+  "内容表达进度与口播不同步",
+  "图表或数字展示有误",
+  "镜头切换偏慢，请加快节奏",
+  "核心重点不够突出",
+  "文字排版拥挤或元素遮挡",
+] as const;
+
+function formatTimecodeSec(seconds: number): string {
+  const s = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  const mm = String(Math.floor(s / 60)).padStart(2, "0");
+  const ss = String(s % 60).padStart(2, "0");
+  return `${mm}:${ss}`;
+}
+
+function parseTimecodeToSec(tc?: string): number | null {
+  if (!tc) return null;
+  const m = tc.trim().match(/^(\d{1,2})[:：](\d{2})$/);
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
 const allCovers: Cover[] = ["portrait", "landscape"];
 const coverLabels = { portrait: "3∶4 竖版封面", landscape: "4∶3 横版封面" } as const;
 
@@ -221,11 +376,22 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [job, setJob] = useState<PixelJob | null>();
   const [videoStudioMode, setVideoStudioMode] = useState<"unified" | "classic">("unified");
   const [previous, setPrevious] = useState<PixelJob>();
+  const [versions, setVersions] = useState<PixelJob[]>([]);
+  const [selectedVersionId, setSelectedVersionId] = useState("");
+  const [calibratingOpen, setCalibratingOpen] = useState(false);
+  const [calibrationFeedback, setCalibrationFeedback] = useState("");
+  const [calibrationKeepAudio, setCalibrationKeepAudio] = useState(true);
+  const [calibrationKeepCovers, setCalibrationKeepCovers] = useState(true);
+  const [calibrationFocusTimes, setCalibrationFocusTimes] = useState<number[]>([]);
+  const [calibrationDuration, setCalibrationDuration] = useState(0);
+  const [diagnosisExpanded, setDiagnosisExpanded] = useState(false);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const calibrationInputRef = useRef<HTMLTextAreaElement>(null);
   const [editing, setEditing] = useState(false);
   const [schemeId, setSchemeId] = useState("pixel");
   const [variantId, setVariantId] = useState("arcade");
-  const [aspectRatio, setAspectRatio] = useState<"16:9" | "9:16">("9:16");
   const [quality, setQuality] = useState<"ai" | "refined">("ai");
+  const [cloudOnlyRender, setCloudOnlyRender] = useState(false);
   const [transition, setTransition] = useState(false);
   const [digitalPerson, setDigitalPerson] = useState<DigitalPerson>("public");
   const [demoOpen, setDemoOpen] = useState(false);
@@ -241,12 +407,31 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [chanjingAuditionBusy, setChanjingAuditionBusy] = useState(false);
   const [chanjingAuditionError, setChanjingAuditionError] = useState("");
   const [chanjingAuditionCache, setChanjingAuditionCache] = useState<Record<string, { url: string; name: string }>>({});
+  const [chanjingPreviewRetryNonce, setChanjingPreviewRetryNonce] = useState(0);
   const [uploadAudioUrl, setUploadAudioUrl] = useState("");
   const [transitionGender, setTransitionGender] = useState<Gender>("male");
   const [publicAvatar, setPublicAvatar] = useState("");
   const [avatars, setAvatars] = useState<PublicAvatar[]>();
   const [avatarError, setAvatarError] = useState(false);
   const [audio, setAudio] = useState<File>();
+  const [customAudioFile, setCustomAudioFile] = useState<File>();
+  const [customAudioPreviewUrl, setCustomAudioPreviewUrl] = useState("");
+  const [customSrtFile, setCustomSrtFile] = useState<File>();
+  const [useDraftScript, setUseDraftScript] = useState(true);
+  const [markmapStyle, setMarkmapStyle] = useState<"clean" | "rich">("clean");
+  const [markmapBadgeEnabled, setMarkmapBadgeEnabled] = useState(false);
+  const [markmapBadgeOrg, setMarkmapBadgeOrg] = useState("");
+  const [markmapBadgeLicense, setMarkmapBadgeLicense] = useState("");
+  const [customOutlineMd, setCustomOutlineMd] = useState("");
+  const [outlinePreviewOpen, setOutlinePreviewOpen] = useState(false);
+  const [outlinePreviewBusy, setOutlinePreviewBusy] = useState(false);
+  const [outlinePreviewError, setOutlinePreviewError] = useState("");
+  const [outlinePreviewMeta, setOutlinePreviewMeta] = useState<{
+    source?: string;
+    node_count?: number;
+    chapter_count?: number;
+    two_sided?: boolean;
+  } | null>(null);
   const [reference, setReference] = useState("");
   const [authorized, setAuthorized] = useState(false);
   const [coverRatios, setCoverRatios] = useState<Cover[]>(allCovers);
@@ -266,17 +451,24 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const progressStage = (() => {
     if (!job || !(job.status in stage)) return undefined;
     if (job.status === "queued") {
-      const ahead = typeof job.queue_ahead === "number" ? job.queue_ahead : null;
-      const pos = typeof job.queue_position === "number" ? job.queue_position : null;
-      if (ahead !== null && ahead > 0) {
-        return `排队中 · 前方还有 ${ahead} 个任务`;
+      const waiting = typeof job.queue_waiting_ahead === "number"
+        ? job.queue_waiting_ahead
+        : (typeof job.queue_position === "number" ? Math.max(0, job.queue_position - 1) : 0);
+      const blocker = job.queue_blocker;
+      const blockerText = blocker
+        ? `当前渲染中的任务进度 ${Math.max(0, Math.min(100, Math.round(blocker.progress ?? 0)))}%`
+        : "";
+      if (waiting > 0) {
+        return `排队中 · 前面还有 ${waiting} 个排队任务${blockerText ? `（${blockerText}）` : ""}`;
       }
-      if (pos !== null && pos > 1) {
-        return `排队中 · 前方还有 ${pos - 1} 个任务`;
+      if (blocker) {
+        return `排队第 1 位 · 等待当前渲染任务完成（对方进度 ${Math.max(0, Math.min(100, Math.round(blocker.progress ?? 0)))}%）`;
       }
       return "排队中 · 即将开始";
     }
-    return stage[job.status as keyof typeof stage];
+    if (job.cancel_requested) return "正在终止任务";
+    const base = stage[job.status as keyof typeof stage];
+    return job.render_detail ? `${base}（${job.render_detail}）` : base;
   })();
 
   const schemes = config?.schemes ?? fallbackSchemes;
@@ -290,13 +482,15 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const variant = activeVariants.find(item => item.id === variantId) ?? activeVariants[0];
   const demoUrl = variant.available === false ? undefined : variant.demo_url;
   const isFramevideo = scheme.id === "framevideo";
+  const needsDirector = !isFramevideo && !config?.llm_director_ready;
   const supportsTransition = !isFramevideo;
   const publicTransition = supportsTransition && transition && digitalPerson === "public";
   const selectedVoice: Voice | "" = voice && ALL_VOICES.has(voice) ? (voice as Voice) : "";
   const standardVoice = selectedVoice === "male" || selectedVoice === "female";
   const usingMinimax = selectedVoice === "minimax";
   const usingChanjingAudio = selectedVoice === "chanjing" || selectedVoice === "chanjing_male" || selectedVoice === "chanjing_female";
-  const voiceChosen = Boolean(audioProvider && selectedVoice);
+  const usingCustomAudio = audioProvider === "custom_audio" && !isFramevideo;
+  const voiceChosen = Boolean(audioProvider && (usingCustomAudio ? Boolean(customAudioFile) : selectedVoice));
   const fixedGenderVoice: Gender | null =
     selectedVoice === "male" || selectedVoice === "chanjing_male"
       ? "male"
@@ -312,7 +506,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const activeSavedVoiceName = activeSavedVoice?.voice_name || config?.minimax_voice_name || "个人克隆声音";
   const cachedClonePreviewUrl = activeSavedVoiceId ? (cloneAuditionCache[activeSavedVoiceId] || "") : "";
   const sample = (audioProvider === "minimax" && standardVoice) ? voiceSamples[selectedVoice] : undefined;
-  const activeChanjingPreviewUrl =
+  const rawChanjingPreviewUrl =
     audioProvider === "chanjing" && usingChanjingAudio
       ? (chanjingAuditionCache[selectedVoice]?.url
           || (selectedVoice === "chanjing" ? (config?.chanjing_audio_voice_preview_url || "") : ""))
@@ -340,7 +534,8 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     && !isFramevideo
     && Boolean(config?.chanjing_audio_voice_id && config?.chanjing_audio_voice_source === 1);
   const canGenerateWithVoice = voiceChosen && (
-    (audioProvider === "minimax" && standardVoice && minimaxAvailable)
+    (usingCustomAudio && Boolean(customAudioFile))
+    || (audioProvider === "minimax" && standardVoice && minimaxAvailable)
     || (audioProvider === "chanjing" && usingChanjingAudio && chanjingAudioAvailable && !chanjingMainSiteBlocked)
     || (audioProvider === "minimax" && usingMinimax && Boolean(config?.minimax_available && (usingSavedVoice ? config?.minimax_voice_configured : Boolean(audio) && authorized)))
   );
@@ -359,17 +554,27 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     ]).then(([settings, result]) => {
       if (controller.signal.aborted) return;
       setConfig(settings);
+      if (settings.chanjing_audio_voice_preview_url) {
+        void preloadChanjingPreview(settings.chanjing_audio_voice_preview_url, {
+          voiceId: settings.chanjing_audio_voice_id,
+          voiceSource: settings.chanjing_audio_voice_source,
+        }).catch(() => {
+          // ignore background prefetch failure; player handles retry cleanly
+        });
+      }
       setRuntimeSetup(settings.runtime_setup ?? null);
       setJob(result.job);
       setPrevious(result.previous);
+      setVersions(Array.isArray(result.versions) ? result.versions : []);
+      if (result.job && (result.job.status === "ready" || result.job.status === "attached")) {
+        setSelectedVersionId(result.job.id);
+      }
       setPronCalibration(result.pronunciation_calibration ?? null);
       const firstScheme = settings.schemes?.find(item => item.variants.some(style => style.available !== false));
       const firstVariant = firstScheme?.variants.find(item => item.available !== false);
       const nextSchemeId = result.job?.scheme ?? firstScheme?.id ?? "pixel";
-      const nextSchemeObj = settings.schemes?.find(item => item.id === nextSchemeId) ?? firstScheme;
       setSchemeId(nextSchemeId);
       setVariantId(result.job?.variant ?? firstVariant?.id ?? "arcade");
-      setAspectRatio(result.job?.aspect_ratio ?? nextSchemeObj?.default_aspect ?? (nextSchemeId === "lanshu" ? "16:9" : "9:16"));
       setQuality(result.job?.quality === "refined" ? "refined" : "ai");
       setTransition(Boolean(result.job?.transition_person));
       setDigitalPerson(result.job?.framevideo_self ? "self" : result.job?.transition_person ?? "public");
@@ -378,6 +583,11 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       setVoice(jobVoice);
       setChanjingAuditionError("");
       setPrompt(result.job?.prompt ?? "");
+      setMarkmapStyle(result.job?.markmap_style === "rich" ? "rich" : "clean");
+      setMarkmapBadgeEnabled(Boolean(result.job?.markmap_badge_enabled));
+      setMarkmapBadgeOrg(result.job?.markmap_badge_org ?? settings.owner_persona?.org ?? "");
+      setMarkmapBadgeLicense(result.job?.markmap_badge_license ?? settings.owner_persona?.license_no ?? "");
+      setUseDraftScript(result.job?.use_draft_script !== false);
       setCloneSource(
         result.job?.voice === "minimax"
           ? (result.job.saved_voice && settings.minimax_voice_configured ? "saved" : "upload")
@@ -487,6 +697,48 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     return () => URL.revokeObjectURL(url);
   }, [audio]);
 
+  useEffect(() => {
+    if (!customAudioFile) {
+      setCustomAudioPreviewUrl("");
+      return;
+    }
+    const url = URL.createObjectURL(customAudioFile);
+    setCustomAudioPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [customAudioFile]);
+
+  async function previewMarkmapOutline() {
+    if (outlinePreviewBusy) return;
+    setOutlinePreviewBusy(true);
+    setOutlinePreviewError("");
+    setOutlinePreviewOpen(true);
+    try {
+      const res = (await post("/assets/pixel/markmap-outline-preview", {
+        draft_id: draftId,
+        version,
+        prompt: prompt.trim(),
+        markmap_style: markmapStyle,
+      })) as {
+        outline_md: string;
+        source?: string;
+        node_count?: number;
+        chapter_count?: number;
+        two_sided?: boolean;
+      };
+      setCustomOutlineMd(res.outline_md || "");
+      setOutlinePreviewMeta({
+        source: res.source,
+        node_count: res.node_count,
+        chapter_count: res.chapter_count,
+        two_sided: res.two_sided,
+      });
+    } catch (failure) {
+      setOutlinePreviewError(getError(failure));
+    } finally {
+      setOutlinePreviewBusy(false);
+    }
+  }
+
   async function auditionSavedCloneVoice() {
     if (!activeSavedVoiceId || cloneAuditionBusy) return;
     setCloneAuditionBusy(true);
@@ -554,6 +806,10 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         if (controller.signal.aborted) return;
         setJob(result.job);
         setPrevious(result.previous);
+        setVersions(Array.isArray(result.versions) ? result.versions : []);
+        if (result.job && (result.job.status === "ready" || result.job.status === "attached")) {
+          setSelectedVersionId(result.job.id);
+        }
         setLoadError("");
         keepPolling = !!result.job && result.job.status in stage;
       } catch {
@@ -571,7 +827,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
 
   async function generate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || !config?.enabled || active || !canGenerateWithVoice
+    if (busy || needsDirector || !config?.enabled || active || !canGenerateWithVoice
         || !canGenerateWithPerson || variant.available === false) return;
     setError("");
     setDismissedFailedJobId("");
@@ -581,9 +837,14 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     payload.append("version", String(version));
     payload.append("scheme", scheme.id);
     payload.append("variant", variant.id);
+    payload.append("aspect_ratio", "16:9");
+    const supportsClientTimeline = scheme.id === "flat" || scheme.id === "markmap" || scheme.id === "lanshu";
+    if (supportsClientTimeline) {
+      payload.append("render_mode", cloudOnlyRender ? "cloud_only" : "auto");
+    }
+    const supportsRefinedDirector = scheme.id === "lanshu";
     if (!isFramevideo) {
-      payload.append("aspect_ratio", scheme.id === "pixel" ? aspectRatio : "16:9");
-      payload.append("quality", quality);
+      payload.append("quality", supportsRefinedDirector ? quality : "ai");
     }
     if (supportsTransition && transition) payload.append("transition_person", digitalPerson);
     if (pickTransitionGender) payload.append("transition_gender", transitionGender);
@@ -592,7 +853,19 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     payload.append("cover_ratios", coverRatios.length ? coverRatios.join(",") : "none");
     if (prompt.trim()) payload.append("prompt", prompt.trim());
     if (job) payload.append("replace_job_id", job.id);
-    payload.append("voice", selectedVoice);
+    payload.append("voice", usingCustomAudio ? "custom_audio" : selectedVoice);
+    if (scheme.id === "markmap") {
+      payload.append("markmap_style", markmapStyle);
+      payload.append("markmap_badge_enabled", markmapBadgeEnabled ? "true" : "false");
+      if (markmapBadgeOrg.trim()) payload.append("markmap_badge_org", markmapBadgeOrg.trim());
+      if (markmapBadgeLicense.trim()) payload.append("markmap_badge_license", markmapBadgeLicense.trim());
+      if (customOutlineMd.trim()) payload.append("custom_outline_md", customOutlineMd.trim());
+    }
+    if (usingCustomAudio && customAudioFile) {
+      payload.append("custom_audio", customAudioFile);
+      if (customSrtFile) payload.append("custom_srt", customSrtFile);
+      payload.append("use_draft_script", useDraftScript ? "true" : "false");
+    }
     if (usingSavedVoice) {
       payload.append("use_saved_reference", "true");
       if (selectedVoiceRecordId) payload.append("voice_record_id", selectedVoiceRecordId);
@@ -609,6 +882,8 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       setEditing(false);
       setPrompt("");
       setAudio(undefined);
+      setCustomAudioFile(undefined);
+      setCustomSrtFile(undefined);
       setReference("");
       setAuthorized(false);
       setSelectedCovers(coverRatios);
@@ -633,22 +908,117 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     }
   }
 
+  async function cancelJob(targetId: string, confirmText: string) {
+    if (busy || !window.confirm(confirmText)) return;
+    setError("");
+    setBusy(true);
+    try {
+      const result = await post(`/assets/pixel/${targetId}/cancel`, {}) as PixelJob;
+      if (job && targetId === job.id) {
+        setJob(result);
+      } else {
+        const refreshed = await api<JobState>(query);
+        setJob(refreshed.job);
+        setPrevious(refreshed.previous);
+        setVersions(Array.isArray(refreshed.versions) ? refreshed.versions : []);
+      }
+    } catch (failure) {
+      setError(getError(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function openCalibrationPanel(target: PixelJob) {
+    setError("");
+    setEditing(false);
+    setCalibratingOpen(true);
+    setCalibrationFeedback("");
+    setCalibrationFocusTimes([]);
+    setCalibrationKeepAudio(target.can_reuse_audio !== false && target.scheme !== "framevideo");
+    setCalibrationKeepCovers(target.can_reuse_covers !== false);
+    window.requestAnimationFrame(() => {
+      calibrationInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      calibrationInputRef.current?.focus({ preventScroll: true });
+    });
+  }
+
+  function insertCurrentVideoTimestamp() {
+    const t = videoRef.current?.currentTime ?? 0;
+    const sec = Math.max(0, Math.round(t * 10) / 10);
+    const tc = `[${formatTimecodeSec(sec)}] `;
+    setCalibrationFocusTimes((prev) => {
+      if (prev.some((item) => Math.abs(item - sec) < 1.5)) return prev;
+      return [...prev, sec].slice(-8);
+    });
+    setCalibrationFeedback((prev) => {
+      const trimmed = prev.trimEnd();
+      return trimmed ? `${trimmed}\n${tc}` : tc;
+    });
+    calibrationInputRef.current?.focus();
+  }
+
+  function appendQuickCalibrationTag(tag: string) {
+    setCalibrationFeedback((prev) => {
+      if (prev.includes(tag)) return prev;
+      const sep = prev.trim() ? (prev.endsWith("\n") || prev.endsWith(" ") ? "" : "；") : "";
+      return `${prev}${sep}${tag}`;
+    });
+    calibrationInputRef.current?.focus();
+  }
+
+  async function submitCalibration(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const target = activePreview;
+    const text = calibrationFeedback.trim();
+    if (!target || busy || active) return;
+    if (text.length < 2) {
+      setError("请描述需要校准的偏差或调整要求（至少 2 个字）");
+      return;
+    }
+    setError("");
+    setDismissedFailedJobId("");
+    setBusy(true);
+    try {
+      const next = await post(`/assets/pixel/${target.id}/calibrate`, {
+        feedback: text,
+        keep_audio: calibrationKeepAudio,
+        keep_covers: calibrationKeepCovers,
+        focus_times: calibrationFocusTimes,
+      }) as PixelJob;
+      setPrevious(target);
+      setJob(next);
+      setCalibratingOpen(false);
+      setCalibrationFeedback("");
+      setCalibrationFocusTimes([]);
+      if (next.cover_ratios) {
+        setSelectedCovers(allCovers.filter(item => next.cover_ratios!.includes(item)));
+      }
+    } catch (failure) {
+      setError(getError(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function attach(overrideCovers?: Cover[]) {
-    if (!job || job.status !== "ready" || busy) return;
+    const target = activePreview ?? job;
+    if (!target || target.status !== "ready" || busy) return;
     const coversToAttach = overrideCovers ?? selectedCovers.filter(item => generatedCovers.includes(item));
     setError("");
     setBusy(true);
     try {
       const result = await run(async () => {
         try {
-          return await post(`/assets/pixel/${job.id}/attach`, { covers: coversToAttach }) as PixelJob;
+          return await post(`/assets/pixel/${target.id}/attach`, { covers: coversToAttach }) as PixelJob;
         } catch (failure) {
           setError(getError(failure));
           throw failure;
         }
       }, coversToAttach.length ? "已关联生成的视频和封面" : "已关联生成的视频");
       if (result) {
-        setJob(result);
+        if (!job || result.id === job.id) setJob(result);
+        setVersions((prev) => prev.map((item) => (item.id === result.id ? { ...item, ...result } : item)));
         if (result.status === "attached") onAttached();
       }
     } finally {
@@ -673,20 +1043,24 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
 
   const accessReady = config && job !== undefined;
   const previewReady = job?.status === "ready" || job?.status === "attached";
-  const preview = previewReady ? job : previous;
-  const generatedCovers: Cover[] = job?.cover_ratios !== undefined
-    ? allCovers.filter(item => job.cover_ratios!.includes(item))
+  const selectedVersion = previewReady && selectedVersionId
+    ? versions.find((item) => item.id === selectedVersionId)
+    : undefined;
+  const activePreview = previewReady ? (selectedVersion ?? job ?? undefined) : undefined;
+  const preview = previewReady ? activePreview : previous;
+  const generatedCovers: Cover[] = activePreview?.cover_ratios !== undefined
+    ? allCovers.filter(item => activePreview.cover_ratios!.includes(item))
     : allCovers;
   const needsAutoCover = Boolean(
-    job?.status === "ready" && generatedCovers.length > 0 && config?.image_cover_enabled
-    && job.cover_source !== "image_api" && !job.cover_error,
+    activePreview?.status === "ready" && generatedCovers.length > 0 && config?.image_cover_enabled
+    && activePreview.cover_source !== "image_api" && !activePreview.cover_error,
   );
-  const coverFailed = Boolean(job?.status === "ready" && generatedCovers.length > 0 && job.cover_error);
+  const coverFailed = Boolean(activePreview?.status === "ready" && generatedCovers.length > 0 && activePreview.cover_error);
   const effectiveCovers = selectedCovers.filter(item => generatedCovers.includes(item));
-  const attachedCovers: Cover[] = job?.covers !== undefined
-    ? allCovers.filter(item => job.covers!.includes(item))
-    : job?.cover
-      ? [job.cover]
+  const attachedCovers: Cover[] = activePreview?.covers !== undefined
+    ? allCovers.filter(item => activePreview.covers!.includes(item))
+    : activePreview?.cover
+      ? [activePreview.cover]
       : [];
 
   useEffect(() => {
@@ -819,72 +1193,88 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     </div>}
     {formVisible && config && <form ref={formRef} className="pixel-media-form" onSubmit={generate}>
       <div className="pixel-form-row">
-        <Field label="生成方案"><select value={selectedPlanKey} disabled={busy} onChange={event => {
-          const val = event.target.value;
-          if (val === "animation") {
-            if (ANIMATION_SCHEME_IDS.has(scheme.id)) return;
-            const next = animationSchemes.find(item => item.variants.some(style => style.available !== false)) ?? animationSchemes[0];
-            if (next) {
-              const nextVariant = next.variants.find(item => item.available !== false) ?? next.variants[0];
-              setSchemeId(next.id);
-              setVariantId(nextVariant.id);
-              setAspectRatio(next.default_aspect ?? (next.id === "lanshu" ? "16:9" : "9:16"));
-            }
-            return;
-          }
-          const next = schemes.find(item => item.id === val);
-          if (next) {
-            const nextVariant = next.variants.find(item => item.available !== false) ?? next.variants[0];
-            setSchemeId(next.id);
-            setVariantId(nextVariant.id);
-            setAspectRatio(next.default_aspect ?? (next.id === "lanshu" ? "16:9" : "9:16"));
-            if (next.id === "framevideo" && nextVariant.id === "agent") {
-              setDigitalPerson("public");
-            }
-          }
-        }}>
-          {animationSchemes.length > 0 && (
-            <option
-              value="animation"
-              disabled={animationSchemes.every(item => item.variants.every(style => style.available === false))}
-            >
-              动画方案
-            </option>
-          )}
-          {otherSchemes.map(item => <option value={item.id} key={item.id} disabled={item.variants.every(style => style.available === false)}>
-            {item.name}
-          </option>)}
-        </select></Field>
+        <Field label="生成方案">
+          <AdaptiveSelect
+            ariaLabel="生成方案"
+            value={selectedPlanKey}
+            disabled={busy}
+            options={[
+              ...(animationSchemes.length > 0
+                ? [
+                    {
+                      value: "animation",
+                      label: "动画方案",
+                      disabled: animationSchemes.every((item) =>
+                        item.variants.every((style) => style.available === false),
+                      ),
+                    },
+                  ]
+                : []),
+              ...otherSchemes.map((item) => ({
+                value: item.id,
+                label: item.name,
+                disabled: item.variants.every((style) => style.available === false),
+              })),
+            ]}
+            onChange={(val) => {
+              if (val === "animation") {
+                if (ANIMATION_SCHEME_IDS.has(scheme.id)) return;
+                const next =
+                  animationSchemes.find((item) =>
+                    item.variants.some((style) => style.available !== false),
+                  ) ?? animationSchemes[0];
+                if (next) {
+                  const nextVariant =
+                    next.variants.find((item) => item.available !== false) ?? next.variants[0];
+                  setSchemeId(next.id);
+                  setVariantId(nextVariant.id);
+                }
+                return;
+              }
+              const next = schemes.find((item) => item.id === val);
+              if (next) {
+                const nextVariant =
+                  next.variants.find((item) => item.available !== false) ?? next.variants[0];
+                setSchemeId(next.id);
+                setVariantId(nextVariant.id);
+                if (next.id === "framevideo") {
+                  if (nextVariant.id === "agent") setDigitalPerson("public");
+                  if (audioProvider === "custom_audio") {
+                    setAudioProvider("");
+                    setVoice("");
+                  }
+                }
+              }
+            }}
+          />
+        </Field>
         {isAnimationGroup ? (
           totalAnimationVariants > 1 ? (
             <div className="pixel-style-options">
-              <Field label="生成风格"><select value={`${scheme.id}:${variant.id}`} disabled={busy} onChange={event => {
-                const raw = event.target.value;
-                const sep = raw.indexOf(":");
-                if (sep < 0) return;
-                const nextSchemeId = raw.slice(0, sep);
-                const nextVariantId = raw.slice(sep + 1);
-                const nextSchemeObj = animationSchemes.find(item => item.id === nextSchemeId);
-                if (nextSchemeId !== scheme.id) {
-                  setSchemeId(nextSchemeId);
-                  setAspectRatio(nextSchemeObj?.default_aspect ?? (nextSchemeId === "lanshu" ? "16:9" : "9:16"));
-                }
-                setVariantId(nextVariantId);
-              }}>
-                {animationSchemes.length > 1 ? animationSchemes.map(group => (
-                  <optgroup key={group.id} label={group.name}>
-                    {group.variants.map(item => (
-                      <option key={`${group.id}:${item.id}`} value={`${group.id}:${item.id}`} disabled={item.available === false}>
-                        {item.name}{item.available === false ? "（暂不可用）" : ""}
-                      </option>
-                    ))}
-                  </optgroup>
-                )) : animationSchemes[0].variants.map(item => (
-                  <option key={`${animationSchemes[0].id}:${item.id}`} value={`${animationSchemes[0].id}:${item.id}`} disabled={item.available === false}>
-                    {item.name}{item.available === false ? "（暂不可用）" : ""}
-                  </option>
-                ))}
-              </select></Field>
+              <Field label="生成风格">
+                <AdaptiveSelect
+                  ariaLabel="生成风格"
+                  value={`${scheme.id}:${variant.id}`}
+                  disabled={busy}
+                  options={animationSchemes.flatMap((group) =>
+                    group.variants.map((item) => ({
+                      value: `${group.id}:${item.id}`,
+                      label: `${item.name}${item.available === false ? "（暂不可用）" : ""}`,
+                      disabled: item.available === false,
+                    })),
+                  )}
+                  onChange={(raw) => {
+                    const sep = raw.indexOf(":");
+                    if (sep < 0) return;
+                    const nextSchemeId = raw.slice(0, sep);
+                    const nextVariantId = raw.slice(sep + 1);
+                    if (nextSchemeId !== scheme.id) {
+                      setSchemeId(nextSchemeId);
+                    }
+                    setVariantId(nextVariantId);
+                  }}
+                />
+              </Field>
               {demoUrl && <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
                 查看 Demo
               </button>}
@@ -898,15 +1288,22 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           ) : null
         ) : activeVariants.length > 1 ? (
           <div className="pixel-style-options">
-            <Field label="生成风格"><select value={variant.id} disabled={busy} onChange={event => {
-              const nextVariant = event.target.value;
-              setVariantId(nextVariant);
-              if (scheme.id === "framevideo" && nextVariant === "agent") setDigitalPerson("public");
-            }}>
-              {activeVariants.map(item => <option value={item.id} key={item.id} disabled={item.available === false}>
-                {item.name}{item.available === false ? "（暂不可用）" : ""}
-              </option>)}
-            </select></Field>
+            <Field label="生成风格">
+              <AdaptiveSelect
+                ariaLabel="生成风格"
+                value={variant.id}
+                disabled={busy}
+                options={activeVariants.map((item) => ({
+                  value: item.id,
+                  label: `${item.name}${item.available === false ? "（暂不可用）" : ""}`,
+                  disabled: item.available === false,
+                }))}
+                onChange={(nextVariant) => {
+                  setVariantId(nextVariant);
+                  if (scheme.id === "framevideo" && nextVariant === "agent") setDigitalPerson("public");
+                }}
+              />
+            </Field>
             {demoUrl && <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
               查看 Demo
             </button>}
@@ -919,46 +1316,143 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           </div>
         ) : null}
       </div>
-      {(variant.description || scheme.id !== "pixel") && (
-        <p className="muted pixel-scheme-note">
-          {scheme.id !== "pixel" && <span className="badge" style={{ marginRight: 6 }}>画幅 {variant.aspect ?? scheme.aspect}</span>}
-          {variant.description}
-        </p>
-      )}
-      {scheme.id === "pixel" && (
-        <fieldset className="field" disabled={busy}>
-          <legend>成片画幅</legend>
-          <div className="media-mode-options">
-            <label>
-              <input type="radio" name="pixel-aspect" checked={aspectRatio === "9:16"}
-                onChange={() => setAspectRatio("9:16")} />
-              9∶16 竖屏（720×1280 · 推荐）
-            </label>
-            <label>
-              <input type="radio" name="pixel-aspect" checked={aspectRatio === "16:9"}
-                onChange={() => setAspectRatio("16:9")} />
-              16∶9 横屏（1920×1080）
-            </label>
-          </div>
-        </fieldset>
-      )}
+      <p className="muted pixel-scheme-note">
+        <span className="badge" style={{ marginRight: 6 }}>画幅 16:9</span>
+        {variant.description}
+      </p>
       {!isFramevideo && (
         <>
-          <fieldset className="field" disabled={busy}>
-            <legend>导演编排模式</legend>
-            <div className="media-mode-options">
-              <label>
-                <input type="radio" name="video-quality" checked={quality === "ai"}
-                  onChange={() => setQuality("ai")} />
-                AI 智能分镜（推荐 · 自动编排图表/节奏）
-              </label>
-              <label>
-                <input type="radio" name="video-quality" checked={quality === "refined"}
-                  onChange={() => setQuality("refined")} />
-                官方精制模式（深度编排{scheme.id === "lanshu" ? " + 逐集脚本" : ""}）
-              </label>
-            </div>
-          </fieldset>
+          {scheme.id === "markmap" && (
+            <fieldset
+              className="field"
+              disabled={busy}
+              style={{
+                padding: "10px 12px",
+                borderRadius: 10,
+                border: "1px solid #dbeafe",
+                background: "#f8fbff",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <legend style={{ fontWeight: 600, color: "#1e3a8a" }}>思维导图导演与交付设置</legend>
+              <div className="media-mode-options">
+                <label>
+                  <input
+                    type="radio"
+                    name="markmap-style"
+                    checked={markmapStyle === "clean"}
+                    onChange={() => setMarkmapStyle("clean")}
+                  />
+                  极简讲课白板（推荐 · 卡内黄荧光/红波浪/克制红圈，对标高赞样片）
+                </label>
+                <label>
+                  <input
+                    type="radio"
+                    name="markmap-style"
+                    checked={markmapStyle === "rich"}
+                    onChange={() => setMarkmapStyle("rich")}
+                  />
+                  丰富手绘批注（10 种混搭 · 含便签、大括号、箭头与序号）
+                </label>
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <label className="check-row" style={{ margin: 0 }}>
+                  <input
+                    type="checkbox"
+                    checked={markmapBadgeEnabled}
+                    onChange={(event) => setMarkmapBadgeEnabled(event.target.checked)}
+                  />
+                  左下角常驻经纪人资质名片（姓名头衔 / 所属机构 / 执业证号）
+                </label>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  style={{ fontSize: 12, padding: "4px 10px", display: "inline-flex", alignItems: "center", gap: 4 }}
+                  disabled={busy || outlinePreviewBusy}
+                  onClick={() => void previewMarkmapOutline()}
+                >
+                  {outlinePreviewBusy ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
+                  {outlinePreviewBusy ? "正在提炼导图大纲…" : customOutlineMd ? "重新提炼大纲" : "生成前预览 / 微调导图大纲"}
+                </button>
+              </div>
+              {markmapBadgeEnabled && (
+                <div className="pixel-form-row" style={{ marginTop: 2 }}>
+                  <Field label="所属机构（选填，留空仅展示姓名与头衔）">
+                    <input
+                      type="text"
+                      maxLength={28}
+                      value={markmapBadgeOrg}
+                      placeholder="例：明亚保险经纪有限公司湖南分公司"
+                      onChange={(e) => setMarkmapBadgeOrg(e.target.value)}
+                    />
+                  </Field>
+                  <Field label="执业证号（选填）">
+                    <input
+                      type="text"
+                      maxLength={36}
+                      value={markmapBadgeLicense}
+                      placeholder="例：2605004301118006..."
+                      onChange={(e) => setMarkmapBadgeLicense(e.target.value)}
+                    />
+                  </Field>
+                </div>
+              )}
+              {outlinePreviewOpen && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 2 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 12 }}>
+                    <span className="muted">
+                      {outlinePreviewMeta
+                        ? `已提炼 ${outlinePreviewMeta.chapter_count ?? 0} 章 / ${outlinePreviewMeta.node_count ?? 0} 节点${outlinePreviewMeta.two_sided ? " · 双向排版" : ""}（可直接修改后提交渲染）`
+                        : "可直接编辑下方 Markdown 大纲，提交时将优先按此结构生成思维导图与视频"}
+                    </span>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      {customOutlineMd && (
+                        <button type="button" className="text-button" onClick={() => { setCustomOutlineMd(""); setOutlinePreviewMeta(null); }}>
+                          清空改回自动提炼
+                        </button>
+                      )}
+                      <button type="button" className="text-button" onClick={() => setOutlinePreviewOpen(false)}>
+                        收起
+                      </button>
+                    </div>
+                  </div>
+                  {outlinePreviewError && <p role="alert" className="error-text" style={{ margin: 0, fontSize: 12 }}>{outlinePreviewError}</p>}
+                  <textarea
+                    rows={8}
+                    value={customOutlineMd}
+                    placeholder="# 中心主题&#10;## 章节一&#10;### 核心要点&#10;- 精炼结论（4-14字）"
+                    style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12, lineHeight: 1.5 }}
+                    onChange={(e) => setCustomOutlineMd(e.target.value)}
+                  />
+                </div>
+              )}
+              <p className="muted pixel-scheme-note" style={{ margin: 0 }}>
+                成片前检查时间轴和关键帧，配置视觉模型后还会逐帧抽检排版，完成后同步交付 MP4 成片、离线交互导图 HTML、高清全览大图 PNG 与 SRT 字幕。
+              </p>
+            </fieldset>
+          )}
+          {scheme.id === "lanshu" && (
+            <fieldset className="field" disabled={busy}>
+              <legend>导演编排模式</legend>
+              <div className="media-mode-options">
+                <label>
+                  <input type="radio" name="video-quality" checked={quality === "ai"}
+                    onChange={() => setQuality("ai")} />
+                  标准智能编排（推荐 · 省时稳定，适合日常出片）
+                </label>
+                <label>
+                  <input type="radio" name="video-quality" checked={quality === "refined"}
+                    onChange={() => setQuality("refined")} />
+                  深度定制动效（单集精修 · 多耗时约 1–2 分钟，适合重点爆款）
+                </label>
+              </div>
+              <p className="muted pixel-scheme-note" style={{ marginTop: 6, marginBottom: 0 }}>
+                说明：两种模式扣除积分相同，均由 AI 自动编排视觉节奏与图表；深度定制会额外编写本集专属动效脚本，若脚本或渲染校验未通过，将停止生成并提示原因。
+              </p>
+            </fieldset>
+          )}
           <div className="pixel-inline-flags">
             <span
               className="pill"
@@ -968,7 +1462,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                 color: config.llm_director_ready ? "#15803d" : "#b45309",
               }}
             >
-              AI 导演：{config.llm_director_ready ? "已就绪" : "未配置模型（走增强规则）"}
+              AI 导演：{config.llm_director_ready ? "按文案编排 · 已就绪" : "请先在系统设置中启用文字模型"}
             </span>
             {supportsTransition && (
               <label className="check-row" style={{ margin: 0 }}>
@@ -992,7 +1486,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           )}
           {!config.using_system_media
             && runtimeSetup?.state !== "installing"
-            && (config.lanshu_engine !== "hyperframes" || !config.pixel_word_align_ready) && (
+            && (config.lanshu_engine !== "hyperframes" || config.markmap_ready === false || config.flat_ready === false || config.jaycen_ready === false || !config.pixel_word_align_ready) && (
             <div style={{ marginBottom: 8, padding: "8px 10px", borderRadius: 8, background: "rgba(217,119,6,0.08)", border: "1px solid rgba(217,119,6,0.22)", display: "flex", flexDirection: "column", gap: 6 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                 <span style={{ fontSize: 12, color: "#92400e" }}>
@@ -1028,27 +1522,44 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       {(showsPerson || pickTransitionGender) && (
         <div className="pixel-form-row">
           {showsPerson && <Field label="数字人形象">
-            <select value={digitalPerson} disabled={busy}
-              onChange={event => {
-                const next = event.target.value as DigitalPerson;
+            <AdaptiveSelect
+              ariaLabel="数字人形象"
+              value={digitalPerson}
+              disabled={busy}
+              options={[
+                { value: "public", label: "公共数字人" },
+                {
+                  value: "self",
+                  disabled: !config.personal_avatar,
+                  label: config.personal_avatar
+                    ? `本人数字人 · ${config.personal_avatar.name}`
+                    : config.using_system_media
+                      ? "本人数字人（请先在「个人配置 → 禅境数字人」完成认证并绑定）"
+                      : "本人数字人（请先在系统设置完成认证并绑定）",
+                },
+              ]}
+              onChange={(raw) => {
+                const next = raw as DigitalPerson;
                 setDigitalPerson(next);
                 if (next !== "public") setPublicAvatar("");
-              }}>
-              <option value="public">公共数字人</option>
-              <option value="self" disabled={!config.personal_avatar}>
-                {config.personal_avatar
-                  ? `本人数字人 · ${config.personal_avatar.name}`
-                  : config.using_system_media
-                    ? "本人数字人（请先在「个人配置 → 禅境数字人」完成认证并绑定）"
-                    : "本人数字人（请先在系统设置完成认证并绑定）"}
-              </option>
-            </select>
+              }}
+            />
           </Field>}
-          {pickTransitionGender && <Field label="公共数字人形象性别"><select value={transitionGender} disabled={busy}
-            onChange={event => { setTransitionGender(event.target.value as Gender); setPublicAvatar(""); }}>
-            <option value="male">男性形象</option>
-            <option value="female">女性形象</option>
-          </select></Field>}
+          {pickTransitionGender && <Field label="公共数字人形象性别">
+            <AdaptiveSelect
+              ariaLabel="公共数字人形象性别"
+              value={transitionGender}
+              disabled={busy}
+              options={[
+                { value: "male", label: "男性形象" },
+                { value: "female", label: "女性形象" },
+              ]}
+              onChange={(raw) => {
+                setTransitionGender(raw as Gender);
+                setPublicAvatar("");
+              }}
+            />
+          </Field>}
         </div>
       )}
       <div className="pixel-audio-grid">
@@ -1089,23 +1600,104 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
               />
               禅境音频{!chanjingAudioAvailable ? "（未开通）" : ""}
             </label>
+            {!isFramevideo && (
+              <label>
+                <input
+                  type="radio"
+                  name="audio-provider"
+                  value="custom_audio"
+                  checked={audioProvider === "custom_audio"}
+                  onChange={() => {
+                    setAudioProvider("custom_audio");
+                    setVoice("custom_audio");
+                    setAudio(undefined);
+                    setAuthorized(false);
+                    clearVoiceRelatedErrors();
+                  }}
+                />
+                自录配音（MP3 + 可选 SRT）
+              </label>
+            )}
           </div>
           {!audioProvider && (
             <p className="muted" style={{ margin: "6px 0 0", fontSize: 12 }}>
-              请先选择使用 <strong>MiniMax 音频</strong> 或 <strong>禅境音频</strong>，再选择具体视频配音。
+              请先选择使用 <strong>MiniMax 音频</strong>、<strong>禅境音频</strong>{!isFramevideo ? <> 或 <strong>自录配音（MP3/SRT）</strong></> : null}，再配置具体配音。
             </p>
           )}
         </fieldset>
 
+        {audioProvider === "custom_audio" && !isFramevideo && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="pixel-form-row">
+              <Field label="上传真人配音（MP3 / WAV / M4A，必填）">
+                <input
+                  type="file"
+                  accept=".mp3,.wav,.m4a,.aac,.flac"
+                  disabled={busy}
+                  onChange={(event) => {
+                    clearVoiceRelatedErrors();
+                    setCustomAudioFile(event.target.files?.[0]);
+                  }}
+                />
+              </Field>
+              <Field label="上传配套字幕（.srt，可选）">
+                <input
+                  type="file"
+                  accept=".srt"
+                  disabled={busy}
+                  onChange={(event) => {
+                    clearVoiceRelatedErrors();
+                    setCustomSrtFile(event.target.files?.[0]);
+                  }}
+                />
+              </Field>
+            </div>
+            {customAudioPreviewUrl && (
+              <div className="pixel-voice-sample">
+                <span className="muted">试听已选真人配音 · {customAudioFile?.name}</span>
+                <audio key={customAudioPreviewUrl} controls preload="metadata" src={customAudioPreviewUrl} />
+              </div>
+            )}
+            <label className="check-row" style={{ margin: 0 }}>
+              <input
+                type="checkbox"
+                checked={useDraftScript}
+                disabled={busy}
+                onChange={(event) => setUseDraftScript(event.target.checked)}
+              />
+              优先以当前审批稿件作为基准文案传入（已传 SRT 时保留原时间码并按稿件校准错字与导图数字；未传 SRT 时直接由 Whisper 对齐稿件自动生成精准字幕）
+            </label>
+          </div>
+        )}
+
         {audioProvider === "minimax" && (
           <Field label="选择 MiniMax 视频音频">
-            <select
-              data-testid="audio-voice-selector"
+            <AdaptiveSelect
+              ariaLabel="选择 MiniMax 视频音频"
+              testId="audio-voice-selector"
               value={minimaxSelectValue}
               disabled={busy || !minimaxAvailable}
-              aria-describedby={isFramevideo ? "pixel-framevideo-notice" : undefined}
-              onChange={event => {
-                const raw = event.target.value;
+              ariaDescribedBy={isFramevideo ? "pixel-framevideo-notice" : undefined}
+              options={[
+                { value: "", label: "请选择具体视频音频…" },
+                { value: "male", label: "默认男声" },
+                { value: "female", label: "默认女声" },
+                ...(config.minimax_voice_configured
+                  ? config.minimax_voices?.length
+                    ? config.minimax_voices.map((item) => ({
+                        value: `minimax:${item.id}`,
+                        label: `我的克隆声音 · ${item.voice_name}${item.is_default ? "（默认）" : ""}`,
+                      }))
+                    : [
+                        {
+                          value: "minimax:__default__",
+                          label: `我的克隆声音 · ${config.minimax_voice_name || "个人音色"}`,
+                        },
+                      ]
+                  : []),
+                { value: "minimax:upload", label: "临时上传参考音频克隆" },
+              ]}
+              onChange={(raw) => {
                 clearVoiceRelatedErrors();
                 setAudio(undefined);
                 setAuthorized(false);
@@ -1131,65 +1723,49 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                   if (recId && recId !== "__default__") setSelectedVoiceRecordId(recId);
                 }
               }}
-            >
-              <option value="">请选择具体视频音频…</option>
-              <option value="male">默认男声</option>
-              <option value="female">默认女声</option>
-              {config.minimax_voice_configured && (config.minimax_voices?.length ? (
-                config.minimax_voices.map((item) => (
-                  <option key={item.id} value={`minimax:${item.id}`}>
-                    我的克隆声音 · {item.voice_name}{item.is_default ? "（默认）" : ""}
-                  </option>
-                ))
-              ) : (
-                <option value="minimax:__default__">
-                  我的克隆声音 · {config.minimax_voice_name || "个人音色"}
-                </option>
-              ))}
-              <option value="minimax:upload">临时上传参考音频克隆</option>
-            </select>
+            />
           </Field>
         )}
 
         {audioProvider === "chanjing" && (
           <Field label="选择禅境视频音频">
-            <select
-              data-testid="audio-voice-selector"
+            <AdaptiveSelect
+              ariaLabel="选择禅境视频音频"
+              testId="audio-voice-selector"
               value={usingChanjingAudio ? selectedVoice : ""}
               disabled={busy || !chanjingAudioAvailable}
-              aria-describedby={isFramevideo ? "pixel-framevideo-notice" : undefined}
-              onChange={event => {
-                const raw = event.target.value as Voice | "";
+              ariaDescribedBy={isFramevideo ? "pixel-framevideo-notice" : undefined}
+              options={[
+                { value: "", label: "请选择具体视频音频…" },
+                config.chanjing_audio_voice_id
+                  ? {
+                      value: "chanjing",
+                      disabled: !isFramevideo && config.chanjing_audio_voice_source === 1,
+                      label: `${config.chanjing_audio_voice_bound ? "已绑定个人声音" : "默认音色"} · ${config.chanjing_audio_voice_name || config.chanjing_audio_voice_id}${
+                        !isFramevideo && config.chanjing_audio_voice_source === 1
+                          ? "（主站音色仅支持数字人口播，动画方案请改选公共音色或克隆 OpenAPI 音色）"
+                          : ""
+                      }`,
+                    }
+                  : { value: "chanjing", label: "禅境音频 · 自动匹配中文公共音色" },
+                { value: "chanjing_male", label: "禅境公共男声" },
+                { value: "chanjing_female", label: "禅境公共女声" },
+              ]}
+              onChange={(raw) => {
+                const next = raw as Voice | "";
                 clearVoiceRelatedErrors();
-                if (!raw) {
+                if (!next) {
                   setVoice("");
                   return;
                 }
-                if (raw === "chanjing_male" || raw === "chanjing_female") {
-                  const nextGender: Gender = raw === "chanjing_female" ? "female" : "male";
+                if (next === "chanjing_male" || next === "chanjing_female") {
+                  const nextGender: Gender = next === "chanjing_female" ? "female" : "male";
                   if (nextGender !== avatarGender) setPublicAvatar("");
                   setTransitionGender(nextGender);
                 }
-                setVoice(raw);
+                setVoice(next);
               }}
-            >
-              <option value="">请选择具体视频音频…</option>
-              {config.chanjing_audio_voice_id ? (
-                <option
-                  value="chanjing"
-                  disabled={!isFramevideo && config.chanjing_audio_voice_source === 1}
-                >
-                  {config.chanjing_audio_voice_bound ? "已绑定个人声音" : "默认音色"} · {config.chanjing_audio_voice_name || config.chanjing_audio_voice_id}
-                  {!isFramevideo && config.chanjing_audio_voice_source === 1
-                    ? "（主站音色仅支持数字人口播，动画方案请改选公共音色或克隆 OpenAPI 音色）"
-                    : ""}
-                </option>
-              ) : (
-                <option value="chanjing">禅境音频 · 自动匹配中文公共音色</option>
-              )}
-              <option value="chanjing_male">禅境公共男声</option>
-              <option value="chanjing_female">禅境公共女声</option>
-            </select>
+            />
           </Field>
         )}
       </div>
@@ -1198,7 +1774,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           {activeErrorText}
         </p>
       )}
-      {!activeErrorText && audioProvider && config.audio_warnings?.[audioProvider] && (
+      {!activeErrorText && (audioProvider === "minimax" || audioProvider === "chanjing") && config.audio_warnings?.[audioProvider] && (
         <div
           role="status"
           data-testid="voice-preflight-warning"
@@ -1255,7 +1831,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             <div className="pixel-voice-sample" data-testid="audio-audition-section">
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", width: "100%" }}>
                 <span className="muted">试听禅境音频 · {activeChanjingPreviewName}</span>
-                {!activeChanjingPreviewUrl && (
+                {!rawChanjingPreviewUrl ? (
                   <button
                     type="button"
                     disabled={busy || chanjingAuditionBusy}
@@ -1264,15 +1840,28 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                     {chanjingAuditionBusy ? <Loader2 size={14} className="spin" /> : <Volume2 size={14} />}
                     {chanjingAuditionBusy ? "正在获取试听…" : "试听禅境音频"}
                   </button>
-                )}
+                ) : chanjingAuditionError ? (
+                  <button
+                    type="button"
+                    disabled={busy || chanjingAuditionBusy}
+                    onClick={() => {
+                      setChanjingAuditionError("");
+                      setChanjingPreviewRetryNonce((n) => n + 1);
+                    }}
+                  >
+                    <RefreshCw size={13} /> 重新加载试听
+                  </button>
+                ) : null}
               </div>
-              {activeChanjingPreviewUrl && (
-                <audio
-                  key={activeChanjingPreviewUrl}
-                  aria-label={`试听禅境音频：${activeChanjingPreviewName}`}
-                  controls
-                  preload="none"
-                  src={activeChanjingPreviewUrl}
+              {rawChanjingPreviewUrl && (
+                <ChanjingAudioPlayer
+                  key={`${rawChanjingPreviewUrl}-${chanjingPreviewRetryNonce}`}
+                  url={rawChanjingPreviewUrl}
+                  voiceId={selectedVoice === "chanjing" ? config?.chanjing_audio_voice_id : undefined}
+                  voiceSource={selectedVoice === "chanjing" ? config?.chanjing_audio_voice_source : undefined}
+                  ariaLabel={`试听禅境音频：${activeChanjingPreviewName}`}
+                  onReady={() => setChanjingAuditionError("")}
+                  onError={(msg) => setChanjingAuditionError(msg)}
                 />
               )}
               {chanjingAuditionError && (
@@ -1284,7 +1873,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       )}
       {sample && <div className="pixel-voice-sample" data-testid="audio-audition-section">
         <span className="muted">{sample.label}</span>
-        <audio key={sample.url} aria-label={sample.label} controls preload="none" src={sample.url} />
+        <audio key={sample.url} aria-label={sample.label} controls preload="metadata" src={sample.url} />
       </div>}
       {showPublicAvatars && <fieldset className="field" disabled={busy}>
         <legend>选择公共数字人形象</legend>
@@ -1375,6 +1964,11 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             </label>
           ))}
         </div>
+        {coverRatios.length > 0 && (
+          <p className="muted pixel-scheme-note" style={{ marginTop: 6, marginBottom: 0 }}>
+            封面视觉将严格按当前所选视频风格（{variant.name}）同步生成。
+          </p>
+        )}
       </fieldset>
       {isFramevideo && <p id="pixel-framevideo-notice" className="muted">
         提交后，当前稿件将由所选音频服务合成配音并驱动数字人生成视频，可能消耗数字人时长额度。
@@ -1390,13 +1984,42 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             : "可直接描述镜头、图表、对比、重点词、节奏或配色要求，也支持「关闭配乐、暖色、冷色、大字幕、封面文案：…」。"}
         </p>
       </>}
+      {["flat", "markmap", "lanshu"].includes(scheme.id) && config.client_timeline_node?.online && (
+        <div
+          style={{
+            padding: "8px 12px",
+            borderRadius: 8,
+            border: "1px solid #bbf7d0",
+            background: "#f0fdf4",
+            fontSize: 12,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <span style={{ color: "#166534", fontWeight: 500 }}>
+            ⚡ 本机执行端「{config.client_timeline_node.node_name}」在线：将优先利用客户端本地算力加速渲染（离线自动回落云端）
+          </span>
+          <label className="check-row" style={{ margin: 0, color: "#166534" }}>
+            <input
+              type="checkbox"
+              checked={cloudOnlyRender}
+              disabled={busy}
+              onChange={(event) => setCloudOnlyRender(event.target.checked)}
+            />
+            本次仅使用云端渲染
+          </label>
+        </div>
+      )}
       <div className="pixel-media-actions">
         {editing && <button type="button" disabled={busy} onClick={() => {
           setEditing(false);
           setPrompt("");
         }}>取消</button>}
         <button className="primary" type="submit"
-          disabled={busy || !canGenerateWithVoice || !canGenerateWithPerson || variant.available === false}>
+          disabled={busy || needsDirector || !canGenerateWithVoice || !canGenerateWithPerson || variant.available === false}>
           {busy ? "正在提交…" : job ? "提交重新生成" : coverRatios.length ? "生成视频和封面" : "生成视频"}
         </button>
       </div>
@@ -1408,8 +2031,12 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     />}
     {job && progressStage && (() => {
       const percent = Math.max(0, Math.min(100, Math.round(job.progress ?? 0)));
+      const blocker = job.status === "queued" ? job.queue_blocker : null;
       const laneHint = job.status === "queued" && typeof job.queue_position === "number"
-        ? `${job.queue_lane === "cloud" ? `云端数字人通道（${job.queue_capacity ?? 5} 并发）` : "本机渲染通道"} · 当前排第 ${job.queue_position} 位${typeof job.queue_running === "number" && job.queue_running > 0 ? `（${job.queue_running} 个任务执行中）` : ""}`
+        ? `${job.queue_lane === "cloud" ? `云端数字人通道（${job.queue_capacity ?? 5} 并发）` : "本机渲染通道（同一时间渲染 1 个任务）"} · 排队第 ${job.queue_position} 位${typeof job.queue_running === "number" && job.queue_running > 0 ? ` · ${job.queue_running} 个任务渲染中` : ""}`
+        : "";
+      const blockerOwner = blocker && (blocker.owner_name || blocker.title)
+        ? `占用任务：${blocker.owner_name || "未知用户"}${blocker.title ? `「${blocker.title}」` : ""} · ${Math.round(blocker.progress ?? 0)}%${blocker.detail ? ` · ${blocker.detail}` : ""}`
         : "";
       return <div className="pixel-media-progress">
         <div className="pixel-media-progress-head">
@@ -1418,25 +2045,429 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         </div>
         <progress max={100} value={percent} aria-label="视频生成进度" aria-valuetext={`${progressStage} ${percent}%`} />
         {laneHint && <p className="muted" style={{ marginTop: 6, fontSize: 12 }}>{laneHint}</p>}
+        {blockerOwner && <p className="muted" style={{ marginTop: 4, fontSize: 12 }}>{blockerOwner}</p>}
+        {(job.can_cancel || (blocker && job.queue_can_cancel_blocker && !blocker.mine)) && <div className="button-row" style={{ marginTop: 8, justifyContent: "flex-end" }}>
+          {blocker && job.queue_can_cancel_blocker && !blocker.mine && <button type="button" className="danger" disabled={busy}
+            onClick={() => void cancelJob(blocker.id, `确定终止正在占用渲染通道的任务${blocker.title ? `「${blocker.title}」` : ""}吗？对方需要重新提交生成。`)}>
+            终止占用任务
+          </button>}
+          {job.can_cancel && !job.cancel_requested && <button type="button" disabled={busy}
+            onClick={() => void cancelJob(job.id, job.status === "queued" ? "确定取消排队吗？" : "确定终止当前生成任务吗？已生成的进度不会保留。")}>
+            {job.status === "queued" ? "取消排队" : "终止任务"}
+          </button>}
+        </div>}
       </div>;
     })()}
     {preview && <div className="pixel-media-result">
-      {!previewReady && <p className="muted">上一版预览</p>}
-      <video key={preview.id} controls playsInline preload="metadata" aria-label="视频预览" src={`/api/assets/pixel/${preview.id}/video`} />
-      {previewReady && job && <>
+      {!previewReady && <p className="muted">
+        {job?.calibration_of ? `校准参考视频（上一版 · 第 ${Math.max(1, (job.calibration_round ?? 1))} 轮校准进行中）` : "上一版预览"}
+      </p>}
+      {previewReady && versions.length > 1 && (
+        <div className="video-version-bar" role="tablist" aria-label="生成版本切换">
+          <span className="video-version-label"><Film size={13} /> 版本对比</span>
+          <div className="video-version-pills">
+            {versions.map((ver, idx) => {
+              const vNo = ver.version_index ?? idx + 1;
+              const isSelected = activePreview?.id === ver.id;
+              const round = ver.calibration_round ?? 0;
+              return (
+                <button
+                  key={ver.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  className={`video-version-pill${isSelected ? " active" : ""}`}
+                  onClick={() => {
+                    setSelectedVersionId(ver.id);
+                    setDiagnosisExpanded(false);
+                    const ratios = ver.cover_ratios !== undefined
+                      ? allCovers.filter((c) => ver.cover_ratios!.includes(c))
+                      : allCovers;
+                    setSelectedCovers(
+                      ver.covers !== undefined
+                        ? allCovers.filter((c) => ver.covers!.includes(c))
+                        : ver.cover ? [ver.cover] : ratios,
+                    );
+                  }}
+                >
+                  <span>{round > 0 ? `第 ${vNo} 版 · 校准${round}` : `第 ${vNo} 版 · 初版`}</span>
+                  {ver.status === "attached" && <em className="video-version-tag">已关联</em>}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      {preview.director_mode && (
+        <p className="muted" style={{ margin: "0 0 6px", fontSize: 12 }}>
+          {preview.director_mode.startsWith("rule_") ? "历史版本 · 规则分镜"
+            : preview.director_mode.endsWith("storyboard") && preview.director_mode.startsWith("ai_")
+              ? "AI 分镜" : "历史版本 · 分镜来源未确认"}
+          {preview.beats_source === "ai_custom_beats" ? " · 专属动效"
+            : preview.beats_source === "performed_beats_fallback" ? " · 曾回退标准动效" : ""}
+          {preview.render_engine ? " · " + preview.render_engine : ""}
+        </p>
+      )}
+      {preview.learning && previewReady && (
+        <div className="muted" style={{ marginBottom: 10, fontSize: 13 }}>
+          本次参考 {preview.learning.references} 个已采用版本，复用动作或组件 {preview.learning.reused} 次，保存 {preview.learning.tracks} 条独立轨迹、{preview.learning.components ?? 0} 个多部件组件。
+          {preview.learning.disabled ? "此版已退出学习。" : preview.status === "attached" ? "本人其他稿件可参考此版。" : "关联后仅供本人其他稿件参考。"}
+          <button type="button" disabled={busy} onClick={async () => {
+            setBusy(true);
+            try {
+              const result = await post(`/assets/pixel/${preview.id}/learning?enabled=${!!preview.learning?.disabled}`, {}) as PixelJob;
+              setJob(old => old?.id === result.id ? { ...old, ...result } : old);
+              setVersions(old => old.map(v => v.id === result.id ? { ...v, ...result } : v));
+            } catch (failure) {
+              setError(getError(failure));
+            } finally { setBusy(false); }
+          }}>{preview.learning.disabled ? "恢复此版学习" : "排除此版学习"}</button>
+        </div>
+      )}
+      {preview.director_brief && (
+        <details key={preview.id} style={{ marginBottom: 10, fontSize: 13, lineHeight: 1.65 }}>
+          <summary style={{ cursor: "pointer" }}>查看文案理解与分镜设计</summary>
+          <div><strong>要回答的问题：</strong>{preview.director_brief.question}</div>
+          <div><strong>核心观点：</strong>{preview.director_brief.point}</div>
+          <div><strong>画面主线：</strong>{preview.director_brief.thread}</div>
+        </details>
+      )}
+      {preview.render_node_name && (
+        <p className="muted" style={{ margin: "0 0 6px", fontSize: 12, color: "#166534" }}>
+          ⚡ 由厚客户端「{preview.render_node_name}」本机加速渲染
+          {typeof preview.render_metrics?.elapsed_sec === "number" ? ` · 端侧耗时 ${preview.render_metrics.elapsed_sec}s` : ""}
+          {typeof preview.render_metrics?.avg_fps === "number" ? `（${preview.render_metrics.avg_fps} fps）` : ""}
+        </p>
+      )}
+      <video
+        ref={videoRef}
+        key={preview.id}
+        controls
+        playsInline
+        preload="metadata"
+        aria-label="视频预览"
+        src={`/api/assets/pixel/${preview.id}/video`}
+        onLoadedMetadata={(event) => {
+          const el = event.currentTarget;
+          if (Number.isFinite(el.duration) && el.duration > 0) {
+            setCalibrationDuration(el.duration);
+            if (el.paused && el.currentTime < 0.05 && el.duration > 1) {
+              try { el.currentTime = 0.5; } catch { /* ignore */ }
+            }
+          }
+        }}
+      />
+      {previewReady && activePreview?.scheme === "markmap" && (activePreview.markmap_deliverables || activePreview.markmap_qa) && (
+        <div
+          style={{
+            marginTop: 10,
+            padding: "10px 12px",
+            borderRadius: 10,
+            border: "1px solid #dbeafe",
+            background: "#f8fbff",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+            fontSize: 12.5,
+          }}
+        >
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+            <strong style={{ color: "#1e3a8a", display: "inline-flex", alignItems: "center", gap: 4 }}>
+              <CheckCircle2 size={14} color="#16a34a" /> 思维导图交付成果与质检
+            </strong>
+            <span className="pill" style={{ fontSize: 11.5, background: "rgba(22,163,74,0.12)", color: "#15803d" }}>
+              {activePreview.markmap_qa?.timeline_warnings == null ? "暂无时间轴报告" : "时间轴警告数：" + activePreview.markmap_qa.timeline_warnings}
+            </span>
+            {(activePreview.markmap_qa?.preview_frame_count ?? 0) > 0 && (
+              <span className="pill" style={{ fontSize: 11.5, background: "rgba(37,99,235,0.1)", color: "#1d4ed8" }}>
+                已抽帧质检 {activePreview.markmap_qa!.preview_frame_count} 帧
+                {activePreview.markmap_qa?.vlm_qa_used
+                  ? (activePreview.markmap_qa.vlm_qa_passed
+                      ? (activePreview.markmap_qa.auto_repaired ? " · 返修后审片通过" : " · 视觉审片通过")
+                      : " · 视觉审片未通过")
+                  : " · 仅程序检查"}
+              </span>
+            )}
+            {activePreview.markmap_qa?.timing_source && (
+              <span className="pill" style={{ fontSize: 11.5, background: "rgba(15,23,42,0.06)", color: "#334155" }}>
+                {activePreview.markmap_qa.timing_source === "custom_srt_draft_refined"
+                  ? "真人 SRT + 稿件校准"
+                  : activePreview.markmap_qa.timing_source === "custom_srt"
+                    ? "真人 SRT 时间轴"
+                    : activePreview.markmap_qa.timing_source === "custom_audio_whisper_draft_aligned"
+                      ? "自录音频 + Whisper 稿件对齐"
+                      : activePreview.markmap_qa.timing_source === "offline_word_alignment"
+                        ? `Whisper 词级对齐${typeof activePreview.markmap_qa.alignment_match_ratio === "number" ? `（${Math.round(activePreview.markmap_qa.alignment_match_ratio * 100)}%）` : ""}`
+                        : "分段估算时间轴"}
+              </span>
+            )}
+          </div>
+          {activePreview.markmap_qa?.vlm_qa_summary && (
+            <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+              审片结论：{activePreview.markmap_qa.vlm_qa_summary}
+            </p>
+          )}
+          {activePreview.markmap_qa?.alignment_warning && (
+            <p style={{ margin: 0, fontSize: 12, color: "#b45309" }}>
+              对齐提示：{activePreview.markmap_qa.alignment_warning}
+            </p>
+          )}
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            {activePreview.markmap_deliverables?.mindmap_html && (
+              <>
+                <a
+                  href={`/api/assets/pixel/${activePreview.id}/mindmap_html`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="secondary-button"
+                  style={{ fontSize: 12, padding: "4px 10px", textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+                >
+                  <ExternalLink size={13} /> 在线查看交互导图
+                </a>
+                <a
+                  href={`/api/assets/pixel/${activePreview.id}/mindmap_html?download=1`}
+                  className="secondary-button"
+                  style={{ fontSize: 12, padding: "4px 10px", textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+                >
+                  <Download size={13} /> 下载导图 HTML
+                </a>
+              </>
+            )}
+            {activePreview.markmap_deliverables?.mindmap_overview && (
+              <>
+                <a
+                  href={`/api/assets/pixel/${activePreview.id}/mindmap_overview`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="secondary-button"
+                  style={{ fontSize: 12, padding: "4px 10px", textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+                >
+                  <ExternalLink size={13} /> 查看全览大图
+                </a>
+                <a
+                  href={`/api/assets/pixel/${activePreview.id}/mindmap_overview?download=1`}
+                  className="secondary-button"
+                  style={{ fontSize: 12, padding: "4px 10px", textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+                >
+                  <Download size={13} /> 下载导图 PNG
+                </a>
+              </>
+            )}
+            {activePreview.markmap_deliverables?.narration_srt && (
+              <a
+                href={`/api/assets/pixel/${activePreview.id}/narration_srt?download=1`}
+                className="secondary-button"
+                style={{ fontSize: 12, padding: "4px 10px", textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+              >
+                <FileText size={13} /> 下载字幕 SRT
+              </a>
+            )}
+            {activePreview.markmap_deliverables?.markmap_outline && (
+              <a
+                href={`/api/assets/pixel/${activePreview.id}/markmap_outline?download=1`}
+                className="secondary-button"
+                style={{ fontSize: 12, padding: "4px 10px", textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+              >
+                <FileText size={13} /> 下载大纲 MD
+              </a>
+            )}
+          </div>
+        </div>
+      )}
+      {previewReady && activePreview?.calibration_diagnosis?.summary && (
+        <div className="video-calibration-diagnosis">
+          <div className="video-calibration-diagnosis-head">
+            <span className="video-calibration-badge">
+              第 {activePreview.calibration_round ?? activePreview.calibration_diagnosis.round ?? 1} 轮校准记录
+            </span>
+            {activePreview.calibration_diagnosis.vision_used ? (
+              <span className="video-calibration-meta">
+                已附带原视频抽帧 {activePreview.calibration_diagnosis.frame_count ?? 0} 帧审片
+                {activePreview.calibration_diagnosis.model ? `（${activePreview.calibration_diagnosis.model}）` : ""}
+              </span>
+            ) : (
+              <span
+                className="video-calibration-meta"
+                style={{ background: "#fef3c7", color: "#92400e", borderColor: "#fcd34d" }}
+              >
+                未连通视觉审片（仅文本/规则校准）
+              </span>
+            )}
+            {activePreview.reuse_audio && <span className="video-calibration-meta">复用原配音</span>}
+            {activePreview.reused_covers && <span className="video-calibration-meta">复用原封面</span>}
+            {(activePreview.calibration_diagnosis.issues?.length ?? 0) > 0 && (
+              <button
+                type="button"
+                className="text-button"
+                style={{ marginLeft: "auto", fontSize: 12 }}
+                onClick={() => setDiagnosisExpanded((v) => !v)}
+              >
+                {diagnosisExpanded ? "收起校准明细" : `查看校准明细（${activePreview.calibration_diagnosis.issues!.length}项）`}
+              </button>
+            )}
+          </div>
+          <p className="video-calibration-diagnosis-summary">{activePreview.calibration_diagnosis.summary}</p>
+          {activePreview.calibration_diagnosis.vision_warning && (
+            <p className="video-calibration-diagnosis-feedback" style={{ color: "#92400e" }}>
+              提示：{activePreview.calibration_diagnosis.vision_warning}
+            </p>
+          )}
+          {activePreview.calibration_feedback && (
+            <p className="video-calibration-diagnosis-feedback">本轮调整要求：{activePreview.calibration_feedback}</p>
+          )}
+          {diagnosisExpanded && (activePreview.calibration_diagnosis.issues?.length ?? 0) > 0 && (
+            <ul className="video-calibration-issue-list">
+              {activePreview.calibration_diagnosis.issues!.map((issue, idx) => {
+                const jumpSec = parseTimecodeToSec(issue.timecode);
+                return (
+                  <li key={`${issue.timecode || "all"}-${idx}`}>
+                    {jumpSec !== null ? (
+                      <button
+                        type="button"
+                        className="video-timecode-chip"
+                        title="点击跳转到该时间点核查"
+                        onClick={() => {
+                          if (videoRef.current) {
+                            videoRef.current.currentTime = jumpSec;
+                            void videoRef.current.play().catch(() => {});
+                          }
+                        }}
+                      >
+                        {issue.timecode}
+                      </button>
+                    ) : (
+                      <span className="video-timecode-chip is-static">{issue.timecode || "全片"}</span>
+                    )}
+                    <span className="video-issue-type">{issue.type || "调整"}</span>
+                    <span className="video-issue-text">
+                      {issue.problem}{issue.fix ? ` → ${issue.fix}` : ""}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      )}
+      {previewReady && activePreview && calibratingOpen && (
+        <form className="video-calibration-panel" onSubmit={submitCalibration}>
+          <div className="video-calibration-panel-head">
+            <div>
+              <strong>
+                <SlidersHorizontal size={14} /> 视频校准（第 {(activePreview.calibration_round ?? 0) + 1} 轮）
+              </strong>
+              <p className="muted" style={{ margin: "2px 0 0", fontSize: 12 }}>
+                预览不满意可直接循环微调，系统会自动附带当前视频关键帧与分镜进行定向修正，直到满意后再关联。
+              </p>
+            </div>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="收起校准面板"
+              disabled={busy}
+              onClick={() => setCalibratingOpen(false)}
+            >
+              <X size={16} />
+            </button>
+          </div>
+          <div className="video-calibration-attachment">
+            <Paperclip size={14} />
+            <span>
+              已自动附带当前预览视频作为校准附件
+              {activePreview.version_index ? `（第 ${activePreview.version_index} 版` : "（当前版本"}
+              {calibrationDuration > 0 ? ` · ${formatTimecodeSec(calibrationDuration)}` : ""}）
+            </span>
+          </div>
+          <div className="video-calibration-tools">
+            <button
+              type="button"
+              className="video-mark-time-btn"
+              disabled={busy}
+              onClick={insertCurrentVideoTimestamp}
+            >
+              <Clock size={13} /> + 标记当前播放时间点
+            </button>
+            <div className="video-calibration-chips">
+              {CALIBRATION_QUICK_TAGS.map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  className="video-quick-chip"
+                  disabled={busy}
+                  onClick={() => appendQuickCalibrationTag(tag)}
+                >
+                  + {tag}
+                </button>
+              ))}
+            </div>
+          </div>
+          <Field label="校准调整提示词（可结合时间点说明画面内容偏差、进度节奏或视觉修改要求）">
+            <textarea
+              ref={calibrationInputRef}
+              rows={3}
+              maxLength={1200}
+              required
+              disabled={busy}
+              value={calibrationFeedback}
+              onChange={(event) => setCalibrationFeedback(event.target.value)}
+              placeholder="例如：[00:45] 处口播讲的是四笔收入，画面只显示了一项请改成三栏资金对比；[01:30] 之后画面停留太久，请加快舞台切换并与口播同步。"
+            />
+          </Field>
+          <div className="video-calibration-options">
+            {activePreview.scheme !== "framevideo" && (
+              activePreview.can_reuse_audio !== false ? (
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={calibrationKeepAudio}
+                    disabled={busy}
+                    onChange={(event) => setCalibrationKeepAudio(event.target.checked)}
+                  />
+                  保留当前配音与字幕时间轴（跳过重新配音，仅校准分镜与画面，更快且不重复扣配音额度）
+                </label>
+              ) : (
+                <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+                  该历史版本未保留原配音轨，提交校准后将附带原视频重新生成配音与校准分镜。
+                </p>
+              )
+            )}
+            {activePreview.can_reuse_covers && (
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={calibrationKeepCovers}
+                  disabled={busy}
+                  onChange={(event) => setCalibrationKeepCovers(event.target.checked)}
+                />
+                保留当前已生成封面（不重复消耗生图额度）
+              </label>
+            )}
+          </div>
+          <div className="video-calibration-panel-actions">
+            <button type="button" disabled={busy} onClick={() => setCalibratingOpen(false)}>取消</button>
+            <button type="submit" className="primary" disabled={busy || calibrationFeedback.trim().length < 2}>
+              {busy ? "正在提交校准…" : `附带当前视频 · 提交第 ${(activePreview.calibration_round ?? 0) + 1} 轮校准`}
+            </button>
+          </div>
+        </form>
+      )}
+      {previewReady && activePreview && <>
         {needsAutoCover ? (
           <p role="status" className="muted">正在自动生成高清封面…</p>
         ) : coverFailed ? (
-          <p role="alert" className="error-text">{job.cover_error}</p>
+          <p role="alert" className="error-text">{activePreview.cover_error}</p>
         ) : generatedCovers.length > 0 ? (
-          <fieldset className="field" disabled={busy || job.status === "attached"}>
+          <fieldset className="field" disabled={busy || activePreview.status === "attached"}>
             <legend>选择发布封面（可多选，也可不选）</legend>
             <div className="pixel-cover-options">
               {generatedCovers.map(option => <label key={option}>
-                <img src={`/api/assets/pixel/${job.id}/${option}`} alt={coverLabels[option]} />
+                <img
+                  src={`/api/assets/pixel/${activePreview.id}/${option}${activePreview.updated_at || activePreview.created_at ? `?v=${encodeURIComponent(activePreview.updated_at || activePreview.created_at || "")}` : ""}`}
+                  alt={coverLabels[option]}
+                />
                 <span>
                   <input type="checkbox" aria-label={coverLabels[option]}
-                    checked={(job.status === "attached" ? attachedCovers : effectiveCovers).includes(option)}
+                    checked={(activePreview.status === "attached" ? attachedCovers : effectiveCovers).includes(option)}
                     onChange={event => setSelectedCovers(prev => toggleCover(prev, option, event.target.checked))} />
                   {coverLabels[option]}
                 </span>
@@ -1446,24 +2477,38 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         ) : (
           <p className="muted">本次未生成封面，可直接关联视频。</p>
         )}
-        {job.status !== "ready" && (
+        {activePreview.status !== "ready" && (
           <p role="status" className="pixel-media-status">
             {attachedCovers.length
               ? `已关联视频和 ${attachedCovers.map(item => coverLabels[item]).join("、")}。`
               : "已关联视频（未附带封面）。"}
           </p>
         )}
-        {((coverFailed && config?.image_cover_enabled) || (config?.enabled && !editing) || (job.status === "ready" && !needsAutoCover)) && (
+        {((coverFailed && config?.image_cover_enabled) || (config?.enabled && !editing) || (activePreview.status === "ready" && !needsAutoCover)) && (
           <div className="pixel-media-actions">
             {config?.enabled && !editing &&
               <button type="button" disabled={busy} onClick={() => {
-                setPrompt(job.prompt ?? "");
+                setCalibratingOpen(false);
+                setPrompt(activePreview.prompt ?? "");
                 setEditing(true);
               }}>重新生成</button>}
-            {coverFailed && config?.image_cover_enabled && <button type="button" disabled={busy} onClick={generateCovers}>
-              重试生成高清封面
-            </button>}
-            {job.status === "ready" && !needsAutoCover && (
+            {config?.enabled && !editing && activePreview.can_calibrate !== false && !calibratingOpen && (
+              <button
+                type="button"
+                className="video-calibrate-trigger"
+                disabled={busy}
+                onClick={() => openCalibrationPanel(activePreview)}
+              >
+                <SlidersHorizontal size={14} />
+                {(activePreview.calibration_round ?? 0) > 0 ? "继续视频校准" : "视频校准"}
+              </button>
+            )}
+            {config?.image_cover_enabled && activePreview.id === job?.id && activePreview.status === "ready" && !needsAutoCover && generatedCovers.length > 0 && (
+              <button type="button" disabled={busy} onClick={generateCovers}>
+                {coverFailed ? "重试生成高清封面" : "重新生成封面"}
+              </button>
+            )}
+            {activePreview.status === "ready" && !needsAutoCover && (
               <button type="button" className="primary" disabled={busy}
                 onClick={() => attach(coverFailed ? [] : undefined)}>
                 {busy ? "正在关联…" : !coverFailed && effectiveCovers.length ? "关联视频和所选封面" : "仅关联视频"}

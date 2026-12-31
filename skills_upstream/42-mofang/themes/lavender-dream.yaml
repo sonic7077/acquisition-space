@@ -1,0 +1,16 @@
+# 薰衣草梦境
+# 温柔紫色调
+name: lavender-dream
+display: "薰衣草梦境"
+
+palette:
+  primary: "#6b4c9a"
+  accent: "#5e4587"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#746a87"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f5f0ff"
+  quote_bg: "#2d261f"
+  highlight_bg: "rgba(210, 198, 229, 0.18)"
+  divider: "#c9bcdf"

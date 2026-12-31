@@ -115,15 +115,10 @@ def _probe_chanjing(client: httpx.Client, chanjing_cfg: dict[str, Any], secrets)
     if not app_id or not secret_key:
         return {'provider': 'chanjing', 'status': 'unconfigured', 'balance': None, 'unit': '禅豆', 'message': '未配置蝉镜凭证'}
     try:
-        tok_resp = client.post(f'{CHANJING_BASE_URL}/access_token', json={'app_id': app_id, 'secret_key': secret_key})
-        tok_data = tok_resp.json() if tok_resp.text else {}
-        inner = tok_data.get('data') if isinstance(tok_data.get('data'), dict) else tok_data
-        token = inner.get('access_token') if isinstance(inner, dict) else None
-        if not token:
-            return {'provider': 'chanjing', 'status': 'error', 'balance': None, 'unit': '禅豆', 'message': '获取蝉镜 token 失败'}
-        dur_resp = client.get(f'{CHANJING_BASE_URL}/user_duration', headers={'access_token': token})
-        dur_data = dur_resp.json() if dur_resp.text else {}
-        d_inner = dur_data.get('data') if isinstance(dur_data.get('data'), dict) else dur_data
+        from ..integrations.chanjing import ChanjingClient
+
+        with ChanjingClient(app_id, secret_key, transport=getattr(client, '_transport', None)) as cj:
+            d_inner, _ = cj._call('GET', '/user_duration')
         bal = None
         for key in ('duration', 'beans', 'balance', 'remain_duration', 'usable_duration'):
             if isinstance(d_inner, dict) and d_inner.get(key) is not None:
@@ -138,7 +133,7 @@ def _probe_chanjing(client: httpx.Client, chanjing_cfg: dict[str, Any], secrets)
             'balance': bal,
             'unit': '禅豆/秒',
             'daily_cost': None,
-            'raw': d_inner if isinstance(d_inner, dict) else {'raw': dur_data},
+            'raw': d_inner if isinstance(d_inner, dict) else {'raw': d_inner},
             'message': '已同步',
         }
     except Exception as exc:

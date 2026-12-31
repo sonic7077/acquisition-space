@@ -436,3 +436,197 @@ def test_transition_people_deduplicates_personas_per_gender_and_cleans_names():
         ('f1', '晓洁', 'female'),
         ('f2', '晓静-休闲', 'female'),
     ]
+
+
+def test_access_token_expired_10400_refreshes_and_retries_audio_poll():
+    clock = Clock()
+    token_seq = ['tok-old', 'tok-fresh']
+    seen_calls: list[tuple[str, str]] = []
+    events: list[dict] = []
+
+    def handle(request):
+        path = request.url.path.removeprefix('/open/v1')
+        tok_hdr = request.headers.get('access_token', '')
+        seen_calls.append((path, tok_hdr))
+        if path == '/access_token':
+            tok = token_seq.pop(0)
+            return httpx.Response(200, json={'code': 0, 'trace_id': 'tr-tok', 'data': {
+                'access_token': tok,
+                'expire_in': clock.now() + 3600,
+            }})
+        if path == '/create_audio_task':
+            assert tok_hdr == 'tok-old'
+            return httpx.Response(200, json={'code': 0, 'trace_id': 'tr-create', 'data': {'task_id': 'audio-4fc0'}})
+        if path == '/audio_task_state':
+            if tok_hdr == 'tok-old':
+                return httpx.Response(200, json={
+                    'code': 10400,
+                    'trace_id': '97955a03ae36d1e091b89a5cdab9a0a2',
+                    'msg': 'AccessToken已失效',
+                    'data': None,
+                })
+            assert tok_hdr == 'tok-fresh'
+            return httpx.Response(200, json={'code': 0, 'trace_id': 'tr-ok', 'data': {
+                'id': 'audio-4fc0',
+                'status': 9,
+                'full': {'url': 'https://res.chanjing.cc/ok.wav', 'duration': 4.5},
+            }})
+        raise AssertionError(path)
+
+    with ChanjingClient('test-id', 'test-secret', report=events.append,
+                        clock=clock.now, wall_clock=clock.now, sleep=clock.sleep,
+                        transport=httpx.MockTransport(handle)) as service:
+        created, _ = service._call('POST', '/create_audio_task', json={'audio_man': 'v1'})
+        assert created['task_id'] == 'audio-4fc0'
+        polled, _ = service._call('POST', '/audio_task_state', json={'task_id': 'audio-4fc0'})
+        assert polled['status'] == 9
+        assert polled['full']['url'] == 'https://res.chanjing.cc/ok.wav'
+
+    assert seen_calls == [
+        ('/access_token', ''),
+        ('/create_audio_task', 'tok-old'),
+        ('/audio_task_state', 'tok-old'),
+        ('/access_token', ''),
+        ('/audio_task_state', 'tok-fresh'),
+    ]
+    assert any(ev.get('reason') == 'access_token_expired' and ev.get('code') == 10400 for ev in events)
+
+
+def test_shared_token_cache_reuses_and_prevents_stale_wipe(tmp_path, monkeypatch):
+    from backend.app.integrations import chanjing as cj
+
+    monkeypatch.setenv('ACQUISITION_DATA_DIR', str(tmp_path))
+    cj._TOKEN_CACHE.clear()
+    key = cj._token_cache_key('app-shared', 'sec-shared')
+
+    cj._write_shared_token(key, 'tok-1', 2_000_000_000.0)
+    # Simulate another process reading from disk (empty in-memory dict)
+    cj._TOKEN_CACHE.clear()
+    got = cj._read_shared_token(key, 1_800_000_000.0)
+    assert got == ('tok-1', 2_000_000_000.0)
+
+    # Another worker rotates to tok-2; invalidating tok-1 MUST NOT wipe tok-2!
+    cj._write_shared_token(key, 'tok-2', 2_000_003_600.0)
+    cj._invalidate_shared_token(key, 'tok-1')
+    cj._TOKEN_CACHE.clear()
+    assert cj._read_shared_token(key, 1_800_000_000.0) == ('tok-2', 2_000_003_600.0)
+
+    # Invalidating the actual current tok-2 clears both memory and disk cache
+    cj._invalidate_shared_token(key, 'tok-2')
+    assert cj._read_shared_token(key, 1_800_000_000.0) is None
+
+
+def test_create_audio_task_retries_pre_connect_timeout_but_not_post_connect_protocol_error():
+    clock = Clock()
+    calls: list[str] = []
+
+    def handle_connect_timeout(request):
+        path = request.url.path.removeprefix('/open/v1')
+        calls.append(path)
+        if path == '/access_token':
+            return httpx.Response(200, json={'code': 0, 'data': {'access_token': 'tok-1', 'expire_in': clock.now() + 3600}})
+        if path == '/create_audio_task':
+            if calls.count('/create_audio_task') == 1:
+                raise httpx.ConnectTimeout('handshake timed out', request=request)
+            return httpx.Response(200, json={'code': 0, 'data': {'task_id': 'audio-retry-ok'}})
+        raise AssertionError(path)
+
+    with ChanjingClient('test-id', 'test-secret', clock=clock.now, wall_clock=clock.now,
+                        sleep=clock.sleep, transport=httpx.MockTransport(handle_connect_timeout)) as service:
+        data, _ = service._call('POST', '/create_audio_task', json={'audio_man': 'v1'})
+    assert data['task_id'] == 'audio-retry-ok'
+    assert calls.count('/create_audio_task') == 2
+
+    # Post-connection RemoteProtocolError on /create_audio_task MUST NOT double-submit!
+    calls_proto: list[str] = []
+
+    def handle_proto_err(request):
+        path = request.url.path.removeprefix('/open/v1')
+        calls_proto.append(path)
+        if path == '/access_token':
+            return httpx.Response(200, json={'code': 0, 'data': {'access_token': 'tok-1', 'expire_in': clock.now() + 3600}})
+        if path == '/create_audio_task':
+            raise httpx.RemoteProtocolError('peer closed after send', request=request)
+        raise AssertionError(path)
+
+    with ChanjingClient('test-id', 'test-secret', clock=clock.now, wall_clock=clock.now,
+                        sleep=clock.sleep, transport=httpx.MockTransport(handle_proto_err)) as service:
+        with pytest.raises(ChanjingError):
+            service._call('POST', '/create_audio_task', json={'audio_man': 'v1'})
+    assert calls_proto.count('/create_audio_task') == 1
+
+
+def test_synthesize_narration_accepts_cicada2_mp3_and_transcodes_to_pcm16_wav(tmp_path):
+    """Regression test: Chanjing cicada2.0 OpenAPI custom voices (e.g. 李驰) return MP3 (audio/mpeg), not WAV."""
+    import subprocess
+    import wave
+    from scripts.pyav_media import ffmpeg_bin
+
+    ff = ffmpeg_bin()
+    if not ff:
+        pytest.skip('ffmpeg required to synthesize real MP3 test fixture')
+    mp3_file = tmp_path / 'cicada2_sample.mp3'
+    subprocess.run(
+        [ff, '-y', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1.2', '-c:a', 'libmp3lame', str(mp3_file)],
+        check=True,
+    )
+    mp3_bytes = mp3_file.read_bytes()
+    assert mp3_bytes[:3] == b'ID3' or (mp3_bytes[0] == 0xFF and (mp3_bytes[1] & 0xE0) == 0xE0)
+
+    clock = Clock()
+
+    def handle(request):
+        if request.url.host == 'res.chanjing.cc':
+            return httpx.Response(
+                200,
+                stream=httpx.ByteStream(mp3_bytes),
+                headers={'content-type': 'audio/mpeg', 'content-length': str(len(mp3_bytes))},
+            )
+        path = request.url.path.removeprefix('/open/v1')
+        if path == '/access_token':
+            return httpx.Response(200, json={'code': 0, 'data': {'access_token': 'tok-mp3', 'expire_in': clock.now() + 3600}})
+        if path == '/create_audio_task':
+            return httpx.Response(200, json={'code': 0, 'data': {'task_id': 'audio-mp3-1'}})
+        if path == '/audio_task_state':
+            return httpx.Response(200, json={'code': 0, 'data': {
+                'status': 9,
+                'full': {'url': 'https://res.chanjing.cc/cicada2-out.mp3', 'duration': 1.2},
+            }})
+        raise AssertionError(path)
+
+    work = tmp_path / 'work'
+    with ChanjingClient('test-id', 'test-secret', clock=clock.now, wall_clock=clock.now,
+                        sleep=clock.sleep, transport=httpx.MockTransport(handle)) as service:
+        dur = service.synthesize_narration(work, '孩子确诊重疾到底能赔多少。', voice_id='C-Audio-7fa7e5a6f68343cc9cde5ccfe7e30ee6')
+
+    assert 0.9 <= dur <= 1.6
+    nar = work / 'narration.wav'
+    assert nar.is_file()
+    with wave.open(str(nar), 'rb') as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 24000
+        assert wf.getnframes() > 20000
+
+
+def test_probe_audio_accepts_all_valid_containers_and_rejects_html_or_json():
+    assert ChanjingClient._is_valid_audio_signature(b'RIFF\x24\x00\x00\x00WAVEfmt ') is True
+    assert ChanjingClient._is_valid_audio_signature(b'ID3\x04\x00\x00\x00\x00\x00\x00') is True
+    assert ChanjingClient._is_valid_audio_signature(b'\xff\xfb\x90\x00\x00\x00\x00\x00') is True
+    assert ChanjingClient._is_valid_audio_signature(b'\x00\x00\x00\x20ftypM4A ') is True
+    assert ChanjingClient._is_valid_audio_signature(b'OggS\x00\x02\x00\x00') is True
+    assert ChanjingClient._is_valid_audio_signature(b'fLaC\x00\x00\x00\x22') is True
+    assert ChanjingClient._is_valid_audio_signature(b'<!DOCTYPE html><html>') is False
+    assert ChanjingClient._is_valid_audio_signature(b'{"code":50000,"msg":"err"}') is False
+
+    clock = Clock()
+
+    def handle_html(request):
+        return httpx.Response(200, stream=httpx.ByteStream(b'<html><body>error</body></html>'),
+                              headers={'content-type': 'text/html', 'content-length': '31'})
+
+    with ChanjingClient('test-id', 'test-secret', clock=clock.now, wall_clock=clock.now,
+                        sleep=clock.sleep, transport=httpx.MockTransport(handle_html)) as service:
+        with pytest.raises(ChanjingError, match='媒体格式') as caught:
+            service._probe('audio', 'https://res.chanjing.cc/bad.mp3')
+        assert caught.value.details.get('content_type') == 'text/html'

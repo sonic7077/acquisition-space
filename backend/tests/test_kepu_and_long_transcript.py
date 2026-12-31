@@ -297,9 +297,24 @@ def test_kepu_cover_prompt_splits_top_concept_and_bottom_question():
         variant='arcade',
         publish_copy='父母保险怎么配？一口气讲清楚。同样花钱，为什么顺序反了白花冤枉钱？#父母保险',
     )
-    assert '顶部超大核心概念词：父母保险' in prompt
-    assert '底部口语化痛点问句：50岁后先买哪3类？' in prompt
+    assert '顶部超大主标题（必须原样排印）：父母保险' in prompt
+    assert '底部副标题问句（必须原样排印）：50岁后先买哪3类？' in prompt
     assert '这里是真实口播稿正文内容' in prompt
+
+    # Normal draft title (no manual ｜ split) must be rendered verbatim without being overridden by body/publish_copy
+    title_only_prompt = video_covers.cover_prompt(
+        '竖向 3:4',
+        '年金大单能从短视频开始吗',
+        '先讲清临时用钱怎么办，再看长期现金流和条款约定。',
+        media_type='video',
+        ratio_key='portrait',
+        scheme='flat',
+        variant='vector',
+        publish_copy='不靠熟人介绍，年金大单能从一条短视频开始吗？#年金险',
+    )
+    assert '封面主标题（必须完整逐字原样排印，严禁改写或替换）：年金大单能从短视频开始吗' in title_only_prompt
+    assert '严禁在底部另起第二套长标题' in title_only_prompt
+    assert '顶部超大核心概念词' not in title_only_prompt
 
     meta = writing_skills.writing_skills_meta()
     assert meta['kepu_caption_skill']['installed'] is True

@@ -5,9 +5,9 @@ NARRATION_SPEED = 1.1
 
 # Local adaptations of the two upstream skills. Stable variant names are API identifiers.
 PIXEL_STYLES = {
-    'arcade': ('街机闯关', '红金霓虹像素、横版闯关卷轴、升级光束、卡牌对比与成就徽章'),
-    'console': ('科技终端', '清透暗青科技面板、数据柱状图、命令行黑板推演与进度遥测'),
-    'quest': ('冒险图鉴', '暖琥珀 RPG 地图、像素地标卷轴、角色对话气泡与金柱财宝'),
+    'arcade': ('街机闯关', 'Jaycen v5 完全体 · 红果夜城表演：6 套实景皮肤轮换（夜城/室内/城市/书桌/米纸/会议室）、字落实物、人物反应气泡、2× 特写硬切与 15 音色广播混音'),
+    'console': ('科技终端', 'Jaycen v5 完全体 · 交易所数据表演：5 套深青商务皮肤轮换（交易所/会议室/冷纸/城市/书桌）、chart_kit 动态数据图、分析师表演与 2× 聚焦特写'),
+    'quest': ('冒险图鉴', 'Jaycen v5 完全体 · 夜市 A 壳与账房剧场：夜市双椅主角+黑团表演、7 套暖调账房皮肤轮换、保单印章金币流、2× 特写与官方预检/QA 校验'),
 }
 LANSHU_STYLES = {
     'editorial': ('留白', '暖白纸与朱红重点，支持数据条、账单小票、印章与公式拆解'),
@@ -21,27 +21,43 @@ LANSHU_STYLES = {
     'casefile': ('案卷', '软木板证据卡、图钉红线、打字机清单与红色结论印章'),
     'sitcom': ('小剧场', '双人角色舞台、对白气泡与现场黑板/小票证据道具'),
 }
-FRAMEVIDEO_STYLES = {
-    'presenter': ('数字人口播', '用数字人形象和统一音频生成 9:16 口播'),
-    'agent': ('数字人口播', '用数字人形象和统一音频生成 9:16 口播'),
+MARKMAP_STYLES = {
+    'mindmap': ('思维导图', 'Markmap 完全体：4 层双向导图、极简白板/丰富手绘双模式、支持自录 MP3+SRT 与稿件对齐、0 警告+抽帧视觉 QA，并同步交付交互导图 HTML 与全览大图'),
 }
-STYLES = {'pixel': PIXEL_STYLES, 'lanshu': LANSHU_STYLES, 'framevideo': FRAMEVIDEO_STYLES}
+FLAT_STYLES = {
+    'vector': ('平涂矢量', '按文案绘制物件，跟随口播展示变化、对比、步骤或时间线，也可结合实景道具和人物表演'),
+}
+FRAMEVIDEO_STYLES = {
+    'presenter': ('数字人口播', '用数字人形象和统一音频生成 16:9 口播'),
+    'agent': ('数字人口播', '用数字人形象和统一音频生成 16:9 口播'),
+}
+STYLES = {
+    'pixel': PIXEL_STYLES,
+    'lanshu': LANSHU_STYLES,
+    'markmap': MARKMAP_STYLES,
+    'flat': FLAT_STYLES,
+    'framevideo': FRAMEVIDEO_STYLES,
+}
 
 VALID_ASPECT_RATIOS = {
-    'pixel': ('9:16', '16:9'),
+    'pixel': ('16:9',),
     'lanshu': ('16:9',),
-    'framevideo': ('9:16',),
+    'markmap': ('16:9',),
+    'flat': ('16:9',),
+    'framevideo': ('16:9',),
 }
 DEFAULT_ASPECT_RATIO = {
-    'pixel': '9:16',
+    'pixel': '16:9',
     'lanshu': '16:9',
-    'framevideo': '9:16',
+    'markmap': '16:9',
+    'flat': '16:9',
+    'framevideo': '16:9',
 }
 VALID_QUALITIES = ('ai', 'refined')
 
 
 def normalize_aspect_ratio(scheme: str, aspect_ratio: str | None) -> str:
-    allowed = VALID_ASPECT_RATIOS.get(scheme, ('9:16',))
+    allowed = VALID_ASPECT_RATIOS.get(scheme, ('16:9',))
     cleaned = (aspect_ratio or '').strip()
     if cleaned in allowed:
         return cleaned
@@ -56,20 +72,32 @@ def normalize_quality(quality: str | None) -> str:
 def catalog(*, framevideo_available=False, framevideo_description='需管理员启用数字人并配置运行环境',
             agent_available=False, agent_description='需管理员启用数字人并配置凭证'):
     return [
-        {'id': 'pixel', 'name': '像素风讲解', 'aspect': '9:16 / 16:9',
-         'supported_aspects': ['9:16', '16:9'], 'default_aspect': '9:16',
+        {'id': 'pixel', 'name': '像素风', 'aspect': '16:9',
+         'supported_aspects': ['16:9'], 'default_aspect': '16:9',
          'variants': [
              {'id': key, 'name': name, 'description': description}
              for key, (name, description) in PIXEL_STYLES.items()
          ]},
-        {'id': 'lanshu', 'name': '蓝书讲解', 'aspect': '16:9',
+        {'id': 'lanshu', 'name': '信息图', 'aspect': '16:9',
          'supported_aspects': ['16:9'], 'default_aspect': '16:9',
          'variants': [
              {'id': key, 'name': name, 'description': description}
              for key, (name, description) in LANSHU_STYLES.items()
          ]},
-        {'id': 'framevideo', 'name': '数字人', 'aspect': '9:16',
-         'supported_aspects': ['9:16'], 'default_aspect': '9:16',
+        {'id': 'markmap', 'name': '思维导图', 'aspect': '16:9',
+         'supported_aspects': ['16:9'], 'default_aspect': '16:9',
+         'variants': [
+             {'id': key, 'name': name, 'description': description}
+             for key, (name, description) in MARKMAP_STYLES.items()
+         ]},
+        {'id': 'flat', 'name': '平涂矢量', 'aspect': '16:9',
+         'supported_aspects': ['16:9'], 'default_aspect': '16:9',
+         'variants': [
+             {'id': key, 'name': name, 'description': description}
+             for key, (name, description) in FLAT_STYLES.items()
+         ]},
+        {'id': 'framevideo', 'name': '数字人', 'aspect': '16:9',
+         'supported_aspects': ['16:9'], 'default_aspect': '16:9',
          'variants': [
              {'id': 'presenter', 'name': FRAMEVIDEO_STYLES['presenter'][0],
               'description': framevideo_description, 'available': bool(framevideo_available or agent_available)},

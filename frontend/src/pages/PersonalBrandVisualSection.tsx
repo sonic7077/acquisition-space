@@ -127,11 +127,11 @@ export default function PersonalBrandVisualSection({ ctx }: { ctx: Ctx }) {
             </strong>
             <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
               {colorPresets.map((cp: Row) => {
-                const hex = String(cp.primary || cp.hex || "#226448");
+                const hex = String(cp.primary_color || cp.primary || cp.hex || "#226448");
                 const active = primaryColor.toLowerCase() === hex.toLowerCase();
                 return (
                   <button
-                    key={hex}
+                    key={String(cp.id || hex)}
                     type="button"
                     onClick={() => setPrimaryColor(hex)}
                     style={{

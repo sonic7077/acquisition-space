@@ -23,8 +23,9 @@ from sqlalchemy import delete, select, func
 from .db import (
     User, LoginSession, Record, PublishTarget, PublishAttempt, PlatformAccount, ExecutorNode,
     database, now, uid, as_record, business_today, live_record, mark_deleted,
+    resolve_live_material_draft_counts,
 )
-from .security import password_hash, password_ok, public_user, admin_only, approver, active_ip, can_ip, require_ip, SecretStore, ROLES, can_access_owner, can_record, require_record, sharing_key
+from .security import password_hash, password_ok, dummy_timing_guard_hash, public_user, admin_only, approver, active_ip, can_ip, require_ip, SecretStore, ROLES, can_access_owner, can_record, require_record, sharing_key
 from .knowledge import expand_uploads, MAX_BATCH, MAX_FILE, MAX_FILES, shared_documents, template_text, verified_document, writer_knowledge_documents
 from .writing import (
     DRAFT_LIMITS, DRAFT_TEXT_INSTRUCTION, SKILLS, build_context, clean_format_markers,
@@ -186,6 +187,25 @@ def detach_ip_teams(db):
         account.team_id = None
 
 
+_NON_ASR_CHAT_MODEL_RE = re.compile(
+    r'^(?:qwen|deepseek|claude|gemini|gpt-[456]|o[134]-|glm|kimi|moonshot|doubao)',
+    re.IGNORECASE,
+)
+
+
+def _is_non_asr_chat_model(model_name: str) -> bool:
+    """Return True when a model name clearly belongs to a chat/vision LLM rather than an /audio/transcriptions ASR model."""
+    m = str(model_name or '').strip().lower()
+    if not m:
+        return False
+    if any(tok in m for tok in ('whisper', 'asr', 'transcrib', 'sensevoice', 'paraformer', 'funasr', 'speech', 'audio', 'stt')):
+        return False
+    return bool(_NON_ASR_CHAT_MODEL_RE.match(m))
+
+
+_CREATED_APPS_FOR_TEST: list = []
+
+
 def create_app(data_dir=None):
     folder = Path(data_dir or os.environ.get('ACQUISITION_DATA_DIR', '.data')).resolve()
 
@@ -243,6 +263,11 @@ def create_app(data_dir=None):
             _app.state.credits_engine.dispose()
         except Exception:
             pass
+        try:
+            if getattr(_app.state, 'engine', None) is not None:
+                _app.state.engine.dispose()
+        except Exception:
+            pass
 
     app = FastAPI(title='获客空间', version='0.1.0', lifespan=lifespan)
     app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -253,6 +278,7 @@ def create_app(data_dir=None):
     configure_runtime_env(folder)
     cleanup_obsolete_local_tts_files(folder)
     engine, Session = database(folder / 'system.db')
+    app.state.engine = engine
     app.state.Session = Session
     app.state.secrets = SecretStore(folder)
     from .storage import StorageManager
@@ -263,7 +289,9 @@ def create_app(data_dir=None):
     app.state.metrics_tracker = metrics_tracker
     with Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-        if not db.scalar(select(func.count()).select_from(User)):
+        has_users = bool(db.scalar(select(func.count()).select_from(User)))
+        has_records = bool(db.scalar(select(func.count()).select_from(Record)))
+        if not has_users:
             user = User(username='admin', name='管理员', password_hash=password_hash('admin', default_admin=True), role='admin', ip_ids=[])
             db.add(user)
             db.flush()
@@ -287,10 +315,34 @@ def create_app(data_dir=None):
                     coll_cfg['base_url'] = 'https://api.tikhub.dev'
                 coll_cfg['_dev_migrated'] = True
                 settings.payload = {**settings.payload, 'collection': coll_cfg}
+        if settings and isinstance(settings.payload.get('transcription'), dict) and settings.payload['transcription']:
+            from .integrations.transcript import local_whisper as _detect_local_whisper
+            tr_cfg = dict(settings.payload['transcription'])
+            tr_model = str(tr_cfg.get('model') or '').strip()
+            # When built-in Whisper is present (both local & online) or a non-ASR chat/vision model was stored,
+            # clear legacy cloud transcription settings so speech-to-text unifies cleanly on Whisper.
+            if _detect_local_whisper() is not None or (tr_model and _is_non_asr_chat_model(tr_model)):
+                settings.payload = {**settings.payload, 'transcription': {}}
+        if settings:
+            pm_cfg = dict(settings.payload.get('pixel_media') or {}) if isinstance(settings.payload.get('pixel_media'), dict) else {}
+            if not pm_cfg.get('enabled'):
+                pm_cfg['enabled'] = True
+                settings.payload = {**settings.payload, 'pixel_media': pm_cfg}
         # Retain historical records and assets, but retire all unfinished generation tasks.
         for job in db.scalars(select(Record).where(Record.kind == 'video_jobs')):
             if job.payload.get('status') in ('queued', 'submitting', 'processing', 'polling', 'poll_paused', 'unknown'):
                 job.payload = {**job.payload, 'status': 'cancelled', 'error': '视频生成功能已撤下，本地任务停止；平台任务需在供应商控制台核对'}
+        # Reconcile materials that already produced live drafts so they move cleanly out of `new`/`pending_rewrite` into `adopted`.
+        draft_counts_init = resolve_live_material_draft_counts(db)
+        if draft_counts_init:
+            for mat_row in db.scalars(select(Record).where(Record.kind == 'materials')):
+                if (
+                    live_record(mat_row, 'materials')
+                    and mat_row.id in draft_counts_init
+                    and (mat_row.payload or {}).get('status') in ('new', 'pending_rewrite')
+                ):
+                    mat_row.payload = {**mat_row.payload, 'status': 'adopted'}
+                    mat_row.updated_at = now()
         migrate_knowledge(db, Record)
         detach_writer_templates(db)
         backfill_owner_manual_knowledge(db)
@@ -305,7 +357,7 @@ def create_app(data_dir=None):
     login_ip_lock = Lock()
     login_ip_failures: dict[str, list[float]] = {}
     pw_change_failures: dict[str, list[float]] = {}
-    dummy_password_hash = password_hash('Dummy-Timing-Guard-999!')
+    dummy_password_hash = dummy_timing_guard_hash()
 
     def _is_forbidden_upstream_ip(hostname: str) -> bool:
         try:
@@ -349,7 +401,7 @@ def create_app(data_dir=None):
         response.headers['Permissions-Policy'] = 'camera=(), geolocation=()'
         if _cookie_secure(request):
             response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
-        if request.url.path.startswith('/api'):
+        if request.url.path.startswith('/api') and request.url.path != '/api/chanjing/preview-audio':
             response.headers['Cache-Control'] = 'no-store'
         return response
 
@@ -475,10 +527,13 @@ def create_app(data_dir=None):
 
     def setting_data(db):
         row = db.get(Record, 'system-settings')
-        return row.payload if row else {'model': {}, 'feishu': {'url': default_feishu_url()}, 'collection': {}, 'transcription': {}, 'wechat': {}, 'executor': {}, 'rules': {'overlap_min': 8, 'overlap_max': .08}}
+        return row.payload if row else {'model': {}, 'copywriting': {}, 'vision': {}, 'image_generation': {}, 'pixel_media': {'enabled': True}, 'feishu': {'url': default_feishu_url()}, 'collection': {}, 'transcription': {}, 'wechat': {}, 'executor': {}, 'rules': {'overlap_min': 8, 'overlap_max': .08}}
 
     def mask_settings(data):
         normalized = dict(data)
+        pm_view = dict(normalized.get('pixel_media') or {}) if isinstance(normalized.get('pixel_media'), dict) else {}
+        pm_view.setdefault('enabled', True)
+        normalized['pixel_media'] = pm_view
         if 'framevideo' in normalized or 'chanjing_agent' in normalized:
             frame_view = unified_chanjing_config(normalized, agent=False)
             agent_view = unified_chanjing_config(normalized, agent=True)
@@ -499,6 +554,10 @@ def create_app(data_dir=None):
             'db_pool': type(engine.pool).__name__,
             'video_runtime': {
                 'lanshu_engine': vr['lanshu_engine'],
+                'markmap_ready': vr['markmap_ready'],
+                'markmap_env': vr.get('markmap_env'),
+                'flat_ready': vr['flat_ready'],
+                'jaycen_ready': vr['jaycen_ready'],
                 'word_align': vr['word_align'],
                 'full_ready': vr['full_ready'],
                 'setup_state': vr['state'],
@@ -513,6 +572,8 @@ def create_app(data_dir=None):
                 'total': ds['total'],
                 'fresh_pixel': ds['fresh_pixel'],
                 'fresh_hyperframes': ds['fresh_hyperframes'],
+                'fresh_markmap': ds['fresh_markmap'],
+                'fresh_flat': ds['fresh_flat'],
                 'builtin_fallback': ds['builtin_fallback'],
                 'current': ds['current'],
                 'errors': ds['errors'],
@@ -930,6 +991,11 @@ def create_app(data_dir=None):
         admin_only(user)
         fields = {
             'model': {'base_url', 'model', 'api_key', 'enabled'},
+            'copywriting': {
+                'base_url', 'model', 'api_key', 'enabled',
+                'stage2_enabled', 'stage2_base_url', 'stage2_model', 'stage2_api_key',
+            },
+            'vision': {'base_url', 'model', 'api_key', 'enabled'},
             'feishu': {'url', 'app_id', 'app_secret', 'enabled', 'authors_table_id', 'works_table_id', 'comments_table_id', 'field_mapping', 'auth_mode'},
             'collection': {
                 'base_url', 'api_key', 'daily_budget', 'enabled',
@@ -1001,7 +1067,7 @@ def create_app(data_dir=None):
                         prev_urls.update(cleaned_urls)
                         merged['agent_download_urls'] = {k: v for k, v in prev_urls.items() if v}
                     continue
-                if key in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled', 'path_style', 'direct_upload') and not isinstance(val, bool):
+                if key in ('enabled', 'stage2_enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled', 'path_style', 'direct_upload') and not isinstance(val, bool):
                     raise HTTPException(422, '启用开关必须是布尔值')
                 if key == 'daily_budget' and (not isinstance(val, (int, float)) or isinstance(val, bool) or not 1 <= val <= 100000):
                     raise HTTPException(422, '每日调用预算须为1至100000')
@@ -1015,9 +1081,9 @@ def create_app(data_dir=None):
                     raise HTTPException(422, '草稿重试间隔须为1至120分钟')
                 if key == 'voice_source' and (not isinstance(val, int) or isinstance(val, bool) or val not in (0, 1)):
                     raise HTTPException(422, '禅境音色来源须为 0（公共音色）或 1（定制音色）')
-                if key not in ('enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled', 'path_style', 'direct_upload', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'account_active_probe_interval_minutes', 'draft_retry_max', 'draft_retry_interval_minutes', 'voice_source') and val is not None and (not isinstance(val, str) or len(val) > 10000):
+                if key not in ('enabled', 'stage2_enabled', 'spark_enabled', 'allow_client_local', 'allow_interaction_write', 'allow_account_hard_delete', 'account_active_probe_enabled', 'enable_freepublish', 'need_open_comment', 'backup_enabled', 'path_style', 'direct_upload', 'daily_budget', 'overlap_min', 'overlap_max', 'catchup_minutes', 'preflight_minutes', 'prepublish_lead_minutes', 'account_active_probe_interval_minutes', 'draft_retry_max', 'draft_retry_interval_minutes', 'voice_source') and val is not None and (not isinstance(val, str) or len(val) > 10000):
                     raise HTTPException(422, '配置字段必须为文本且不超过10000字符')
-                if section in ('framevideo', 'chanjing_agent', 'minimax_tts', 'wechat', 'oss') and isinstance(val, str):
+                if section in ('model', 'copywriting', 'vision', 'image_generation', 'transcription', 'framevideo', 'chanjing_agent', 'minimax_tts', 'wechat', 'oss') and isinstance(val, str):
                     val = val.strip()
                 if section == 'chanjing_agent' and key in ('app_id', 'secret_key'):
                     shared = dict(value.get('framevideo') or {})
@@ -1041,7 +1107,7 @@ def create_app(data_dir=None):
                 ):
                     for vk in ('audio_verified', 'audio_verified_app_id', 'audio_common_count', 'audio_custom_count', 'audio_verified_at'):
                         merged.pop(vk, None)
-                if key in ('api_key', 'backup_api_key', 'app_secret', 'token', 'webhook', 'secret_key', 'access_key_secret'):
+                if key in ('api_key', 'stage2_api_key', 'backup_api_key', 'app_secret', 'token', 'webhook', 'secret_key', 'access_key_secret'):
                     if val is None:
                         merged.pop(key + '_encrypted', None)
                     elif isinstance(val, str) and val:
@@ -1114,9 +1180,24 @@ def create_app(data_dir=None):
         model_url = (value.get('model', {}).get('base_url') or '').strip()
         if model_url:
             _validate_http_service_url(model_url, '模型服务地址')
+        copywriting_url = (value.get('copywriting', {}).get('base_url') or '').strip()
+        if copywriting_url:
+            _validate_http_service_url(copywriting_url, '文案转写模型服务地址')
+        copywriting_s2_url = (value.get('copywriting', {}).get('stage2_base_url') or '').strip()
+        if copywriting_s2_url:
+            _validate_http_service_url(copywriting_s2_url, '文案转写阶段2模型服务地址')
+        vision_url = (value.get('vision', {}).get('base_url') or '').strip()
+        if vision_url:
+            _validate_http_service_url(vision_url, '视觉识别 OCR 服务地址')
         transcription_url = (value.get('transcription', {}).get('base_url') or '').strip()
         if transcription_url:
             _validate_http_service_url(transcription_url, '语音转写服务地址')
+        transcription_model = (value.get('transcription', {}).get('model') or '').strip()
+        if 'transcription' in data and transcription_model and _is_non_asr_chat_model(transcription_model):
+            raise HTTPException(
+                422,
+                '语音转写仅支持兼容 /audio/transcriptions 的语音模型（如 whisper-1），请勿填入纯对话或视觉模型；图片 OCR 请配置在「AI模型 → 视觉识别 OCR」中',
+            )
         if value.get('collection', {}).get('base_url') not in (None, '', 'https://api.tikhub.dev', 'https://api.tikhub.io'):
             raise HTTPException(422, 'TikHub服务地址须为 https://api.tikhub.dev（国内加速）或 https://api.tikhub.io（国际线路）')
         backup_prov = (value.get('collection', {}).get('backup_provider') or 'none').strip().lower()
@@ -1293,425 +1374,6 @@ def create_app(data_dir=None):
 
     from .personal_wechat import register as register_personal_wechat
     register_personal_wechat(app, get_db, current, audit)
-
-    @app.get('/api/wechat/layout/themes')
-    def wechat_layout_themes(user=Depends(current)):
-        from .operations.wechat_mofang import (
-            COMPONENT_LABELS,
-            CURATED_WECHAT_THEMES,
-            DEFAULT_THEME_ID,
-            list_mofang_themes,
-        )
-        return {
-            'default_theme_id': DEFAULT_THEME_ID,
-            'curated_ids': [c['id'] for c in CURATED_WECHAT_THEMES],
-            'themes': list_mofang_themes(),
-            'component_labels': COMPONENT_LABELS,
-        }
-
-    @app.post('/api/wechat/layout/derive-palette')
-    def wechat_layout_derive_palette(data: dict, user=Depends(current)):
-        from .operations.wechat_mofang import derive_palette
-        primary = str(data.get('primary') or '').strip()
-        if not primary:
-            raise HTTPException(422, '请填写主色 HEX 值（例如 #B68944）')
-        return {
-            'palette': derive_palette(
-                primary,
-                text_hex=str(data.get('text_main') or '').strip() or None,
-                bg_hex=str(data.get('bg_main') or '').strip() or None,
-            )
-        }
-
-    @app.post('/api/wechat/layout/analyze')
-    def wechat_layout_analyze(data: dict, user=Depends(current)):
-        from .operations.wechat_mofang import analyze_reference_article
-        url = str(data.get('url') or '').strip()
-        html_source = str(data.get('html') or '').strip()
-        if not url and not html_source:
-            raise HTTPException(422, '请输入参考文章 URL 或粘贴 HTML 源码')
-        try:
-            return analyze_reference_article(url=url, html_source=html_source)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc))
-        except Exception as exc:
-            raise HTTPException(502, f'抓取参考文章失败：{exc}')
-
-    @app.get('/api/wechat/layout/insert-options')
-    def wechat_layout_insert_options(draft_id: str, user=Depends(current), db=Depends(get_db)):
-        from .db import PlatformAccount, PublishedPost
-        from .personal_wechat import list_user_miniprograms
-        draft = row_for(db, user, draft_id, 'drafts')
-        imgs = schedule_images(db, user, draft)
-        image_options = [
-            {
-                'id': img.id,
-                'filename': str((img.payload or {}).get('filename') or img.id),
-                'preview_url': f'/api/assets/{img.id}/preview',
-                'bytes': int((img.payload or {}).get('bytes') or 0),
-            }
-            for img in imgs
-            if (img.payload or {}).get('storage_mode', 'server') != 'local_path'
-        ]
-        # Collect server videos from current draft, its parent, and sibling derivatives
-        parent_id = (draft.payload or {}).get('parent_draft_id') or draft.id
-        family_ids = {draft.id, parent_id}
-        family_titles: dict[str, str] = {draft.id: str((draft.payload or {}).get('title') or '')}
-        for dr in visible(db, user, 'drafts'):
-            dp = dr.payload or {}
-            if dr.id == parent_id or dp.get('parent_draft_id') == parent_id:
-                family_ids.add(dr.id)
-                family_titles[dr.id] = str(dp.get('title') or '')
-        video_options: list[dict] = []
-        for a in visible(db, user, 'assets'):
-            ap = a.payload or {}
-            if (
-                ap.get('type') == 'video'
-                and ap.get('draft_id') in family_ids
-                and (ap.get('storage_mode') or 'server') != 'local_path'
-                and app.state.ops_service._asset_record_available(a)
-            ):
-                video_options.append({
-                    'id': a.id,
-                    'filename': str(ap.get('filename') or a.id),
-                    'draft_title': family_titles.get(str(ap.get('draft_id') or ''), ''),
-                    'bytes': int(ap.get('bytes') or 0),
-                })
-
-        # Published WeChat articles (real mp.weixin.qq.com/s/... URLs visible to this user)
-        wx_acc_ids = {
-            acc.id
-            for acc in db.scalars(select(PlatformAccount).where(PlatformAccount.platform == 'GongZhongHao'))
-            if user.role == 'admin' or acc.owner_user_id == user.id or acc.bound_by == user.id
-        }
-        published_articles: list[dict] = []
-        if wx_acc_ids:
-            posts = db.scalars(
-                select(PublishedPost)
-                .where(PublishedPost.platform == 'GongZhongHao', PublishedPost.account_id.in_(wx_acc_ids))
-                .order_by(PublishedPost.post_time_utc.desc(), PublishedPost.last_synced_at.desc())
-                .limit(30)
-            ).all()
-            seen_urls: set[str] = set()
-            for post_row in posts:
-                u = str(post_row.url or '').strip()
-                if not u.startswith(('https://mp.weixin.qq.com/s/', 'http://mp.weixin.qq.com/s/')) or u in seen_urls:
-                    continue
-                seen_urls.add(u)
-                published_articles.append({
-                    'title': str(post_row.title or '往期公众号文章'),
-                    'url': u,
-                    'published_at': post_row.post_time_utc or post_row.last_synced_at,
-                })
-
-        return {
-            'images': image_options,
-            'videos': video_options,
-            'published_articles': published_articles,
-            'miniprograms': list_user_miniprograms(db, user),
-        }
-
-    @app.post('/api/wechat/layout/preview')
-    def wechat_layout_preview(data: dict, user=Depends(current), db=Depends(get_db)):
-        from .operations.wechat_mofang import (
-            DEFAULT_THEME_ID,
-            render_mofang_wechat_html,
-            sanitize_orchestration_blocks,
-        )
-        draft_id = str(data.get('draft_id') or '').strip()
-        save_to_draft = bool(data.get('save_to_draft', False))
-        draft = None
-        body = str(data.get('body') or '')
-        title = str(data.get('title') or '')
-        image_urls: list[str] = [u for u in (data.get('image_urls') or []) if isinstance(u, str)]
-        saved_layout: dict = {}
-
-        if draft_id:
-            draft = row_for(db, user, draft_id, 'drafts', write=save_to_draft)
-            if not body:
-                body = str(draft.payload.get('body') or '')
-            if not title:
-                title = str(draft.payload.get('title') or '')
-            if isinstance(draft.payload.get('wechat_layout'), dict):
-                saved_layout = dict(draft.payload['wechat_layout'])
-            if not image_urls:
-                imgs = schedule_images(db, user, draft)
-                image_urls = [f'/api/assets/{img.id}/preview' for img in imgs if (img.payload.get('storage_mode') or 'server') != 'local_path']
-
-        theme_id = str(data.get('theme_id') or saved_layout.get('theme_id') or DEFAULT_THEME_ID).strip()
-        custom_primary = data['custom_primary'] if 'custom_primary' in data else saved_layout.get('custom_primary')
-        custom_palette = data['custom_palette'] if 'custom_palette' in data else saved_layout.get('custom_palette')
-        skeleton = data['skeleton'] if 'skeleton' in data else saved_layout.get('skeleton')
-        ref_title = str(data.get('reference_title') if 'reference_title' in data else saved_layout.get('reference_title') or '').strip()
-        ref_url = str(data.get('reference_url') if 'reference_url' in data else saved_layout.get('reference_url') or '').strip()
-        baoyu_cjk_format = bool(
-            data['baoyu_cjk_format']
-            if 'baoyu_cjk_format' in data
-            else saved_layout.get('baoyu_cjk_format', True)
-        )
-        raw_article_type = str(
-            data.get('article_type')
-            if 'article_type' in data
-            else saved_layout.get('article_type')
-            or ('newspic' if (draft and (draft.payload or {}).get('skill') == 'tietu-writer') else 'news')
-        ).strip().lower()
-        article_type = 'newspic' if raw_article_type == 'newspic' else 'news'
-
-        raw_blocks = data['blocks'] if 'blocks' in data else saved_layout.get('blocks')
-        clean_blocks = sanitize_orchestration_blocks(raw_blocks)
-        preview_blocks: list[dict] = []
-        for blk in clean_blocks:
-            b = dict(blk)
-            aid = str(b.get('asset_id') or '').strip()
-            if aid:
-                asset_row = db.get(Record, aid)
-                if live_record(asset_row, 'assets') and can_record(db, user, asset_row):
-                    if b.get('type') == 'image' and not b.get('url'):
-                        b['url'] = f'/api/assets/{aid}/preview'
-                    elif b.get('type') == 'miniprogram' and not b.get('image_url'):
-                        b['image_url'] = f'/api/assets/{aid}/preview'
-            if b.get('type') == 'swipe_gallery' and isinstance(b.get('asset_ids'), list):
-                resolved_gal: list[str] = []
-                for gaid in b['asset_ids']:
-                    arow = db.get(Record, str(gaid))
-                    if live_record(arow, 'assets') and can_record(db, user, arow):
-                        resolved_gal.append(f'/api/assets/{gaid}/preview')
-                if resolved_gal:
-                    b['urls'] = resolved_gal
-            preview_blocks.append(b)
-
-        rendered = render_mofang_wechat_html(
-            body,
-            image_urls=image_urls,
-            theme_id=theme_id,
-            custom_primary=custom_primary,
-            custom_palette=custom_palette if isinstance(custom_palette, dict) else None,
-            skeleton=skeleton if isinstance(skeleton, list) else None,
-            baoyu_cjk_format=baoyu_cjk_format,
-            blocks=preview_blocks,
-            preview_mode=True,
-        )
-        layout_cfg = {
-            'theme_id': rendered['theme_id'],
-            'theme_name': rendered['theme_name'],
-            'article_type': article_type,
-            'blocks': clean_blocks,
-            'custom_primary': str(custom_primary or '').strip() or None,
-            'custom_palette': rendered['palette'],
-            'skeleton': skeleton[:40] if isinstance(skeleton, list) and skeleton else [],
-            'reference_title': ref_title,
-            'reference_url': ref_url,
-            'baoyu_cjk_format': baoyu_cjk_format,
-            'updated_at': now(),
-        }
-        if save_to_draft and draft is not None:
-            prev_layout = dict((draft.payload or {}).get('wechat_layout') or {})
-            p = dict(draft.payload or {})
-            p['wechat_layout'] = layout_cfg
-            draft.payload = p
-            draft.updated_at = now()
-            from .customer_corrections import record_customer_correction
-            wx_changes = []
-            if prev_layout.get('theme_id') and prev_layout.get('theme_id') != layout_cfg['theme_id']:
-                wx_changes.append({'field': '排版主题', 'before': str(prev_layout.get('theme_name') or prev_layout.get('theme_id')), 'after': str(layout_cfg['theme_name'])})
-            elif not prev_layout:
-                wx_changes.append({'field': '应用排版主题', 'before': '默认正文', 'after': f"{layout_cfg['theme_name']}（{article_type}）", 'force': True})
-            if layout_cfg.get('custom_primary') and layout_cfg.get('custom_primary') != prev_layout.get('custom_primary'):
-                wx_changes.append({'field': '自定义品牌主色', 'before': str(prev_layout.get('custom_primary') or '主题默认'), 'after': str(layout_cfg['custom_primary'])})
-            if len(clean_blocks) != len(prev_layout.get('blocks') or []):
-                wx_changes.append({'field': '结构化内容模块', 'before': f"{len(prev_layout.get('blocks') or [])} 个模块", 'after': f'{len(clean_blocks)} 个模块'})
-            if wx_changes:
-                record_customer_correction(
-                    db,
-                    user,
-                    module='wechat_layout',
-                    skill_id='wechat_layout',
-                    skill_name='公众号智能排版 Skill',
-                    target_id=draft.id,
-                    target_title=str(p.get('title') or '未命名公众号稿件'),
-                    target_page='assets',
-                    action_label='保存公众号自定义排版方案',
-                    summary=f"应用公众号排版主题「{layout_cfg['theme_name']}」（模块 {len(clean_blocks)} 个）",
-                    changes=wx_changes,
-                    ip_id=draft.ip_id,
-                )
-            audit(db, user, '保存公众号文章排版方案', f"{draft.id}:{layout_cfg['theme_id']}:{article_type}")
-            db.commit()
-
-        from .operations.wechat_mofang import inspect_wechat_readiness
-        has_cover = False
-        cover_is_local = False
-        server_img_cnt = 0
-        local_img_cnt = 0
-        oversized_cnt = 0
-        if draft is not None:
-            media_bundle = app.state.ops_service.schedule_media(db, user, draft)
-            cov_row = media_bundle.get('cover')
-            if cov_row:
-                has_cover = True
-                cover_is_local = (cov_row.payload or {}).get('storage_mode') == 'local_path'
-                if int((cov_row.payload or {}).get('bytes') or 0) > 2 * 1024 * 1024:
-                    oversized_cnt += 1
-            for img_row in (media_bundle.get('images') or []):
-                ip = img_row.payload or {}
-                if (ip.get('storage_mode') or 'server') == 'local_path':
-                    local_img_cnt += 1
-                else:
-                    server_img_cnt += 1
-                    if int(ip.get('bytes') or 0) > 950 * 1024:
-                        oversized_cnt += 1
-        is_saved_state = bool(save_to_draft and draft is not None) or (
-            bool(saved_layout)
-            and saved_layout.get('theme_id') == rendered['theme_id']
-            and saved_layout.get('article_type', 'news') == article_type
-            and (saved_layout.get('blocks') or []) == clean_blocks
-        )
-        inspect_report = inspect_wechat_readiness(
-            title=title,
-            body=body,
-            article_type=article_type,
-            has_cover=has_cover,
-            cover_is_local=cover_is_local,
-            server_image_count=server_img_cnt,
-            local_image_count=local_img_cnt,
-            oversized_image_count=oversized_cnt,
-            blocks=clean_blocks,
-            layout_saved=is_saved_state,
-        )
-        return {
-            **rendered,
-            'title': title,
-            'article_type': article_type,
-            'blocks': clean_blocks,
-            'layout_config': layout_cfg,
-            'saved': bool(save_to_draft and draft is not None),
-            'inspect': inspect_report,
-        }
-
-    @app.get('/api/wechat/layout/inspect')
-    def wechat_layout_inspect(draft_id: str, article_type: str | None = None, user=Depends(current), db=Depends(get_db)):
-        from .operations.wechat_mofang import inspect_wechat_readiness
-        draft = row_for(db, user, draft_id, 'drafts')
-        p = draft.payload or {}
-        saved_layout = p.get('wechat_layout') if isinstance(p.get('wechat_layout'), dict) else {}
-        eff_type = str(article_type or saved_layout.get('article_type') or ('newspic' if p.get('skill') == 'tietu-writer' else 'news')).strip().lower()
-        media_bundle = app.state.ops_service.schedule_media(db, user, draft)
-        cov_row = media_bundle.get('cover')
-        has_cover = bool(cov_row)
-        cover_is_local = bool(cov_row and (cov_row.payload or {}).get('storage_mode') == 'local_path')
-        server_img_cnt = 0
-        local_img_cnt = 0
-        oversized_cnt = 0
-        for img_row in (media_bundle.get('images') or []):
-            ip = img_row.payload or {}
-            if (ip.get('storage_mode') or 'server') == 'local_path':
-                local_img_cnt += 1
-            else:
-                server_img_cnt += 1
-                if int(ip.get('bytes') or 0) > 950 * 1024:
-                    oversized_cnt += 1
-        return inspect_wechat_readiness(
-            title=str(p.get('title') or ''),
-            body=str(p.get('body') or ''),
-            article_type=eff_type,
-            has_cover=has_cover,
-            cover_is_local=cover_is_local,
-            server_image_count=server_img_cnt,
-            local_image_count=local_img_cnt,
-            oversized_image_count=oversized_cnt,
-            blocks=saved_layout.get('blocks') if isinstance(saved_layout.get('blocks'), list) else [],
-            layout_saved=bool(saved_layout),
-        )
-
-    @app.post('/api/wechat/layout/title-suggest')
-    def wechat_layout_title_suggest(data: dict, user=Depends(current), db=Depends(get_db)):
-        from .draft_ai_suggest import _call_llm, _extract_json_object
-        from .operations.wechat_mofang import (
-            build_wechat_title_suggest_prompts,
-            suggest_wechat_titles_fallback,
-        )
-        draft_id = str(data.get('draft_id') or '').strip()
-        try:
-            hook_level = int(data.get('hook_level') or 2)
-        except (TypeError, ValueError):
-            hook_level = 2
-        hook_level = max(1, min(3, hook_level))
-        draft = row_for(db, user, draft_id, 'drafts')
-        p = draft.payload or {}
-        title = str(p.get('title') or '')
-        body = str(p.get('body') or '')
-
-        sys_row = db.get(Record, 'system-settings')
-        model_cfg = (sys_row.payload or {}).get('model', {}) if sys_row else {}
-        llm_ready = bool(
-            model_cfg.get('enabled')
-            and all(model_cfg.get(k) for k in ('base_url', 'model', 'api_key_encrypted'))
-        )
-        candidates: list[dict] = []
-        source = 'rule'
-        if llm_ready:
-            sys_p, usr_p = build_wechat_title_suggest_prompts(title, body, hook_level)
-            try:
-                raw = _call_llm(app, model_cfg, sys_p, usr_p)
-                parsed = _extract_json_object(raw)
-                raw_cands = parsed.get('candidates') if isinstance(parsed, dict) else None
-                if isinstance(raw_cands, list):
-                    for item in raw_cands[:5]:
-                        if not isinstance(item, dict):
-                            continue
-                        t = str(item.get('title') or '').strip().strip('《》「」"\'')[:30]
-                        if len(t) >= 4:
-                            candidates.append({
-                                'title': t,
-                                'angle': str(item.get('angle') or '精选推荐').strip()[:12],
-                                'chars': len(t),
-                            })
-                    if candidates:
-                        source = 'llm'
-            except Exception:
-                candidates = []
-        if not candidates:
-            candidates = suggest_wechat_titles_fallback(title, body, hook_level)
-        return {
-            'hook_level': hook_level,
-            'source': source,
-            'current_title': title,
-            'candidates': candidates[:4],
-        }
-
-    @app.post('/api/wechat/layout/apply-title')
-    def wechat_layout_apply_title(data: dict, user=Depends(current), db=Depends(get_db)):
-        draft_id = str(data.get('draft_id') or '').strip()
-        new_title = str(data.get('title') or '').strip()
-        if not new_title:
-            raise HTTPException(422, '标题不能为空')
-        if len(new_title) > 30:
-            raise HTTPException(422, '公众号标题不能超过 30 字')
-        draft = row_for(db, user, draft_id, 'drafts', write=True)
-        p = dict(draft.payload or {})
-        old_title = str(p.get('title') or '')
-        p['title'] = new_title
-        draft.payload = p
-        draft.updated_at = now()
-        if old_title != new_title:
-            from .customer_corrections import record_customer_correction
-            record_customer_correction(
-                db,
-                user,
-                module='wechat_layout',
-                skill_id='wechat_layout',
-                skill_name='公众号智能排版 Skill',
-                target_id=draft.id,
-                target_title=new_title,
-                target_page='assets',
-                action_label='替换公众号文章标题',
-                summary=f'将公众号标题由「{old_title[:24]}」改为「{new_title[:24]}」',
-                changes=[{'field': '公众号标题', 'before': old_title, 'after': new_title}],
-                ip_id=draft.ip_id,
-            )
-        audit(db, user, '优化公众号文章标题', f'{draft.id}:{new_title}')
-        db.commit()
-        return {'ok': True, 'draft_id': draft.id, 'title': new_title}
 
     @app.get('/api/audit')
     def audits(user=Depends(current), db=Depends(get_db)):
@@ -2080,8 +1742,9 @@ def create_app(data_dir=None):
 
     @app.post('/api/writing/generate')
     def generate(data: ContextInput, user=Depends(current), db=Depends(get_db)):
+        from .writing import resolve_writer_model_config
         ctx = context(db, user, data)
-        model = setting_data(db).get('model', {})
+        model = resolve_writer_model_config(setting_data(db), skill=ctx.get('skill'))
         if not model.get('base_url') or not model.get('model') or not model.get('api_key_encrypted') or not model.get('enabled'):
             raise HTTPException(409, '管理员尚未启用模型配置；可先导出写作上下文包')
         job_payload = {'status': 'queued', 'context': ctx, 'attempts': 0}
@@ -2179,9 +1842,16 @@ def create_app(data_dir=None):
                         ):
                             for mid in matched_mids:
                                 lead_counts[mid] = lead_counts.get(mid, 0) + 1
+            draft_counts = resolve_live_material_draft_counts(db) if visible_mat_ids else {}
             for material in materials:
                 material['read_only'] = material['id'] not in writable
                 material['lead_count'] = lead_counts.get(material['id'], 0)
+                mat_draft_count = draft_counts.get(material['id'], 0)
+                material['draft_count'] = mat_draft_count
+                if mat_draft_count > 0 and material.get('status') in ('new', 'pending_rewrite'):
+                    material['status'] = 'adopted'
+                    if isinstance(material.get('discovery'), dict):
+                        material['discovery'] = {**material['discovery'], 'available': False, 'candidate': False}
                 owner_id = material_owners.get(material['id']) or material.get('owner_id')
                 manual = is_manual_material(material)
                 material['is_manual'] = manual
@@ -2278,10 +1948,24 @@ def create_app(data_dir=None):
             patch.update(author_patch(data))
         if kind == 'leads':
             patch = patch_labels(row.payload, patch, rubric=get_user_eval_rubric(db, user))
+        mat_draft_count = 0
+        if kind == 'materials':
+            mat_draft_count = resolve_live_material_draft_counts(db).get(key, 0)
+            if 'status' in patch:
+                target_status = str(patch.get('status') or '').strip()
+                if target_status not in ('new', 'pending_rewrite', 'adopted', 'excluded'):
+                    raise HTTPException(422, '不支持的素材状态')
+                # Materials with live generated drafts belong in "已生成文案素材" (adopted) unless excluded;
+                # never allow regressing them back into "选题库" (new) or "待处理" (pending_rewrite).
+                if mat_draft_count > 0 and target_status in ('new', 'pending_rewrite'):
+                    patch['status'] = 'adopted'
         row.payload = {**row.payload, **patch}
         row.updated_at = now()
         audit(db, user, '更新' + kind, key)
-        return public_record(db, user, row)
+        res = public_record(db, user, row)
+        if kind == 'materials':
+            res['draft_count'] = mat_draft_count
+        return res
 
     @app.delete('/api/records/materials/{key}')
     def delete_material_record(key: str, user=Depends(current), db=Depends(get_db)):
@@ -2839,11 +2523,26 @@ def create_app(data_dir=None):
         if data.get('version') != row.payload['version']:
             raise HTTPException(409, '批准版本已过时')
         confirm_warnings = bool(data.get('confirm_warnings'))
-        unverified_sources = []
-        for source_id in set(row.payload.get('source_ids', [])) | {x['id'] for x in row.payload.get('sources', [])}:
+        unverified_sources: list[tuple[str, str]] = []
+        manual_source_ids = set(row.payload.get('source_ids') or [])
+        for source_id in manual_source_ids:
             source = row_for(db, user, source_id, 'knowledge')
             if not verified_document(source):
-                unverified_sources.append(source)
+                unverified_sources.append((source.id, str((source.payload or {}).get('title') or source.id)))
+        for snap in (row.payload.get('sources') or []):
+            if not isinstance(snap, dict) or not snap.get('id'):
+                continue
+            source_id = str(snap['id'])
+            if source_id in manual_source_ids:
+                continue
+            source = db.get(Record, source_id)
+            if not verified_document(source):
+                safe_title = str(
+                    ((source.payload or {}).get('title') if (live_record(source, 'knowledge') and can_record(db, user, source)) else None)
+                    or snap.get('title')
+                    or source_id
+                )
+                unverified_sources.append((source_id, safe_title))
         results = draft_checks(db, row.payload, setting_data(db).get('rules', {}))
         if any(c['id'] == 'analysis' and not c['passed'] for c in results):
             raise HTTPException(409, '辅助分析结果不能作为发表稿件批准')
@@ -2857,10 +2556,10 @@ def create_app(data_dir=None):
             {'id': c['id'], 'name': c['name'], 'level': 'required' if c['blocking'] else 'warning'}
             for c in results if not c['passed']
         ]
-        for src in unverified_sources:
+        for src_id, src_title in unverified_sources:
             acknowledged.append({
-                'id': f'source:{src.id}',
-                'name': f'引用知识「{(src.payload or {}).get("title") or src.id}」未核验或已过期',
+                'id': f'source:{src_id}',
+                'name': f'引用知识「{src_title}」未核验或已过期',
                 'level': 'required',
             })
         row.payload = {
@@ -3396,9 +3095,24 @@ def create_app(data_dir=None):
             raise HTTPException(409, '当前稿件批准已经失效')
         if any(not result['passed'] and result['blocking'] for result in draft_checks(db, p, setting_data(db).get('rules', {}))):
             raise HTTPException(409, '稿件不再满足当前审稿规则，请重新检查')
-        for source_id in set(p.get('source_ids', [])) | {x['id'] for x in p.get('sources', [])}:
+        acked_ids = {
+            str(item.get('id') or '')
+            for item in (p.get('approved_with_warnings') or [])
+            if isinstance(item, dict)
+        }
+        manual_source_ids = set(p.get('source_ids') or [])
+        for source_id in manual_source_ids:
             source = row_for(db, user, source_id, 'knowledge')
-            if not verified_document(source):
+            if not verified_document(source) and f'source:{source_id}' not in acked_ids:
+                raise HTTPException(409, '引用知识已失效或过期，稿件需要重新审核')
+        for snap in (p.get('sources') or []):
+            if not isinstance(snap, dict) or not snap.get('id'):
+                continue
+            source_id = str(snap['id'])
+            if source_id in manual_source_ids:
+                continue
+            source = db.get(Record, source_id)
+            if not verified_document(source) and f'source:{source_id}' not in acked_ids:
                 raise HTTPException(409, '引用知识已失效或过期，稿件需要重新审核')
 
     def schedule_images(db, user, draft):
@@ -3421,6 +3135,12 @@ def create_app(data_dir=None):
             valid = [row for row in cover_rows if live_record(row, 'assets') and can_record(db, user, row)
                      and app.state.ops_service._asset_record_available(row)][:1]
         return valid[:35]
+
+    from .mofang_routes import register_mofang_routes
+    from .baoyu_routes import register_baoyu_routes
+
+    register_mofang_routes(app, get_db, current, row_for, schedule_images, audit)
+    register_baoyu_routes(app, get_db, current, row_for, audit)
 
     def _asset_option_meta(asset: Record | None) -> dict | None:
         if not asset:
@@ -3924,6 +3644,8 @@ def create_app(data_dir=None):
 
     from . import customer_corrections as customer_corrections_mod
     customer_corrections_mod.register(app, get_db, current, audit)
+    from . import ai_usage as ai_usage_mod
+    ai_usage_mod.register(app, get_db, current)
 
     from .integrations.routes import register
     register(app, get_db, current, audit)
@@ -3975,4 +3697,7 @@ def create_app(data_dir=None):
         @app.get('/')
         def index():
             return FileResponse(dist / 'index.html')
+    if 'PYTEST_CURRENT_TEST' in os.environ:
+        import weakref
+        _CREATED_APPS_FOR_TEST.append(weakref.ref(app))
     return app

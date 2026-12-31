@@ -1,0 +1,16 @@
+# 中国风
+# 传统中国红金调
+name: chinese
+display: "中国风"
+
+palette:
+  primary: "#8b1e22"
+  accent: "#d5b0a9"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#8b1e22"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f8f4e9"
+  quote_bg: "#2d261f"
+  highlight_bg: "rgba(139, 30, 34, 0.18)"
+  divider: "#d5b0a9"

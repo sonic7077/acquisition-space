@@ -33,6 +33,55 @@ SKILL_KNOWLEDGE_GROUPS = {
     'writer-self-evolve': ('production', 'methods', 'owner'),
 }
 ORAL_SKILLS = {'original-video-writer', 'viral-rewrite-writer'}
+COPYWRITING_SKILLS = {
+    'viral-rewrite-writer',
+    'original-video-writer',
+    'gzh-writer',
+    'tietu-writer',
+    'moments-writer',
+}
+
+
+def resolve_writer_model_config(settings_payload: dict | None, skill: str | None = None) -> dict:
+    """Route copywriting skills to `copywriting` (when enabled & complete) and other tasks to primary `model`."""
+    sp = settings_payload if isinstance(settings_payload, dict) else {}
+    cw = sp.get('copywriting') if isinstance(sp.get('copywriting'), dict) else {}
+    primary = sp.get('model') if isinstance(sp.get('model'), dict) else {}
+    cw_ready = bool(cw.get('enabled') and all(cw.get(k) for k in ('base_url', 'model', 'api_key_encrypted')))
+    primary_ready = bool(primary.get('enabled') and all(primary.get(k) for k in ('base_url', 'model', 'api_key_encrypted')))
+    prefer_copywriting = (skill is None) or (skill in COPYWRITING_SKILLS)
+    if prefer_copywriting:
+        if cw_ready:
+            return dict(cw)
+        return dict(primary)
+    if primary_ready:
+        return dict(primary)
+    if cw_ready:
+        return dict(cw)
+    return dict(primary)
+
+
+def resolve_writer_stage2_model_config(settings_payload: dict | None, skill: str | None = None) -> dict | None:
+    """Resolve optional hybrid Stage-2 model config (off-script drafting, e.g. claude-sonnet-5-6)."""
+    if skill is not None and skill not in COPYWRITING_SKILLS:
+        return None
+    sp = settings_payload if isinstance(settings_payload, dict) else {}
+    cw = sp.get('copywriting') if isinstance(sp.get('copywriting'), dict) else {}
+    if not (cw.get('enabled') and cw.get('stage2_enabled')):
+        return None
+    stage2_model = str(cw.get('stage2_model') or '').strip()
+    if not stage2_model:
+        return None
+    base_url = str(cw.get('stage2_base_url') or cw.get('base_url') or '').strip()
+    api_key_encrypted = cw.get('stage2_api_key_encrypted') or cw.get('api_key_encrypted')
+    if not (base_url and api_key_encrypted):
+        return None
+    return {
+        'enabled': True,
+        'base_url': base_url,
+        'model': stage2_model,
+        'api_key_encrypted': api_key_encrypted,
+    }
 PUBLISH_COPY_LIMIT = 500
 DRAFT_TEXT_INSTRUCTION = (
     '\n标题、封面文字、正文和简述均用纯文本，小标题只写文字，不加 Markdown 井号、加粗标记或代码围栏。'

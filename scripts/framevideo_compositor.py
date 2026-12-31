@@ -456,7 +456,7 @@ def render(job_dir):
     title = display_text(spec['title'])
     options = render_options(spec.get('prompt') or '')
     colors = palette(options.get('tone'))
-    cover_text = display_text(options.get('cover') or spec.get('cover') or title)
+    cover_text = display_text(options.get('cover') or title or spec.get('cover') or '')
     cue_path = folder / 'captions.json'
     captions = read_caption_rows(cue_path, seconds) if cue_path.is_file() else []
     print('PROGRESS 8', file=sys.stderr, flush=True)

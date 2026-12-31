@@ -421,3 +421,86 @@ def test_regeneration_keeps_previous_render_and_validates_plan(env, monkeypatch)
     package = client.get(options, params=params).json()
     assert (package['video'], package['cover']) == ('蓝书短视频.mp4', '蓝书封面-4x3.png')
     assert client.get(f"{endpoint}/{first['id']}/video").content == b'media'
+
+
+def test_pixel_media_enabled_by_default_and_startup_cleans_legacy_transcription(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from backend.app import pixel_media
+    from backend.app.db import Record
+    from backend.app.main import create_app
+
+    monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
+    data_dir = tmp_path / 'defaults_data'
+    app1 = create_app(data_dir)
+    with app1.state.Session.begin() as db:
+        row = db.get(Record, 'system-settings')
+        legacy = {
+            **(row.payload if row else {}),
+            'pixel_media': {'enabled': False},
+            'transcription': {
+                'base_url': 'https://asr.example/v1',
+                'model': 'whisper-1',
+                'api_key_encrypted': app1.state.secrets.encrypt('sk-legacy-asr'),
+            },
+        }
+        if row:
+            row.payload = legacy
+        else:
+            db.add(Record(id='system-settings', kind='settings', payload=legacy))
+
+    # Re-create app -> startup auto-enables pixel_media and clears legacy cloud transcription for unified Whisper
+    app2 = create_app(data_dir)
+    with TestClient(app2) as client:
+        login = client.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'})
+        assert login.is_success, login.text
+        s0 = client.get('/api/settings').json()
+        assert s0['pixel_media']['enabled'] is True
+        assert not (s0.get('transcription') or {}).get('model')
+        assert not (s0.get('transcription') or {}).get('api_key_configured')
+        # Enabling only audio immediately unlocks pixel video without manually toggling pixel_media
+        assert client.put('/api/settings', json={'minimax_tts': UNIFIED_AUDIO_SETTINGS}).is_success
+        cfg = client.get('/api/assets/pixel/config').json()
+        assert cfg['enabled'] is True
+        assert cfg['diagnostics']['pixel_enabled'] is True
+
+
+def test_long_spoken_short_video_body_up_to_3000_chars_is_accepted(env, monkeypatch):
+    from backend.app import pixel_media
+
+    app, client, ip, _ = env
+    monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
+    assert client.put('/api/settings', json={'minimax_tts': UNIFIED_AUDIO_SETTINGS}).is_success
+
+    long_body = ('先算住院缺口，再看家庭保单配置逻辑与报销免赔额。' * 85).strip()
+    assert 1800 < len(long_body) < 2500
+    resp = client.post('/api/drafts', json={
+        'ip_id': ip['id'],
+        'skill': 'original-video-writer',
+        'title': '给爸妈买险先算住院缺口',
+        'body': long_body,
+    })
+    assert resp.is_success, resp.text
+    draft = resp.json()
+    approved = client.post(f"/api/drafts/{draft['id']}/approve", json={'version': draft['version']})
+    assert approved.is_success, approved.text
+    queued = client.post('/api/assets/pixel', data={
+        'draft_id': draft['id'],
+        'version': str(draft['version']),
+        'voice': 'male',
+    })
+    assert queued.is_success, queued.text
+    assert queued.json()['status'] == 'queued'
+
+    # Above 3000 chars still fails cleanly with the updated 3000-char error message
+    too_long = '测' * 3005
+    with app.state.Session.begin() as db:
+        row = db.get(Record, draft['id'])
+        row.payload = {**row.payload, 'body': too_long}
+    rejected = client.post('/api/assets/pixel', data={
+        'draft_id': draft['id'],
+        'version': str(draft['version']),
+        'voice': 'male',
+        'replace_job_id': queued.json()['id'],
+    })
+    assert rejected.status_code == 422
+    assert '3000' in rejected.text

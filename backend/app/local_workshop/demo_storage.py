@@ -216,25 +216,33 @@ def compress_demo_video_bytes(
             except Exception:
                 pass
 
+        fast_ffmpeg = os.environ.get("ACQUISITION_TEST_FAST_FFMPEG") == "1"
+        enc_fps = min(int(fps), 6) if fast_ffmpeg else int(fps)
+        scale_flags = "fast_bilinear" if fast_ffmpeg else "lanczos"
+        ff_preset = "ultrafast" if fast_ffmpeg else "veryfast"
+        eff_max_dur = min(int(max_duration_sec), 2) if (fast_ffmpeg and max_duration_sec) else (2 if fast_ffmpeg else max_duration_sec)
+
         if src_w and src_h:
             if src_w <= src_h:
                 tw = min(src_w, short_edge)
                 tw = tw if tw % 2 == 0 else max(240, tw - 1)
-                vf = f"fps={fps},scale={tw}:-2:flags=lanczos,format=yuv420p"
+                vf = f"fps={enc_fps},scale={tw}:-2:flags={scale_flags},format=yuv420p"
             else:
                 th = min(src_h, short_edge)
                 th = th if th % 2 == 0 else max(240, th - 1)
-                vf = f"fps={fps},scale=-2:{th}:flags=lanczos,format=yuv420p"
+                vf = f"fps={enc_fps},scale=-2:{th}:flags={scale_flags},format=yuv420p"
         else:
-            vf = f"fps={fps},scale='if(lte(iw,ih),min(iw,{short_edge}),-2)':'if(gt(iw,ih),min(ih,{short_edge}),-2)':flags=lanczos,format=yuv420p"
+            vf = f"fps={enc_fps},scale='if(lte(iw,ih),min(iw,{short_edge}),-2)':'if(gt(iw,ih),min(ih,{short_edge}),-2)':flags={scale_flags},format=yuv420p"
 
         cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", "-i", str(in_path)]
-        if max_duration_sec and max_duration_sec > 0:
-            cmd.extend(["-t", str(int(max_duration_sec))])
+        if eff_max_dur and eff_max_dur > 0:
+            cmd.extend(["-t", str(int(eff_max_dur))])
+        if fast_ffmpeg:
+            cmd.extend(["-threads", "2"])
         cmd.extend([
             "-vf", vf,
             "-c:v", "libx264",
-            "-preset", "veryfast",
+            "-preset", ff_preset,
             "-crf", str(crf),
             "-maxrate", f"{max_bitrate_kbps}k",
             "-bufsize", f"{max_bitrate_kbps * 2}k",

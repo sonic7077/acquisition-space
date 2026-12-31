@@ -7,12 +7,14 @@ export type Ctx = {
   go: (p: string, selectedId?: string) => void;
   notify: (s: string) => void;
   can: (feature: string) => boolean;
+  refresh?: () => void;
 };
 export function canUseFeature(user: Row | null, feature: string) {
   if (!user) return false;
+  if (feature === "workshop-create") return true;
   if (feature === "my-settings") return true;
   if (feature === "my-credits") return user.role !== "admin";
-  if (feature === "credits" || feature === "skill-studio") return user.role === "admin";
+  if (feature === "credits" || feature === "ai-usage" || feature === "local-workshop" || feature === "skill-studio") return user.role === "admin";
   if (feature === "pending-materials") return canUseFeature(user, "materials");
   return user.role === "admin" || (feature === "users" && user.role === "leader") ||
     (Array.isArray(user.features) && user.features.includes(feature));
@@ -60,7 +62,7 @@ export function useRowsState(path: string, version: number) {
       controller?.abort();
       controller = new AbortController();
       try {
-        const rows = await api<Row[]>(path, { signal: controller.signal, retries: 0 });
+        const rows = await api<Row[]>(path, { cache: "no-store", signal: controller.signal, retries: 0 });
         if (!active) return;
         const list = Array.isArray(rows) ? rows : [];
         rowsCache.set(path, list);

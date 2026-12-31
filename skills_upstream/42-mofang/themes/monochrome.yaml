@@ -1,0 +1,16 @@
+# 纯黑白灰极简风格
+# 深炭灰主色 + 灰阶装饰 + 近白背景
+name: monochrome
+display: 纯黑白灰极简风格（深炭灰+灰阶+近白）
+
+palette:
+  primary: "#3a3a3a"                      # 主色：章节编号、重点字、金句底色
+  accent: "#6b6b6b"                       # 辅色：装饰线、边框、引用框左边
+  bg_main: "#f7f7f7"                      # 正文背景（近白）
+  bg_outer: "#e0e0e0"                     # 最外层边框（浅灰）
+  text_main: "#2a2a2a"                    # 正文字（近黑）
+  text_dark_bg: "#f7f7f7"                 # 深色卡片上的文字
+  card_bg: "#f0f0f0"                      # 浅色卡片/信息框
+  quote_bg: "#3a3a3a"                     # 深色引言卡片背景
+  highlight_bg: "rgba(58,58,58,0.12)"     # 高亮标记背景
+  divider: "#c0c0c0"                      # 分割线颜色（中灰）

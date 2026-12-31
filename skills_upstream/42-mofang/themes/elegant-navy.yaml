@@ -1,0 +1,16 @@
+# 雅致·深海蓝
+# 层次丰富深蓝
+name: elegant-navy
+display: "雅致·深海蓝"
+
+palette:
+  primary: "#1F4F8A"
+  accent: "#1f4f8a"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#1f4f8a"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f4f6f9"
+  quote_bg: "#2c2c2c"
+  highlight_bg: "rgba(209, 209, 209, 0.18)"
+  divider: "#b7c7da"

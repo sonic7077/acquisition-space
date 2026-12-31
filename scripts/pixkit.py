@@ -38,6 +38,10 @@ def _import_pyav_media():
 
 
 def find_font():
+    # Prioritize bundled Jaycen v5 authentic pixel font (Zpix.ttf) for crisp cross-platform pixel typography.
+    zpix = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jaycen_upstream", "fonts", "Zpix.ttf")
+    if os.path.isfile(zpix):
+        return zpix
     try:
         found = _import_pyav_media().find_any_font(allow_download=True)
         if found:
@@ -618,6 +622,60 @@ def chapter_bar(hi, t, chapters, start=None, end=None):
         im = txt(name, 24, GOLD if on else (120, 112, 104))
         bar.alpha_composite(im, (i * seg + (seg - im.width) // 2, (40 - im.height) // 2))
     put(hi, bar, W / 2, 22, a)
+
+
+def chapter_bar_v5(hi, t, chapters, start=None, end=None, accent=GOLD, hold=1.6, duration=None):
+    """Jaycen v5 收起式章节条：切章后亮完整顶栏 hold=1.6s，随后在 0.28s 内收成居中当前章 chip + 顶部 3px 章节色细线。"""
+    start = chapters[0][0] if start is None else start
+    if t < start or not chapters:
+        return
+    a = ease_out(prog(t, start, 0.3)) * (1 - prog(t, end, 0.35) if end else 1)
+    if a <= 0.01:
+        return
+    cur = max([i for i, (ct, _) in enumerate(chapters) if t >= ct] or [0])
+    chap_t0 = float(chapters[cur][0])
+    dt = max(0.0, t - chap_t0)
+    collapse = ease_out(prog(dt, hold, 0.28))
+
+    # Top 3px chapter-accent hairline always subtly tracks progress once collapsed
+    if collapse > 0.05:
+        line_lay = Image.new("RGBA", (W, 4), (0, 0, 0, 0))
+        ld = ImageDraw.Draw(line_lay)
+        ld.rectangle([0, 0, W, 2], fill=(16, 22, 32, int(185 * collapse * a)))
+        frac = clamp(t / max(0.1, float(duration or end or 1.0)))
+        ld.rectangle([0, 0, max(6, int(W * frac)), 2], fill=tuple(accent) + (int(240 * collapse * a),))
+        hi.alpha_composite(line_lay, (0, 0))
+
+    # Full chapter bar fades out smoothly during collapse
+    full_alpha = a * (1.0 - collapse)
+    if full_alpha > 0.02:
+        bar = Image.new("RGBA", (W, 48), (6, 10, 16, 224))
+        seg = W // len(chapters)
+        d = ImageDraw.Draw(bar)
+        d.line([(0, 47), (W, 47)], fill=tuple(accent) + (90,))
+        for i, (_, name) in enumerate(chapters):
+            on = i == cur
+            if on:
+                d.rectangle([i * seg + 14, 42, (i + 1) * seg - 14, 46], fill=tuple(accent) + (255,))
+            im = txt(name, 26, (252, 248, 238) if on else (136, 146, 160), stroke=0)
+            bar.alpha_composite(im, (i * seg + (seg - im.width) // 2, (42 - im.height) // 2))
+            if i > 0:
+                d.line([(i * seg, 13), (i * seg, 33)], fill=(68, 78, 92, 160))
+        put(hi, bar, W / 2, 24, full_alpha)
+
+    # Compact centered active-chapter pill chip fades in as full bar collapses
+    chip_alpha = a * collapse
+    if chip_alpha > 0.02:
+        cur_name = f"{cur + 1:02d} · {chapters[cur][1]}"
+        im = txt(cur_name, 22, (255, 232, 152), stroke=0)
+        cw = min(560, max(168, im.width + 44))
+        ch = 34
+        chip = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        cd = ImageDraw.Draw(chip)
+        cd.rounded_rectangle([0, 0, cw - 1, ch - 1], radius=10, fill=(10, 16, 26, 212),
+                             outline=tuple(accent) + (225,), width=2)
+        chip.alpha_composite(im, ((cw - im.width) // 2, (ch - im.height) // 2 - 1))
+        put(hi, chip, W / 2, 24, chip_alpha)
 
 
 def draw_caption(hi, t, captions, size=50, y=None):
@@ -1284,33 +1342,78 @@ class Video:
     """scenes=[(开始秒, 结束秒, lo函数(t)->低分辨率图, hi函数(hi, t))]"""
 
     def __init__(self, scenes, duration, captions, voice, out, chapters=(), chapter_start=None, cuts=None,
-                 extra_sfx=None, bgm=True, bgm_vol=1.0, caption_until=None, use_vignette=False):
+                 extra_sfx=None, bgm=True, bgm_vol=1.0, caption_until=None, use_vignette=False,
+                 jaycen_v5_chrome=False, hard_cut=False, sfx_beats=None, sfx_variant="", chapter_accent=GOLD):
         self.scenes, self.duration, self.captions, self.voice, self.out = scenes, duration, captions, voice, out
         self.chapters, self.chapter_start = list(chapters), chapter_start
         self.cuts = cuts if cuts is not None else [s[0] for s in scenes[1:]]
         self.extra_sfx, self.bgm, self.bgm_vol = extra_sfx, bgm, bgm_vol
         self.caption_until = caption_until or duration
         self.use_vignette = use_vignette
+        self.jaycen_v5_chrome = bool(jaycen_v5_chrome)
+        self.hard_cut = bool(hard_cut)
+        self.sfx_beats = list(sfx_beats) if sfx_beats else None
+        self.sfx_variant = str(sfx_variant or "")
+        self.chapter_accent = chapter_accent or GOLD
         self.black = Image.new("RGBA", (W, H), (0, 0, 0, 255))
+
+    def _render_scene_canvas(self, scene_tuple, t_val):
+        _a, _b, flo, fhi = scene_tuple
+        lo = flo(t_val)
+        if self.use_vignette:
+            lo.alpha_composite(vignette())
+        hi = lo.resize((W, H), Image.NEAREST)
+        fhi(hi, t_val)
+        return hi
 
     def frame(self, t):
         hi = None
-        for a, b, flo, fhi in self.scenes:
-            if a <= t < b:
-                lo = flo(t)
-                if self.use_vignette:
-                    lo.alpha_composite(vignette())
-                hi = lo.resize((W, H), Image.NEAREST)
-                fhi(hi, t)
-                break
+        # Authentic Jaycen non-black scene transitions (push / vpush / dissolve) for quest & console;
+        # arcade stays pure silent hard cut (hard_cut=True). ZERO black dipping on cuts!
+        if self.jaycen_v5_chrome and not self.hard_cut and len(self.scenes) >= 2:
+            half_w = 0.13
+            for idx in range(len(self.scenes) - 1):
+                a1, b1, _, _ = self.scenes[idx]
+                a2, b2, _, _ = self.scenes[idx + 1]
+                cut_t = b1
+                if abs(t - cut_t) < half_w and (b1 - a1) >= 0.4 and (b2 - a2) >= 0.4:
+                    u = ease_out(clamp((t - (cut_t - half_w)) / (2.0 * half_w)))
+                    im1 = self._render_scene_canvas(self.scenes[idx], max(a1, cut_t - 0.01))
+                    im2 = self._render_scene_canvas(self.scenes[idx + 1], min(b2 - 0.01, cut_t + 0.01))
+                    mode = ("push", "vpush", "dissolve")[idx % 3]
+                    if mode == "push":
+                        dx = int(round(W * u))
+                        hi = Image.new("RGBA", (W, H), (0, 0, 0, 255))
+                        hi.paste(im1, (-dx, 0))
+                        hi.paste(im2, (W - dx, 0))
+                    elif mode == "vpush":
+                        dy = int(round(H * u))
+                        hi = Image.new("RGBA", (W, H), (0, 0, 0, 255))
+                        hi.paste(im1, (0, -dy))
+                        hi.paste(im2, (0, H - dy))
+                    else:
+                        hi = Image.blend(im1, im2, u)
+                    break
+
+        if hi is None:
+            for sc in self.scenes:
+                if sc[0] <= t < sc[1]:
+                    hi = self._render_scene_canvas(sc, t)
+                    break
         if hi is None:
             hi = self.black.copy()
         if self.chapters:
-            chapter_bar(hi, t, self.chapters, self.chapter_start, self.caption_until)
+            if self.jaycen_v5_chrome:
+                chapter_bar_v5(hi, t, self.chapters, self.chapter_start, self.caption_until,
+                               accent=self.chapter_accent, hold=1.6, duration=self.duration)
+            else:
+                chapter_bar(hi, t, self.chapters, self.chapter_start, self.caption_until)
         if t < self.caption_until:
-            draw_caption(hi, t, self.captions)
-        dark = max([clamp(1 - abs(t - c) / 0.1) for c in self.cuts] +
-                   [1 - prog(t, 0, 0.3), prog(t, self.duration - 0.5, 0.5)])
+            draw_caption(hi, t, self.captions, size=getattr(self, "sub_size", 50), y=getattr(self, "sub_y", None))
+        fade_terms = [1 - prog(t, 0, 0.25 if self.hard_cut else 0.3), prog(t, self.duration - 0.5, 0.5)]
+        if not self.hard_cut and not self.jaycen_v5_chrome:
+            fade_terms.extend(clamp(1 - abs(t - c) / 0.1) for c in self.cuts)
+        dark = max(fade_terms)
         if dark > 0.01:
             hi = Image.blend(hi, self.black, dark)
         return hi.convert("RGB")
@@ -1349,19 +1452,58 @@ class Video:
             rc = p.wait()
             if rc != 0:
                 raise RuntimeError(f"ffmpeg 渲染画面失败（退出码 {rc}）")
-            build_audio(sfx, self.duration, SFX_EVENTS, self.chapters, self.cuts, self.bgm, self.bgm_vol, self.extra_sfx)
-            inputs = ["-i", silent]
-            if self.voice:
-                inputs += ["-ss", str(t_from), "-i", self.voice]
-            inputs += ["-ss", str(t_from), "-i", sfx]
-            if self.voice:
-                fc = ("[1:a]apad,aformat=channel_layouts=stereo[v];[2:a]aformat=channel_layouts=stereo[s];"
-                      "[v][s]amix=inputs=2:normalize=0:duration=first,volume=3dB,alimiter=limit=0.95[a]")
+            # Prefer Jaycen v5 audio mastering (sweet-september voice-ducked BGM + 8-bit SFX + two-pass loudnorm -16 LUFS)
+            mastered_wav = base + "_jaycen_master.wav"
+            used_jaycen_audio = False
+            if self.voice and os.path.isfile(str(self.voice)) and t_from <= 0.01:
+                try:
+                    try:
+                        from scripts.jaycen_bridge import master_pixel_audio
+                    except ImportError:
+                        from jaycen_bridge import master_pixel_audio
+                    # Build SFX-only track (bgm=False) so Jaycen's sweet-september BGM handles voice ducking cleanly
+                    build_audio(sfx, self.duration, SFX_EVENTS, self.chapters, self.cuts, False, 0.0, self.extra_sfx)
+                    used_jaycen_audio = master_pixel_audio(
+                        self.voice,
+                        sfx,
+                        mastered_wav,
+                        self.duration,
+                        ffmpeg_bin=ff,
+                        enable_bgm=bool(self.bgm),
+                        beats=self.sfx_beats,
+                        variant=self.sfx_variant or "arcade",
+                        cuts=self.cuts,
+                    )
+                except Exception:
+                    used_jaycen_audio = False
+            if used_jaycen_audio:
+                subprocess.run(
+                    [
+                        ff, "-y", "-v", "error", "-i", silent, "-i", mastered_wav,
+                        "-map", "0:v", "-map", "1:a", "-t", str(t_to - t_from),
+                        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                        "-movflags", "+faststart", out,
+                    ],
+                    check=True,
+                )
             else:
-                fc = "[1:a]aformat=channel_layouts=stereo,volume=3dB,alimiter=limit=0.95[a]"
-            subprocess.run([ff, "-y", "-v", "error"] + inputs + ["-filter_complex", fc, "-map", "0:v", "-map", "[a]",
-                            "-t", str(t_to - t_from), "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                            "-movflags", "+faststart", out], check=True)
+                build_audio(sfx, self.duration, SFX_EVENTS, self.chapters, self.cuts, self.bgm, self.bgm_vol, self.extra_sfx)
+                inputs = ["-i", silent]
+                if self.voice:
+                    inputs += ["-ss", str(t_from), "-i", self.voice]
+                inputs += ["-ss", str(t_from), "-i", sfx]
+                if self.voice:
+                    fc = ("[1:a]apad,aformat=channel_layouts=stereo[v];[2:a]aformat=channel_layouts=stereo[s];"
+                          "[v][s]amix=inputs=2:normalize=0:duration=first,volume=3dB,alimiter=limit=0.95[a]")
+                else:
+                    fc = "[1:a]aformat=channel_layouts=stereo,volume=3dB,alimiter=limit=0.95[a]"
+                subprocess.run([ff, "-y", "-v", "error"] + inputs + ["-filter_complex", fc, "-map", "0:v", "-map", "[a]",
+                                "-t", str(t_to - t_from), "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                                "-movflags", "+faststart", out], check=True)
+            try:
+                os.remove(mastered_wav)
+            except OSError:
+                pass
         else:
             # Pure-Python PyAV path (zero external ffmpeg binary dependency).
             pyav_media = _import_pyav_media()

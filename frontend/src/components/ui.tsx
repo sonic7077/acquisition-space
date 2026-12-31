@@ -206,12 +206,16 @@ export function Modal({
   onClose,
   closeOnBackdrop = false,
   className = "",
+  headerActions,
+  headerActionsRef,
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
   closeOnBackdrop?: boolean;
   className?: string;
+  headerActions?: ReactNode;
+  headerActionsRef?: (el: HTMLDivElement | null) => void;
 }) {
   return (
     <div className="modal-backdrop" onClick={closeOnBackdrop ? onClose : undefined}>
@@ -224,15 +228,19 @@ export function Modal({
       >
         <div className="card-head modal-header">
           <h2>{title}</h2>
-          <button
-            type="button"
-            className="icon-button modal-close-btn"
-            onClick={onClose}
-            aria-label="关闭"
-            title="关闭"
-          >
-            <X size={20} strokeWidth={2.4} />
-          </button>
+          <div className="modal-header-right">
+            {headerActions}
+            {headerActionsRef && <div ref={headerActionsRef} className="modal-header-actions" />}
+            <button
+              type="button"
+              className="icon-button modal-close-btn"
+              onClick={onClose}
+              aria-label="关闭"
+              title="关闭"
+            >
+              <X size={20} strokeWidth={2.4} />
+            </button>
+          </div>
         </div>
         <div className="modal-body">{children}</div>
       </section>
@@ -250,7 +258,7 @@ export function Field({
     const target = e.target as HTMLElement | null;
     if (
       !target?.closest(
-        'input, select, textarea, button, a, [role="button"], [contenteditable="true"]',
+        'input, select, textarea, button, a, [role="button"], [role="combobox"], [role="listbox"], [role="option"], [contenteditable="true"]',
       )
     ) {
       e.preventDefault();

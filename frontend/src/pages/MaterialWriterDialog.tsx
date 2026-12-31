@@ -66,7 +66,27 @@ export default function MaterialWriterDialog({
   const isMaterial = sourceKind === 'materials';
   const isManual = isMaterial && isManualMaterial(material);
   const extract = sourceKind === 'materials' && material.transcript_supported === true;
-  const [manualWriterId,setManualWriterId]=useState<string|null>(null),[reference,setReference]=useState(() => (isManual && material.body ? String(material.body) : '')),[confirmed,setConfirmed]=useState(false),[instructions,setInstructions]=useState(''),[commentIds,setCommentIds]=useState<string[]>([]),[needId,setNeedId]=useState(initialTopicLead?.id || ''),[topicTitle,setTopicTitle]=useState(initialTopicTitle || ''),[evidenceIds,setEvidenceIds]=useState<string[]>([]),[strategy,setStrategy]=useState<WritingStrategyValue>(() => emptyWritingStrategy('viral-rewrite-writer')),[context,setContext]=useState<Row|null>(null),[busy,setBusy]=useState(false),[job,setJob]=useState<Row|null>(null),[recentJob,setRecentJob]=useState<Row|null>(null),[checkingJob,setCheckingJob]=useState(true),[requestId,setRequestId]=useState(()=>crypto.randomUUID()),[pollError,setPollError]=useState(''),[showDirectionChoice,setShowDirectionChoice]=useState(false),[directSkill,setDirectSkill]=useState('original-video-writer'),[savingDirect,setSavingDirect]=useState(false),[nowMs,setNowMs]=useState(() => Date.now());
+  const isImageNote =
+    isMaterial &&
+    !extract &&
+    !isManual &&
+    String(material.content_type || '').toLowerCase() !== 'video' &&
+    (String(material.platform || '').includes('小红书') ||
+      String(material.source || '').toLowerCase().includes('xiaohongshu') ||
+      (Array.isArray(material.images) && material.images.length > 0));
+  const initialImageOcrRef = () => {
+    if (isManual && material.body) return String(material.body);
+    if (isImageNote && material.ocr_text) {
+      const bodyStr = String(material.body || '').trim();
+      const ocrStr = String(material.ocr_text || '').trim();
+      if (bodyStr && bodyStr !== String(material.title || '').trim()) {
+        return `【笔记文字简介】\n${bodyStr}\n\n【多图 OCR 识别文案】\n${ocrStr}`;
+      }
+      return ocrStr;
+    }
+    return '';
+  };
+  const [manualWriterId,setManualWriterId]=useState<string|null>(null),[reference,setReference]=useState(initialImageOcrRef),[confirmed,setConfirmed]=useState(false),[instructions,setInstructions]=useState(''),[commentIds,setCommentIds]=useState<string[]>([]),[needId,setNeedId]=useState(initialTopicLead?.id || ''),[topicTitle,setTopicTitle]=useState(initialTopicTitle || ''),[evidenceIds,setEvidenceIds]=useState<string[]>([]),[strategy,setStrategy]=useState<WritingStrategyValue>(() => emptyWritingStrategy('viral-rewrite-writer')),[context,setContext]=useState<Row|null>(null),[busy,setBusy]=useState(false),[ocrBusy,setOcrBusy]=useState(false),[ocrError,setOcrError]=useState(''),[job,setJob]=useState<Row|null>(null),[recentJob,setRecentJob]=useState<Row|null>(null),[checkingJob,setCheckingJob]=useState(true),[requestId,setRequestId]=useState(()=>crypto.randomUUID()),[pollError,setPollError]=useState(''),[showDirectionChoice,setShowDirectionChoice]=useState(false),[directSkill,setDirectSkill]=useState('original-video-writer'),[savingDirect,setSavingDirect]=useState(false),[nowMs,setNowMs]=useState(() => Date.now());
   const transcriptPath = `/materials/${material.id}/transcript`;
   const [transcript, setTranscript] = useState<TranscriptResult>({});
   const [transcriptPending, setTranscriptPending] = useState(extract);
@@ -341,9 +361,34 @@ export default function MaterialWriterDialog({
       : anyWritersLoading && !chosen
         ? '正在加载初始化写手，请稍等…'
         : '';
+  async function extractImageOcr() {
+    if (ocrBusy || !material.id) return;
+    setOcrBusy(true);
+    setOcrError('');
+    try {
+      const res = await post(`/materials/${encodeURIComponent(String(material.id))}/ocr-images`, { force: false });
+      const text = String(res?.combined_text || res?.ocr_text || '').trim();
+      if (text) {
+        referenceEdited.current = true;
+        setReference(text);
+        setConfirmed(false);
+        invalidate();
+        c.notify(`已完成多图 OCR 识别（${res?.ocr_success_count || 0}/${res?.ocr_image_count || 0} 张含文字）`);
+      } else if (res?.ocr_error) {
+        setOcrError(String(res.ocr_error));
+      } else {
+        setOcrError('已扫描全部配图，未检测到可提取的正文文字。');
+      }
+    } catch (e) {
+      setOcrError(e instanceof Error ? e.message : '图片 OCR 识别失败，请稍后重试');
+    } finally {
+      setOcrBusy(false);
+    }
+  }
+
   const canSubmit = isManual
     ? Boolean(reference.trim() || String(material.body || '').trim())
-    : (!!chosen && (!isMaterial || !!reference.trim()));
+    : (!!chosen && (!isMaterial || isImageNote || !!reference.trim()));
   const jobDisplay = job ? computeJobDisplay(job, nowMs) : null;
 
   return <Modal title={sourceKind==='drafts'?'稿件辅助分析':'素材调用写手'} onClose={onClose} closeOnBackdrop={false}>
@@ -427,9 +472,14 @@ export default function MaterialWriterDialog({
     </div>}
     {isManual ? (
       <Notice>此素材为本人手工录入，点击「提交写手任务」后可选择直接保存为稿件并转入审稿，或继续交由 AI 写手进行改写。</Notice>
+    ) : isImageNote ? (
+      <Notice>
+        检测到图文笔记：可点击下方「识别全部配图文案（OCR）」提前提取多图文字并核对，或直接提交写手任务由后台自动按页序 OCR 识别全部配图后再创作。
+      </Notice>
     ) : (
       isMaterial && !extract && <Notice>此素材不支持语音自动转写（如图文笔记或超长视频）；列表“已同步”仅代表作品基础信息已同步，可手工粘贴或一键填入原作品文案。</Notice>
     )}
+    {ocrError && <p className="error-text" role="alert">{ocrError}</p>}
     <Field label={isManual ? '素材正文 / 逐字稿' : '原始口播文案（对标逐字稿）'}>
       <textarea
         aria-label={isManual ? '素材正文 / 逐字稿' : '对标逐字稿'}
@@ -447,6 +497,11 @@ export default function MaterialWriterDialog({
       />
     </Field>
     <div className="button-row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+      {isImageNote && !job && (
+        <button type="button" disabled={busy || ocrBusy} onClick={() => void extractImageOcr()}>
+          {ocrBusy ? '正在识别全部配图…' : '识别全部配图文案（OCR）'}
+        </button>
+      )}
       {isMaterial && !extract && !reference.trim() && material.body && !job && (
         <button type="button" disabled={busy} onClick={()=>{referenceEdited.current=true;setReference(String(material.body));setConfirmed(false);invalidate()}}>
           填入原作品文案

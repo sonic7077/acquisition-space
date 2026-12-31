@@ -1,0 +1,16 @@
+# GitHub README
+# 开发者文档风格
+name: github-readme
+display: "GitHub README"
+
+palette:
+  primary: "#0969da"
+  accent: "#0969da"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#75767a"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f6f8fa"
+  quote_bg: "#1f2328"
+  highlight_bg: "rgba(208, 215, 222, 0.18)"
+  divider: "#b0cff3"

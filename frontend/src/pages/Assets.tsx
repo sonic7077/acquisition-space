@@ -2,24 +2,17 @@ import { Pagination, usePagination } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown,
-  ArrowUp,
   ArrowUpRight,
   ChevronRight,
   FolderOpen,
   HardDrive,
-  Image as ImageIcon,
-  LayoutTemplate,
-  Sparkles,
-  Trash2,
+  Search,
   Upload,
-  Video,
 } from "lucide-react";
 import {
   api,
   callLocalAgent,
   issueLocalAgentTicket,
-  patch,
   post,
   uploadAsset,
   type Row,
@@ -37,7 +30,8 @@ import { PERSONAL_SETTINGS_TAB_KEY } from "./PersonalSettingsPage";
 import { materialJumpTarget } from "./materialHelpers";
 import AiCoverPanel from "./AiCoverPanel";
 import SocialCardPanel from "./SocialCardPanel";
-import WechatLayoutPanel from "./WechatLayoutPanel";
+import MofangWechatPanel from "./MofangWechatPanel";
+import BaoyuTietuPanel from "./BaoyuTietuPanel";
 import {
   formatCategoryShortName,
   formatGenerateButtonLabel,
@@ -127,19 +121,20 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [expanded, setExpanded] = useState<string[]>([]);
   const [uploading, setUploading] = useState(false);
   const [localBusy, setLocalBusy] = useState(false);
-  const [confirmDeleteId, setConfirmDeleteId] = useState("");
-  const [deletingAssetId, setDeletingAssetId] = useState("");
   const [retryingJobId, setRetryingJobId] = useState("");
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const [studioTab, setStudioTab] = useState<StudioTab>("primary");
-  const [wechatCoverStyle, setWechatCoverStyle] = useState<"card" | "ai">("card");
   const [myNode, setMyNode] = useState<Row | null>(null);
   const [pasteType, setPasteType] = useState<"video" | "cover" | "cover2" | "image">("video");
   const [pastePaths, setPastePaths] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [refreshTick, setRefreshTick] = useState(0);
   const [approvedNotice, setApprovedNotice] = useState<{ draftId?: string; title: string } | null>(null);
+  const [filterMode, setFilterMode] = useState<"all" | "need_media" | "unfinished">("all");
+  const [searchQuery, setSearchQuery] = useState("");
   const [zoomImg, setZoomImg] = useState<LightboxImage | null>(null);
+  const autoExpandedParentsRef = useRef<Set<string>>(new Set());
+  const handledNoticeIdRef = useRef<string>("");
   const previewTrigger = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const coverInput = useRef<HTMLInputElement>(null);
@@ -214,7 +209,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   }, [hasActiveJobs]);
 
   const drafts = groups;
-  const content = drafts.flatMap((parent) => [parent, ...parent.children]);
+  const content = drafts.flatMap((parent) => [parent, ...(Array.isArray(parent.children) ? parent.children : [])]);
   const uploadOptions = content.filter((item) => !item.read_only && isDraftApproved(item));
   const selectedDraft = uploadOptions.find((item) => item.id === target);
   const availablePreview = content.find((item) => item.id === preview);
@@ -226,6 +221,141 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const isMomentsDraft = Boolean(selectedDraft && selectedDraft.skill === "moments-writer");
   const isImageOnlyDerivative = Boolean(selectedDraft?.publish_derivative && selectedDraft?.skill === "tietu-writer");
   const busy = uploading || localBusy;
+
+  function groupNeedMediaCount(parent: Row): number {
+    const chs = Array.isArray(parent.children) ? parent.children : [];
+    const hasBackendFlags =
+      typeof parent.needs_media === "boolean" || chs.some((ch: Row) => typeof ch.needs_media === "boolean");
+    if (hasBackendFlags) {
+      const childNeed = chs.filter(
+        (ch: Row) => isDraftApproved(ch) && ch.needs_media === true && !mediaComplete(ch),
+      ).length;
+      const parentNeed =
+        isDraftApproved(parent) && parent.needs_media === true && !mediaComplete(parent) ? 1 : 0;
+      return childNeed + parentNeed;
+    }
+    const childNeed = chs.filter((ch: Row) => isDraftApproved(ch) && !mediaComplete(ch)).length;
+    const hasCurrentApprovedChild = chs.some(
+      (ch: Row) => isDraftApproved(ch) && ch.parent_version === parent.version,
+    );
+    const parentNeed =
+      isDraftApproved(parent) && !mediaComplete(parent) && !hasCurrentApprovedChild ? 1 : 0;
+    return childNeed + parentNeed;
+  }
+
+  function groupHasUnfinished(parent: Row): boolean {
+    const chs = Array.isArray(parent.children) ? parent.children : [];
+    const jbs = Array.isArray(parent.jobs) ? parent.jobs : [];
+    return (
+      jbs.some((j: Row) => ["failed", "queued", "running"].includes(j.status)) ||
+      chs.some((ch: Row) => !isDraftApproved(ch) || Boolean(ch.media_job?.active) || ch.media_job?.status === "failed") ||
+      Boolean(parent.media_job?.active) ||
+      parent.media_job?.status === "failed"
+    );
+  }
+
+  const approvedDerivativeCount = useMemo(
+    () =>
+      drafts.reduce((sum, parent) => {
+        const chs = Array.isArray(parent.children) ? parent.children : [];
+        return sum + chs.filter((ch: Row) => isDraftApproved(ch)).length;
+      }, 0),
+    [drafts],
+  );
+  const totalApprovedCount = drafts.length + approvedDerivativeCount;
+  const totalNeedMediaCount = useMemo(
+    () => drafts.reduce((sum, parent) => sum + groupNeedMediaCount(parent), 0),
+    [drafts],
+  );
+  const unfinishedGroupCount = useMemo(
+    () => drafts.filter((parent) => groupHasUnfinished(parent)).length,
+    [drafts],
+  );
+
+  const filteredDrafts = useMemo(() => {
+    const kw = searchQuery.trim().toLowerCase();
+    return drafts.filter((parent) => {
+      if (filterMode === "need_media" && groupNeedMediaCount(parent) <= 0) return false;
+      if (filterMode === "unfinished" && !groupHasUnfinished(parent)) return false;
+      if (!kw) return true;
+      const chs = Array.isArray(parent.children) ? parent.children : [];
+      const parentHit =
+        String(parent.title || "").toLowerCase().includes(kw) ||
+        formatName(parent.skill).toLowerCase().includes(kw);
+      if (parentHit) return true;
+      return chs.some(
+        (ch: Row) =>
+          String(ch.title || "").toLowerCase().includes(kw) ||
+          publishDraftLabel(ch).toLowerCase().includes(kw) ||
+          formatName(ch.skill).toLowerCase().includes(kw),
+      );
+    });
+  }, [drafts, filterMode, searchQuery]);
+
+  // Auto-expand parents that hold newly approved children awaiting media (real backend `needs_media === true`)
+  // or the exact parent redirected from Drafts approval — once per parent so manual collapse is never overridden.
+  useEffect(() => {
+    if (!groups.length) return;
+    const toExpand: string[] = [];
+    for (const parent of groups) {
+      const chs = Array.isArray(parent.children) ? parent.children : [];
+      const hasNeedMediaChild = chs.some(
+        (ch: Row) => ch.needs_media === true && isDraftApproved(ch) && !mediaComplete(ch),
+      );
+      if (hasNeedMediaChild && !autoExpandedParentsRef.current.has(parent.id)) {
+        autoExpandedParentsRef.current.add(parent.id);
+        toExpand.push(parent.id);
+      }
+    }
+    const noticeId = approvedNotice?.draftId || "";
+    if (noticeId && handledNoticeIdRef.current !== noticeId) {
+      const hitParent = groups.find(
+        (parent) =>
+          parent.id === noticeId ||
+          (Array.isArray(parent.children) && parent.children.some((ch: Row) => ch.id === noticeId)),
+      );
+      if (hitParent) {
+        handledNoticeIdRef.current = noticeId;
+        if (Array.isArray(hitParent.children) && hitParent.children.length > 0) {
+          autoExpandedParentsRef.current.add(hitParent.id);
+          if (!toExpand.includes(hitParent.id)) toExpand.push(hitParent.id);
+        }
+      }
+    }
+    if (toExpand.length > 0) {
+      setExpanded((prev) => {
+        const merged = new Set(prev);
+        let changed = false;
+        for (const id of toExpand) {
+          if (!merged.has(id)) {
+            merged.add(id);
+            changed = true;
+          }
+        }
+        return changed ? Array.from(merged) : prev;
+      });
+    }
+  }, [groups, approvedNotice?.draftId]);
+
+  // When switching to "待制作媒体" filter or entering a search query, expand matching groups with children.
+  useEffect(() => {
+    if (filterMode !== "need_media" && !searchQuery.trim()) return;
+    const matchIds = filteredDrafts
+      .filter((p) => (Array.isArray(p.children) ? p.children.length : 0) + (Array.isArray(p.jobs) ? p.jobs.length : 0) > 0)
+      .map((p) => p.id);
+    if (!matchIds.length) return;
+    setExpanded((prev) => {
+      const merged = new Set(prev);
+      let changed = false;
+      for (const id of matchIds) {
+        if (!merged.has(id)) {
+          merged.add(id);
+          changed = true;
+        }
+      }
+      return changed ? Array.from(merged) : prev;
+    });
+  }, [filterMode, searchQuery, filteredDrafts]);
 
   const selectedDraftVideos = useMemo(() => {
     if (!selectedDraft) return [];
@@ -258,8 +388,6 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
         (a.type === "cover" || a.type === "cover2"),
     );
   }, [assets, selectedDraft]);
-
-  const selectedDraftImageSig = [...selectedDraftImages, ...selectedDraftCovers].map((a) => a.id).join(",");
 
   function openPreview(draftId: string, trigger: HTMLButtonElement) {
     previewTrigger.current = trigger;
@@ -294,10 +422,8 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   function openUpload(draftId: string) {
     setUploads([]);
     setPastePaths("");
-    setConfirmDeleteId("");
     const d = uploadOptions.find((item) => item.id === draftId);
     setStudioTab("primary");
-    setWechatCoverStyle("card");
     setPasteType(d?.publish_derivative && d?.skill === "tietu-writer" ? "image" : "video");
     setTarget(draftId);
     setPreview("");
@@ -541,35 +667,28 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
     }, "已在本机打开文件所在位置");
   }
 
-  async function moveImage(index: number, delta: number) {
-    if (!selectedDraft) return;
-    const targetIdx = index + delta;
-    if (targetIdx < 0 || targetIdx >= selectedDraftImages.length) return;
-    const nextOrder = [...selectedDraftImages];
-    const [moved] = nextOrder.splice(index, 1);
-    nextOrder.splice(targetIdx, 0, moved);
-    await c.run(async () => {
-      await patch("/assets/reorder", {
-        draft_id: selectedDraft.id,
-        asset_ids: nextOrder.map((a) => a.id),
-      });
-    }, "图文顺序已更新");
-  }
+  const draftPage = usePagination(filteredDrafts, `${filterMode}:${searchQuery}`);
+  const assetPage = usePagination(assets);
+  const expandableFilteredIds = useMemo(
+    () =>
+      filteredDrafts
+        .filter(
+          (p) =>
+            (Array.isArray(p.children) ? p.children.length : 0) + (Array.isArray(p.jobs) ? p.jobs.length : 0) > 0,
+        )
+        .map((p) => p.id),
+    [filteredDrafts],
+  );
+  const allFilteredExpanded =
+    expandableFilteredIds.length > 0 && expandableFilteredIds.every((id) => expanded.includes(id));
 
-  async function deleteDraftImage(img: Row) {
-    setDeletingAssetId(img.id);
-    try {
-      const removed = await c.run(async () => {
-        return await api(`/assets/${img.id}`, { method: "DELETE" });
-      }, "媒体已删除");
-      if (removed) setConfirmDeleteId("");
-    } finally {
-      setDeletingAssetId("");
+  function toggleExpandAll() {
+    if (allFilteredExpanded) {
+      setExpanded((prev) => prev.filter((id) => !expandableFilteredIds.includes(id)));
+    } else {
+      setExpanded((prev) => Array.from(new Set([...prev, ...expandableFilteredIds])));
     }
   }
-
-  const draftPage = usePagination(drafts);
-  const assetPage = usePagination(assets);
   const showMediaActions = c.me.role !== "member" || assetPage.items.some((a) => a.storage_mode === "local_path");
 
   const studioTabs: Array<{ id: StudioTab; label: string }> = useMemo(() => {
@@ -582,15 +701,13 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
     }
     if (isWechatDerivative) {
       return [
-        { id: "primary", label: "公众号智能排版" },
-        { id: "cover", label: "封面与信息卡生成" },
+        { id: "primary", label: "42-魔方排版（完全体）" },
         { id: "upload", label: "本地上传封面 / 配图" },
       ];
     }
     if (isTietuDraft) {
       return [
-        { id: "primary", label: "一键排版图文组图" },
-        { id: "cover", label: "AI 视觉首图生成" },
+        { id: "primary", label: "宝玉图文工坊（完全体）" },
         { id: "upload", label: "本地上传图文配图" },
       ];
     }
@@ -634,7 +751,11 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
       )}
       <LocalNodeDeployBanner ctx={c} scene="本机自有视频零上传、发布与推送草稿箱" />
       <Card
-        title={`已审批稿件 · ${drafts.length}`}
+        title={
+          approvedDerivativeCount > 0
+            ? `已审批稿件 · ${totalApprovedCount}（${drafts.length} 组母稿 · ${approvedDerivativeCount} 篇衍生子稿）`
+            : `已审批稿件 · ${drafts.length}`
+        }
         subtitle={
           myNode?.status === "online"
             ? `本机执行端「${myNode.name}」在线（127.0.0.1:${myNode.local_port || 18899}），支持 AI 一键生成媒体与本机零上传直选`
@@ -646,7 +767,62 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
             稿件列表读取失败。{loadError}
           </p>
         )}
-        {drafts.length ? (
+        {drafts.length > 0 && (
+          <div className="pending-filter-bar">
+            <div className="pending-filter-tabs" role="tablist" aria-label="已审批稿件筛选">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={filterMode === "all"}
+                className={`pending-filter-tab${filterMode === "all" ? " is-active" : ""}`}
+                onClick={() => setFilterMode("all")}
+              >
+                全部 ({drafts.length} 组)
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={filterMode === "need_media"}
+                className={`pending-filter-tab${filterMode === "need_media" ? " is-active" : ""}${totalNeedMediaCount > 0 ? " has-pending" : ""}`}
+                onClick={() => setFilterMode("need_media")}
+              >
+                待制作媒体
+                <span className={`pending-filter-count${totalNeedMediaCount > 0 ? " is-alert" : ""}`}>
+                  {totalNeedMediaCount}
+                </span>
+              </button>
+              {unfinishedGroupCount > 0 && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={filterMode === "unfinished"}
+                  className={`pending-filter-tab${filterMode === "unfinished" ? " is-active" : ""}`}
+                  onClick={() => setFilterMode("unfinished")}
+                >
+                  待审核 / 进行中 / 失败 ({unfinishedGroupCount})
+                </button>
+              )}
+            </div>
+            <div className="pending-filter-tools">
+              <label className="pending-search-box">
+                <Search size={14} aria-hidden="true" />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="搜索母稿或衍生子稿标题、文体…"
+                  aria-label="搜索已审批稿件"
+                />
+              </label>
+              {expandableFilteredIds.length > 0 && (
+                <button type="button" className="text-button" onClick={toggleExpandAll}>
+                  {allFilteredExpanded ? "收起全部" : "展开全部"}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+        {filteredDrafts.length ? (
           <div className="pending-table-wrap">
             <table className="pending-content-table">
               <thead>
@@ -658,22 +834,78 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               </thead>
               <tbody>
                 {draftPage.items.map((parent) => {
-                  const hasChildren = parent.children.length > 0;
-                  const open = hasChildren && expanded.includes(parent.id);
+                  const parentChildren = Array.isArray(parent.children) ? parent.children : [];
+                  const parentJobs = Array.isArray(parent.jobs) ? parent.jobs : [];
+                  const totalSubCount = parentChildren.length + parentJobs.length;
+                  const hasSubItems = totalSubCount > 0;
+                  const open = hasSubItems && expanded.includes(parent.id);
+                  const failedJobsCount = parentJobs.filter((j: Row) => j.status === "failed").length;
+                  const runningJobsCount = parentJobs.filter((j: Row) => ["queued", "running"].includes(j.status)).length;
+                  const pendingReviewCount = parentChildren.filter((ch: Row) => !isDraftApproved(ch)).length;
+                  const approvedNeedMediaCount =
+                    parentChildren.filter(
+                      (ch: Row) =>
+                        isDraftApproved(ch) &&
+                        ch.needs_media === true &&
+                        !mediaComplete(ch) &&
+                        !ch.media_job?.active,
+                    ).length +
+                    (parent.needs_media === true && !mediaComplete(parent) && !parent.media_job?.active ? 1 : 0);
+                  const failedMediaCount =
+                    parentChildren.filter((ch: Row) => ch.media_job?.status === "failed").length +
+                    (parent.media_job?.status === "failed" ? 1 : 0);
+                  const activeMediaCount =
+                    parentChildren.filter(
+                      (ch: Row) => Boolean(ch.media_job?.active) && ch.media_job?.status !== "failed",
+                    ).length +
+                    (Boolean(parent.media_job?.active) && parent.media_job?.status !== "failed" ? 1 : 0);
+                  const totalFailedCount = failedJobsCount + failedMediaCount;
+                  const hasFailed = totalFailedCount > 0;
+                  const unfinishedCount =
+                    failedJobsCount + runningJobsCount + pendingReviewCount + failedMediaCount + activeMediaCount;
+                  const hasUnfinished = unfinishedCount > 0;
+                  const unfinishedParts: string[] = [];
+                  if (failedJobsCount > 0) unfinishedParts.push(`${failedJobsCount} 失败`);
+                  if (failedMediaCount > 0) unfinishedParts.push(`${failedMediaCount} 媒体失败`);
+                  if (runningJobsCount > 0) unfinishedParts.push(`${runningJobsCount} 生成中`);
+                  if (pendingReviewCount > 0) unfinishedParts.push(`${pendingReviewCount} 待审核`);
+                  if (activeMediaCount > 0) unfinishedParts.push(`${activeMediaCount} 媒体生成中`);
+                  const unfinishedSummary = unfinishedParts.join(" · ");
+                  const showLatestChildTime = Boolean(
+                    parent.latest_child_approved_at &&
+                      (!parent.approved_at || String(parent.latest_child_approved_at) > String(parent.approved_at)),
+                  );
+                  const showParentMediaActions = Boolean(
+                    parent.media_status ||
+                      parent.media_job ||
+                      parent.publish_derivative ||
+                      (parentChildren.length === 0 &&
+                        !parent.read_only &&
+                        isDraftApproved(parent) &&
+                        parent.needs_media === true),
+                  );
                   return (
                     <Fragment key={parent.id}>
-                      <tr>
+                      <tr
+                        className={
+                          hasFailed
+                            ? "pending-row-failed"
+                            : approvedNeedMediaCount > 0
+                              ? "pending-row-need-media"
+                              : hasUnfinished
+                                ? "pending-row-unfinished"
+                                : undefined
+                        }
+                      >
                         <td>
                           <div className="pending-title">
                             <button
-                              className={`pending-expand${hasChildren ? " has-children" : ""}${open ? " is-open" : ""}`}
+                              className={`pending-expand${hasSubItems ? " has-children" : ""}${hasFailed ? " has-failed" : ""}${open ? " is-open" : ""}`}
                               type="button"
-                              disabled={!hasChildren}
+                              disabled={!hasSubItems}
                               title={
-                                hasChildren
-                                  ? open
-                                    ? `点击收起 ${parent.children.length} 条衍生子稿`
-                                    : `点击展开查看 ${parent.children.length} 条衍生子稿`
+                                hasSubItems
+                                  ? `${open ? "点击收起" : "点击展开查看"} ${totalSubCount} 条衍生任务${approvedNeedMediaCount > 0 ? `（含 ${approvedNeedMediaCount} 篇已批准待制作媒体）` : ""}${hasFailed ? `（存在失败：${unfinishedSummary}）` : hasUnfinished ? `（提示：${unfinishedSummary}）` : ""}`
                                   : "暂无衍生子稿"
                               }
                               aria-label={`${open ? "收起" : "展开"}${parent.title}的子项`}
@@ -681,10 +913,16 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                               onClick={() => toggle(parent.id)}
                             >
                               <ChevronRight size={15} strokeWidth={2.5} className="pending-expand-icon" />
-                              {hasChildren && (
+                              {hasSubItems && (
                                 <span className="pending-expand-label">
-                                  {open ? "收起" : `展开(${parent.children.length})`}
+                                  {open ? "收起" : `展开(${totalSubCount})`}
                                 </span>
+                              )}
+                              {hasFailed && (
+                                <span
+                                  className="pending-expand-alert-dot"
+                                  aria-label={`有 ${totalFailedCount} 项失败任务`}
+                                />
                               )}
                             </button>
                             <FormatCategoryIcon skill={parent.skill} />
@@ -699,16 +937,51 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                           </div>
                         </td>
                         <td>
-                          {parent.approved_at ? (
-                            <time dateTime={parent.approved_at}>
-                              {approvalTime.format(new Date(parent.approved_at))}
-                            </time>
-                          ) : (
-                            "未记录"
-                          )}
+                          <div className="pending-time-status-cell">
+                            {parent.approved_at ? (
+                              <time dateTime={parent.approved_at}>
+                                {approvalTime.format(new Date(parent.approved_at))}
+                              </time>
+                            ) : (
+                              <span>未记录</span>
+                            )}
+                            {showLatestChildTime && (
+                              <small className="pending-child-activity-time">
+                                子稿新审：{approvalTime.format(new Date(parent.latest_child_approved_at))}
+                              </small>
+                            )}
+                            {(approvedNeedMediaCount > 0 || hasUnfinished) && (
+                              <div className="pending-status-pills">
+                                {approvedNeedMediaCount > 0 && (
+                                  <span
+                                    className="pending-unfinished-pill is-need-media"
+                                    title={`有 ${approvedNeedMediaCount} 篇已批准稿件待制作或上传媒体`}
+                                  >
+                                    <span className="pending-unfinished-dot" aria-hidden="true" />
+                                    待制作媒体 {approvedNeedMediaCount} 篇
+                                  </span>
+                                )}
+                                {hasUnfinished && (
+                                  <span
+                                    className={`pending-unfinished-pill ${hasFailed ? "is-failed" : "is-hint"}`}
+                                    title={
+                                      hasFailed
+                                        ? `存在 ${totalFailedCount} 项失败任务：${unfinishedSummary}`
+                                        : `提示：${unfinishedSummary}`
+                                    }
+                                  >
+                                    <span className="pending-unfinished-dot" aria-hidden="true" />
+                                    {hasFailed
+                                      ? `未完成 ${unfinishedCount} 项${unfinishedSummary ? `（${unfinishedSummary}）` : ""}`
+                                      : unfinishedSummary || `待处理 ${unfinishedCount} 项`}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
                         </td>
                         <td>
-                          {(parent.media_status || parent.media_job || (parent.origin_material?.exists && parent.origin_material?.id && c.can("materials"))) && (
+                          {(showParentMediaActions || (parent.origin_material?.exists && parent.origin_material?.id && c.can("materials"))) && (
                             <div className="pending-row-actions">
                               {parent.origin_material?.exists && parent.origin_material?.id && c.can("materials") && (
                                 <button
@@ -724,13 +997,13 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                                   <ArrowUpRight size={13} />
                                 </button>
                               )}
-                              {(parent.media_status || parent.media_job) && mediaActions(parent)}
+                              {showParentMediaActions && mediaActions(parent)}
                             </div>
                           )}
                         </td>
                       </tr>
-                      {(!hasChildren || open) &&
-                        parent.jobs.map((job: Row) => {
+                      {open &&
+                        parentJobs.map((job: Row) => {
                           const activeJob = ["queued", "running"].includes(job.status);
                           const prog = jobDisplayProgress(job, nowMs);
                           return (
@@ -786,10 +1059,16 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                           );
                         })}
                       {open &&
-                        parent.children.map((child: Row) => {
+                        parentChildren.map((child: Row) => {
                           const childApproved = isDraftApproved(child);
+                          const childNeedsMedia =
+                            childApproved && child.needs_media === true && !mediaComplete(child);
+                          const justApproved = Boolean(approvedNotice?.draftId && approvedNotice.draftId === child.id);
                           return (
-                            <tr className="pending-child" key={child.id}>
+                            <tr
+                              className={`pending-child${childNeedsMedia ? " is-need-media" : ""}${justApproved ? " is-just-approved" : ""}`}
+                              key={child.id}
+                            >
                               <td>
                                 <div className="pending-child-title-row">
                                   <FormatCategoryIcon skill={child.skill} withLabel />
@@ -805,7 +1084,19 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                                 {child.parent_version !== parent.version && <small>基于较早的原稿</small>}
                               </td>
                               <td>
-                                <Badge value={child.status} />
+                                <div className="pending-child-status-cell">
+                                  <div className="pending-child-status-row">
+                                    <Badge value={child.status} />
+                                    {childNeedsMedia && !child.media_job?.active && (
+                                      <span className="pending-child-need-tag">待制作媒体</span>
+                                    )}
+                                  </div>
+                                  {childApproved && child.approved_at && (
+                                    <small className="pending-child-approved-time">
+                                      {approvalTime.format(new Date(child.approved_at))}
+                                    </small>
+                                  )}
+                                </div>
                               </td>
                               <td>
                                 <div className="pending-row-actions">
@@ -833,6 +1124,25 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
           </div>
         ) : loading ? (
           <CartoonLoading text="正在读取已审批稿件，请稍等…" />
+        ) : drafts.length > 0 ? (
+          <Empty
+            title="当前筛选条件下暂无匹配稿件"
+            body={
+              searchQuery.trim()
+                ? `未找到包含「${searchQuery.trim()}」的母稿或衍生子稿，可清空搜索词或切换筛选查看全部。`
+                : "当前全部已审批稿件均已完成媒体制作，可切换「全部」查看历史记录。"
+            }
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setFilterMode("all");
+                setSearchQuery("");
+              }}
+            >
+              查看全部已审批稿件
+            </button>
+          </Empty>
         ) : (
           <Empty title="暂无已审批稿件" body="审批通过的稿件会出现在这里。">
             {c.can("drafts") && <button onClick={() => c.go("drafts")}>前往审稿</button>}
@@ -877,191 +1187,15 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
             )}
 
             {totalAttachedForSelected > 0 && (
-              <section className="media-attached-strip" aria-label="当前已关联媒体">
-                <div className="media-attached-strip-head">
-                  <strong>
-                    当前已关联媒体（共 {totalAttachedForSelected} 项
-                    {selectedDraftVideos.length > 0 ? ` · 视频 ${selectedDraftVideos.length}` : ""}
-                    {selectedDraftCovers.length > 0 ? ` · 封面 ${selectedDraftCovers.length}` : ""}
-                    {selectedDraftImages.length > 0 ? ` · 配图 ${selectedDraftImages.length}` : ""}）
-                  </strong>
-                  <small className="muted">点击任意封面或配图可居中放大预览</small>
-                </div>
-                <div className="media-attached-grid">
-                  {selectedDraftVideos.map((vid) => (
-                    <div key={vid.id} className="media-attached-card is-video">
-                      <div className="media-attached-thumb is-video-placeholder">
-                        <Video size={20} />
-                        <span>视频</span>
-                      </div>
-                      <div className="media-attached-info">
-                        <strong title={vid.filename}>{vid.filename}</strong>
-                        <small className="muted">
-                          {vid.storage_mode === "local_path" ? "本机零上传" : "服务端"} · {formatSize(vid.bytes)}
-                        </small>
-                      </div>
-                    </div>
-                  ))}
-                  {selectedDraftCovers.map((cov) => {
-                    const isLocal = cov.storage_mode === "local_path";
-                    const previewUrl = !isLocal ? `/api/assets/${encodeURIComponent(cov.id)}/preview` : "";
-                    const roleTxt = cov.type === "cover2" ? "第二封面" : "主封面";
-                    return (
-                      <div key={cov.id} className="media-attached-card">
-                        {previewUrl ? (
-                          <img
-                            src={previewUrl}
-                            alt={cov.filename}
-                            className="media-attached-thumb"
-                            title="点击放大查看封面"
-                            onClick={() =>
-                              setZoomImg({
-                                src: previewUrl,
-                                alt: `${roleTxt}：${cov.filename}`,
-                                subtitle: formatSize(cov.bytes),
-                              })
-                            }
-                          />
-                        ) : (
-                          <div className="media-attached-thumb is-local-placeholder">
-                            <ImageIcon size={18} />
-                            <span>本机封面</span>
-                          </div>
-                        )}
-                        <div className="media-attached-info">
-                          <strong title={cov.filename}>
-                            [{roleTxt}] {cov.filename}
-                          </strong>
-                          <small className="muted">
-                            {isLocal ? "本机路径" : "服务端"} · {formatSize(cov.bytes)}
-                          </small>
-                          {c.me.role !== "member" && (
-                            <div className="button-row" style={{ marginTop: 2 }}>
-                              {confirmDeleteId === cov.id ? (
-                                <>
-                                  <button
-                                    type="button"
-                                    className="text-button danger"
-                                    disabled={busy || deletingAssetId === cov.id}
-                                    onClick={() => void deleteDraftImage(cov)}
-                                  >
-                                    {deletingAssetId === cov.id ? "删除中…" : "确认"}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="text-button"
-                                    onClick={() => setConfirmDeleteId("")}
-                                  >
-                                    取消
-                                  </button>
-                                </>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="text-button danger"
-                                  disabled={busy || Boolean(deletingAssetId)}
-                                  onClick={() => setConfirmDeleteId(cov.id)}
-                                >
-                                  <Trash2 size={12} /> 删除
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                  {selectedDraftImages.map((img, idx) => {
-                    const isLocal = img.storage_mode === "local_path";
-                    const previewUrl = !isLocal ? `/api/assets/${encodeURIComponent(img.id)}/preview` : "";
-                    return (
-                      <div key={img.id} className="media-attached-card">
-                        {previewUrl ? (
-                          <img
-                            src={previewUrl}
-                            alt={img.filename}
-                            className="media-attached-thumb"
-                            title="点击放大查看配图"
-                            onClick={() =>
-                              setZoomImg({
-                                src: previewUrl,
-                                alt: `配图 #${idx + 1}：${img.filename}`,
-                                subtitle: formatSize(img.bytes),
-                              })
-                            }
-                          />
-                        ) : (
-                          <div className="media-attached-thumb is-local-placeholder">
-                            <ImageIcon size={18} />
-                            <span>#{idx + 1}</span>
-                          </div>
-                        )}
-                        <div className="media-attached-info">
-                          <strong title={img.filename}>
-                            #{idx + 1} {img.filename}
-                          </strong>
-                          <small className="muted">
-                            {isLocal ? "本机路径" : "服务端"} · {formatSize(img.bytes)}
-                          </small>
-                          <div className="button-row" style={{ marginTop: 2 }}>
-                            <button
-                              type="button"
-                              className="text-button"
-                              disabled={idx === 0 || busy || Boolean(deletingAssetId)}
-                              onClick={() => moveImage(idx, -1)}
-                              title="前移"
-                              aria-label="上移图片"
-                            >
-                              <ArrowUp size={12} />
-                            </button>
-                            <button
-                              type="button"
-                              className="text-button"
-                              disabled={idx === selectedDraftImages.length - 1 || busy || Boolean(deletingAssetId)}
-                              onClick={() => moveImage(idx, 1)}
-                              title="后移"
-                              aria-label="下移图片"
-                            >
-                              <ArrowDown size={12} />
-                            </button>
-                            {c.me.role !== "member" &&
-                              (img.review_image ? (
-                                <small className="muted">稿内配图</small>
-                              ) : confirmDeleteId === img.id ? (
-                                <>
-                                  <button
-                                    type="button"
-                                    className="text-button danger"
-                                    disabled={busy || deletingAssetId === img.id}
-                                    onClick={() => void deleteDraftImage(img)}
-                                  >
-                                    确认
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="text-button"
-                                    onClick={() => setConfirmDeleteId("")}
-                                  >
-                                    取消
-                                  </button>
-                                </>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="text-button danger"
-                                  disabled={busy || Boolean(deletingAssetId)}
-                                  onClick={() => setConfirmDeleteId(img.id)}
-                                >
-                                  <Trash2 size={12} />
-                                </button>
-                              ))}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
+              <div className="media-attached-hint" role="status" aria-label="当前已关联媒体">
+                <span className="media-attached-hint-dot" aria-hidden="true" />
+                <span>
+                  当前已关联媒体：共 {totalAttachedForSelected} 项
+                  {selectedDraftVideos.length > 0 ? ` · 视频 ${selectedDraftVideos.length}` : ""}
+                  {selectedDraftCovers.length > 0 ? ` · 封面 ${selectedDraftCovers.length}` : ""}
+                  {selectedDraftImages.length > 0 ? ` · 配图 ${selectedDraftImages.length}` : ""}
+                </span>
+              </div>
             )}
 
             {/* Single-level clean workflow switcher */}
@@ -1124,20 +1258,27 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                     }}
                   />
                 ) : isWechatDerivative ? (
-                  <WechatLayoutPanel
+                  <MofangWechatPanel
                     key={`mf-${selectedDraft.id}:${selectedDraft.version}`}
                     draft={selectedDraft}
-                    imageSig={selectedDraftImageSig}
                     run={c.run}
                     onSaved={() => markLayoutSaved(selectedDraft.id, selectedDraft.version)}
-                    onOpenMediaTab={() => setStudioTab("cover")}
+                  />
+                ) : isTietuDraft ? (
+                  <BaoyuTietuPanel
+                    key={`by-${selectedDraft.id}:${selectedDraft.version}`}
+                    draft={selectedDraft}
+                    run={c.run}
+                    onAttached={() => {
+                      void c.run(async () => {});
+                    }}
                   />
                 ) : (
                   <SocialCardPanel
                     key={`sc-${selectedDraft.id}:${selectedDraft.version}`}
                     draft={selectedDraft}
                     run={c.run}
-                    variant={isMomentsDraft ? "moments" : "tietu"}
+                    variant="moments"
                     onAttached={() => {
                       void c.run(async () => {});
                     }}
@@ -1146,62 +1287,18 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               </div>
             )}
 
-            {/* Tab 2: Dedicated Cover / Info Card Generation (non-video formats only) */}
-            {studioTab === "cover" && !allowsVideoGeneration && (
+            {/* Tab 2: Dedicated Cover Generation (Moments only; WeChat & Tietu use dedicated full-body skills) */}
+            {studioTab === "cover" && isMomentsDraft && (
               <div className="media-studio-pane" style={{ display: "grid", gap: 10 }}>
-                {isWechatDerivative ? (
-                  <>
-                    <div className="wx-media-modes" role="group" aria-label="公众号封面生成方案">
-                      <button
-                        type="button"
-                        className={wechatCoverStyle === "card" ? "is-active" : ""}
-                        onClick={() => setWechatCoverStyle("card")}
-                      >
-                        <LayoutTemplate size={14} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-                        零成本文字双封面 + 信息卡
-                      </button>
-                      <button
-                        type="button"
-                        className={wechatCoverStyle === "ai" ? "is-active" : ""}
-                        onClick={() => setWechatCoverStyle("ai")}
-                      >
-                        <Sparkles size={14} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-                        AI 视觉生图封面
-                      </button>
-                    </div>
-                    {wechatCoverStyle === "card" ? (
-                      <SocialCardPanel
-                        key={`sc-wx-${selectedDraft.id}:${selectedDraft.version}`}
-                        draft={selectedDraft}
-                        run={c.run}
-                        variant="wechat"
-                        onAttached={() => {
-                          void c.run(async () => {});
-                        }}
-                      />
-                    ) : (
-                      <AiCoverPanel
-                        key={`aicover-wx-${selectedDraft.id}:${selectedDraft.version}`}
-                        draft={selectedDraft}
-                        mediaType="wechat"
-                        run={c.run}
-                        onAttached={() => {
-                          void c.run(async () => {});
-                        }}
-                      />
-                    )}
-                  </>
-                ) : (
-                  <AiCoverPanel
-                    key={`aicover-${selectedDraft.id}:${selectedDraft.version}`}
-                    draft={selectedDraft}
-                    mediaType={isMomentsDraft ? "moments" : isTietuDraft ? "tietu" : "video"}
-                    run={c.run}
-                    onAttached={() => {
-                      void c.run(async () => {});
-                    }}
-                  />
-                )}
+                <AiCoverPanel
+                  key={`aicover-${selectedDraft.id}:${selectedDraft.version}`}
+                  draft={selectedDraft}
+                  mediaType="moments"
+                  run={c.run}
+                  onAttached={() => {
+                    void c.run(async () => {});
+                  }}
+                />
               </div>
             )}
 
@@ -1520,16 +1617,8 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
             c.go(page, materialId);
           }}
           onClose={closePreview}
-          onUpload={
-            availablePreview.publish_derivative &&
-            isDraftApproved(availablePreview) &&
-            uploadOptions.includes(availablePreview) &&
-            !busy
-              ? () => openUpload(availablePreview.id)
-              : undefined
-          }
           onTeleprompter={
-            availablePreview.publish_derivative && availablePreview.skill === "original-video-writer"
+            isShortVideo(availablePreview)
               ? () => {
                   setTele(availablePreview);
                   setPreview("");

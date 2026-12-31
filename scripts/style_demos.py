@@ -2,7 +2,7 @@
 
 Generates official-grade 1080p style preview clips using:
 - Native 16:9 Pixkit engine for Pixel styles (arcade / console / quest)
-- Real HyperFrames 1920x1080@30fps engine for all 10 2D Lanshu styles when ready (with builtin fallback)
+- Real HyperFrames 1920x1080@30fps engine for all 10 2D Lanshu styles when ready
 
 Tracks each demo with a sidecar `.meta.json` (`DEMO_VERSION` + render engine) so stale pre-upgrade
 or fallback demos are automatically regenerated once full runtime (HyperFrames + Whisper) is ready.
@@ -22,22 +22,39 @@ import wave
 import numpy as np
 
 if __package__:
-    from .lanshu_builtin import render_builtin_lanshu
+    from .flat_runtime import render_flat, runtime_ready as flat_rt_ready
+    from .jaycen_bridge import jaycen_ready as jaycen_px_ready
     from .lanshu_runtime import render_lanshu, runtime_ready as lanshu_hf_ready
     from .lanshu_video import mix_narration
+    from .markmap_runtime import render_markmap, runtime_ready as markmap_rt_ready
     from .pixel_video import render as render_pixel
-    from .video_schemes import LANSHU_STYLES, PIXEL_STYLES
+    from .video_schemes import FLAT_STYLES, LANSHU_STYLES, MARKMAP_STYLES, PIXEL_STYLES
 else:
-    from lanshu_builtin import render_builtin_lanshu
+    from flat_runtime import render_flat, runtime_ready as flat_rt_ready
+    from jaycen_bridge import jaycen_ready as jaycen_px_ready
     from lanshu_runtime import render_lanshu, runtime_ready as lanshu_hf_ready
     from lanshu_video import mix_narration
+    from markmap_runtime import render_markmap, runtime_ready as markmap_rt_ready
     from pixel_video import render as render_pixel
-    from video_schemes import LANSHU_STYLES, PIXEL_STYLES
+    from video_schemes import FLAT_STYLES, LANSHU_STYLES, MARKMAP_STYLES, PIXEL_STYLES
 
 LOG = logging.getLogger(__name__)
 
 DEMO_VERSION = 'v4-full-20261220'
+PIXEL_DEMO_VERSION = 'v8-jaycen-v5-full-20261231'
+MARKMAP_DEMO_VERSION = 'v5-markmap-full-20261231'
+FLAT_DEMO_VERSION = 'v2-flat-20261230'
 DEMO_DURATION = 6.6
+
+
+def demo_version_for(scheme: str) -> str:
+    if scheme == 'pixel':
+        return PIXEL_DEMO_VERSION
+    if scheme == 'markmap':
+        return MARKMAP_DEMO_VERSION
+    if scheme == 'flat':
+        return FLAT_DEMO_VERSION
+    return DEMO_VERSION
 
 _WARM_LOCK = Lock()
 _WARM_THREADS: dict[str, Thread] = {}
@@ -94,10 +111,11 @@ def is_demo_fresh(
     if not target.is_file() or target.stat().st_size <= 1024:
         return False
     meta = read_demo_meta(data_dir, scheme, variant)
-    if not meta or meta.get('version') != DEMO_VERSION:
+    expected_ver = demo_version_for(scheme)
+    if not meta or meta.get('version') != expected_ver:
         return False
     if scheme == 'lanshu':
-        hf_needed = lanshu_hf_ready() if require_hyperframes is None else require_hyperframes
+        hf_needed = require_hyperframes is not False
         if hf_needed and meta.get('engine') != 'hyperframes':
             return False
     return True
@@ -265,7 +283,7 @@ def _make_pixel_demo(variant: str) -> tuple[str, str, list, dict]:
             },
             {
                 'start': b2, 'end': d, 'kind': 'close', 'layout': 'steps',
-                'headline': '三步跑通高咨询内容', 'label': '通关步骤',
+                'headline': '三步拿捏高咨询', 'label': '通关步骤',
                 'subline': '暖琥珀像素风，亲和力拉满', 'cue': '三步', 'cue_at': b2 + 0.4,
                 'keywords': ['三步', '获客'], 'motif': 'money', 'stamp': '任务达成', 'scene_bg': 'classroom',
                 'text': captions[2][2], 'steps': _STEPS_3,
@@ -442,6 +460,95 @@ def _cleanup_stale_demo_temps(demo_dir: Path, max_age_seconds: float = 1800.0) -
                     pass
 
 
+def _make_markmap_demo() -> tuple[str, str, list, str]:
+    title = '家庭保障三层配置思维导图'
+    body = '第一层先配百万医疗险兜底大额住院，第二层配重疾险补偿收入损失，第三层按家庭支出补齐意外与寿险。'
+    d = DEMO_DURATION
+    b1, b2 = round(d / 3.0, 2), round(2.0 * d / 3.0, 2)
+    captions = [
+        [0.0, b1, '第一层：百万医疗险，解决大额住院医药费。'],
+        [b1, b2, '第二层：重疾险给付，补偿术后 3 年收入断档。'],
+        [b2, d, '第三层：意外与定寿，守住全家现金流底线。'],
+    ]
+    outline = """# 家庭保障三层配置
+
+## 一、百万医疗险
+- 报销大额住院费
+- 覆盖院外靶向药
+- 每年几百元杠杆高
+
+## 二、重疾险给付
+- 确诊达标直接赔钱
+- 补偿 3 年收入损失
+- 保额建议 30–50 万
+
+## 三、意外与定寿
+- 覆盖日常摔伤烫伤
+- 兜底房贷与教育金
+- 先保大人再保小孩
+"""
+    return title, body, captions, outline
+
+
+def _make_flat_demo() -> tuple[str, str, list[list], dict]:
+    d = DEMO_DURATION
+    b1, b2 = round(d / 3.0, 2), round(d * 2.0 / 3.0, 2)
+    title = '家庭保障三笔钱怎么分配'
+    body = '先去窗口把基础医保办稳，再到深夜书桌算清预算账，最后对照宣传栏避开常见误区。'
+    captions = [
+        [0.0, b1, '第一步先去窗口，把基础医保和报销底线打稳。'],
+        [b1, b2, '第二步坐下来算清账，大额住院交给百万医疗兜底。'],
+        [b2, d, '第三步核对条款对比，按需配置绝不白花冤枉钱。'],
+    ]
+    plan = {
+        'title': title,
+        'topic': '平涂矢量实景拆解',
+        'duration': d,
+        'badge': None,
+        'shots': [
+            {
+                'from': 0.0, 'to': b1, 'sceneAt': 0.0, 'stage': 'service_window',
+                'cam': {'cx': 960, 'cy': 540, 'k': 1.0}, 'trans': 'cut',
+                'tab': '镜 01', 'pot': '基础医保打底',
+                'props': {
+                    'sign': '保障规划服务窗口', 'screen_top': '优 先 顺 序', 'screen_big': 'STEP 1',
+                    'screen_sub': '先确认基础医保', 'screen_wait': '报销底线最关键',
+                    'banner': '第一步：先把基础医保这道地基打稳', 'doc_text': '医保单', 'stamp': '已打底',
+                },
+                'overlays': [{'kind': 'huazi', 'text': '先打稳地基', 'x': 740, 'y': 340, 'at': 0.55, 'until': b1 - 0.1}],
+            },
+            {
+                'from': b1, 'to': b2, 'sceneAt': b1, 'stage': 'night_desk',
+                'cam': {'cx': 970, 'cy': 660, 'k': 1.45}, 'trans': 'dissolve',
+                'tab': '镜 02', 'pot': '算清医疗账',
+                'props': {
+                    'calc_num': '3913', 'paper_title': '家庭年度保障拆解',
+                    'paper_expr': '基础医保 + 百万医疗', 'paper_result': '大额住院不发愁',
+                },
+                'overlays': [{'kind': 'burst', 'ch': '!', 'x': 1148, 'y': 530, 'at': 0.45, 'until': (b2 - b1) - 0.1}],
+            },
+            {
+                'from': b2, 'to': d, 'sceneAt': b2, 'stage': 'notice_board',
+                'cam': {'cx': 1047, 'cy': 500, 'k': 1.38}, 'trans': 'push',
+                'tab': '镜 03', 'pot': '避坑三核对',
+                'props': {
+                    'board_title': '保障避坑核心对照', 'ok_title': '按需搭配', 'ok_sub': '先保大风险',
+                    'no_title': '盲目跟风', 'no_sub': '易花冤枉钱',
+                    'chips': ['核对续保', '看清外购药', '如实告知'],
+                },
+                'overlays': [{'kind': 'ring', 'x': 986, 'y': 428, 'rx': 62, 'ry': 62, 'at': 0.3, 'color': '#3d8f4f'}],
+            },
+        ],
+        'subtitles': captions,
+        'actions': [
+            {'t': round(b1 - 0.06, 2), 'action': 'whoosh', 'variant': 'short', 'direction': 'ltr'},
+            {'t': round(b2 - 0.06, 2), 'action': 'whoosh', 'variant': 'short', 'direction': 'rtl'},
+        ],
+        'source': 'demo_flat_plan',
+    }
+    return title, body, captions, plan
+
+
 def ensure_style_demo(
     data_dir: Path,
     scheme: str,
@@ -454,7 +561,11 @@ def ensure_style_demo(
         return None
     if scheme == 'lanshu' and variant not in LANSHU_STYLES:
         return None
-    if scheme not in ('pixel', 'lanshu'):
+    if scheme == 'markmap' and variant not in MARKMAP_STYLES:
+        return None
+    if scheme == 'flat' and variant not in FLAT_STYLES:
+        return None
+    if scheme not in ('pixel', 'lanshu', 'markmap', 'flat'):
         return None
 
     target, meta_path = _demo_paths(data_dir, scheme, variant)
@@ -490,7 +601,47 @@ def ensure_style_demo(
                 }, ensure_ascii=False), encoding='utf-8')
                 render_pixel(manifest, skill_dir)
                 rendered = work / 'video.mp4'
-                engine_used = 'pixkit'
+                engine_used = 'pixkit+jaycen-v5' if jaycen_px_ready() else 'pixkit'
+            elif scheme == 'markmap':
+                if not markmap_rt_ready():
+                    return None
+                title, body, captions, outline_md = _make_markmap_demo()
+                _write_demo_audio(work / 'narration.wav', seconds=DEMO_DURATION, style='lanshu')
+                (work / 'captions.json').write_text(json.dumps(captions, ensure_ascii=False), encoding='utf-8')
+                (work / 'markmap_outline.md').write_text(outline_md, encoding='utf-8')
+                manifest = work / 'job.json'
+                manifest.write_text(json.dumps({
+                    'title': title,
+                    'body': body,
+                    'scheme': 'markmap',
+                    'variant': variant,
+                    'aspect_ratio': '16:9',
+                    'external_covers': True,
+                    'prompt': '',
+                }, ensure_ascii=False), encoding='utf-8')
+                render_markmap(manifest)
+                rendered = work / 'video.mp4'
+                engine_used = 'markmap'
+            elif scheme == 'flat':
+                if not flat_rt_ready():
+                    return None
+                title, body, captions, flat_plan = _make_flat_demo()
+                _write_demo_audio(work / 'narration.wav', seconds=DEMO_DURATION, style='lanshu')
+                (work / 'captions.json').write_text(json.dumps(captions, ensure_ascii=False), encoding='utf-8')
+                (work / 'flat_plan.json').write_text(json.dumps(flat_plan, ensure_ascii=False), encoding='utf-8')
+                manifest = work / 'job.json'
+                manifest.write_text(json.dumps({
+                    'title': title,
+                    'body': body,
+                    'scheme': 'flat',
+                    'variant': variant,
+                    'aspect_ratio': '16:9',
+                    'external_covers': True,
+                    'prompt': '',
+                }, ensure_ascii=False), encoding='utf-8')
+                render_flat(manifest)
+                rendered = work / 'video.mp4'
+                engine_used = 'flat_stagekit'
             else:
                 title, body, captions, sb = _make_lanshu_demo(variant)
                 _write_demo_audio(work / 'narration.wav', seconds=DEMO_DURATION, style='lanshu')
@@ -505,26 +656,12 @@ def ensure_style_demo(
                     'external_covers': True,
                     'prompt': '',
                 }, ensure_ascii=False), encoding='utf-8')
-                if lanshu_hf_ready():
-                    try:
-                        render_lanshu(manifest)
-                        mix_narration(work)
-                        rendered = work / 'video.mp4'
-                        engine_used = 'hyperframes'
-                    except Exception as exc:
-                        hf_error = f'{type(exc).__name__}: {str(exc)[:240]}'
-                        LOG.warning('HyperFrames style demo failed for %s (%s); using built-in fallback', variant, hf_error)
-                        rendered = render_builtin_lanshu(
-                            work, {'title': title, 'body': body, 'variant': variant, 'prompt': ''}, sb,
-                            width=1280, height=720, fps=24, include_outro=False,
-                        )
-                        engine_used = 'builtin'
-                else:
-                    rendered = render_builtin_lanshu(
-                        work, {'title': title, 'body': body, 'variant': variant, 'prompt': ''}, sb,
-                        width=1280, height=720, fps=24, include_outro=False,
-                    )
-                    engine_used = 'builtin'
+                if not lanshu_hf_ready():
+                    return None
+                render_lanshu(manifest)
+                mix_narration(work)
+                rendered = work / 'video.mp4'
+                engine_used = 'hyperframes'
 
             if rendered.is_file() and rendered.stat().st_size > 1024:
                 staging = demo_dir / f'.tmp-{variant}.mp4'
@@ -532,7 +669,7 @@ def ensure_style_demo(
                 staging.replace(target)
                 probe = _probe_mp4(target)
                 meta = {
-                    'version': DEMO_VERSION,
+                    'version': demo_version_for(scheme),
                     'scheme': scheme,
                     'variant': variant,
                     'engine': engine_used,
@@ -548,11 +685,13 @@ def ensure_style_demo(
 
 
 def demos_status(data_dir: Path) -> dict:
-    """Summarize freshness and engine coverage for all 15 Pixel + Lanshu style demos."""
+    """Summarize freshness and engine coverage for all Pixel + Lanshu + Markmap + Flat style demos."""
     data_dir = Path(data_dir).resolve()
     hf_ready = lanshu_hf_ready()
     fresh_pixel = 0
     fresh_hyperframes = 0
+    fresh_markmap = 0
+    fresh_flat = 0
     builtin_fallback = 0
     pending: list[str] = []
     errors: dict[str, str] = {}
@@ -565,7 +704,7 @@ def demos_status(data_dir: Path) -> dict:
 
     for variant in LANSHU_STYLES:
         meta = read_demo_meta(data_dir, 'lanshu', variant)
-        if is_demo_fresh(data_dir, 'lanshu', variant, require_hyperframes=hf_ready):
+        if is_demo_fresh(data_dir, 'lanshu', variant):
             if meta and meta.get('engine') == 'hyperframes':
                 fresh_hyperframes += 1
             else:
@@ -575,8 +714,20 @@ def demos_status(data_dir: Path) -> dict:
         if meta and meta.get('version') == DEMO_VERSION and meta.get('hf_error'):
             errors[f'lanshu/{variant}'] = str(meta['hf_error'])
 
-    total = len(PIXEL_STYLES) + len(LANSHU_STYLES)
-    ready = fresh_pixel + fresh_hyperframes + builtin_fallback
+    for variant in MARKMAP_STYLES:
+        if is_demo_fresh(data_dir, 'markmap', variant):
+            fresh_markmap += 1
+        else:
+            pending.append(f'markmap/{variant}')
+
+    for variant in FLAT_STYLES:
+        if is_demo_fresh(data_dir, 'flat', variant):
+            fresh_flat += 1
+        else:
+            pending.append(f'flat/{variant}')
+
+    total = len(PIXEL_STYLES) + len(LANSHU_STYLES) + len(MARKMAP_STYLES) + len(FLAT_STYLES)
+    ready = fresh_pixel + fresh_hyperframes + fresh_markmap + fresh_flat + builtin_fallback
     key = str(data_dir)
     with _WARM_LOCK:
         th = _WARM_THREADS.get(key)
@@ -593,11 +744,13 @@ def demos_status(data_dir: Path) -> dict:
         state = 'pending'
 
     return {
-        'version': DEMO_VERSION,
+        'version': PIXEL_DEMO_VERSION,
         'total': total,
         'ready': ready,
         'fresh_pixel': fresh_pixel,
         'fresh_hyperframes': fresh_hyperframes,
+        'fresh_markmap': fresh_markmap,
+        'fresh_flat': fresh_flat,
         'builtin_fallback': builtin_fallback,
         'pending': pending,
         'errors': errors,
@@ -629,9 +782,14 @@ def ensure_all_style_demos_async(
             return False
 
         def _runner() -> None:
-            for sub in ('pixel', 'lanshu'):
+            for sub in ('pixel', 'lanshu', 'markmap', 'flat'):
                 _cleanup_stale_demo_temps(data_path / 'video-style-demos' / sub)
-            targets = [('pixel', v) for v in PIXEL_STYLES] + [('lanshu', v) for v in LANSHU_STYLES]
+            targets = (
+                [('pixel', v) for v in PIXEL_STYLES]
+                + [('lanshu', v) for v in LANSHU_STYLES]
+                + [('markmap', v) for v in MARKMAP_STYLES]
+                + [('flat', v) for v in FLAT_STYLES]
+            )
             for scheme, variant in targets:
                 if not force and is_demo_fresh(data_path, scheme, variant):
                     continue

@@ -56,6 +56,8 @@ from .agent_installer import (
     SUPPORTED_AGENT_OS,
     default_agent_download_urls,
     find_local_gui_installer,
+    get_current_agent_package_meta,
+    is_agent_version_ahead,
     is_agent_version_outdated,
     read_current_agent_script,
     render_install_script,
@@ -385,7 +387,7 @@ def _format_elapsed(seconds: float) -> str:
 
 
 def _effective_node_status(n: ExecutorNode, *, active_poll: bool = False) -> str:
-    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat()
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat()
     if n.status == "revoked":
         return "revoked"
     if active_poll:
@@ -448,6 +450,7 @@ def _node_dict(
     supports_self_upgrade = bool(caps.get("supports_self_upgrade"))
     supports_self_uninstall = bool(caps.get("supports_self_uninstall"))
     upgrade_available = (effective_status != "revoked") and is_agent_version_outdated(agent_version)
+    version_ahead = (effective_status != "revoked") and is_agent_version_ahead(agent_version)
     agent_online = effective_status in ("online", "mcp_error")
     mcp_online = effective_status == "online"
     mcp_error = str(caps.get("mcp_error") or "").strip() or None
@@ -488,6 +491,7 @@ def _node_dict(
         "agent_version": agent_version,
         "latest_agent_version": CURRENT_AGENT_VERSION,
         "upgrade_available": upgrade_available,
+        "version_ahead": version_ahead,
         "supports_self_upgrade": supports_self_upgrade,
         "supports_self_uninstall": supports_self_uninstall,
         "last_heartbeat_at": n.last_heartbeat_at,
@@ -1708,8 +1712,11 @@ class VcatOperationsService:
         )
         data_dir = getattr(self.app.state, "data_dir", None)
         installers = resolve_gui_installers(base_url, data_dir=data_dir, custom_installer_urls=custom_installer_urls)
+        pkg_meta = get_current_agent_package_meta()
         return {
             "latest_agent_version": CURRENT_AGENT_VERSION,
+            "expected_agent_version": pkg_meta["version"],
+            "package_sha256": pkg_meta["sha256"],
             "supported_os": SUPPORTED_AGENT_OS,
             "default_urls": default_agent_download_urls(base_url),
             "custom_urls": custom_urls if actor.role == "admin" else {},
@@ -4756,9 +4763,14 @@ class VcatOperationsService:
         rules = self._settings(db).get("rules", {})
         if any(not c["passed"] and c["blocking"] for c in draft_checks(db, p, rules)):
             return "稿件不再满足审稿阻塞规则"
+        acked_ids = {
+            str(item.get("id") or "")
+            for item in (p.get("approved_with_warnings") or [])
+            if isinstance(item, dict)
+        }
         for src_id in set(p.get("source_ids", [])) | {x["id"] for x in p.get("sources", [])}:
             src = db.get(Record, src_id)
-            if not verified_document(src):
+            if not verified_document(src) and f"source:{src_id}" not in acked_ids:
                 return "引用知识已失效或过期"
         return None
 

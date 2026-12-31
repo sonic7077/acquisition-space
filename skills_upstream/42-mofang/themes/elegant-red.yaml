@@ -1,0 +1,16 @@
+# 雅致·中国红
+# 层次丰富红调
+name: elegant-red
+display: "雅致·中国红"
+
+palette:
+  primary: "#F25C54"
+  accent: "#983a35"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#fef7f6"
+  quote_bg: "#2c2c2c"
+  highlight_bg: "rgba(209, 209, 209, 0.18)"
+  divider: "#eec6c4"

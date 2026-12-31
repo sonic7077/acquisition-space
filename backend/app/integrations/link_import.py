@@ -29,6 +29,7 @@ DOUYIN_USER_PROFILE = '/api/v1/douyin/web/handler_user_profile'
 DOUYIN_USER_PROFILE_APP = '/api/v1/douyin/app/v3/handler_user_profile'
 DOUYIN_SEC_UID = '/api/v1/douyin/web/get_sec_user_id'
 XHS_IMAGE_DETAIL = '/api/v1/xiaohongshu/app_v2/get_image_note_detail'
+XHS_WEB_DETAIL = '/api/v1/xiaohongshu/web_v3/fetch_note_detail'
 XHS_USER_INFO = '/api/v1/xiaohongshu/app_v2/get_user_info'
 WX_MP_ARTICLE = '/api/v1/wechat_mp/v2/fetch_article_detail'
 
@@ -251,6 +252,8 @@ class _TikHubLinkClient:
         if not self.enabled or not self.key:
             raise IntegrationError('管理员尚未配置或启用采集服务')
         db = self.db
+        if db.in_transaction():
+            db.commit()
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         sys_row = db.get(Record, 'system-settings')
         setting = (sys_row.payload or {}).get('collection', {}) if sys_row else {}
@@ -362,21 +365,40 @@ class _TikHubLinkClient:
 
 
 def _unwrap_dict_candidate(data: Any, keys: tuple[str, ...]) -> dict[str, Any]:
-    """Dig up to 3 levels into TikHub response envelopes to locate the target object."""
-    cur = data
-    for _ in range(4):
+    """Dig iteratively into TikHub response envelopes (e.g. data -> items/note_list -> note_card/note)."""
+    cur: Any = data
+    for _ in range(6):
+        if isinstance(cur, list):
+            cur = next((x for x in cur if isinstance(x, dict)), None)
+            if not isinstance(cur, dict):
+                break
+            continue
         if not isinstance(cur, dict):
             break
+        advanced = False
         for k in keys:
             val = cur.get(k)
             if isinstance(val, dict) and val:
-                return val
-            if isinstance(val, list) and val and isinstance(val[0], dict):
-                return val[0]
-        if isinstance(cur.get('data'), dict):
+                cur = val
+                advanced = True
+                break
+            if isinstance(val, list) and val:
+                first = next((x for x in val if isinstance(x, dict)), None)
+                if first is not None:
+                    cur = first
+                    advanced = True
+                    break
+        if advanced:
+            continue
+        if isinstance(cur.get('data'), dict) and cur['data']:
             cur = cur['data']
-        else:
-            break
+            continue
+        if isinstance(cur.get('data'), list) and cur['data']:
+            first = next((x for x in cur['data'] if isinstance(x, dict)), None)
+            if first is not None:
+                cur = first
+                continue
+        break
     return cur if isinstance(cur, dict) else {}
 
 
@@ -447,6 +469,8 @@ def _parse_xhs_note(data: dict[str, Any], fallback_url: str) -> tuple[dict[str, 
             'collected_at': now(),
         }
     cover_url = platforms.extract_xhs_cover(note)
+    xhs_images = platforms.extract_xhs_images(note)
+    xhs_source_url, xhs_xsec_token = platforms.build_xhs_note_url(key, note=note, raw=data, fallback_url=fallback_url)
     title = platforms.text(note.get('display_title') or note.get('title') or note.get('desc'))
     body = platforms.text(note.get('desc') or title)
     video_obj = note.get('video') if isinstance(note.get('video'), dict) else {}
@@ -458,9 +482,9 @@ def _parse_xhs_note(data: dict[str, Any], fallback_url: str) -> tuple[dict[str, 
         'title': title or '无标题笔记',
         'body': body,
         'author': author_nick,
-        'source': f'https://www.xiaohongshu.com/explore/{key}' if key else fallback_url,
+        'source': xhs_source_url or fallback_url,
         'duration': duration,
-        'cover': cover_url,
+        'cover': cover_url or (xhs_images[0] if xhs_images else ''),
         'published_at': platforms.timestamp(note.get('time') or note.get('create_time')),
         'likes': platforms.num(stats.get('liked_count', stats.get('likes'))),
         'comments_count': platforms.num(stats.get('comment_count', stats.get('comments_count'))),
@@ -471,6 +495,10 @@ def _parse_xhs_note(data: dict[str, Any], fallback_url: str) -> tuple[dict[str, 
         'content_type': content_type,
         'unavailable': False,
     }
+    if xhs_xsec_token:
+        mat['xsec_token'] = xhs_xsec_token
+    if xhs_images:
+        mat['images'] = xhs_images
     return mat, author
 
 
@@ -744,15 +772,24 @@ def _resolve_material_via_tikhub(
     if platform_key == 'xiaohongshu':
         ids = _extract_xhs_ids(resolved_url)
         note_id = ids.get('note_id', '')
-        for endpoint in (XHS_IMAGE_DETAIL, XHS_DETAIL):
+        best_mat: dict[str, Any] | None = None
+        best_auth: dict[str, Any] | None = None
+        for endpoint in (XHS_IMAGE_DETAIL, XHS_WEB_DETAIL, XHS_DETAIL):
             try:
                 params = {'note_id': note_id} if note_id else {'share_text': raw_input}
                 data = th.request(endpoint, **params)
                 mat, auth = _parse_xhs_note(data, resolved_url)
                 if mat:
-                    return mat, auth, 'tikhub_detail'
+                    cur_cnt = len(mat.get('images') or [])
+                    best_cnt = len((best_mat or {}).get('images') or [])
+                    if best_mat is None or cur_cnt > best_cnt:
+                        best_mat, best_auth = mat, auth
+                    if cur_cnt >= 2 or str(mat.get('content_type') or '').lower() == 'video':
+                        return best_mat, best_auth, 'tikhub_detail'
             except Exception:
                 continue
+        if best_mat:
+            return best_mat, best_auth, 'tikhub_detail'
         return None, None, ''
 
     if platform_key == 'wechat_channels':

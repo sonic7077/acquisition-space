@@ -464,7 +464,7 @@ def register_local_workshop(app, get_db, current, audit):
         db=Depends(get_db),
     ):
         raw = await file.read()
-        model_cfg = _resolve_model_config(db) if str(use_vlm).lower() in ("1", "true", "yes") else None
+        model_cfg = _resolve_model_config(db, prefer_vision=True) if str(use_vlm).lower() in ("1", "true", "yes") else None
         profile = analyze_and_store_style_reference(
             app.state.data_dir,
             raw,
@@ -1348,6 +1348,7 @@ def register_local_workshop(app, get_db, current, audit):
             options=opts,
             auto_install_packs=bool(verify_inputs.get("auto_install_packs", True)),
             skill_override=p,
+            render_tier=str(opts.get("render_tier") or "demo"),
         )
 
     def _execute_escort_repair_round(

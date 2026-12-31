@@ -96,6 +96,93 @@ def test_extract_owner_persona_from_owner_manual_and_reject_placeholder():
     )
     assert placeholder is None
 
+    # Explicit 所属行业 from 《老板说明书》 MUST take priority over verbose Q1 auto-filled intro
+    with_industry = video_director.extract_owner_persona(
+        '张总·老板说明书',
+        '# 张总 · 老板说明书\n- 所属行业：保险经纪人\n### 1. 你是谁？\n深耕结节、养老金、医保方向的实战主理人。',
+        industry='保险经纪人',
+        fixed_name='张总',
+    )
+    assert with_industry is not None
+    assert with_industry['name'] == '张总'
+    assert with_industry['industry'] == '保险经纪人'
+    assert with_industry['role'] == '保险经纪人'
+    assert with_industry['display'] == '张总 · 保险经纪人'
+    assert video_director.build_owner_outro_line(with_industry) == '我是张总，保险经纪人。'
+
+    # Bare industry noun stays clean on badge and reads naturally in spoken outro
+    bare_industry = video_director.extract_owner_persona(
+        '李总·老板说明书',
+        '# 李总 · 老板说明书\n- 所属行业：保险',
+    )
+    assert bare_industry is not None
+    assert bare_industry['name'] == '李总'
+    assert bare_industry['role'] == '保险'
+    assert video_director.build_owner_outro_line(bare_industry) == '我是李总，专注保险。'
+
+
+def test_resolve_owner_persona_strictly_uses_current_account_boss_manual(env):
+    from sqlalchemy import select
+    from backend.app.db import User
+    app, admin, ip, users = env
+    leader = users['leader']
+
+    # Create a draft owned by leader, deliberately carrying an old/other-account owner_manual_integrated
+    # plus a CRM customer doc in knowledge base
+    with app.state.Session.begin() as db:
+        leader_user = db.scalars(select(User).where(User.role == 'leader')).first()
+        admin_user = db.scalars(select(User).where(User.role == 'admin')).first()
+        other_manual = Record(
+            kind='knowledge',
+            ip_id=None,
+            owner_id=admin_user.id,
+            payload={
+                'title': '热心市民李先生·老板说明书',
+                'text': '# 热心市民李先生 · 老板说明书\n### 1. 你是谁？\n结节养老金医保实战主理人',
+                'category_id': 'owner-manual',
+                'status': 'verified',
+            },
+        )
+        db.add(other_manual)
+        leader_writer = Record(
+            kind='writers',
+            ip_id=None,
+            owner_id=leader_user.id,
+            payload={
+                'name': '张总',
+                'industry': '保险经纪人',
+                'status': 'active',
+                'is_default': True,
+                'answers': ['深耕结节、养老金、医保方向的实战主理人'],
+                'skill_text': '# 张总 · 老板说明书\n- 所属行业：保险经纪人\n### 1. 你是谁？\n深耕结节、养老金、医保方向的实战主理人',
+            },
+        )
+        db.add(leader_writer)
+        draft_row = Record(
+            kind='drafts',
+            ip_id=ip['id'],
+            owner_id=leader_user.id,
+            payload={
+                'title': '重疾险责任拆解',
+                'body': '逐项看清楚八笔赔付责任。',
+                'skill': 'original-video-writer',
+                'version': 1,
+                'approved_version': 1,
+                'status': 'approved',
+                'owner_manual_integrated': {'id': other_manual.id, 'title': '热心市民李先生·老板说明书'},
+            },
+        )
+        db.add(draft_row)
+        db.flush()
+
+        resolved = pixel_media._resolve_owner_persona_for_draft(db, leader_user, draft_row)
+        assert resolved is not None
+        assert resolved['name'] == '张总'
+        assert resolved['industry'] == '保险经纪人'
+        assert resolved['role'] == '保险经纪人'
+        assert '热心市民' not in resolved['name']
+        assert '实战主理人' not in resolved['role']
+
 
 def test_orchestrate_video_script_polishes_jumbled_and_disputable_copy(env, monkeypatch):
     app, admin, _, _ = env
@@ -140,8 +227,9 @@ def test_orchestrate_video_script_polishes_jumbled_and_disputable_copy(env, monk
     assert res['body'] == polished_expected
     assert len(res['issues_fixed']) == 2
     assert res['persona']['name'] == '张总'
-    assert res['persona']['role'] == '9年家庭保障顾问'
-    assert res['persona']['display'] == '张总 · 9年家庭保障顾问'
+    # Fixed Boss Manual identity must NOT be overwritten by LLM-suggested persona_role
+    assert res['persona']['role'] == persona['role']
+    assert res['persona']['display'] == persona['display']
     assert captured['user']['generic_title'] == '55岁爸妈医疗险怎么配'
 
     # Guardrail: refusal or severely truncated output safely falls back to original body
@@ -270,21 +358,25 @@ def test_pixel_media_pipeline_runs_script_orchestration_persona_and_matched_cove
     job_id = resp.json()['id']
     assert pixel_media.run_once(app)
 
-    # Verify Requirement 5 (script orchestrated BEFORE narration/generate) + fixed boss outro appended
+    # Verify Requirement 5 (script orchestrated BEFORE narration/generate) + fixed boss outro appended (identity only, no consultation CTA)
+    # Fixed Boss Manual identity must NOT be overwritten by LLM-suggested persona_role ('9年家庭保障独立顾问')
     assert seen_generate['body'].startswith(polished_text)
-    assert seen_generate['body'].endswith('我是张总，9年家庭保障独立顾问，欢迎前来咨询。')
+    assert seen_generate['body'].endswith('我是张总，9年家庭风险保障独立顾问。')
+    assert '欢迎前来咨询' not in seen_generate['body']
+    assert '欢迎咨询' not in seen_generate['body']
     assert '错乱句' in seen_generate['raw_body']
     assert seen_generate['orch_file_exists'] is True
     assert seen_generate['orch_data']['applied'] is True
 
-    # Verify Requirement 4 (owner persona resolved & passed into video generation)
+    # Verify Requirement 4 (owner persona resolved & passed into video generation, keeping fixed Boss Manual identity)
     assert seen_generate['owner_persona']['name'] == '张总'
-    assert seen_generate['owner_persona']['role'] == '9年家庭保障独立顾问'
+    assert seen_generate['owner_persona']['role'] == '9年家庭风险保障独立顾问'
 
-    # Verify Requirement 1 & 2 (cover prompt references parent generic title & matches lanshu:reasoning)
+    # Verify Requirement 1 & 2 (cover follows draft title strictly & matches lanshu:reasoning)
     assert len(seen_cover_prompts) == 1
     assert '通用母稿标题：55岁父母买医疗险先看这3步' in seen_cover_prompts[0]
-    assert '别再盲目买医疗险' in seen_cover_prompts[0]
+    assert '封面主标题（必须完整逐字原样排印，严禁改写或替换）：55岁父母配险短视频' in seen_cover_prompts[0]
+    assert '别再盲目买医疗险' not in seen_cover_prompts[0]
     assert '推演' in seen_cover_prompts[0]
 
 
@@ -493,7 +585,7 @@ def test_chanjing_audio_settings_catalog_and_video_generation(env, monkeypatch):
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(16000)
-        wf.writeframes(b'\x00\x00' * 16000)
+        wf.writeframes(b'\x80\x00\x80\xff' * 8000)
     wav_bytes = wav_buf.getvalue()
 
     def cj_handler(request: httpx.Request):
@@ -588,6 +680,12 @@ def test_chanjing_audio_settings_catalog_and_video_generation(env, monkeypatch):
         (work / 'video.mp4').write_bytes(b'chanjing-audio-mp4')
 
     monkeypatch.setattr(pixel_media, 'run_command', fake_run_command)
+    monkeypatch.setattr(pixel_media, 'llm_director_ready', lambda _: True)
+    monkeypatch.setattr(pixel_media, 'direct_storyboard', lambda _, **kw: {
+        'source': 'ai_storyboard', 'duration': kw['audio_duration'],
+        'beats': [{'start': 0, 'end': kw['audio_duration'], 'text': kw['body'],
+                   'layout': 'hero', 'headline': kw['title']}],
+    })
     assert pixel_media.run_once(app)
     assert seen['wav_exists'] is True
     assert len(seen['captions']) == 1
@@ -605,7 +703,9 @@ def test_owner_outro_and_unified_step_paragraph_storyboard():
     from scripts import video_story
     persona = {'name': '张总', 'role': '9年家庭风险保障独立顾问', 'display': '张总 · 9年家庭风险保障独立顾问'}
     outro = video_director.build_owner_outro_line(persona)
-    assert outro == '我是张总，9年家庭风险保障独立顾问，欢迎前来咨询。'
+    assert outro == '我是张总，9年家庭风险保障独立顾问。'
+    assert '欢迎前来咨询' not in outro
+    assert video_director.build_owner_outro_line({'name': '张总'}) == '我是张总。'
 
     body = (
         '爸妈有糖尿病，就只能买防癌险吗？\n\n'
@@ -644,7 +744,8 @@ def test_owner_outro_and_unified_step_paragraph_storyboard():
     assert all(b['layout'] == 'steps' for b in five_beats)
     assert len({b['scene_bg'] for b in five_beats}) == 1
     assert sb['beats'][-1]['layout'] == 'summary'
-    assert '欢迎前来咨询' in sb['beats'][-1]['text']
+    assert '我是张总' in sb['beats'][-1]['text']
+    assert '欢迎前来咨询' not in sb['beats'][-1]['text']
 
 
 def test_console_no_scanline_mask_and_gold_namecard_outro_render(tmp_path):
@@ -945,8 +1046,8 @@ def test_chanjing_caption_rows_deduplicates_overlaps():
     assert rows[-1][1] <= 6.0
 
 
-def test_lanshu_video_falls_back_to_builtin_when_hf_verify_fails(tmp_path, monkeypatch):
-    """If HyperFrames output fails verify_render, lanshu_video must clean stale video.mp4 and fall back cleanly."""
+def test_lanshu_video_rejects_invalid_hf_output(tmp_path, monkeypatch):
+    import pytest
     import struct
     import wave
     import sys as _sys
@@ -975,11 +1076,6 @@ def test_lanshu_video_falls_back_to_builtin_when_hf_verify_fails(tmp_path, monke
     def fake_mix(_w):
         pass
 
-    def fake_builtin(work, spec, sb):
-        calls['builtin'] += 1
-        assert not (work / 'video.mp4').exists(), 'stale HF video.mp4 should be removed before builtin fallback'
-        (work / 'video.mp4').write_bytes(b'clean-builtin-output')
-
     def fake_verify(work, scheme, expected, *, covers=True):
         calls['verify'] += 1
         if (work / 'video.mp4').read_bytes() == b'corrupt-hf-output':
@@ -990,14 +1086,13 @@ def test_lanshu_video_falls_back_to_builtin_when_hf_verify_fails(tmp_path, monke
     monkeypatch.setattr(lanshu_video, 'runtime_ready', lambda: True)
     monkeypatch.setattr(lanshu_video, 'render_lanshu', fake_render_lanshu)
     monkeypatch.setattr(lanshu_video, 'mix_narration', fake_mix)
-    monkeypatch.setattr(lanshu_video, 'render_builtin_lanshu', fake_builtin)
     monkeypatch.setattr(lanshu_video, 'verify_render', fake_verify)
     monkeypatch.setattr(_sys, 'argv', ['lanshu_video.py', '--manifest', str(manifest)])
 
-    lanshu_video.main()
-    assert calls['builtin'] == 1
-    assert calls['verify'] == 2
-    assert (tmp_path / 'video.mp4').read_bytes() == b'clean-builtin-output'
+    with pytest.raises(ValueError, match='static frames'):
+        lanshu_video.main()
+    assert calls['verify'] == 1
+    assert not (tmp_path / 'video.mp4').exists()
 
 
 def test_lanshu_3d_templates_removed_and_rejected(env, monkeypatch):

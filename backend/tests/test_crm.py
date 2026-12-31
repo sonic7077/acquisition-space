@@ -1293,7 +1293,7 @@ def test_wechat_decrypt_skill_v12_categorized_file_archiving_and_crm_classificat
     with TestClient(app) as admin:
         _login(admin)
         b_info = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
-        assert b_info['decrypt_skill_version'] == '1.2.6'
+        assert b_info['decrypt_skill_version'] == '1.2.7'
 
         sync_res = admin.post('/api/crm/wechat-sync/sync-daily', json={'files': bridged['files'], 'required_tags': ['抖音']})
         assert sync_res.status_code == 200, sync_res.text
@@ -1655,7 +1655,7 @@ def test_extracted_files_and_ocr_feed_into_customer_intent_and_cache(tmp_path):
                 json={'choices': [{'message': {'content': '保单续保通知截图：保单号 H302315587，保费 908.0 元，重投宽限期截止 2026-12-23。'}}]},
             )
         text_prompt = str(user_content)
-        if '客户心理与沟通意图分析师' in text_prompt:
+        if '按天整理的微信聊天记录' in text_prompt or '客户心理与沟通意图分析师' in text_prompt:
             intent_prompts.append(text_prompt)
             return httpx.Response(
                 200,
@@ -2104,7 +2104,7 @@ def test_incremental_sync_watermark_merge_and_skill_incremental_export(tmp_path)
     spec2 = importlib.util.spec_from_file_location('prepare_files_mod', scripts_dir / 'prepare_files.py')
     pf = importlib.util.module_from_spec(spec2)
     spec2.loader.exec_module(pf)
-    assert pf.SKILL_VERSION == '1.2.6'
+    assert pf.SKILL_VERSION == '1.2.7'
     from datetime import datetime as _dt
     t_from = int(_dt(2026, 12, 21).timestamp())
     assert pf._in_window({'time': '2026-12-21 09:00:00'}, t_from, None) is True
@@ -2254,15 +2254,16 @@ def test_crm_revamped_customer_schema_template_import_duplicate_alerts_and_smart
         with zipfile.ZipFile(io.BytesIO(kb_zip.content)) as zf:
             assert any('好医保电子保单.txt' in n for n in zf.namelist())
 
-        # 5) Batch upload 2 tall medical long-screenshot images WITHOUT `report_date`, with primary Vision model returning 502
-        #    and backup Vision model (`transcription`) succeeding via automatic failover!
+        # 5) Batch upload 2 tall medical long-screenshot images WITHOUT `report_date`, with dedicated `vision` model
+        #    returning 502 and primary `model` succeeding via automatic failover (and `transcription` NEVER called!).
         from backend.app.db import Record
 
         with app.state.Session() as db:
             settings_row = db.get(Record, 'system-settings')
             sp = dict(settings_row.payload if settings_row and isinstance(settings_row.payload, dict) else {})
-            sp['model'] = {'base_url': 'https://mock-llm.local/v1', 'api_key': 'sk-primary', 'model': 'gpt-primary-502'}
-            sp['transcription'] = {'base_url': 'https://mock-llm.local/v1', 'api_key': 'sk-backup', 'model': 'qwen-vision-backup'}
+            sp['vision'] = {'base_url': 'https://mock-llm.local/v1', 'api_key': 'sk-vision', 'model': 'gpt-primary-502', 'enabled': True}
+            sp['model'] = {'base_url': 'https://mock-llm.local/v1', 'api_key': 'sk-backup', 'model': 'deepseek-flash'}
+            sp['transcription'] = {'base_url': 'https://mock-llm.local/v1', 'api_key': 'sk-asr', 'model': 'whisper-1'}
             if settings_row:
                 settings_row.payload = sp
             else:
@@ -2270,11 +2271,13 @@ def test_crm_revamped_customer_schema_template_import_duplicate_alerts_and_smart
             db.commit()
 
         vision_calls: list[str] = []
+        vision_payloads: list[dict] = []
 
         def _mock_handler(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content.decode('utf-8'))
             mdl = body.get('model', '')
             vision_calls.append(mdl)
+            vision_payloads.append(body)
             if mdl == 'gpt-primary-502':
                 return httpx.Response(502, text='Bad Gateway')
             return httpx.Response(200, json={
@@ -2308,7 +2311,10 @@ def test_crm_revamped_customer_schema_template_import_duplicate_alerts_and_smart
         assert mb['report_date'] == '2026-09-01'
         assert '未识别到清晰文字' not in mb['ai_summary']
         assert any('甲状腺' in it['item'] for it in mb['abnormal_items'])
-        assert 'gpt-primary-502' in vision_calls and 'qwen-vision-backup' in vision_calls
+        assert 'gpt-primary-502' in vision_calls and 'deepseek-flash' in vision_calls
+        assert 'whisper-1' not in vision_calls
+        ds_vision_payload = next(p for p in vision_payloads if p.get('model') == 'deepseek-flash')
+        assert ds_vision_payload.get('thinking') == {'type': 'disabled'}
 
         # Both uploaded photos are archived individually in `kb_docs` without overwriting `体检报告总结_母亲.md`
         liu_det_after = admin.get(f'/api/crm/customers/{liu_id}').json()
@@ -2691,7 +2697,7 @@ def test_medical_7_long_screenshots_full_tiling_no_truncation_and_thumb(tmp_path
     # Paint non-white pixels near bottom so bottom isn't empty
     tall_img.putpixel((540, 20990), (20, 20, 20))
     tall_buf = io.BytesIO()
-    tall_img.save(tall_buf, format='PNG')
+    tall_img.save(tall_buf, format='PNG', compress_level=1)
     tiles = _slice_image_tiles(tall_buf.getvalue(), max_tiles=16)
     assert 2 <= len(tiles) <= 16
     total_tiled_span = sum(t.size[1] for t in tiles)
@@ -2734,7 +2740,7 @@ def test_medical_7_long_screenshots_full_tiling_no_truncation_and_thumb(tmp_path
 
         buf = io.BytesIO()
         ultra_tall = Image.new('RGB', (900, 19500), color=(248, 250, 252))
-        ultra_tall.save(buf, format='PNG')
+        ultra_tall.save(buf, format='PNG', compress_level=1)
         ultra_tall_bytes = buf.getvalue()
 
         seven_uploads = [
@@ -3090,8 +3096,8 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
 
         bundle = admin.post('/api/crm/wechat-sync/skill-bundle', json={}).json()
         token = bundle['sync_token']
-        assert bundle['crm_skill_version'] == '2.1.1'
-        assert bundle['decrypt_skill_version'] == '1.2.6'
+        assert bundle['crm_skill_version'] == '2.1.2'
+        assert bundle['decrypt_skill_version'] == '1.2.7'
         assert 'scripts/run_crm_export.py' in bundle['files']
         assert 'crm-wechat-sync' in bundle['skill_trigger_prompt']
         assert token not in bundle['skill_trigger_prompt']
@@ -3113,7 +3119,7 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
             assert cfg_json['tags'] == ['抖音', '保险顾问']
             assert cfg_json['lookback_days'] == 3
             assert cfg_json['auto_push_after_export'] is True
-            assert cfg_json['crm_skill_version'] == '2.1.1'
+            assert cfg_json['crm_skill_version'] == '2.1.2'
 
             dual_r = bot.get('/api/crm/wechat-sync/crm-skill-bundle', headers={'X-CRM-Sync-Token': token})
             assert dual_r.status_code == 200, dual_r.text
@@ -3189,7 +3195,7 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
     assert inst['mcp_verified'] is True
     assert 'crm_get_export_config' in inst['mcp_tool_names']
     st = workbuddy_bridge.get_workbuddy_local_status()
-    assert st['crm_skill_version'] == '2.1.1'
+    assert st['crm_skill_version'] == '2.1.2'
     assert st['crm_orchestrator_ready'] is True
     assert st['crm_skill_needs_update'] is False
 
@@ -3213,7 +3219,7 @@ def test_crm_workbuddy_v2_orchestrator_skill_and_live_export_config(tmp_path, mo
         encoding='utf-8',
     )
     (dec_scripts / 'prepare_files.py').write_text(
-        'SKILL_VERSION = "1.2.6"\n'
+        'SKILL_VERSION = "1.2.7"\n'
         f'import json, sys\nopen({str(inv_log)!r}, "a").write(json.dumps(["files", sys.argv[1:]]) + "\\n")\nprint("[OK] files=2")\n',
         encoding='utf-8',
     )
@@ -4111,7 +4117,7 @@ def test_prepare_files_v126_unpacks_and_classifies_chat_zip_archives(tmp_path):
 
     # 3. Verify manifest & index markdown
     man = json.loads((files_dir / 'manifest.json').read_text(encoding='utf-8'))
-    assert man['skill_version'] == '1.2.6'
+    assert man['skill_version'] == '1.2.7'
     assert man['stats']['zip_unpacked_archives'] == 1
     assert man['stats']['zip_unpacked_files'] == 5
     idx_md = (files_dir / '文件分类归档清单.md').read_text(encoding='utf-8')
@@ -4172,6 +4178,613 @@ def test_prepare_files_v126_unpacks_and_classifies_chat_zip_archives(tmp_path):
     )
     assert not legacy_zip.exists(), 'legacy raw zip should be removed after automatic unpacking'
     assert any('信泰重疾保单.pdf' in p.name for p in (files_dir / '保单与核保理赔').glob('*'))
+
+    # 6. Verify `--unpack-existing-only` unpacks even read-only (0444) orphaned `.zip` files on disk without needing decrypted DB
+    import os as _os
+    import stat as _stat
+    from executor import workbuddy_bridge as _wb
+
+    orphan_zip = files_dir / '保单与核保理赔' / '20261221_120323_对方_补录保单包.zip'
+    with zipfile.ZipFile(orphan_zip, 'w') as zf:
+        zf.writestr('本人/弘康大白-自己的.pdf', b'%PDF-1.4 orphan policy')
+        zf.writestr('本人/2025病理复查.jpg', b'\xff\xd8\xff\xe0orphan medical')
+    _os.chmod(orphan_zip, _stat.S_IREAD)
+    r_up = subprocess.run(
+        [sys.executable, str(prep_script), '--unpack-existing-only', '--out-dir', str(out_dir)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert '压缩包自动解压归类' in r_up.stdout, r_up.stdout
+    assert not orphan_zip.exists(), 'read-only orphaned zip should be cleanly unpacked and removed'
+    assert any('弘康大白-自己的.pdf' in p.name for p in (files_dir / '保单与核保理赔').glob('*'))
+    assert any('2025病理复查.jpg' in p.name for p in (files_dir / '体检与医疗').glob('*'))
+
+    # 7. Verify WorkBuddy prompts & skill markdown explicitly document ZIP unpacking & per-category classification
+    cmd_prompt = _wb.build_workbuddy_command_prompt(
+        target_mode='tags',
+        tags=['保险咨询'],
+        contact_name='',
+        since_date='2026-12-20',
+        include_groups=False,
+        save_dir='~/wx_archive',
+    )
+    assert '.zip' in cmd_prompt and '保单与核保理赔' in cmd_prompt and '体检与医疗' in cmd_prompt and '--no-unzip' in cmd_prompt
+    skill_md = _wb.build_skill_markdown('http://127.0.0.1:8787', '~/wx_archive')
+    assert '保单与核保理赔' in skill_md and '--unpack-existing-only' in skill_md and '--no-unzip' in skill_md
+
+
+def test_confirm_export_rules_reloads_workbuddy_skill_config(tmp_path, monkeypatch):
+    """Verify clicking 「确定变更」 persists updated range/keywords and triggers `crm-wechat-sync` skill `--phase reload-config` to re-read latest rules."""
+    import json
+    from pathlib import Path
+    from executor import workbuddy_bridge
+
+    fake_home = tmp_path / 'fake_home'
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, 'home', staticmethod(lambda: fake_home))
+
+    app = create_app(tmp_path)
+    with TestClient(app) as admin:
+        _login(admin)
+        tok = admin.post('/api/crm/wechat-sync/token').json()['sync_token']
+        # Install crm-wechat-sync skill into fake_home
+        workbuddy_bridge.install_workbuddy_crm_skill(
+            server_url='http://127.0.0.1:8787',
+            sync_token=tok,
+            archive_dir=str(tmp_path / 'wx_out'),
+            export_defaults={'tags': ['旧标签'], 'time_mode': 'recent_days', 'lookback_days': 1},
+            register_mcp=False,
+        )
+
+        # User modifies time range + keywords and clicks 「确定变更」
+        put_res = admin.put(
+            '/api/crm/wechat-sync/config',
+            json={
+                'local_export_dir': str(tmp_path / 'wx_out_new'),
+                'export_time_mode': 'recent_days',
+                'export_lookback_days': 7,
+                'export_since_date': '',
+                'whitelist_tags': ['保险咨询', '高意向', 'VIP'],
+                'custom_tags': ['VIP'],
+                'auto_push_after_export': True,
+            },
+        )
+        assert put_res.status_code == 200, put_res.text
+
+        # Trigger local-host skill reload endpoint (simulating loopback reload-skill-rules)
+        rel_res = admin.post(
+            '/api/crm/wechat-sync/local-host/reload-skill-rules',
+            json={'archive_dir': str(tmp_path / 'wx_out_new')},
+        )
+        assert rel_res.status_code == 200, rel_res.text
+        rj = rel_res.json()
+        assert rj['ok'] is True
+        assert rj['skill_reloaded'] is True
+        assert rj['config_written'] is True
+        assert rj['effective_plan']['tags'] == ['保险咨询', '高意向', 'VIP']
+        assert rj['effective_plan']['lookback_days'] == 7
+        assert rj['effective_plan']['time_mode'] == 'recent_days'
+
+        # Verify `~/.workbuddy/skills/crm-wechat-sync/config.json` on disk was updated immediately!
+        disk_cfg = json.loads((fake_home / '.workbuddy' / 'skills' / 'crm-wechat-sync' / 'config.json').read_text(encoding='utf-8'))
+        assert disk_cfg['tags'] == ['保险咨询', '高意向', 'VIP']
+        assert disk_cfg['lookback_days'] == 7
+        assert disk_cfg['time_mode'] == 'recent_days'
+        assert disk_cfg['archive_dir'] == str(tmp_path / 'wx_out_new')
+
+
+def test_insurance_crm_followup_skill_filtering_pii_and_existing_upgrade(tmp_path):
+    """Verify the 4 integrated `insurance-crm-followup` rules + idempotent upgrade of existing customers:
+    1) Pure chitchat days are skipped on sync (with `skipped_chitchat_hashes` incremental memory) while real days & material confirmations are kept;
+    2) Summaries use frontline-agent remarks with PII (ID card, mobile, policy number, date prefix) strictly sanitized;
+    3) `next_action` only records explicit agreed actions (`""` when none), `conflict_note` flags conflicts with manual remarks without altering manual rows;
+    4) `POST /api/crm/customers/upgrade-followups` upgrades legacy raw-markdown & chitchat rows idempotently.
+    """
+    import json
+    import httpx
+    from backend.app.crm.ai_pipeline import (
+        FOLLOWUP_SKILL_VERSION,
+        get_followup_skill_spec,
+        is_substantive_day_chat,
+        sanitize_followup_summary_pii,
+    )
+    from backend.app.db import Record
+
+    assert FOLLOWUP_SKILL_VERSION == 'insurance-crm-followup-v3'
+    skill_spec = get_followup_skill_spec()
+    assert '一天一行，通常 15～40 个字' in skill_spec
+    assert '预核反馈标体仍带「预核」' in skill_spec
+    assert '跳过同行间的平台佣金讨论' in skill_spec
+
+    # Unit checks for PII sanitizer & chitchat filter
+    cleaned = sanitize_followup_summary_pii(
+        '2026.12.21｜【已成交】孩子重疾已出单，身份证号：11010119900101123X，手机号：13812345678，保单号：H302315587，约明天跟进回执'
+    )
+    assert '11010119900101123X' not in cleaned
+    assert '13812345678' not in cleaned
+    assert 'H302315587' not in cleaned
+    assert '【已成交】' not in cleaned
+    assert not cleaned.startswith('2026.12.21')
+    assert '孩子重疾已出单' in cleaned and '约明天跟进回执' in cleaned
+
+    assert is_substantive_day_chat('**客户** `08:10:00` 早安\n**我** `08:11:00` 收到，谢谢') is False
+    assert is_substantive_day_chat('**我** `09:00:00` 今日跟进') is False
+    assert is_substantive_day_chat('**客户** `10:00:00` 保单和体检报告都收到了') is True
+    assert is_substantive_day_chat('**客户** `20:00:00` 孩子暂定50万重疾，约明晚操作') is True
+
+    llm_calls: list[str] = []
+
+    def _mock_llm(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode('utf-8'))
+        msgs = body.get('messages') or []
+        user_prompt = str(msgs[-1].get('content') if msgs else '')
+        llm_calls.append(user_prompt)
+        # Return different payloads depending on which customer is being analyzed
+        if '赵女士' in user_prompt:
+            cust_summary_out = '孩子重疾暂定50万约明晚操作，保单及体检资料已收'
+            daily_notes = {
+                '2026-12-20': {
+                    'is_substantive': False,
+                    'summary': '',
+                    'thought_analysis': '',
+                    'intent_analysis': '',
+                    'next_action': '',
+                    'conflict_note': '',
+                },
+                '2026-12-21': {
+                    'is_substantive': True,
+                    'summary': '2026.12.21｜聊了孩子和配偶的重疾，孩子暂定50万，联系电话13900001111，约明晚操作',
+                    'thought_analysis': '优先给孩子落实50万重疾，配偶同步比较',
+                    'intent_analysis': '意向明确，已约定明晚办理',
+                    'next_action': '约明晚操作孩子重疾投保',
+                    'conflict_note': '',
+                },
+                '2026-12-22': {
+                    'is_substantive': True,
+                    'summary': '保单及体检资料已收，暂未约下一步',
+                    'thought_analysis': '资料交接顺畅',
+                    'intent_analysis': '配合度高',
+                    'next_action': '',
+                    'conflict_note': '',
+                },
+            }
+        elif '手工客户花花' in user_prompt:
+            cust_summary_out = '母亲医疗险待补22年体检报告，周一收齐后出保证续保方案'
+            daily_notes = {}
+        else:
+            cust_summary_out = '配偶百万医疗方案已发等回复，人工备注已签字待核对'
+            daily_notes = {
+                '2026-12-18': {
+                    'is_substantive': False,
+                    'summary': '',
+                    'thought_analysis': '',
+                    'intent_analysis': '',
+                    'next_action': '',
+                    'conflict_note': '',
+                },
+                '2026-12-19': {
+                    'is_substantive': True,
+                    'summary': '配偶百万医疗方案已发等回复，身份证11010119900101123X核保待确认',
+                    'thought_analysis': '关注配偶体况能否标体承保',
+                    'intent_analysis': '已进入方案审阅阶段',
+                    'next_action': '',
+                    'conflict_note': '人工备注记录已签字，聊天显示仍在等回复，待核对',
+                },
+            }
+        return httpx.Response(
+            200,
+            json={
+                'choices': [
+                    {
+                        'message': {
+                            'content': json.dumps(
+                                {
+                                    'customer_summary': cust_summary_out,
+                                    'thought_process': '客户决策路径清晰，先落地核心保障再逐步完善家庭配置。',
+                                    'intent_level': '高意向·临近成交',
+                                    'intent_signals': '主动约定办理时间并核对保额。',
+                                    'key_concerns': ['保额与预算平衡'],
+                                    'recommended_strategy': '明晚投保前先发健康告知清单给客户预审。',
+                                    'customer_needs': '孩子及配偶重疾与医疗配置',
+                                    'health_mentions': '',
+                                    'family_mentions': '本人、配偶、孩子',
+                                    'suggested_follow_level': 'A-高意向',
+                                    'suggested_next_follow_up': '2026-12-23',
+                                    'daily_notes': daily_notes,
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    app = create_app(tmp_path / 'crm_followup_skill_data')
+    app.state.integration_transport = httpx.MockTransport(_mock_llm)
+    with app.state.Session.begin() as db:
+        row = db.get(Record, 'system-settings')
+        model_cfg = {'base_url': 'https://mock.llm.local/v1', 'model': 'deepseek-flash', 'api_key': 'sk-test'}
+        if row is None:
+            db.add(Record(id='system-settings', kind='settings', ip_id=None, owner_id='admin', payload={'model': model_cfg}))
+        else:
+            row.payload = {**(row.payload or {}), 'model': model_cfg}
+
+    export_root = tmp_path / 'wx_archive_followup_skill'
+    cdir = export_root / '赵女士'
+    cdir.mkdir(parents=True)
+    (cdir / '与赵女士聊天记录.md').write_text(
+        '# 与 赵女士 的聊天记录\n\n'
+        '> 会话：赵女士（wxid_zhao_skill）\n'
+        '> 微信标签：小红书, 保险咨询\n\n'
+        '## 2026-12-20\n'
+        '**赵女士** `08:30:00`  早安\n'
+        '**我** `08:31:00`  早上好\n\n'
+        '## 2026-12-21\n'
+        '**赵女士** `19:20:00`  想给孩子和配偶看重疾险，孩子暂定50万，约明晚操作\n'
+        '**我** `19:22:00`  好的，明晚8点我发方案和投保链接给你\n\n'
+        '## 2026-12-22\n'
+        '**赵女士** `11:00:00`  保单和体检报告都收到了\n',
+        encoding='utf-8',
+    )
+
+    with TestClient(app) as admin:
+        _login(admin)
+
+        # 1. Sync new customer -> pure chitchat day (12-20) skipped, substantive days (12-21, 12-22) kept & sanitized
+        sr = admin.post('/api/crm/wechat-sync/sync-daily', json={'dir_path': str(export_root), 'strict_tag_only': True})
+        assert sr.status_code == 200, sr.text
+        sdata = sr.json()
+        assert sdata['days_created'] == 2
+        assert sdata['days_skipped_chitchat'] == 1
+        zhao_id = sdata['customers'][0]['customer_id']
+
+        zhao_detail = admin.get(f'/api/crm/customers/{zhao_id}').json()
+        fus = zhao_detail['followups']
+        assert len(fus) == 2
+        by_dt = {f['contact_date']: f for f in fus}
+        assert '2026-12-20' not in by_dt
+        assert '13900001111' not in by_dt['2026-12-21']['summary']
+        assert not by_dt['2026-12-21']['summary'].startswith('2026.12.21')
+        assert by_dt['2026-12-21']['next_action'] == '约明晚操作孩子重疾投保'
+        assert by_dt['2026-12-21']['followup_skill_version'] == FOLLOWUP_SKILL_VERSION
+        # No agreed next step on 12-22 -> MUST remain empty string, not fabricated!
+        assert by_dt['2026-12-22']['next_action'] == ''
+
+        # Incremental re-sync remembers skipped chitchat day (zero new LLM calls!)
+        calls_before = len(llm_calls)
+        sr2 = admin.post('/api/crm/wechat-sync/sync-daily', json={'dir_path': str(export_root), 'strict_tag_only': True})
+        assert sr2.status_code == 200
+        assert sr2.json()['customers_unchanged'] == 1
+        assert len(llm_calls) == calls_before
+
+        # 2. Seed a legacy existing customer (stale v1 summary + raw-markdown + chitchat + manual remark)
+        legacy_cust = admin.post(
+            '/api/crm/customers',
+            json={'name': '老客户孙先生', 'wechat_name': '老客户孙先生', 'summary': '旧版冗长心理分析摘要等待刷新'},
+        ).json()
+        legacy_id = legacy_cust['id']
+        # Manual remark (MUST NEVER be modified by AI upgrade!)
+        manual_fu = admin.post(
+            f'/api/crm/customers/{legacy_id}/followups',
+            json={'record_type': 'manual', 'contact_date': '2026-12-17', 'summary': '手写老备注：已签字待核对', 'next_follow_up_at': '2026-12-25'},
+        ).json()
+        # Legacy raw-markdown & old chitchat rows injected directly like pre-upgrade DB rows
+        with app.state.Session.begin() as db:
+            legacy_owner_id = db.get(Record, legacy_id).owner_id
+            db.add(Record(
+                kind='crm_followup',
+                ip_id=None,
+                owner_id=legacy_owner_id,
+                payload={
+                    'customer_id': legacy_id,
+                    'record_type': 'wechat_daily',
+                    'contact_date': '2026-12-18',
+                    'summary': '当日与老客户孙先生进行了早安问候。',
+                    'raw_content': '**老客户孙先生** `08:00:00` 早安\n**我** `08:01:00` 早上好',
+                    'message_count': 2,
+                    'next_action': 'AI编造的虚假下一步',
+                    'thought_analysis': '旧分析',
+                },
+            ))
+            db.add(Record(
+                kind='crm_followup',
+                ip_id=None,
+                owner_id=legacy_owner_id,
+                payload={
+                    'customer_id': legacy_id,
+                    'record_type': 'wechat_daily',
+                    'contact_date': '2026-12-19',
+                    'summary': '**我** `10:00:00` 方案发您了；；**老客户孙先生** `10:05:00` 好的我看下',
+                    'raw_content': '**我** `10:00:00` 配偶百万医疗方案发您了\n**老客户孙先生** `10:05:00` 好的我看看再回复',
+                    'message_count': 2,
+                    'next_action': '旧虚假约定',
+                    'thought_analysis': '旧分析',
+                },
+            ))
+
+        # 3. Seed a manual-only customer (NO wechat_daily rows, only manual followups + policy + stale summary)
+        manual_only_cust = admin.post(
+            '/api/crm/customers',
+            json={'name': '手工客户花花', 'wechat_name': '手工客户花花', 'summary': '旧手工客户初始摘要'},
+        ).json()
+        manual_only_id = manual_only_cust['id']
+        mo_fu1 = admin.post(
+            f'/api/crm/customers/{manual_only_id}/followups',
+            json={'record_type': 'manual', 'contact_date': '2026-12-26', 'summary': '母亲原医疗险已退，需要买保证续保产品'},
+        ).json()
+        mo_fu2 = admin.post(
+            f'/api/crm/customers/{manual_only_id}/followups',
+            json={'record_type': 'manual', 'contact_date': '2026-12-27', 'summary': '已提供部分体检报告，缺22年体检待周一提供'},
+        ).json()
+        pol_res = admin.post(
+            f'/api/crm/customers/{manual_only_id}/policies',
+            data={'member_name': '手工客户花花', 'category': '医疗险', 'product_name': '平安e生保2025', 'insurer': '平安健康', 'status': '生效中'},
+        )
+        assert pol_res.status_code == 200, pol_res.text
+
+        # Run batch upgrade -> upgrades BOTH legacy WeChat customer AND manual-only customer (skips already-upgraded 赵女士!)
+        up1 = admin.post('/api/crm/customers/upgrade-followups', json={'force': False})
+        assert up1.status_code == 200, up1.text
+        u1 = up1.json()
+        assert u1['upgraded_customers'] == 2
+        assert u1['skipped_already_upgraded'] == 1
+        assert u1['upgraded_followups'] == 1
+        assert u1['filtered_chitchat_days'] == 1
+
+        # Verify canonical v3 SKILL.md rules, manual followups (with reminder date) & policy context were passed into LLM prompts
+        all_upgrade_prompts = '\n'.join(llm_calls[-2:])
+        assert '一天一行，通常 15～40 个字' in all_upgrade_prompts
+        assert '手写老备注：已签字待核对' in all_upgrade_prompts
+        assert '提醒栏日期：2026-12-25' in all_upgrade_prompts
+        assert '平安e生保2025' in all_upgrade_prompts
+
+        # Inspect upgraded legacy customer detail (stale customer.summary refreshed!)
+        leg_detail = admin.get(f'/api/crm/customers/{legacy_id}').json()
+        assert leg_detail['customer']['summary'] == '配偶百万医疗方案已发等回复，人工备注已签字待核对'
+        assert leg_detail['customer']['ai_insight']['followup_skill_version'] == FOLLOWUP_SKILL_VERSION
+        assert leg_detail['filtered_chitchat_count'] == 1
+        leg_fus = leg_detail['followups']
+        assert len(leg_fus) == 2  # manual (12-17) + substantive wechat_daily (12-19); chitchat (12-18) hidden!
+        leg_by_dt = {f['contact_date']: f for f in leg_fus}
+        assert leg_by_dt['2026-12-17']['summary'] == '手写老备注：已签字待核对'
+        assert leg_by_dt['2026-12-17']['id'] == manual_fu['id']
+        assert '**我**' not in leg_by_dt['2026-12-19']['summary']
+        assert '11010119900101123X' not in leg_by_dt['2026-12-19']['summary']
+        assert '配偶百万医疗方案已发等回复' in leg_by_dt['2026-12-19']['summary']
+        assert leg_by_dt['2026-12-19']['next_action'] == ''  # legacy fabricated next_action wiped!
+        assert '待核对' in leg_by_dt['2026-12-19']['conflict_note']
+
+        # Inspect upgraded manual-only customer: summary refreshed to v3, manual notes untouched!
+        mo_detail = admin.get(f'/api/crm/customers/{manual_only_id}').json()
+        assert mo_detail['customer']['summary'] == '母亲医疗险待补22年体检报告，周一收齐后出保证续保方案'
+        assert mo_detail['customer']['ai_insight']['followup_skill_version'] == FOLLOWUP_SKILL_VERSION
+        mo_by_id = {f['id']: f for f in mo_detail['followups']}
+        assert mo_by_id[mo_fu1['id']]['summary'] == '母亲原医疗险已退，需要买保证续保产品'
+        assert mo_by_id[mo_fu2['id']]['summary'] == '已提供部分体检报告，缺22年体检待周一提供'
+
+        # Customer list followup_count excludes hidden chitchat day!
+        cust_list = admin.get('/api/crm/customers').json()
+        leg_list_row = next(c for c in cust_list if c['id'] == legacy_id)
+        assert leg_list_row['followup_count'] == 2
+
+        # Second call to upgrade-followups is 100% idempotent (zero extra LLM calls!)
+        calls_after_up1 = len(llm_calls)
+        up2 = admin.post('/api/crm/customers/upgrade-followups', json={'force': False}).json()
+        assert up2['upgraded_customers'] == 0
+        assert up2['skipped_already_upgraded'] == 3
+        assert len(llm_calls) == calls_after_up1
+
+
+def test_dedicated_vision_setting_decoupled_from_transcription_and_cleans_non_asr(tmp_path):
+    """Verify:
+    1) Legacy misconfigured `transcription.model = 'qwen3.8-flash'` is auto-cleaned on app startup;
+    2) `PUT /api/settings` rejects non-ASR chat/vision models in `transcription` (422) while accepting `whisper-1`;
+    3) Dedicated `vision` section saves/masks cleanly, respects `enabled` toggle, and `get_vision_llm_configs` NEVER reads `transcription`;
+    4) `call_crm_vision_llm` passes `thinking: {'type': 'disabled'}` for `deepseek-flash`.
+    """
+    import json
+    import httpx
+    from backend.app.crm.ai_pipeline import call_crm_vision_llm, get_vision_llm_configs
+    from backend.app.db import Record
+
+    data_dir = tmp_path / 'vision_decouple_data'
+    app1 = create_app(data_dir)
+    # Seed legacy misconfigured qwen3.8-flash inside transcription directly in DB
+    with app1.state.Session.begin() as db:
+        row = db.get(Record, 'system-settings')
+        legacy_payload = {
+            **(row.payload if row else {}),
+            'transcription': {
+                'base_url': 'https://api.apikey.fan/v1',
+                'model': 'qwen3.8-flash',
+                'api_key_encrypted': app1.state.secrets.encrypt('sk-legacy-qwen'),
+            },
+        }
+        if row:
+            row.payload = legacy_payload
+        else:
+            db.add(Record(id='system-settings', kind='settings', payload=legacy_payload))
+
+    # Re-create app -> startup migration must automatically clean non-ASR qwen3.8-flash out of transcription!
+    app2 = create_app(data_dir)
+    with TestClient(app2) as admin:
+        _login(admin)
+        s0 = admin.get('/api/settings').json()
+        assert not (s0.get('transcription') or {}).get('model')
+        assert not (s0.get('transcription') or {}).get('api_key_configured')
+
+        # Reject saving non-ASR chat/vision model into transcription
+        bad_tr = admin.put(
+            '/api/settings',
+            json={'transcription': {'base_url': 'https://api.apikey.fan/v1', 'model': 'qwen3.8-flash', 'api_key': 'sk-bad'}},
+        )
+        assert bad_tr.status_code == 422
+        assert '视觉识别 OCR' in bad_tr.text
+
+        # Accept valid ASR model in transcription
+        ok_tr = admin.put(
+            '/api/settings',
+            json={'transcription': {'base_url': 'https://asr.example/v1', 'model': 'whisper-1', 'api_key': 'sk-whisper'}},
+        )
+        assert ok_tr.status_code == 200, ok_tr.text
+
+        # Configure both primary `model` and dedicated `vision`
+        ok_both = admin.put(
+            '/api/settings',
+            json={
+                'model': {'base_url': 'https://api.apikey.fan/v1', 'model': 'deepseek-flash', 'api_key': 'sk-ds', 'enabled': True},
+                'vision': {'base_url': 'https://api.apikey.fan/v1', 'model': 'gpt-6.1-terra', 'api_key': 'sk-gpt', 'enabled': True},
+            },
+        )
+        assert ok_both.status_code == 200, ok_both.text
+        s1 = ok_both.json()
+        assert s1['vision']['model'] == 'gpt-6.1-terra'
+        assert s1['vision']['api_key_configured'] is True
+        assert s1['vision']['enabled'] is True
+
+        with app2.state.Session() as db:
+            cands = get_vision_llm_configs(app2, db)
+            assert [c['model'] for c in cands] == ['gpt-6.1-terra', 'deepseek-flash']
+            assert all(c['model'] != 'whisper-1' for c in cands)
+
+        # Disabling dedicated `vision` cleanly falls back to primary `model` (`deepseek-flash`)
+        dis_res = admin.put('/api/settings', json={'vision': {'enabled': False}})
+        assert dis_res.status_code == 200
+        with app2.state.Session() as db:
+            cands_after = get_vision_llm_configs(app2, db)
+            assert [c['model'] for c in cands_after] == ['deepseek-flash']
+
+        seen_reqs: list[dict] = []
+
+        def _mock_ds_vision(request: httpx.Request) -> httpx.Response:
+            seen_reqs.append(json.loads(request.content.decode('utf-8')))
+            return httpx.Response(200, json={'choices': [{'message': {'content': '体检报告：王秀兰，血压 148/92 mmHg'}}]})
+
+        app2.state.integration_transport = httpx.MockTransport(_mock_ds_vision)
+        with app2.state.Session() as db:
+            out = call_crm_vision_llm(app2, db, image_bytes=b'\xff\xd8\xff\xd9', filename='med.jpg')
+        assert out and '王秀兰' in out
+        assert len(seen_reqs) == 1
+        assert seen_reqs[0]['model'] == 'deepseek-flash'
+        assert seen_reqs[0].get('thinking') == {'type': 'disabled'}
+
+
+def test_unified_ai_model_categories_routing(tmp_path):
+    """Verify all 4 unified AI model categories save, mask, and route cleanly:
+    - `copywriting` (`deepseek-flash`) serves copywriting skills (`viral-rewrite-writer`, `original-video-writer`, etc.)
+      and falls back to `model` (`gpt-6.2-sol`) when disabled;
+    - `model` (`gpt-6.2-sol`) serves CRM LLM (`get_llm_config`) and non-copywriting meta skills (`customer-needs-miner`);
+    - `vision` (`deepseek-flash`) serves CRM vision OCR (`get_vision_llm_configs`) and local workshop VLM;
+    - `image_generation` (`gpt-image-2.6-sunburst`) saves & masks independently under AI models.
+    """
+    import json
+    import httpx
+    from backend.app.crm.ai_pipeline import get_llm_config, get_vision_llm_configs
+    from backend.app.local_workshop.service import _resolve_model_config
+    from backend.app.worker import run_once
+    from backend.app.writing import resolve_writer_model_config
+
+    app = create_app(tmp_path / 'unified_ai_models_data')
+    with TestClient(app) as admin:
+        _login(admin)
+        res = admin.put(
+            '/api/settings',
+            json={
+                'model': {
+                    'base_url': 'https://api.apikey.fan/v1',
+                    'model': 'gpt-6.2-sol',
+                    'api_key': 'sk-gpt-primary',
+                    'enabled': True,
+                },
+                'copywriting': {
+                    'base_url': 'https://api.apikey.fan/v1',
+                    'model': 'deepseek-flash',
+                    'api_key': 'sk-ds-copywriting',
+                    'enabled': True,
+                },
+                'vision': {
+                    'base_url': 'https://api.apikey.fan/v1',
+                    'model': 'deepseek-flash',
+                    'api_key': 'sk-ds-vision',
+                    'enabled': True,
+                },
+                'image_generation': {
+                    'base_url': 'https://api.apikey.fan/v1',
+                    'model': 'gpt-image-2.6-sunburst',
+                    'api_key': 'sk-gpt-image',
+                    'enabled': True,
+                },
+            },
+        )
+        assert res.status_code == 200, res.text
+        masked = res.json()
+        assert masked['model']['model'] == 'gpt-6.2-sol'
+        assert masked['model']['api_key_configured'] is True
+        assert 'api_key_encrypted' not in masked['model']
+        assert masked['copywriting']['model'] == 'deepseek-flash'
+        assert masked['copywriting']['api_key_configured'] is True
+        assert masked['vision']['model'] == 'deepseek-flash'
+        assert masked['vision']['api_key_configured'] is True
+        assert masked['image_generation']['model'] == 'gpt-image-2.6-sunburst'
+        assert masked['image_generation']['api_key_configured'] is True
+
+        with app.state.Session() as db:
+            # 1) CRM general LLM stays on primary `model` (`gpt-6.2-sol`)
+            crm_llm = get_llm_config(app, db)
+            assert crm_llm is not None and crm_llm['model'] == 'gpt-6.2-sol'
+            # 2) CRM vision OCR prefers `vision` (`deepseek-flash`), then falls back to `model` (`gpt-6.2-sol`)
+            v_cands = get_vision_llm_configs(app, db)
+            assert [c['model'] for c in v_cands] == ['deepseek-flash', 'gpt-6.2-sol']
+            # 3) Local workshop VLM prefers `vision`, general uses `model`
+            ws_vlm = _resolve_model_config(db, prefer_vision=True)
+            ws_gen = _resolve_model_config(db, prefer_vision=False)
+            assert ws_vlm is not None and ws_vlm['model'] == 'deepseek-flash'
+            assert ws_gen is not None and ws_gen['model'] == 'gpt-6.2-sol'
+
+            # 4) Writer resolver routes copywriting skills -> `deepseek-flash`, meta skills -> `gpt-6.2-sol`
+            from backend.app.db import Record
+            sp = db.get(Record, 'system-settings').payload
+            assert resolve_writer_model_config(sp, 'viral-rewrite-writer')['model'] == 'deepseek-flash'
+            assert resolve_writer_model_config(sp, 'original-video-writer')['model'] == 'deepseek-flash'
+            assert resolve_writer_model_config(sp, 'gzh-writer')['model'] == 'deepseek-flash'
+            assert resolve_writer_model_config(sp, 'customer-needs-miner')['model'] == 'gpt-6.2-sol'
+            assert resolve_writer_model_config(sp, 'writer-self-evolve')['model'] == 'gpt-6.2-sol'
+
+        # 5) End-to-end writer job execution routes copywriting job to `deepseek-flash`
+        seen_models: list[str] = []
+
+        def _mock_writer(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode('utf-8'))
+            seen_models.append(body.get('model', ''))
+            return httpx.Response(
+                200,
+                json={'choices': [{'message': {'content': '标题：家庭重疾险配置要点\n\n正文：先看家庭收入支柱，再配重疾保额。'}}]},
+            )
+
+        app.state.integration_transport = httpx.MockTransport(_mock_writer)
+        gen = admin.post(
+            '/api/writing/generate',
+            json={'topic': '家庭重疾险怎么配', 'skill': 'original-video-writer'},
+        )
+        assert gen.status_code == 200, gen.text
+        assert run_once(app) is True
+        assert seen_models and seen_models[-1] == 'deepseek-flash'
+
+        # 6) Disabling `copywriting` cleanly falls back to primary `model` (`gpt-6.2-sol`)
+        dis = admin.put('/api/settings', json={'copywriting': {'enabled': False}})
+        assert dis.status_code == 200, dis.text
+        gen2 = admin.post(
+            '/api/writing/generate',
+            json={'topic': '百万医疗险续保避坑', 'skill': 'original-video-writer'},
+        )
+        assert gen2.status_code == 200, gen2.text
+        assert run_once(app) is True
+        assert seen_models[-1] == 'gpt-6.2-sol'
+
+
+
 
 
 

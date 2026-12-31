@@ -53,7 +53,8 @@ LOG = logging.getLogger(__name__)
 
 JOB_KIND = "workshop_jobs"
 OUTPUT_KIND = "workshop_outputs"
-HEARTBEAT_ONLINE_WINDOW_SEC = 90.0
+HEARTBEAT_ONLINE_WINDOW_SEC = 180.0
+_ETA_FROM_DETAIL_RE = re.compile(r"预计剩余\s*(\d+)\s*s")
 
 
 def _iso_age_seconds(ts: str | None) -> float | None:
@@ -68,21 +69,31 @@ def _iso_age_seconds(ts: str | None) -> float | None:
         return None
 
 
-def serialize_workshop_node(node: ExecutorNode) -> dict[str, Any]:
+def serialize_workshop_node(
+    node: ExecutorNode,
+    *,
+    active_poll: bool = False,
+    has_active_lease: bool = False,
+) -> dict[str, Any]:
     caps = dict(node.capabilities_json or {})
     age_sec = _iso_age_seconds(node.last_heartbeat_at)
     is_reachable = (
         node.status != "revoked"
-        and age_sec is not None
-        and age_sec <= HEARTBEAT_ONLINE_WINDOW_SEC
+        and (
+            active_poll
+            or has_active_lease
+            or (age_sec is not None and age_sec <= HEARTBEAT_ONLINE_WINDOW_SEC)
+        )
     )
     installed_packs = caps.get("installed_packs") if isinstance(caps.get("installed_packs"), dict) else {}
     return {
         "id": node.id,
         "name": node.name,
-        "status": node.status,
+        "status": "online" if (is_reachable and node.status == "offline") else node.status,
         "workshop_ready": bool(is_reachable and caps.get("supports_local_workshop")),
         "reachable": is_reachable,
+        "active_poll": bool(active_poll),
+        "has_active_lease": bool(has_active_lease),
         "heartbeat_age_sec": round(age_sec, 1) if age_sec is not None else None,
         "agent_version": caps.get("agent_version") or "",
         "os_platform": caps.get("os_platform") or "",
@@ -101,14 +112,30 @@ def serialize_workshop_node(node: ExecutorNode) -> dict[str, Any]:
     }
 
 
-def list_workshop_nodes(db, user: User | None = None) -> list[dict[str, Any]]:
+def list_workshop_nodes(db, user: User | None = None, *, relay_bus=None) -> list[dict[str, Any]]:
     q = select(ExecutorNode).where(ExecutorNode.status != "revoked")
     if user is not None and user.role != "admin":
         q = q.where((ExecutorNode.owner_user_id == user.id) | (ExecutorNode.owner_user_id.is_(None)))
     rows = db.scalars(
         q.order_by(ExecutorNode.last_heartbeat_at.desc(), ExecutorNode.created_at.desc())
     ).all()
-    items = [serialize_workshop_node(n) for n in rows]
+    now_iso = now()
+    leased_node_ids = set(
+        db.scalars(
+            select(AgentCommand.node_id).where(
+                AgentCommand.status == "leased",
+                (AgentCommand.lease_until.is_(None)) | (AgentCommand.lease_until >= now_iso),
+            )
+        ).all()
+    )
+    items = [
+        serialize_workshop_node(
+            n,
+            active_poll=bool(relay_bus and relay_bus.is_long_polling(n.id)),
+            has_active_lease=(n.id in leased_node_ids),
+        )
+        for n in rows
+    ]
     items.sort(key=lambda x: (not x["workshop_ready"], not x["reachable"], x["heartbeat_age_sec"] or 999999))
     return items
 
@@ -286,16 +313,20 @@ def list_reusable_inputs(db, user: User) -> dict[str, Any]:
     }
 
 
-def _resolve_model_config(db) -> dict[str, Any] | None:
-    row = db.get(Record, "settings")
+def _resolve_model_config(db, *, prefer_vision: bool = False) -> dict[str, Any] | None:
+    row = db.get(Record, "system-settings") or db.get(Record, "settings")
     if not row or not isinstance(row.payload, dict):
         return None
-    m = row.payload.get("model")
-    if not isinstance(m, dict):
-        return None
-    if not (m.get("base_url") and m.get("model") and m.get("api_key_encrypted")):
-        return None
-    return m
+    sections = ("vision", "model") if prefer_vision else ("model",)
+    for sec in sections:
+        m = row.payload.get(sec)
+        if not isinstance(m, dict):
+            continue
+        if sec == "vision" and m.get("enabled") is False:
+            continue
+        if m.get("base_url") and m.get("model") and m.get("api_key_encrypted"):
+            return m
+    return None
 
 
 def _call_platform_llm(app, model_cfg: dict[str, Any], system_prompt: str, user_prompt: str) -> str | None:
@@ -321,6 +352,12 @@ def _call_platform_llm(app, model_cfg: dict[str, Any], system_prompt: str, user_
             resp = client.post(endpoint, headers=headers, json=body)
             resp.raise_for_status()
             data = resp.json()
+        try:
+            from ..credits.ai_gateway import record_chat_response
+            record_chat_response(app, model=str(model_cfg["model"]), body=data,
+                                 action_key="non_billable_local_workshop", ref_kind="local_workshop")
+        except Exception:
+            pass
         choices = data.get("choices") or []
         if choices and isinstance(choices[0], dict):
             content = ((choices[0].get("message") or {}).get("content") or "").strip()
@@ -539,7 +576,12 @@ def _resolve_media_input(
     if local_file_path and str(local_file_path).strip():
         raw = str(local_file_path).strip()
         ext = Path(raw).suffix.lower()
-        mod = "video" if ext in (".mp4", ".mov", ".webm", ".mkv") else "image"
+        if ext in (".mp4", ".mov", ".webm", ".mkv"):
+            mod = "video"
+        elif ext in (".m4a", ".mp3", ".wav", ".aac", ".ogg", ".flac"):
+            mod = "audio"
+        else:
+            mod = "image"
         return raw, mod, []
 
     ref = str(media_ref_id or "").strip()
@@ -568,7 +610,12 @@ def _resolve_media_input(
         fname = str(p.get("filename") or f"{asset_id}.bin")
         ext = Path(fname).suffix.lower()
         ctype = str(p.get("content_type") or p.get("mime") or "").lower()
-        mod = "video" if (ctype.startswith("video/") or ext in (".mp4", ".mov", ".webm", ".mkv")) else "image"
+        if ctype.startswith("video/") or ext in (".mp4", ".mov", ".webm", ".mkv"):
+            mod = "video"
+        elif ctype.startswith("audio/") or ext in (".m4a", ".mp3", ".wav", ".aac", ".ogg", ".flac"):
+            mod = "audio"
+        else:
+            mod = "image"
         if p.get("storage_mode") == "local_path" and p.get("local_path"):
             return str(p["local_path"]), mod, []
         fpath = Path(data_dir) / "assets" / asset_id
@@ -773,6 +820,80 @@ def create_hybrid_workshop_job(
             options=merged_options,
             render_tier=eff_render_tier,
         )
+    elif compiler_skill_id in (
+        "workshop-timeline-flat",
+        "workshop-timeline-markmap",
+        "workshop-timeline-lanshu",
+        "copy-flat-vector-video",
+        "copy-markmap-mindmap-video",
+        "copy-lanshu-explainer",
+    ) or str(skill.get("compiler_kind") or "") in (
+        "timeline_flat",
+        "timeline_markmap",
+        "timeline_lanshu",
+    ):
+        if not (eff_text or "").strip():
+            raise HTTPException(422, "请先输入口播文案或正文作为矢量/信息图视频生成入参")
+        from .render_profiles import DEMO_PROFILE_SPEC
+        from ..pixel_media import RenderError
+        from .timeline_bundler import build_timeline_dispatch_payload, prepare_workshop_timeline_inputs
+
+        ck = str(skill.get("compiler_kind") or "")
+        if ck.startswith("timeline_"):
+            tl_scheme = ck.removeprefix("timeline_")
+        elif "markmap" in compiler_skill_id:
+            tl_scheme = "markmap"
+        elif "lanshu" in compiler_skill_id:
+            tl_scheme = "lanshu"
+        else:
+            tl_scheme = "flat"
+        audio_src_path: Path | None = None
+        if media_mod == "audio":
+            if local_file_path and Path(str(local_file_path)).is_file():
+                audio_src_path = Path(str(local_file_path))
+            elif media_ref_id and str(media_ref_id).startswith("asset:"):
+                cand = Path(app.state.data_dir) / "assets" / str(media_ref_id).split(":", 1)[1]
+                if cand.is_file():
+                    audio_src_path = cand
+        tl_work = Path(app.state.data_dir) / "pixel-media" / job_id
+        bundle_info = None
+        try:
+            bundle_info = prepare_workshop_timeline_inputs(
+                app,
+                db,
+                user.id,
+                tl_work,
+                scheme=tl_scheme,
+                title=eff_title,
+                source_text=eff_text,
+                options=merged_options,
+                audio_source_path=audio_src_path,
+                node_info=node_info,
+            )
+        except (RenderError, RuntimeError, ValueError) as tl_exc:
+            raise HTTPException(422, str(tl_exc)[:240]) from None
+        if bundle_info is not None:
+            max_demo_dur: float | None = None
+            if eff_render_tier == "demo" and (merged_options or {}).get("max_duration_sec"):
+                max_demo_dur = float((merged_options or {})["max_duration_sec"])
+            dispatch = build_timeline_dispatch_payload(
+                data_dir=app.state.data_dir,
+                job_id=job_id,
+                bundle_info=bundle_info,
+                node_info=node_info,
+                render_tier=eff_render_tier,
+                max_duration_sec=max_demo_dur,
+                generate_covers=(eff_render_tier != "demo"),
+                upload_to_server=False,
+            )
+            plan = dispatch["plan"]
+            plan["render_spec"] = resolve_render_spec(
+                render_tier=eff_render_tier,
+                modality="video",
+                aspect_ratio="16:9",
+                platform_preset=None if eff_render_tier == "demo" else "channels_landscape_1080p",
+            )
+            media_refs = list(dispatch["media_refs"])
     elif skill.get("compiler_kind"):
         plan = compile_studio_skill_plan(
             skill,
@@ -903,6 +1024,7 @@ def create_hybrid_workshop_job(
         "render_tier": str((plan.get("render_spec") or {}).get("render_tier") or eff_render_tier),
         "render_spec": plan.get("render_spec") or {},
         "master_plan": plan,
+        "directed_timeline": str(plan.get("skill_id") or "").startswith("workshop-timeline-video-"),
         "master_media_refs": media_refs,
         "primary_modality": infer_plan_primary_modality(plan),
         "zero_ai_retarget": False,
@@ -978,10 +1100,26 @@ def sync_workshop_job(db, job_row: Record) -> dict[str, Any]:
         if prog.get("detail") and prog.get("detail") != p.get("detail"):
             p["detail"] = str(prog["detail"])
             changed = True
+        raw_eta = prog.get("eta_seconds")
+        if raw_eta is None and prog.get("detail"):
+            m_eta = _ETA_FROM_DETAIL_RE.search(str(prog["detail"]))
+            if m_eta:
+                raw_eta = int(m_eta.group(1))
+        if raw_eta is not None:
+            eta_val = max(0, int(raw_eta))
+            eta_ts = str(prog.get("updated_at") or now())
+            if p.get("eta_seconds") != eta_val or p.get("eta_updated_at") != eta_ts:
+                p["eta_seconds"] = eta_val
+                p["eta_updated_at"] = eta_ts
+                changed = True
 
-    if cmd.status == "leased" and p.get("status") == "queued":
-        p["status"] = "running"
-        changed = True
+    if cmd.status == "leased":
+        if p.get("status") == "queued":
+            p["status"] = "running"
+            changed = True
+        if not p.get("started_at"):
+            p["started_at"] = cmd.updated_at or now()
+            changed = True
     elif cmd.status in ("succeeded", "failed", "unknown", "expired"):
         res = cmd.result_json if isinstance(cmd.result_json, dict) else {}
         if cmd.status == "succeeded" and res.get("ok"):
@@ -1284,6 +1422,20 @@ def render_final_from_job(
     if not isinstance(master_plan, dict) or not master_plan.get("steps"):
         raise HTTPException(409, "该历史任务缺少可复用的母版执行计划，请重新生成一次后再导出正片")
 
+    if any(step.get("op") == "render.timeline_video" for step in master_plan["steps"]):
+        from .timeline_bundler import _sha256_file
+        if src.get("directed_timeline") is not True or src.get("status") != "succeeded":
+            raise HTTPException(409, "缺少已通过的导演小样，请先重新生成并确认预览")
+        refs = src.get("master_media_refs") or []
+        source_work = Path(app.state.data_dir) / "pixel-media" / (src.get("parent_demo_job_id") or job_id)
+        try:
+            intact = len(refs) == 2 and all(
+                _sha256_file(source_work / Path(ref["filename"]).name) == ref["sha256"] for ref in refs
+            )
+        except (OSError, KeyError, TypeError):
+            intact = False
+        if not intact:
+            raise HTTPException(409, "小样工程或配音已丢失或变化，请重新生成小样")
     eff_node_id = str(node_id or src.get("node_id") or "").strip()
     node = db.get(ExecutorNode, eff_node_id) if eff_node_id else None
     if not node or node.status == "revoked":
@@ -1408,6 +1560,7 @@ def render_final_from_job(
         "render_tier": "final",
         "render_spec": final_spec,
         "master_plan": retargeted_plan,
+        "directed_timeline": src.get("directed_timeline") is True,
         "master_media_refs": media_refs,
         "primary_modality": modality,
         "zero_ai_retarget": True,
@@ -1511,8 +1664,37 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
         if jid:
             sched_by_job.setdefault(jid, []).append(sp)
 
+    now_dt = datetime.now(timezone.utc)
+    server_now_iso = now_dt.isoformat()
+
     def _compact(j: dict[str, Any], *, queue_pos: int | None = None) -> dict[str, Any]:
         spec = j.get("render_spec") or {}
+        st = str(j.get("status") or "queued")
+        pct = int(j.get("percent") or (100 if st == "succeeded" else 0))
+        started_at = j.get("started_at") or (j.get("created_at") if st == "running" else None)
+        elapsed_sec: int | None = None
+        if st == "running" and started_at:
+            age = _iso_age_seconds(started_at)
+            if age is not None:
+                elapsed_sec = int(age)
+        eta_sec: int | None = None
+        eta_updated_at = j.get("eta_updated_at")
+        if st == "running":
+            raw_eta = j.get("eta_seconds")
+            if raw_eta is None and j.get("detail"):
+                m_eta = _ETA_FROM_DETAIL_RE.search(str(j.get("detail")))
+                if m_eta:
+                    raw_eta = int(m_eta.group(1))
+            if raw_eta is not None:
+                eta_age = _iso_age_seconds(eta_updated_at) if eta_updated_at else 0.0
+                eta_sec = max(1, int(round(int(raw_eta) - (eta_age or 0.0)))) if int(raw_eta) > 0 else 0
+            elif elapsed_sec is not None and elapsed_sec >= 3 and 5 <= pct < 100:
+                eta_sec = max(1, int(round(elapsed_sec * (100 - pct) / float(pct))))
+        estimated_finish_at = (
+            (now_dt + timedelta(seconds=eta_sec)).isoformat()
+            if (st == "running" and eta_sec is not None)
+            else None
+        )
         return {
             "job_id": j.get("job_id"),
             "title": j.get("title") or j.get("skill_name") or "未命名任务",
@@ -1523,16 +1705,17 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
             "execution_mode": j.get("execution_mode") or "client_hybrid",
             "node_id": j.get("node_id") or "",
             "node_name": j.get("node_name") or "",
-            "status": j.get("status") or "queued",
+            "status": st,
             "stage_label": _human_stage_label(j),
-            "percent": int(j.get("percent") or (100 if j.get("status") == "succeeded" else 0)),
+            "detail": j.get("detail") or "",
+            "percent": pct,
             "render_tier": j.get("render_tier") or "final",
             "render_spec": spec,
             "preset_label": spec.get("preset_label") or ("快速预览" if j.get("render_tier") == "demo" else "正式成品"),
             "platform_preset": spec.get("platform_preset") or "",
             "primary_modality": j.get("primary_modality") or "image",
             "queue_position": queue_pos,
-            "can_cancel": j.get("status") in ("queued", "running"),
+            "can_cancel": st in ("queued", "running"),
             "parent_demo_job_id": j.get("parent_demo_job_id") or "",
             "revision_session_id": j.get("revision_session_id") or "",
             "revision_no": int(j.get("revision_no") or 0),
@@ -1540,6 +1723,11 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
             "outputs": j.get("outputs") or [],
             "scheduled_publishes": sched_by_job.get(str(j.get("job_id") or ""), []),
             "created_at": j.get("created_at"),
+            "started_at": started_at,
+            "elapsed_sec": elapsed_sec,
+            "eta_seconds": eta_sec,
+            "eta_updated_at": eta_updated_at,
+            "estimated_finish_at": estimated_finish_at,
             "finished_at": j.get("finished_at"),
             "error_message": j.get("error_message"),
         }
@@ -1549,6 +1737,7 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
     done_view = [_compact(j, queue_pos=None) for j in done_items]
 
     return {
+        "server_now": server_now_iso,
         "summary": {
             "active_total": len(running_view) + len(queued_view),
             "running_count": len(running_view),

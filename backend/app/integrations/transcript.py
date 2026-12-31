@@ -1182,7 +1182,7 @@ def checked_settings(db, whisper, *, require_collection: bool = True):
     remote = transcription if (parsed and parsed.scheme in ('https', 'http') and not parsed.query
                                and transcription.get('api_key_encrypted') and transcription.get('model')) else None
     if not whisper and not remote:
-        raise HTTPException(409, '请管理员配置音频转写服务、模型和 API Key，或安装本机 Whisper')
+        raise HTTPException(409, '当前环境尚未就绪本机 Whisper 语音转写引擎，请联系管理员检查 Whisper 运行环境')
     return collection, remote
 
 
@@ -1417,9 +1417,9 @@ def progress_view(payload, *, include_text=False, include_feishu=True, model_rea
         result['proofread_changed'] = bool(payload.get('proofread_changed'))
         result['model_proofread_available'] = bool(model_ready)
         if include_feishu:
-            feishu = payload.get('feishu', {'status': 'skipped', 'message': '本地逐字稿已保存，可同步至飞书'})
+            feishu = payload.get('feishu', {'status': 'skipped', 'message': '本地逐字稿已保存，待同步'})
             if feishu['status'] == 'pending' and payload.get('sync_token') and payload.get('sync_until', 0) <= time.time():
-                feishu = {'status': 'pending', 'message': '等待恢复飞书同步'}
+                feishu = {'status': 'pending', 'message': '等待恢复逐字稿同步'}
             result['feishu'] = feishu
         if include_text:
             cleaned_display, _ = apply_asr_glossary_fixes(str(payload.get('text') or ''))
@@ -1511,7 +1511,7 @@ def requeue_unsynced_transcripts(db, material_ids):
         if feishu_state.get('status') in ('failed', 'skipped', None, ''):
             row.payload = {
                 **payload,
-                'feishu': {'status': 'pending', 'message': '等待写入飞书作品表'},
+                'feishu': {'status': 'pending', 'message': '等待同步逐字稿'},
                 'sync_token': None,
                 'sync_until': 0,
                 'sync_retry_at': 0,
@@ -1550,7 +1550,7 @@ def sync_transcript(app, key, user_id, material_id, *, automatic=False):
         retries = row.payload.get('sync_retries', 0) if pending else 0
         row.payload = {**row.payload, 'sync_token': token, 'sync_until': started + 180,
                        'sync_retries': retries, 'sync_retry_at': 0,
-                       'feishu': {'status': 'pending', 'message': '正在同步飞书作品表'}}
+                       'feishu': {'status': 'pending', 'message': '正在同步逐字稿'}}
         db.commit()
 
     def before():
@@ -1558,7 +1558,7 @@ def sync_transcript(app, key, user_id, material_id, *, automatic=False):
             authorized_material(db, user_id, material.id, key)
             current = db.get(Record, key)
             if not current or current.payload.get('sync_token') != token:
-                raise HTTPException(409, '飞书同步任务已变更')
+                raise HTTPException(409, '逐字稿同步任务已变更')
 
     retryable = True
     try:
@@ -1567,7 +1567,7 @@ def sync_transcript(app, key, user_id, material_id, *, automatic=False):
         result = {'status': 'failed', 'message': exc.detail}
         retryable = exc.status_code >= 500
     except Exception:
-        result = {'status': 'failed', 'message': '逐字稿已保存在本地；飞书同步失败，可重试同步'}
+        result = {'status': 'failed', 'message': '逐字稿已保存在本地；逐字稿同步失败，可重试同步'}
     with app.state.Session() as db:
         db.connection().exec_driver_sql('BEGIN IMMEDIATE')
         row = db.get(Record, key)
@@ -1576,7 +1576,7 @@ def sync_transcript(app, key, user_id, material_id, *, automatic=False):
             if retryable and result['status'] == 'failed' and retries < MAX_RETRIES:
                 retries += 1
                 retry_at = time.time() + uniform(5, 10)
-                result = {'status': 'pending', 'message': f'飞书回写失败，等待自动重试（{retries}/{MAX_RETRIES}）'}
+                result = {'status': 'pending', 'message': f'逐字稿同步失败，等待自动重试（{retries}/{MAX_RETRIES}）'}
             patch = {**row.payload, 'feishu': result, 'sync_token': None, 'sync_until': 0,
                      'sync_retry_at': retry_at, 'sync_retries': retries}
             if result.get('status') == 'synced':
@@ -1996,7 +1996,7 @@ def execute_transcript(app, key, prepared, audit):
                            'glossary_fixes': glossary_fixes,
                            'proofread': False,
                            'proofread_changed': False,
-                           'feishu': {'status': 'pending', 'message': '等待写入飞书作品表'}}
+                           'feishu': {'status': 'pending', 'message': '等待同步逐字稿'}}
             row.updated_at = now()
             audit(db, user, '提取素材逐字稿', material_id)
             db.commit()
@@ -2193,7 +2193,7 @@ def register(app, audit, authenticated_user):
                 'proofread': False,
                 'proofread_changed': False,
                 'error': None,
-                'feishu': {'status': 'pending', 'message': '等待写入飞书作品表'},
+                'feishu': {'status': 'pending', 'message': '等待同步逐字稿'},
             }
             if row:
                 row.payload = new_payload

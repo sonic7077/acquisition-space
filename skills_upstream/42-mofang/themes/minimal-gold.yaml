@@ -1,0 +1,16 @@
+# 简约·古铜金
+# 低调奢华金调
+name: minimal-gold
+display: "简约·古铜金"
+
+palette:
+  primary: "#C8A062"
+  accent: "#6b5534"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f9fafb"
+  quote_bg: "#2c2c2c"
+  highlight_bg: "rgba(200, 160, 98, 0.18)"
+  divider: "#dbd2c4"

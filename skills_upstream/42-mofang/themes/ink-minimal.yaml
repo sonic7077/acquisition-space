@@ -1,0 +1,16 @@
+# 水墨极简
+# 东方水墨意境
+name: ink-minimal
+display: "水墨极简"
+
+palette:
+  primary: "#8e44ad"
+  accent: "#8e44ad"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#fafafa"
+  quote_bg: "#111111"
+  highlight_bg: "rgba(204, 204, 204, 0.18)"
+  divider: "#b3b3b3"

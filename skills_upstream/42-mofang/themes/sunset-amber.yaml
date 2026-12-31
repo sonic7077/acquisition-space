@@ -1,0 +1,16 @@
+# 日落琥珀
+# 温暖琥珀色调
+name: sunset-amber
+display: "日落琥珀"
+
+palette:
+  primary: "#a45a33"
+  accent: "#7f452a"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#7c6f64"
+  text_dark_bg: "#ffffff"
+  card_bg: "#fdf6ee"
+  quote_bg: "#3d2c1e"
+  highlight_bg: "rgba(224, 204, 177, 0.18)"
+  divider: "#e7c2af"

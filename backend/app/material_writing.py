@@ -7,13 +7,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from .db import Record, as_record, live_record, now
 from .security import require_ip, require_record, can_record
-from .writing import ORAL_SKILLS, SKILLS, build_context, reference_context, relative_length_ranges, review_word_limit
+from .writing import ORAL_SKILLS, SKILLS, build_context, reference_context, relative_length_ranges, resolve_writer_model_config, review_word_limit
 from .writer_profiles import get_writer, CONTENT_SKILLS
 from .default_writers import PREFIX,builtin
 from .rewrite import writer_context
 from .demand_analysis import labels,attach_demand
 from .career_growth import is_koubo_route_locked
 from .integrations.transcript import manual_transcript_key, progress_view, supported_identity, transcript_key, video_identity
+from .integrations.image_ocr import combined_material_reference, is_xhs_image_note
 from .integrations.kepu_caption import MAX_HASHTAGS, extract_source_hashtags, reconcile_hashtags
 from .integrations.writing_skills import apply_writing_skill_strategy
 
@@ -107,19 +108,35 @@ def register(app,get_db,current,audit):
             if skill in CONTENT_SKILLS:raise HTTPException(422,'此入口只作辅助分析，内容改编请使用适配改写')
         material_id=key if source_kind=='materials' else mat.payload.get('material_id')
         effective_reference = data.reference
-        if source_kind == 'materials' and not effective_reference.strip():
-            identity = supported_identity(mat.payload or {})
-            t_row = db.get(Record, transcript_key(mat.id, identity)) if (identity and allow_auto_transcript) else None
-            if t_row is None and allow_auto_transcript:
-                t_row = db.get(Record, manual_transcript_key(mat.id))
-            if (
-                live_record(t_row, 'material_transcript')
-                and progress_view(t_row.payload)['status'] == 'completed'
-                and t_row.payload.get('text')
-            ):
-                effective_reference = str(t_row.payload['text'])
-            elif not identity and (mat.payload or {}).get('body'):
-                effective_reference = str((mat.payload or {}).get('body') or '')
+        xhs_image_ocr_pending = False
+        mat_payload = mat.payload or {}
+        mat_body_trimmed = str(mat_payload.get('body') or '').strip()
+        ref_is_just_caption = (not effective_reference.strip()) or (
+            bool(mat_body_trimmed) and effective_reference.strip() == mat_body_trimmed
+        )
+        if source_kind == 'materials' and ref_is_just_caption:
+            identity = supported_identity(mat_payload)
+            if not effective_reference.strip():
+                t_row = db.get(Record, transcript_key(mat.id, identity)) if (identity and allow_auto_transcript) else None
+                if t_row is None and allow_auto_transcript:
+                    t_row = db.get(Record, manual_transcript_key(mat.id))
+                if (
+                    live_record(t_row, 'material_transcript')
+                    and progress_view(t_row.payload)['status'] == 'completed'
+                    and t_row.payload.get('text')
+                ):
+                    effective_reference = str(t_row.payload['text'])
+            if not identity and is_xhs_image_note(mat_payload):
+                combined_ref = combined_material_reference(mat_payload)
+                if combined_ref:
+                    effective_reference = combined_ref
+                ocr_st = str(mat_payload.get('ocr_status') or '')
+                ocr_already_done = (
+                    (ocr_st == 'completed' and bool(str(mat_payload.get('ocr_text') or '').strip()))
+                    or ocr_st == 'empty'
+                )
+                if not ocr_already_done:
+                    xhs_image_ocr_pending = True
         if skill=='viral-rewrite-writer' and not generic and (not effective_reference.strip() or not data.transcript_confirmed):raise HTTPException(422,'复刻口播须补充并确认逐字稿，作品描述不能代替全文')
         if generic and (data.comment_ids or data.evidence_ids):
             raise HTTPException(422, '素材改写仅接受当前作品所选需求')
@@ -159,6 +176,8 @@ def register(app,get_db,current,audit):
             )
         ctx.update(material_id=material_id,author_id=mat.payload.get('author_id'),comments=comments,
                    reference=effective_reference,transcript_confirmed=bool(effective_reference.strip() and data.transcript_confirmed))
+        if xhs_image_ocr_pending:
+            ctx['xhs_image_ocr_pending'] = True
         if source_hashtags:
             ctx['source_hashtags'] = source_hashtags
         if source_kind=='materials':
@@ -268,6 +287,45 @@ def register(app,get_db,current,audit):
     def draft_submit(key:str,data:MaterialInput,user=Depends(current),db=Depends(get_db)):
         return queue_job(db,user,key,data,'drafts')
 
+    @app.get('/api/materials/writing/active-jobs')
+    def active_material_writing_jobs(user=Depends(current), db=Depends(get_db)):
+        rows = list(
+            db.scalars(
+                select(Record)
+                .where(Record.kind == 'jobs')
+                .order_by(Record.created_at.desc())
+                .limit(250)
+            )
+        )
+        by_mat: dict[str, list[Record]] = {}
+        for j in rows:
+            if not live_record(j, 'jobs'):
+                continue
+            if j.owner_id != user.id and not (user.role == 'admin' and can_record(db, user, j)):
+                continue
+            ctx = j.payload.get('context') or {}
+            mat_id = ctx.get('material_id')
+            if not mat_id or ctx.get('parent_draft_id'):
+                continue
+            by_mat.setdefault(str(mat_id), []).append(j)
+        result: dict[str, dict] = {}
+        for mat_id, matched in by_mat.items():
+            own = [j for j in matched if j.owner_id == user.id]
+            pool = own or matched
+            active = next((j for j in pool if j.payload.get('status') in ('queued', 'running')), None)
+            recent = None
+            if active is None:
+                for j in pool:
+                    if j.payload.get('status') in ('completed', 'failed') and _is_recent_iso(j.updated_at or j.created_at, minutes=20):
+                        recent = j
+                        break
+            if active is not None or recent is not None:
+                result[mat_id] = {
+                    'active_job': _job_for_dialog(active, user) if active else None,
+                    'recent_job': _job_for_dialog(recent, user) if recent else None,
+                }
+        return {'jobs_by_material': result}
+
     @app.get('/api/materials/{key}/writing/latest-job')
     def material_latest_job(key: str, user=Depends(current), db=Depends(get_db)):
         return latest_job_for_source(db, user, key, 'materials')
@@ -325,7 +383,7 @@ def register(app,get_db,current,audit):
         row = Record(kind='drafts', ip_id=mat.ip_id, owner_id=user.id, payload=payload)
         db.add(row)
         db.flush()
-        if can_record(db, user, mat, write=True):
+        if can_record(db, user, mat):
             mat.payload = {**mat.payload, 'status': 'adopted'}
             mat.updated_at = now()
         audit(db, user, '手工素材直接转为稿件', row.id)
@@ -394,7 +452,7 @@ def register(app,get_db,current,audit):
             material = db.get(Record,key)
             if data.reference.strip() or video_identity(material.payload):
                 raise HTTPException(422, '请先填写并确认对标逐字稿，再提交口播改写')
-        settings=db.get(Record,'system-settings');model=settings.payload.get('model',{}) if settings else {}
+        settings=db.get(Record,'system-settings');model=resolve_writer_model_config(settings.payload if settings else {}, skill=ctx.get('skill'))
         if not model.get('enabled') or not all(model.get(k) for k in ('base_url','model','api_key_encrypted')):raise HTTPException(409,'管理员尚未启用模型，可先预览或导出提示包')
         job_payload={'status':'queued','context':ctx,'attempts':0,'request_id':data.request_id,'input_hash':digest}
         credits_svc = getattr(app.state, 'credits', None)

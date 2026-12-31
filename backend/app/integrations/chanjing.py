@@ -1,5 +1,6 @@
 """Server-side client for the 蝉镜 OpenAPI and its independent TTS/video flow."""
 from dataclasses import dataclass
+import fcntl
 import hashlib
 import json
 import math
@@ -9,6 +10,7 @@ import re
 import ssl
 import stat
 from tempfile import TemporaryDirectory
+from threading import Lock
 import time
 from urllib.parse import parse_qsl, unquote, urlsplit
 from xml.etree import ElementTree
@@ -29,6 +31,156 @@ MEDIA_LIMIT = 250 * 1024 * 1024
 MEDIA_DOWNLOAD_TIMEOUT = 600
 RETRY_DELAYS = (3, 6, 10)
 RETRYABLE_MEDIA_STATUS = {408, 429, 500, 502, 503, 504}
+TOKEN_EXPIRED_CODES = frozenset({10400})
+_TOKEN_CACHE_LOCK = Lock()
+_TOKEN_CACHE: dict[str, tuple[str, float]] = {}
+_TOKEN_REFRESH_LOCKS: dict[str, Lock] = {}
+
+
+def _chanjing_fallback_proxy() -> str | None:
+    """Discover a local loopback proxy for retry fallback when direct route hits ConnectTimeout on macOS."""
+    from ..net_proxy import _validate_loopback_proxy
+    import sys as _sys
+    import urllib.request as _ur
+
+    if os.environ.get('PYTEST_CURRENT_TEST') or os.environ.get('ACQUISITION_DISABLE_SYSTEM_PROXY', '').strip() == '1':
+        return None
+    for env_name in ('ACQUISITION_HTTP_PROXY', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy'):
+        cand = _validate_loopback_proxy(os.environ.get(env_name))
+        if cand:
+            return cand
+    if _sys.platform == 'darwin':
+        try:
+            proxies = _ur.getproxies()
+        except Exception:
+            proxies = {}
+        for key in ('https', 'http'):
+            cand = _validate_loopback_proxy(proxies.get(key))
+            if cand:
+                return cand
+    return None
+
+
+def _is_access_token_invalid(code, msg, http_status: int = 200) -> bool:
+    if http_status == 401 or (type(code) is int and code in TOKEN_EXPIRED_CODES):
+        return True
+    text = str(msg or '').strip().lower()
+    if not text:
+        return False
+    return ('accesstoken' in text or 'access_token' in text) and any(
+        kw in text for kw in ('失效', '过期', '无效', 'invalid', 'expired')
+    )
+
+
+def _token_cache_key(app_id: str, secret_key: str) -> str:
+    return hashlib.sha256(f'{app_id}\0{secret_key}'.encode('utf-8')).hexdigest()[:24]
+
+
+def _token_cache_file() -> Path:
+    data_dir = Path(os.environ.get('ACQUISITION_DATA_DIR') or (ROOT / '.data'))
+    return data_dir / 'chanjing-token-cache.json'
+
+
+def _token_lock_for(cache_key: str) -> Lock:
+    with _TOKEN_CACHE_LOCK:
+        lk = _TOKEN_REFRESH_LOCKS.get(cache_key)
+        if lk is None:
+            lk = Lock()
+            _TOKEN_REFRESH_LOCKS[cache_key] = lk
+        return lk
+
+
+def _read_shared_token(cache_key: str, now_ts: float) -> tuple[str, float] | None:
+    with _TOKEN_CACHE_LOCK:
+        mem = _TOKEN_CACHE.get(cache_key)
+        if mem and mem[0] and now_ts < mem[1]:
+            return mem
+    path = _token_cache_file()
+    if not path.is_file():
+        return None
+    try:
+        with path.open('r', encoding='utf-8') as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_SH)
+            try:
+                raw = json.load(f)
+            finally:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        entry = raw.get(cache_key) if isinstance(raw, dict) else None
+        if isinstance(entry, dict):
+            tok = str(entry.get('token') or '')
+            ref = float(entry.get('refresh_at') or 0)
+            if tok and now_ts < ref:
+                with _TOKEN_CACHE_LOCK:
+                    _TOKEN_CACHE[cache_key] = (tok, ref)
+                return tok, ref
+    except Exception:
+        pass
+    return None
+
+
+def _write_shared_token(cache_key: str, token: str, refresh_at: float) -> None:
+    with _TOKEN_CACHE_LOCK:
+        _TOKEN_CACHE[cache_key] = (token, float(refresh_at))
+    path = _token_cache_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_suffix('.lock')
+        with lock_path.open('a+', encoding='utf-8') as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                data = {}
+                if path.is_file():
+                    try:
+                        loaded = json.loads(path.read_text(encoding='utf-8'))
+                        if isinstance(loaded, dict):
+                            data = loaded
+                    except Exception:
+                        data = {}
+                data[cache_key] = {'token': token, 'refresh_at': float(refresh_at)}
+                tmp = path.with_suffix(f'.tmp.{os.getpid()}')
+                tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+                tmp.replace(path)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+
+
+def _invalidate_shared_token(cache_key: str, bad_token: str) -> None:
+    if not bad_token:
+        return
+    with _TOKEN_CACHE_LOCK:
+        cur = _TOKEN_CACHE.get(cache_key)
+        if cur and cur[0] == bad_token:
+            _TOKEN_CACHE.pop(cache_key, None)
+    path = _token_cache_file()
+    if not path.is_file():
+        return
+    try:
+        lock_path = path.with_suffix('.lock')
+        with lock_path.open('a+', encoding='utf-8') as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                loaded = json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    entry = loaded.get(cache_key)
+                    if isinstance(entry, dict) and entry.get('token') == bad_token:
+                        loaded.pop(cache_key, None)
+                        tmp = path.with_suffix(f'.tmp.{os.getpid()}')
+                        tmp.write_text(json.dumps(loaded, ensure_ascii=False), encoding='utf-8')
+                        try:
+                            os.chmod(tmp, 0o600)
+                        except OSError:
+                            pass
+                        tmp.replace(path)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
 
 
 class ChanjingError(IntegrationError):
@@ -218,6 +370,8 @@ class ChanjingClient:
             raise ChanjingError('请配置缺少的服务端环境变量', missing=missing)
         self._app_id = app_id
         self._secret = secret_key
+        self._cache_key = _token_cache_key(app_id, secret_key)
+        self._use_shared_cache = transport is None and not os.environ.get('PYTEST_CURRENT_TEST')
         self._token = ''
         self._refresh_at = 0
         self._report = report or (lambda event: None)
@@ -521,23 +675,40 @@ class ChanjingClient:
                 self._emit({**exc.details, 'retry': attempt, 'retry_delay': delay})
                 self._sleep(delay)
 
-    def _token_value(self, deadline):
-        if self._token and self._wall_clock() < self._refresh_at:
+    def _token_value(self, deadline, *, force_refresh: bool = False):
+        now_ts = self._wall_clock()
+        if not force_refresh and self._token and now_ts < self._refresh_at:
             return self._token
+        if self._use_shared_cache:
+            with _token_lock_for(self._cache_key):
+                now_ts = self._wall_clock()
+                if not force_refresh:
+                    cached = _read_shared_token(self._cache_key, now_ts)
+                    if cached:
+                        self._token, self._refresh_at = cached
+                        return self._token
+                return self._fetch_new_token(deadline)
+        return self._fetch_new_token(deadline)
+
+    def _fetch_new_token(self, deadline):
         path = '/access_token'
         result, meta = self._call('POST', path, deadline=deadline,
                                   json={'app_id': self._app_id, 'secret_key': self._secret})
         data = object_data(result, path)
         token, expires = data.get('access_token'), data.get('expire_in')
-        now = self._wall_clock()
-        if not nonempty_text(token) or type(expires) is not int or expires <= now:
+        now_ts = self._wall_clock()
+        if not nonempty_text(token) or type(expires) is not int or expires <= now_ts:
             raise ChanjingError('数字人服务未返回可用的令牌和秒级过期时间', **meta)
+        refresh_at = expires - min(60, (expires - now_ts) * 0.1)
         self._token = token
-        self._refresh_at = expires - min(60, (expires - now) * 0.1)
+        self._refresh_at = refresh_at
+        if self._use_shared_cache:
+            _write_shared_token(self._cache_key, token, refresh_at)
         return self._token
 
-    def _call(self, method, path, *, deadline=None, **options):
-        headers = {'access_token': self._token_value(deadline)} if path != '/access_token' else {}
+    def _call(self, method, path, *, deadline=None, _token_retry: int = 0, **options):
+        used_token = self._token_value(deadline) if path != '/access_token' else ''
+        headers = {'access_token': used_token} if path != '/access_token' else {}
         start = self._clock()
         base = {'method': method, 'path': path}
         submitting = path in ('/create_audio_task', '/create_video')
@@ -548,15 +719,34 @@ class ChanjingClient:
                 raise PollDeadline
             if submitting and self._before_submit:
                 self._before_submit(path)
+            attempt_no = send_state['n']
+            send_state['n'] += 1
             try:
+                if self._transport is None and attempt_no > 0:
+                    # On live network retries after a connect/transport drop, alternate direct & local loopback
+                    # proxy using a fresh client socket so stale/blackholed TLS routes recover cleanly.
+                    alt_proxy = _chanjing_fallback_proxy() if attempt_no % 2 == 1 else None
+                    with httpx.Client(
+                        proxy=alt_proxy,
+                        http2=False,
+                        timeout=httpx.Timeout(timeout, connect=min(20.0, float(timeout))),
+                        follow_redirects=False,
+                        trust_env=False,
+                    ) as retry_http:
+                        return retry_http.request(method, BASE_URL + path, timeout=timeout, headers=headers, **options)
                 return self._http.request(method, BASE_URL + path, timeout=timeout, headers=headers, **options)
             except httpx.HTTPError as exc:
+                # Pre-connection errors (ConnectTimeout/ConnectError/ProxyError) never reach Chanjing servers,
+                # so retrying is safe & idempotent even for POST /create_audio_task and /create_video.
+                pre_connect = isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError, httpx.ProxyError))
+                can_retry = (transient_transport(exc) or pre_connect) and (retry_safe or pre_connect)
                 raise ChanjingError('数字人服务 HTTPS 请求失败', **base, reason=type(exc).__name__,
-                                    retryable=transient_transport(exc)) from None
+                                    retryable=can_retry) from None
 
-        # Signed URLs can allocate a file ID. Retry the actual object PUT only.
+        send_state = {'n': 0}
+        # Signed URLs can allocate a file ID; mutating POSTs only retry pre-connection failures (zero bytes sent).
         retry_safe = (method == 'GET' and path != '/common/create_upload_url') or path in ('/access_token', AUDIO_POLL.path)
-        response = self._retry(send, deadline=deadline) if retry_safe else send()
+        response = self._retry(send, deadline=deadline)
         base.update(http_status=response.status_code, elapsed_seconds=round(self._clock() - start, 3))
         try:
             envelope = object_data(response.json(), path)
@@ -570,6 +760,19 @@ class ChanjingClient:
         code = envelope.get('code')
         meta = {**base, 'code': code if type(code) is int else None,
                 'trace_id': self._safe(envelope.get('trace_id')), 'msg': self._safe(envelope.get('msg'))}
+        if path != '/access_token' and _is_access_token_invalid(code, envelope.get('msg'), response.status_code) and _token_retry < 2:
+            if self._token == used_token:
+                self._token = ''
+                self._refresh_at = 0
+            if self._use_shared_cache:
+                _invalidate_shared_token(self._cache_key, used_token)
+            delay = 0.4 * _token_retry
+            if deadline is not None and self._clock() + delay >= deadline:
+                raise PollDeadline from None
+            self._emit({**meta, 'retry': _token_retry + 1, 'retry_delay': delay, 'reason': 'access_token_expired'})
+            if delay > 0:
+                self._sleep(delay)
+            return self._call(method, path, deadline=deadline, _token_retry=_token_retry + 1, **options)
         details = self._task_details(path, data) if type(code) is int and code == 0 else {}
         self._emit({**meta, **details})
         try:
@@ -683,6 +886,21 @@ class ChanjingClient:
         checked_url = self._verify_url(url)
         return self._retry(lambda: self._probe_once(kind, checked_url, destination, on_progress=on_progress))
 
+    @staticmethod
+    def _is_valid_audio_signature(head: bytes) -> bool:
+        """Accept WAV, MP3 (ID3 or MPEG frame sync), M4A/MP4, OGG, and FLAC returned by Chanjing cicada1.0/2.0/3.0."""
+        if len(head) >= 12 and head[:4] in (b'RIFF', b'RF64') and head[8:12] == b'WAVE':
+            return True
+        if len(head) >= 3 and head[:3] == b'ID3':
+            return True
+        if len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
+            return True
+        if len(head) >= 8 and head[4:8] == b'ftyp':
+            return True
+        if len(head) >= 4 and head[:4] in (b'OggS', b'fLaC'):
+            return True
+        return False
+
     def _probe_once(self, kind, url, destination, *, on_progress=None):
         start = self._clock()
         status, length = None, None
@@ -700,10 +918,26 @@ class ChanjingClient:
                                             media=kind, http_status=status, bytes=length)
                     chunks = response.iter_raw(chunk_size=64 * 1024)
                     first_bytes = next(chunks, b'')
-                    signature = (first_bytes[:4] in (b'RIFF', b'RF64') and first_bytes[8:12] == b'WAVE'
-                                 if kind == 'audio' else first_bytes[4:8] == b'ftyp')
-                    if not signature or not (content_type.startswith(kind + '/') or content_type == 'application/octet-stream'):
-                        raise ChanjingError('数字人媒体响应未返回预期的媒体格式', media=kind, http_status=status)
+                    while len(first_bytes) < 16:
+                        nxt = next(chunks, b'')
+                        if not nxt:
+                            break
+                        first_bytes += nxt
+                    if kind == 'audio':
+                        signature = self._is_valid_audio_signature(first_bytes)
+                        type_ok = (
+                            content_type.startswith('audio/')
+                            or content_type in ('application/octet-stream', 'binary/octet-stream')
+                            or (content_type == 'video/mp4' and len(first_bytes) >= 8 and first_bytes[4:8] == b'ftyp')
+                        )
+                    else:
+                        signature = len(first_bytes) >= 8 and first_bytes[4:8] == b'ftyp'
+                        type_ok = content_type.startswith('video/') or content_type in ('application/octet-stream', 'binary/octet-stream')
+                    if not signature or not type_ok:
+                        raise ChanjingError(
+                            '数字人媒体响应未返回预期的媒体格式',
+                            media=kind, http_status=status, content_type=content_type or 'unknown',
+                        )
                     if destination is not None:
                         with TemporaryDirectory(prefix='.media-', dir=destination.parent) as scratch:
                             pending = Path(scratch) / destination.name
@@ -969,6 +1203,7 @@ class ChanjingClient:
         audio_duration = duration(audio['full'].get('duration'), AUDIO_POLL.path)
         audio_check = self._probe('audio', audio_url, work / 'narration.wav') if work is not None else None
         if work is not None:
+            audio_duration = self._ensure_pcm_wav_duration(work / 'narration.wav', audio_duration)
             self._save_captions(work, audio, audio_duration)
 
         if person is None:
@@ -1018,7 +1253,7 @@ class ChanjingClient:
 
     @staticmethod
     def _ensure_pcm_wav_duration(wav_path: Path, fallback_duration: float) -> float:
-        """Ensure downloaded WAV is readable by Python wave.open (PCM16) and return exact duration."""
+        """Ensure downloaded audio (WAV/MP3/M4A/OGG/FLAC) is converted to PCM16 WAV readable by wave.open."""
         import wave
 
         try:
@@ -1029,7 +1264,14 @@ class ChanjingClient:
                     return frames / rate
         except Exception:
             pass
-        # Transcode non-standard WAV (e.g. IEEE float32 / RF64 / extensible) into standard PCM16 WAV
+        head = b''
+        try:
+            with wav_path.open('rb') as fp:
+                head = fp.read(16)
+        except OSError:
+            pass
+        is_riff_wav = len(head) >= 12 and head[:4] in (b'RIFF', b'RF64') and head[8:12] == b'WAVE'
+        # Transcode non-WAV (e.g. cicada2.0 MP3/M4A) or non-PCM WAV (IEEE float32 / RF64) into standard PCM16 WAV
         from scripts.pyav_media import convert_audio_to_wav
 
         fixed = wav_path.with_suffix('.pcm16.wav')
@@ -1041,8 +1283,10 @@ class ChanjingClient:
                 rate = wf.getframerate()
                 if frames > 0 and rate > 0:
                     return frames / rate
-        except Exception:
+        except Exception as exc:
             fixed.unlink(missing_ok=True)
+            if not is_riff_wav:
+                raise ChanjingError('禅境返回的非 WAV 音频转码失败，请重试', reason=type(exc).__name__) from None
         return float(fallback_duration)
 
     @staticmethod
@@ -1082,6 +1326,7 @@ class ChanjingClient:
         self._save_captions(work, audio, seconds)
         if not narration.is_file() or not narration.stat().st_size:
             self._probe('audio', audio['full']['url'], narration)
+            self._ensure_pcm_wav_duration(narration, seconds)
         if not picture.is_file() or not picture.stat().st_size:
             self._probe('video', video['video_url'], picture, on_progress=on_progress)
 

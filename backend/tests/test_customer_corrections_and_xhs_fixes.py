@@ -239,3 +239,62 @@ def test_customer_corrections_tracking_and_admin_notifications(tmp_path):
     assert after_corr['unread_count'] == 0
     after_notifs = admin.get('/api/notifications').raise_for_status().json()
     assert after_notifs['unread_corrections']['count'] == 0
+
+
+def test_xhs_image_note_xsec_token_images_and_source_preview(tmp_path):
+    """Verify XHS normalization preserves xsec_token & full carousel images, and `/source-preview`
+    returns full text, proxied image gallery URLs, and safe search fallback URL without 404."""
+    from backend.app.db import Record
+    from backend.app.integrations import platforms
+
+    raw_note = {
+        'id': '6aa12223000000002a0079db',
+        'xsec_token': 'ABcDeFg12345_token',
+        'note_card': {
+            'note_id': '6aa12223000000002a0079db',
+            'display_title': '好医保少儿长期医疗',
+            'desc': '孩子一岁多住院花了4500，医保报了1800多，剩余百万医疗全部报销。',
+            'type': 'normal',
+            'images_list': [
+                {'url_size_large': 'https://sns-na-i2.xhscdn.com/notes_pre_post/img1.webp'},
+                {'url_default': 'http://sns-webpic-qc.xhscdn.com/20261229/img2!nd_dft_wlteh_webp_3'},
+            ],
+            'user': {'user_id': 'u123', 'nickname': 'yy', 'fans': '16'},
+            'interact_info': {'liked_count': 182, 'comment_count': 242},
+        },
+    }
+    mat, _ = platforms.normalize(lambda *a, **k: {}, 'xiaohongshu', raw_note)
+    assert mat is not None
+    assert mat['xsec_token'] == 'ABcDeFg12345_token'
+    assert 'xsec_token=ABcDeFg12345_token' in mat['source']
+    assert len(mat['images']) == 2
+    assert mat['images'][1].startswith('https://')
+
+    # Verify `/api/materials/{id}/source-preview` returns in-app full text + proxied images + search URL
+    app = create_app(tmp_path / 'xhs_preview_data')
+    with app.state.Session.begin() as db:
+        db.add(Record(id='ip-xhs-1', kind='ips', owner_id='admin', payload={'name': 'IP', 'status': 'active'}))
+        db.add(Record(
+            id='mat-xhs-img-1',
+            kind='materials',
+            ip_id='ip-xhs-1',
+            owner_id='admin',
+            payload={
+                **mat,
+                'status': 'pending_rewrite',
+                '_xhs_detail_fetched': True,
+            },
+        ))
+    with TestClient(app) as admin:
+        assert admin.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'}).is_success
+        res = admin.get('/api/materials/mat-xhs-img-1/source-preview')
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body['title'] == '好医保少儿长期医疗'
+        assert '住院花了4500' in body['body']
+        assert body['has_xsec_token'] is True
+        assert body['images'] == [
+            '/api/materials/mat-xhs-img-1/cover?idx=0',
+            '/api/materials/mat-xhs-img-1/cover?idx=1',
+        ]
+        assert body['xhs_search_url'].startswith('https://www.xiaohongshu.com/search_result?keyword=')

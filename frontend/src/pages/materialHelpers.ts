@@ -85,6 +85,21 @@ export function resolveMaterialCoverSrc(r: Row): string {
   return raw;
 }
 
+/**
+ * Xiaohongshu web `/explore/{id}` redirects to `rednote.com/404` whenever `xsec_token` is missing/expired
+ * or viewed unauthenticated. Open an in-app full-text + proxied-images preview modal instead for all XHS
+ * image notes and any XHS note without `xsec_token`.
+ */
+export function shouldPreviewSourceInModal(r: Row): boolean {
+  if (!r || !r.id) return false;
+  const plat = sourcePlatform(r);
+  const src = String(r.source || '');
+  const isXhs = plat === '小红书' || src.toLowerCase().includes('xiaohongshu.com');
+  if (!isXhs) return false;
+  const isImageNote = String(r.content_type || '').toLowerCase() !== 'video';
+  return isImageNote || !src.includes('xsec_token=');
+}
+
 export function authorMissingFollowers(a: Row | undefined, fallbackPlatform?: string): boolean {
   if (!a || a.followers == null) return true;
   const plat = String(a.platform || fallbackPlatform || '');

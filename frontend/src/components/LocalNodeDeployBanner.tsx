@@ -61,14 +61,14 @@ export function useLocalNodeStatus(
   const recheck = useCallback(async () => {
     setChecking(true);
     try {
-      const p = await probeLocalAgentHealth(true, undefined, candidatePorts);
+      const p = await probeLocalAgentHealth(true, undefined, candidatePorts, currentUserId);
       setLocalProbe(p);
     } finally {
       setChecking(false);
     }
-  }, [candidatePortsKey]);
+  }, [candidatePortsKey, currentUserId]);
 
-  const rememberedHint = getRememberedLocalAgentHint();
+  const rememberedHint = getRememberedLocalAgentHint(currentUserId);
   const hasVisibleActiveNode = useMemo(() => {
     const allNodes: Row[] = Array.isArray(nodesInfo?.nodes) ? nodesInfo!.nodes : [];
     return allNodes.some((n) => n.status !== "revoked");
@@ -90,7 +90,7 @@ export function useLocalNodeStatus(
       (!cached.reachable && hasVisibleActiveNode);
     if (shouldFreshProbe) {
       if (shouldProbeOnLoad) {
-        void probeLocalAgentHealth(false, undefined, candidatePorts).finally(() => setChecking(false));
+        void probeLocalAgentHealth(false, undefined, candidatePorts, currentUserId).finally(() => setChecking(false));
       } else if (nodesInfo) {
         // Current user has no visible node and no local installation history: avoid noisy loopback errors.
         setChecking(false);
@@ -114,7 +114,7 @@ export function useLocalNodeStatus(
     if (shouldPollLocalHealth) {
       timer = window.setInterval(() => {
         if (document.visibilityState === "visible") {
-          void probeLocalAgentHealth(false, undefined, candidatePorts);
+          void probeLocalAgentHealth(false, undefined, candidatePorts, currentUserId);
         }
       }, pollIntervalMs);
     }
@@ -122,7 +122,7 @@ export function useLocalNodeStatus(
       unsub();
       if (timer) window.clearInterval(timer);
     };
-  }, [pollIntervalMs, shouldPollLocalHealth, shouldProbeOnLoad, hasVisibleActiveNode, nodesInfo, candidatePortsKey]);
+  }, [pollIntervalMs, shouldPollLocalHealth, shouldProbeOnLoad, hasVisibleActiveNode, nodesInfo, candidatePortsKey, currentUserId]);
 
   return useMemo(() => {
     const allNodes: Row[] = Array.isArray(nodesInfo?.nodes) ? nodesInfo!.nodes : [];
@@ -137,9 +137,9 @@ export function useLocalNodeStatus(
     );
     const loopbackMatchedLocal =
       localProbe?.reachable && !foreignServer && localProbe.paired && localProbe.node_id
-        ? visibleActiveNodes.find((n) => n.id === localProbe.node_id) || null
+        ? ownActiveNodes.find((n) => n.id === localProbe.node_id) || null
         : null;
-    const hint = getRememberedLocalAgentHint();
+    const hint = getRememberedLocalAgentHint(currentUserId);
     const insecureHttp = isInsecurePublicHttp();
     const ownOnlineOrMcpErrNodes = ownActiveNodes.filter(
       (n) => n.agent_online === true || n.status === "online" || n.status === "mcp_error",
@@ -621,7 +621,10 @@ export default function LocalNodeDeployBanner({
     primaryLabel = "在本机部署执行端";
   } else if (status === "local_unpaired") {
     title = "当前电脑已启动执行端，但尚未配对到当前账号";
-    description = `检测到本机执行端（127.0.0.1:${localProbe?.local_port || 18899}）在线，完成网页一键配对后即可执行${scene}。`;
+    description =
+      localProbe?.gateway_mode === "multi_profile"
+        ? `检测到本机多环境执行端（127.0.0.1:${localProbe?.local_port || 18899}）在线，一键配对即可接入当前环境与账号，不会影响本机其他已配对环境。`
+        : `检测到本机执行端（127.0.0.1:${localProbe?.local_port || 18899}）在线，完成网页一键配对后即可执行${scene}。`;
     primaryLabel = "立即配对本机";
   } else if (status === "local_mcp_error") {
     title = "本机执行端已在线，但发布端服务暂未就绪";

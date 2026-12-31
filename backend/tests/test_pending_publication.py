@@ -431,3 +431,175 @@ def test_generic_and_short_video_derivative_preserve_length_without_600_cap(env,
     guard_res = video_director.orchestrate_video_script(app, title='过度压缩拦截', body=long_video_body)
     assert guard_res['applied'] is False
     assert guard_res['body'] == long_video_body
+
+
+def test_admin_generated_derivative_isolates_owner_knowledge_and_leader_can_approve(env, monkeypatch):
+    app, admin, ip, users = env
+    leader = users['leader']
+    assert admin.put('/api/settings', json={'model': {
+        'enabled': True, 'base_url': 'https://example.org/v1', 'model': 'test', 'api_key': 'test',
+    }}).is_success
+
+    # Admin owns a private verified knowledge doc (e.g. another person's owner-manual)
+    ab = admin.post('/api/knowledge/preview', data={'category_id': 'owner-manual'}, files={
+        'files': ('other-owner.md', '50岁养老金规划与每月1300元测算规则，仅供参考。'.encode(), 'text/markdown'),
+    }).json()
+    admin_doc = admin.post('/api/knowledge/confirm', json={'batch_id': ab['id']}).json()['items'][0]
+    assert admin.patch(f"/api/knowledge/{admin_doc['id']}", json={'status': 'verified'}).is_success
+
+    # Leader owns their own verified knowledge doc and an approved parent draft
+    lb = leader.post('/api/knowledge/preview', data={'category_id': 'owner-manual'}, files={
+        'files': ('leader-owner.md', '张总家庭保障规划，专注50岁养老金与每月1300元测算。'.encode(), 'text/markdown'),
+    }).json()
+    leader_doc = leader.post('/api/knowledge/confirm', json={'batch_id': lb['id']}).json()['items'][0]
+    assert leader.patch(f"/api/knowledge/{leader_doc['id']}", json={'status': 'verified'}).is_success
+
+    parent = leader.post('/api/drafts', json={
+        'title': '50岁想领1300怎么测',
+        'body': '先把50岁后每月领1300元的养老金缴费表和领取年龄算清楚。',
+        'fact_status': 'verified',
+    }).json()
+    assert leader.post(f"/api/drafts/{parent['id']}/approve", json={'version': 1, 'confirm_warnings': True}).is_success
+
+    # Admin triggers derivative generation on leader's approved parent draft
+    class SimpleClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def post(self, url, **kwargs):
+            req_json = kwargs['json']
+            if req_json.get('max_tokens', 0) <= 400:
+                content = json.dumps({'route': 'B1', 'reason': '测算规划', 'audience_angle': '先看缴费表'}, ensure_ascii=False)
+            else:
+                content = json.dumps({'title': '50岁想领1300怎么测', 'body': '先把五十岁后每月领一千三百元的缴费表看清楚。'}, ensure_ascii=False)
+            return httpx.Response(200, json={'choices': [{'message': {'content': content}}]}, request=httpx.Request('POST', url))
+
+    monkeypatch.setattr(worker.httpx, 'Client', SimpleClient)
+    gen = admin.post(f"/api/assets/pending-content/{parent['id']}/generate", json={
+        'version': 1,
+        'skills': ['original-video-writer'],
+    })
+    assert gen.is_success, gen.text
+    assert worker.run_once(app)
+    job = admin.get('/api/jobs/' + gen.json()['jobs'][0]['id']).json()
+    child_id = job['draft_id']
+    assert child_id
+
+    # 1) Generated derivative must ONLY cite leader's knowledge, NEVER leaking admin-only docs
+    with app.state.Session() as db:
+        child_row = db.get(Record, child_id)
+        cited_ids = [s['id'] for s in (child_row.payload.get('sources') or [])]
+        assert admin_doc['id'] not in cited_ids
+        assert leader_doc['id'] in cited_ids
+
+    # 2) Legacy compatibility: even if an older draft already has an admin-owned doc in auto-attached `sources`,
+    # leader must STILL be able to approve their own draft without 403!
+    with app.state.Session.begin() as db:
+        child_row = db.get(Record, child_id)
+        child_row.payload = {
+            **child_row.payload,
+            'sources': [
+                *(child_row.payload.get('sources') or []),
+                {'id': admin_doc['id'], 'title': 'other-owner', 'hash': 'x'},
+            ],
+        }
+    approve_resp = leader.post(f'/api/drafts/{child_id}/approve', json={'version': 1, 'confirm_warnings': True})
+    assert approve_resp.status_code == 200, approve_resp.text
+
+    # 3) Explicit manual `source_ids` citing an inaccessible doc MUST still return 403!
+    bad_create = leader.post('/api/drafts', json={
+        'title': '越权引用拦截测试',
+        'body': '测试手工传入不可访问知识ID。',
+        'source_ids': [admin_doc['id']],
+    })
+    assert bad_create.status_code == 403
+
+
+def test_newly_approved_derivative_floats_parent_and_matches_sidebar_badge(env, monkeypatch):
+    app, client, ip, _ = env
+    assert client.put('/api/settings', json={'model': {
+        'enabled': True, 'base_url': 'https://example.org/v1', 'model': 'test', 'api_key': 'test',
+    }}).is_success
+
+    # Create an older parent and a newer parent
+    old_parent = client.post('/api/drafts', json={
+        'ip_id': ip['id'], 'title': '旧母稿-参观幼儿园', 'body': '参观幼儿园前先问清这几件事。', 'fact_status': 'none',
+    }).json()
+    assert client.post(f"/api/drafts/{old_parent['id']}/approve", json={'version': 1}).is_success
+    with app.state.Session.begin() as db:
+        r = db.get(Record, old_parent['id'])
+        r.payload = {**r.payload, 'approved_at': '2026-12-10T02:00:00+00:00'}
+
+    new_parent = client.post('/api/drafts', json={
+        'ip_id': ip['id'], 'title': '新母稿-年金规划', 'body': '先算清每年缴费与领取口径。', 'fact_status': 'none',
+    }).json()
+    assert client.post(f"/api/drafts/{new_parent['id']}/approve", json={'version': 1}).is_success
+    with app.state.Session.begin() as db:
+        r = db.get(Record, new_parent['id'])
+        r.payload = {**r.payload, 'approved_at': '2026-12-20T02:00:00+00:00'}
+
+    class FakeModel:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def post(self, url, **kwargs):
+            content = json.dumps({'title': '参观幼儿园别被带节奏', 'body': '家长参观幼儿园时重点核对六项细节。'}, ensure_ascii=False)
+            return httpx.Response(200, json={'choices': [{'message': {'content': content}}]}, request=httpx.Request('POST', url))
+
+    monkeypatch.setattr(worker.httpx, 'Client', FakeModel)
+
+    # Generate 2 derivatives under the OLD parent
+    gen = client.post(f"/api/assets/pending-content/{old_parent['id']}/generate", json={
+        'version': 1, 'skills': ['tietu-writer', 'moments-writer'],
+    })
+    assert gen.is_success, gen.text
+    assert worker.run_once(app)
+    assert worker.run_once(app)
+
+    listing_before = client.get('/api/assets/pending-content').json()
+    old_group_before = next(item for item in listing_before if item['id'] == old_parent['id'])
+    assert len(old_group_before['children']) == 2
+    tietu_child = next(ch for ch in old_group_before['children'] if ch['skill'] == 'tietu-writer')
+
+    # Approve the derivative child under old_parent
+    assert client.patch(f"/api/drafts/{tietu_child['id']}", json={'version': 1, 'fact_status': 'none'}).is_success
+    assert client.post(f"/api/drafts/{tietu_child['id']}/approve", json={'version': 2}).is_success
+
+    listing_after = client.get('/api/assets/pending-content').json()
+    # Old parent MUST float to index 0 because its child was just approved!
+    assert listing_after[0]['id'] == old_parent['id']
+    assert listing_after[0]['approved_children_count'] == 1
+    assert listing_after[0]['need_media_count'] == 1
+    assert listing_after[0]['latest_child_approved_at'] is not None
+    # Newly approved child awaiting media must come FIRST inside children
+    assert listing_after[0]['children'][0]['id'] == tietu_child['id']
+    assert listing_after[0]['children'][0]['needs_media'] is True
+    # Total need_media_count across pending-content MUST match notifications sidebar badge 1-to-1!
+    notif = client.get('/api/notifications').json()
+    total_need_media = sum(item['need_media_count'] for item in listing_after)
+    assert total_need_media == notif['pending_publish']['need_media']
+    assert total_need_media == notif['pending_publish']['count']
+
+    # Orphaned derivative case: editing old_parent revokes its approval, yet approved child MUST stay visible at top level
+    assert client.patch(f"/api/drafts/{old_parent['id']}", json={'version': 1, 'body': '修改母稿正文。'}).is_success
+    listing_orphan = client.get('/api/assets/pending-content').json()
+    orphan_entry = next((item for item in listing_orphan if item['id'] == tietu_child['id']), None)
+    assert orphan_entry is not None
+    assert orphan_entry['publish_derivative'] is True
+    assert orphan_entry['needs_media'] is True
+    assert orphan_entry['need_media_count'] == 1
+    assert 'review_images' in orphan_entry
+    notif_orphan = client.get('/api/notifications').json()
+    assert sum(item['need_media_count'] for item in listing_orphan) == notif_orphan['pending_publish']['need_media']

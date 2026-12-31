@@ -10,6 +10,7 @@ import {
   Sparkles,
   Plus,
   MessageSquareText,
+  ChartNoAxesCombined,
 } from "lucide-react";
 import { api, post, type Row } from "../../api";
 import { Badge, Card, Empty, Modal, Notice, fmt, getError } from "../../components/ui";
@@ -82,6 +83,11 @@ export default function CrmOverview(c: Ctx) {
             {c.can("crm-customers") && (
               <button className="primary" onClick={() => c.go("crm-customers")}>
                 <Plus size={15} /> 进入客户档案
+              </button>
+            )}
+            {c.can("crm-analytics") && (
+              <button onClick={() => c.go("crm-analytics")}>
+                <ChartNoAxesCombined size={15} /> 打开经营看板
               </button>
             )}
             {c.can("crm-wechat-sync") && (

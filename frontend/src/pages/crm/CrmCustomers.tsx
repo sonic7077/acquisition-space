@@ -1099,6 +1099,7 @@ export default function CrmCustomers(
 
   const customer: Row | null = detail?.customer || null;
   const followups: Row[] = detail?.followups || [];
+  const filteredChitchatCount = Number(detail?.filtered_chitchat_count || 0);
   const reports: Row[] = detail?.medical_reports || [];
   const hasBgReanalyzingMed = reports.some((r) => Boolean(r.deep_reanalyzing));
 
@@ -2365,7 +2366,6 @@ export default function CrmCustomers(
                                   </option>
                                 ))}
                               </select>
-                              <ChevronDown size={11} className="crm-hl-select-caret" />
                             </label>
                           </>
                         );
@@ -2559,6 +2559,14 @@ export default function CrmCustomers(
                 title={`客户跟进与沟通纪要（${followups.length}）`}
                 action={
                   <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    {filteredChitchatCount > 0 && (
+                      <span
+                        className="crm-chip"
+                        title="仅含早安、收到、谢谢等无实质进展的纯寒暄日期已自动降噪隐藏，原始聊天记录仍保留"
+                      >
+                        已过滤 {filteredChitchatCount} 天纯寒暄
+                      </span>
+                    )}
                     {!customer.read_only && !followupsExpanded && (
                       <button
                         type="button"
@@ -2682,7 +2690,48 @@ export default function CrmCustomers(
                               )}
                             </div>
                           </div>
-                          <p className="crm-timeline-summary">{formatFollowupSummary(fu.summary)}</p>
+                          {(() => {
+                            const formattedSummary = formatFollowupSummary(fu.summary);
+                            const rawNext = String(fu.next_action || "").trim();
+                            const showNextChip =
+                              Boolean(rawNext) &&
+                              !formattedSummary.replace(/\s+/g, "").includes(rawNext.replace(/\s+/g, ""));
+                            return (
+                              <>
+                                <p className="crm-timeline-summary">{formattedSummary}</p>
+                                {(showNextChip || fu.conflict_note) && (
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      flexWrap: "wrap",
+                                      gap: 6,
+                                      marginBottom: 6,
+                                      fontSize: 12,
+                                    }}
+                                  >
+                                    {showNextChip && (
+                                      <span
+                                        className="crm-chip teal"
+                                        style={{ whiteSpace: "normal", textAlign: "left" }}
+                                        title="聊天中明确约定的下一步跟进安排"
+                                      >
+                                        约定下一步：{rawNext}
+                                      </span>
+                                    )}
+                                    {fu.conflict_note && (
+                                      <span
+                                        className="crm-chip warn"
+                                        style={{ whiteSpace: "normal", textAlign: "left" }}
+                                        title="与人工手写备注存在待核对冲突，未自动覆盖历史手工记录"
+                                      >
+                                        待核对：{fu.conflict_note}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </>
+                            );
+                          })()}
                           {(fu.thought_analysis || fu.intent_analysis) && (
                             <div
                               style={{
@@ -3426,9 +3475,10 @@ export default function CrmCustomers(
               {(memberItemDocs.length > 0 || memberZipDocs.length > 0) && (
                 <div
                   style={{
-                    border: "1px solid #fecaca",
+                    border: "1px solid #dbeafe",
                     borderRadius: 10,
                     background: "#fff",
+                    boxShadow: "0 1px 2px rgba(15, 23, 42, 0.04)",
                     overflow: "hidden",
                   }}
                 >
@@ -3440,17 +3490,43 @@ export default function CrmCustomers(
                       flexWrap: "wrap",
                       gap: 8,
                       padding: "10px 14px",
-                      background: "#fef2f2",
-                      borderBottom: "1px solid #fecaca",
+                      background: "linear-gradient(90deg, #f8fafc 0%, #eff6ff 100%)",
+                      borderBottom: "1px solid #dbeafe",
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <HeartPulse size={15} style={{ color: "#b91c1c" }} />
-                        <strong style={{ fontSize: 13.5, color: "#b91c1c" }}>
-                          已归类体检与病历原件（共 {memberItemDocs.length} 份
-                          {memberZipDocs.length > 0 ? ` · 含 ${memberZipDocs.length} 个原始压缩包` : ""}）
-                        </strong>
+                        <span
+                          style={{
+                            width: 24,
+                            height: 24,
+                            borderRadius: 6,
+                            background: "#dbeafe",
+                            color: "#2563eb",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            flexShrink: 0,
+                          }}
+                        >
+                          <HeartPulse size={14} />
+                        </span>
+                        <strong style={{ fontSize: 13.5, color: "#0f172a" }}>已归类体检与病历原件</strong>
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            padding: "2px 8px",
+                            borderRadius: 999,
+                            background: "#e0e7ff",
+                            color: "#1e40af",
+                            fontSize: 11.5,
+                            fontWeight: 600,
+                          }}
+                        >
+                          共 {memberItemDocs.length} 份
+                          {memberZipDocs.length > 0 ? ` · 含 ${memberZipDocs.length} 个原始压缩包` : ""}
+                        </span>
                       </div>
                       {!customer.read_only && allMemberAttachDocs.length > 0 && (
                         <div className="crm-med-att-batch-bar">

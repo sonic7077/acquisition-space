@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { ExternalLink, Loader2, Mic, RefreshCw, ShieldCheck } from "lucide-react";
 import { api, post } from "../api";
 import { Field, getError } from "../components/ui";
+import ChanjingAudioPlayer from "../components/ChanjingAudioPlayer";
 
 export type PersonalChanjingVoiceBinding = {
   id: string;
@@ -403,7 +404,13 @@ export default function PersonalChanjingAudioSection({
       {voice?.preview_url && (
         <div className="pixel-voice-sample" style={{ marginTop: 8 }}>
           <span className="muted">已绑定声音试听</span>
-          <audio key={voice.preview_url} controls preload="none" src={voice.preview_url} style={{ height: 32 }} />
+          <ChanjingAudioPlayer
+            url={voice.preview_url}
+            voiceId={voice.id}
+            voiceSource={voice.source}
+            ariaLabel={`试听已绑定声音：${voice.name}`}
+            style={{ height: 32 }}
+          />
         </div>
       )}
 
@@ -621,7 +628,7 @@ export default function PersonalChanjingAudioSection({
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         {v.preview_url && (
-                          <audio controls preload="none" src={v.preview_url} style={{ height: 30, maxWidth: 220 }} />
+                          <ChanjingAudioPlayer url={v.preview_url} voiceId={v.id} voiceSource={v.source} compact lazy style={{ height: 30, maxWidth: 220 }} />
                         )}
                         <button
                           type="button"
@@ -677,7 +684,7 @@ export default function PersonalChanjingAudioSection({
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         {v.preview_url && (
-                          <audio controls preload="none" src={v.preview_url} style={{ height: 30, maxWidth: 220 }} />
+                          <ChanjingAudioPlayer url={v.preview_url} voiceId={v.id} voiceSource={v.source} compact lazy style={{ height: 30, maxWidth: 220 }} />
                         )}
                         <button
                           type="button"
@@ -752,7 +759,7 @@ export default function PersonalChanjingAudioSection({
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         {v.preview_url && (
-                          <audio controls preload="none" src={v.preview_url} style={{ height: 30, maxWidth: 220 }} />
+                          <ChanjingAudioPlayer url={v.preview_url} voiceId={v.id} voiceSource={v.source} compact lazy style={{ height: 30, maxWidth: 220 }} />
                         )}
                         <button
                           type="button"

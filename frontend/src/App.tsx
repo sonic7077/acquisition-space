@@ -23,6 +23,7 @@ import {
   MessagesSquare,
   Activity,
   Coins,
+  Gauge,
   MessageSquareText,
   FolderHeart,
   Briefcase,
@@ -32,7 +33,14 @@ import {
   ClipboardPen,
   ArrowUpCircle,
 } from "lucide-react";
-import { api, post, type Row } from "./api";
+import {
+  AUTH_REQUIRED_EVENT,
+  api,
+  getLastAuthVerifiedAt,
+  markAuthVerified,
+  post,
+  type Row,
+} from "./api";
 
 import { Empty, Card, Badge, Modal, Notice } from "./components/ui";
 import CartoonLoading from "./components/CartoonLoading";
@@ -71,6 +79,7 @@ import { type WriterPreference } from "./pages/MaterialWriterDialog";
 import SettingsPage from "./pages/SettingsPage";
 import PersonalSettingsPage from "./pages/PersonalSettingsPage";
 import CreditsAdminPage from "./pages/CreditsAdminPage";
+import AiUsagePage from "./pages/AiUsagePage";
 import SkillStudioPage from "./pages/SkillStudioPage";
 import MyCreditsPage from "./pages/MyCreditsPage";
 import UsersPage from "./pages/UsersPage";
@@ -90,6 +99,7 @@ import OpsInteractions from "./pages/ops/OpsInteractions";
 import OpsMonitors from "./pages/ops/OpsMonitors";
 import OpsCorrections from "./pages/ops/OpsCorrections";
 import CrmOverview from "./pages/crm/CrmOverview";
+import CrmAnalytics from "./pages/crm/CrmAnalytics";
 import CrmCustomers from "./pages/crm/CrmCustomers";
 import CrmWechatSync from "./pages/crm/CrmWechatSync";
 import CrmResources from "./pages/crm/CrmResources";
@@ -144,6 +154,7 @@ const CRM_GROUPS = [
     items: [
       ["crm-customers", "客户档案与跟进", Users],
       ["crm-overview", "客户看板", Briefcase],
+      ["crm-analytics", "经营看板", ChartNoAxesCombined],
     ],
   },
   {
@@ -167,6 +178,7 @@ const MANAGEMENT_GROUPS = [
       ["skill-studio", "Skill 准入中心", BrainCircuit],
       ["users", "用户管理", Users],
       ["credits", "积分管理", Coins],
+      ["ai-usage", "功能消耗面板", Gauge],
       ["settings", "系统设置", Settings],
       ["my-credits", "个人积分", Coins],
       ["my-settings", "个人配置", Settings],
@@ -182,6 +194,7 @@ const ALL = [
 
 const CRM_PAGE_IDS = new Set([
   "crm-overview",
+  "crm-analytics",
   "crm-customers",
   "crm-wechat-sync",
   "crm-resources",
@@ -205,6 +218,21 @@ const ACQUISITION_ONLY_PAGE_IDS = new Set([
   "help",
 ]);
 const getError = (e: unknown) => (e instanceof Error ? e.message : "操作失败");
+function formatClockHms(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function formatElapsedZh(totalSec: number): string {
+  const safe = Math.max(0, Math.floor(totalSec));
+  if (safe < 60) return `${safe}秒`;
+  const mins = Math.floor(safe / 60);
+  const remSec = safe % 60;
+  if (mins < 60) return `${mins}分${remSec}秒`;
+  const hrs = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  return `${hrs}小时${remMin}分${remSec}秒`;
+}
 function currentPage() {
   const hash = location.hash.slice(1).split("?")[0];
   if (hash === "needs" || hash === "leads") return "materials";
@@ -265,6 +293,8 @@ export default function App() {
     [execOpen, setExecOpen] = useState(false),
     [execViewScope, setExecViewScope] = useState<"mine" | "all">("mine"),
     [localRenderQueue, setLocalRenderQueue] = useState<Row | null>(null),
+    [queueNowMs, setQueueNowMs] = useState<number>(() => Date.now()),
+    queueServerOffsetMsRef = useRef<number>(0),
     [cancellingRenderId, setCancellingRenderId] = useState(""),
     [deployOpen, setDeployOpen] = useState(false),
     [tourOpen, setTourOpen] = useState(false),
@@ -293,12 +323,17 @@ export default function App() {
     [notifPulse, setNotifPulse] = useState(0),
     [refreshing, setRefreshing] = useState(false),
     [creditBalance, setCreditBalance] = useState<Row | null>(null),
-    [creditAlert, setCreditAlert] = useState<Row | null>(null);
+    [creditAlert, setCreditAlert] = useState<Row | null>(null),
+    [authNotice, setAuthNotice] = useState(""),
+    verifyAuthInflightRef = useRef(false);
   const can = (feature: string) =>
-    canUseFeature(me, feature) || (feature === "ops-calendar" && canUseFeature(me, "ops-tasks"));
+    canUseFeature(me, feature) ||
+    (feature === "ops-calendar" && canUseFeature(me, "ops-tasks")) ||
+    (feature === "crm-analytics" && canUseFeature(me, "crm-overview"));
   const canManageAccounts = can("ops-accounts") || can("crm-wechat-sync");
   const canAnyCrm =
     can("crm-overview") ||
+    can("crm-analytics") ||
     can("crm-customers") ||
     can("crm-wechat-sync") ||
     can("crm-resources");
@@ -310,6 +345,66 @@ export default function App() {
     return parts.length ? `评论与私信（${parts.join(" · ")}）` : "评论与私信";
   })();
   const sessionId = me?.id;
+  const triggerRelogin = useCallback((message?: string) => {
+    clearRowsCache();
+    setMe((prev) => {
+      if (prev) {
+        setAuthNotice(message || "登录状态已失效，请重新登录");
+      }
+      return null;
+    });
+    setError("");
+    setCreditAlert(null);
+    setExecOpen(false);
+    setDeployOpen(false);
+    setTourOpen(false);
+    setPreferredWriter(null);
+  }, []);
+  const verifySessionQuietly = useCallback(() => {
+    if (verifyAuthInflightRef.current) return;
+    if (Date.now() - getLastAuthVerifiedAt() < 2500) return;
+    verifyAuthInflightRef.current = true;
+    api<Row>("/auth/me", { cache: "no-store", retries: 0 })
+      .then((user) => {
+        markAuthVerified();
+        setMe((current) =>
+          current &&
+          current.id === user.id &&
+          current.role === user.role &&
+          current.data_revision === user.data_revision &&
+          JSON.stringify(current.features) === JSON.stringify(user.features) &&
+          JSON.stringify(current.career) === JSON.stringify(user.career)
+            ? current
+            : user,
+        );
+      })
+      .catch(() => {
+        // 401 is automatically intercepted by api() -> AUTH_REQUIRED_EVENT -> triggerRelogin
+      })
+      .finally(() => {
+        verifyAuthInflightRef.current = false;
+      });
+  }, []);
+  useEffect(() => {
+    const onAuthRequired = (evt: Event) => {
+      const ce = evt as CustomEvent<{ message?: string }>;
+      triggerRelogin(ce.detail?.message);
+    };
+    window.addEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
+    return () => window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
+  }, [triggerRelogin]);
+  useEffect(() => {
+    if (!sessionId) return;
+    const onAnyButtonClick = (evt: MouseEvent) => {
+      const target = evt.target as Element | null;
+      if (!target || target.closest(".simple-login")) return;
+      if (target.closest("button, [role='button'], a, input[type='submit'], input[type='button']")) {
+        verifySessionQuietly();
+      }
+    };
+    document.addEventListener("click", onAnyButtonClick, true);
+    return () => document.removeEventListener("click", onAnyButtonClick, true);
+  }, [sessionId, verifySessionQuietly]);
   useGlobalDatePickerAutoOpen();
   useGlobalInputDraftCache(sessionId ? String(sessionId) : "", page);
   const refresh = () => setVersion((v) => v + 1);
@@ -655,6 +750,8 @@ export default function App() {
       if (meRes.ok) {
         setMe(meRes.user);
         notify("已刷新当前页面与通知数据");
+      } else if ((meRes.err as any)?.status === 401) {
+        triggerRelogin("登录状态已失效，请重新登录");
       } else {
         notify("刷新失败：" + getError(meRes.err));
       }
@@ -718,6 +815,7 @@ export default function App() {
     }
     setPage(destination);
     setError("");
+    if (sessionId) verifySessionQuietly();
   };
   const switchSystem = (target: SystemKey) => {
     setActiveSystem(target);
@@ -741,7 +839,14 @@ export default function App() {
     if (!me) return;
     try {
       const q = await api<Row>("/admin/local-workshop/queue?limit=8", { cache: "no-store", retries: 0 });
+      if (q?.server_now) {
+        const srvMs = Date.parse(String(q.server_now));
+        if (Number.isFinite(srvMs)) {
+          queueServerOffsetMsRef.current = srvMs - Date.now();
+        }
+      }
       setLocalRenderQueue(q);
+      setQueueNowMs(Date.now());
     } catch {
       /* ignore when queue endpoint unavailable */
     }
@@ -757,6 +862,16 @@ export default function App() {
     }, intervalMs);
     return () => window.clearInterval(timer);
   }, [me, execOpen, localRenderQueue?.summary?.active_total, loadLocalRenderQueue]);
+
+  useEffect(() => {
+    const runningCount = Number(localRenderQueue?.summary?.running_count || 0);
+    if (!execOpen || runningCount <= 0) return;
+    setQueueNowMs(Date.now());
+    const tick = window.setInterval(() => {
+      setQueueNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(tick);
+  }, [execOpen, localRenderQueue?.summary?.running_count]);
 
   async function cancelLocalRenderJob(jobId: string) {
     if (cancellingRenderId) return;
@@ -797,7 +912,10 @@ export default function App() {
   if (!me)
     return (
       <Login
+        notice={authNotice}
         onLogin={(u) => {
+          setAuthNotice("");
+          markAuthVerified();
           const rawHash = location.hash.slice(1).split("?")[0];
           const requested = rawHash ? currentPage() : "";
           const canKeepRequested = Boolean(requested && canUseFeature(u, requested));
@@ -828,7 +946,7 @@ export default function App() {
   const title = page === "users" && me.role === "leader" ? "数据分享" : (ALL.find((r) => r[0] === page)?.[1] as string) || "工作台";
   const pageHeading = page === "assets" ? "待发布内容" : title;
   const group = ACTIVE_GROUPS.find((g) => g.items.some((i) => i[0] === page))?.name;
-  const ctx = { me, version, run, go, notify, can };
+  const ctx = { me, version, run, go, notify, can, refresh };
   const expiredAccountsCount = Number(accountHealth.expired_operable_count || 0);
   const localNodeReadyForScan =
     localNodeState.status === "local_ready" ||
@@ -1017,17 +1135,21 @@ export default function App() {
               const isInstalledStopped = localNodeState.status === "local_installed_stopped";
               const isPortConflict = localNodeState.status === "local_port_conflict";
               const isNoLocal = localNodeState.status === "no_local_node";
-              const pillName = localMatched
-                ? localMatched.name
-                : isPortConflict
-                  ? `端口 ${localNodeState.localProbe?.local_port || 18899} 被占用`
-                  : isInstalledStopped
-                    ? "本机服务未启动"
-                    : isNoLocal
-                      ? "本机未部署节点"
-                      : isLocalUnpaired
-                        ? "本机待配对"
-                        : "本机执行端";
+              const pillName = isLocalReady
+                ? matchedViaRelay
+                  ? "在线"
+                  : "本机在线"
+                : localMatched
+                  ? "本机执行端"
+                  : isPortConflict
+                    ? `端口 ${localNodeState.localProbe?.local_port || 18899} 被占用`
+                    : isInstalledStopped
+                      ? "本机服务未启动"
+                      : isNoLocal
+                        ? "本机未部署节点"
+                        : isLocalUnpaired
+                          ? "本机待配对"
+                          : "本机执行端";
               const pillSub = isLocalReady
                 ? matchedViaRelay
                   ? "在线"
@@ -1074,7 +1196,7 @@ export default function App() {
                       >
                         <span className={`exec-dot ${dotTone}`} />
                         <span>{pillName}</span>
-                        <small>{pillSub}</small>
+                        {pillSub && <small>{pillSub}</small>}
                         {runningCount > 0 && <small className="exec-busy-tag">执行中 {runningCount}</small>}
                       </button>
                       <button
@@ -1105,7 +1227,7 @@ export default function App() {
                     >
                       <span className={`exec-dot ${dotTone}`} />
                       <span>{pillName}</span>
-                      <small>{pillSub}</small>
+                      {pillSub && <small>{pillSub}</small>}
                       {runningCount > 0 && <small className="exec-busy-tag">执行中 {runningCount}</small>}
                     </button>
                   )}
@@ -1300,7 +1422,30 @@ export default function App() {
                                 进行中 {qSummary.running_count || 0} · 排队 {qSummary.queued_count || 0} · 已完成 {qSummary.completed_count || 0}
                               </span>
                             </div>
-                            {[...qRun, ...qWait].map((job: Row) => (
+                            {[...qRun, ...qWait].map((job: Row) => {
+                              const isRunning = String(job.status || "") === "running";
+                              const pct = Number(job.percent || 0);
+                              const rawStart = String(job.started_at || job.created_at || "");
+                              const startMs = rawStart ? Date.parse(rawStart) : NaN;
+                              const serverNowMs = queueNowMs + queueServerOffsetMsRef.current;
+                              const elapsedSec =
+                                isRunning && Number.isFinite(startMs)
+                                  ? Math.max(0, Math.floor((serverNowMs - startMs) / 1000))
+                                  : null;
+                              let estFinishText = "";
+                              if (isRunning) {
+                                const rawEst = job.estimated_finish_at ? Date.parse(String(job.estimated_finish_at)) : NaN;
+                                if (Number.isFinite(rawEst)) {
+                                  const displayEstMs = Math.max(queueNowMs + 1000, rawEst - queueServerOffsetMsRef.current);
+                                  estFinishText = `预计 ${formatClockHms(displayEstMs)} 完成`;
+                                } else if (elapsedSec !== null && elapsedSec >= 3 && pct >= 5 && pct < 100) {
+                                  const remSec = Math.max(1, Math.round((elapsedSec * (100 - pct)) / pct));
+                                  estFinishText = `预计 ${formatClockHms(queueNowMs + remSec * 1000)} 完成`;
+                                } else {
+                                  estFinishText = "预计计算中…";
+                                }
+                              }
+                              return (
                               <div
                                 key={String(job.job_id)}
                                 style={{
@@ -1329,11 +1474,36 @@ export default function App() {
                                 </div>
                                 <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "#475569" }}>
                                   <span>{job.stage_label || "渲染中"} · {job.preset_label || ""}</span>
-                                  <strong>{job.percent || 0}%</strong>
+                                  <strong>{pct}%</strong>
                                 </div>
-                                <progress value={Number(job.percent || 0)} max={100} style={{ width: "100%", height: 5 }} />
+                                <progress value={pct} max={100} style={{ width: "100%", height: 5 }} />
+                                {isRunning ? (
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      flexWrap: "wrap",
+                                      alignItems: "center",
+                                      justifyContent: "space-between",
+                                      gap: "4px 8px",
+                                      fontSize: 11,
+                                      color: "#64748b",
+                                      fontVariantNumeric: "tabular-nums",
+                                    }}
+                                  >
+                                    <span>
+                                      {Number.isFinite(startMs) ? `开始 ${formatClockHms(startMs)}` : "已开始"}
+                                      {elapsedSec !== null ? ` · 已执行 ${formatElapsedZh(elapsedSec)}` : ""}
+                                    </span>
+                                    <span style={{ color: "#0f766e", fontWeight: 600 }}>{estFinishText}</span>
+                                  </div>
+                                ) : Number.isFinite(startMs) ? (
+                                  <div style={{ fontSize: 11, color: "#64748b", fontVariantNumeric: "tabular-nums" }}>
+                                    提交于 {formatClockHms(startMs)} · 排队等待本机空闲
+                                  </div>
+                                ) : null}
                               </div>
-                            ))}
+                              );
+                            })}
                             {qDone.length > 0 ? (
                               <div style={{ display: "grid", gap: 5 }}>
                                 {qDone.map((job: Row) => (
@@ -1482,6 +1652,7 @@ export default function App() {
                 run(async () => {
                   await post("/auth/logout", {});
                   clearRowsCache();
+                  setAuthNotice("");
                   history.replaceState(null, "", location.pathname + location.search);
                   setPage("dashboard");
                   setMe(null);
@@ -1497,7 +1668,7 @@ export default function App() {
           <div className="page-title">
             <div>
               <h1>{pageHeading}</h1>
-              {page !== "crm-customers" && page !== "crm-wechat-sync" && (
+              {page !== "crm-customers" && page !== "crm-wechat-sync" && page !== "crm-analytics" && (
                 <p>
                   {(
                     {
@@ -1508,6 +1679,7 @@ export default function App() {
                       "my-settings": "个人品牌视觉与常用模板（全角色可用）、专属声音克隆、禅境数字人、登录密码修改与微信公众号接入，数据独立隔离。",
                       "my-credits": "查看当前可用积分、进行中冻结、消费与充值流水，以及个人凭证操作明细。",
                       credits: "全平台成员与操作项积分消耗统计、外部供应商只读余额对账与规则配置。",
+                      "ai-usage": "系统内全部 AI 功能的模型分配、调用次数与 Token 消耗，仅管理员可见。",
                       writers: "完善老板档案并生成老板说明书存入知识库，统一管理默认写手表达规则。",
                       "crm-overview": "掌控私域客户来源分布、S/A级高意向客户、今日待跟进清单与30天续保预警。",
                       "crm-resources": "从共享知识库收藏高频发客资料，一键复制发送给客户。",
@@ -1582,6 +1754,8 @@ export default function App() {
             />
           ) : page === "crm-overview" ? (
             <CrmOverview {...ctx} />
+          ) : page === "crm-analytics" ? (
+            <CrmAnalytics {...ctx} />
           ) : page === "crm-customers" ? (
             <CrmCustomers
               {...ctx}
@@ -1609,6 +1783,8 @@ export default function App() {
             <SettingsPage {...ctx} initialTab={selectedSettingsTab} />
           ) : page === "credits" ? (
             <CreditsAdminPage {...ctx} />
+          ) : page === "ai-usage" ? (
+            <AiUsagePage {...ctx} />
           ) : page === "skill-studio" ? (
             <SkillStudioPage {...ctx} />
           ) : page === "my-credits" ? (

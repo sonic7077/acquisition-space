@@ -25,8 +25,8 @@ import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
-WORKBUDDY_SKILL_VERSION = "2.1.1"
-WECHAT_DECRYPT_SKILL_VERSION = "1.2.6"
+WORKBUDDY_SKILL_VERSION = "2.1.2"
+WECHAT_DECRYPT_SKILL_VERSION = "1.2.7"
 
 
 def _parse_semver(version: str) -> tuple[int, ...]:
@@ -460,8 +460,8 @@ import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
-SKILL_VERSION = "2.1.1"
-TARGET_DECRYPT_VERSION = "1.2.6"
+SKILL_VERSION = "2.1.2"
+TARGET_DECRYPT_VERSION = "1.2.7"
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 SKILLS_ROOT = SKILL_DIR.parent
@@ -1463,6 +1463,39 @@ def _export_single_contact(
     return entry
 
 
+def _unpack_existing_zips_in_archive(out_dir: Path, *, target_folders: list[str] | None = None) -> list[dict]:
+    """Sweep customer folders inside `out_dir` and automatically unpack any legacy/unpacked customer `.zip`
+    archives under `<contact>/files/` into per-category subfolders using `prepare_files.py --unpack-existing-only`.
+    """
+    prep_script = DECRYPT_SKILL_DIR / "scripts" / "prepare_files.py"
+    if not out_dir.is_dir() or not prep_script.is_file():
+        return []
+    wanted = {str(f).strip().lower() for f in (target_folders or []) if str(f).strip()}
+    unpacked_reports: list[dict] = []
+    for cdir in sorted(p for p in out_dir.iterdir() if p.is_dir() and not p.name.startswith(".")):
+        if cdir.name in _IGNORED_SCAN_DIRS or cdir.name in ("群聊", "公众号", "系统", "系统消息"):
+            continue
+        if wanted and cdir.name.strip().lower() not in wanted:
+            continue
+        files_dir = cdir / "files"
+        if not files_dir.is_dir():
+            continue
+        has_zip = any(p.is_file() and p.suffix.lower() == ".zip" for p in files_dir.rglob("*.zip"))
+        if not has_zip:
+            continue
+        rc_u, out_u, err_u = _run_py(
+            prep_script,
+            ["--unpack-existing-only", "--out-dir", str(cdir)],
+            timeout=180,
+        )
+        unpacked_reports.append({
+            "folder": cdir.name,
+            "ok": rc_u == 0,
+            "summary": ((out_u or err_u).splitlines()[-1] if (out_u or err_u) else ""),
+        })
+    return unpacked_reports
+
+
 def phase_export(args: argparse.Namespace) -> dict:
     plan = _resolve_plan(args)
     out_root = Path(plan["out_dir"])
@@ -1560,6 +1593,9 @@ def phase_export(args: argparse.Namespace) -> dict:
     }
     state_file.write_text(json.dumps(state_obj, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    # Also sweep & auto-unpack any legacy raw customer `.zip` files across `out_root` before pushing to CRM
+    legacy_zip_unpacked = _unpack_existing_zips_in_archive(out_root)
+
     crm_push_result = None
     auto_sync_error = ""
     exported_folders = [str(r.get("export_folder_name") or "").strip() for r in results if str(r.get("export_folder_name") or "").strip()]
@@ -1585,6 +1621,7 @@ def phase_export(args: argparse.Namespace) -> dict:
         "matched_count": len(results),
         "duplicate_display_names": dup_warnings,
         "contacts": results,
+        "legacy_zip_unpacked": legacy_zip_unpacked,
         "pending_voice_contacts": pending_voice_contacts,
         "needs_voice_transcribe": len(pending_voice_contacts) > 0,
         "crm_push_result": crm_push_result,
@@ -1671,13 +1708,35 @@ def phase_finalize(args: argparse.Namespace) -> dict:
 
 def phase_push(args: argparse.Namespace) -> dict:
     plan = _resolve_plan(args)
+    unpacked = _unpack_existing_zips_in_archive(Path(plan["out_dir"]).expanduser())
     res = _push_folder_to_crm(plan, force=bool(args.force))
-    return {"ok": bool(res.get("ok", True)), "phase": "push", "plan": plan, **res}
+    return {"ok": bool(res.get("ok", True)), "phase": "push", "plan": plan, "legacy_zip_unpacked": unpacked, **res}
+
+
+def phase_unpack_zips(args: argparse.Namespace) -> dict:
+    """Standalone helper: unpack and classify any raw customer `.zip` archives under `out_dir` into category folders."""
+    plan = _resolve_plan(args)
+    out_root = Path(plan["out_dir"]).expanduser()
+    unpacked = _unpack_existing_zips_in_archive(out_root)
+    return {"ok": True, "phase": "unpack-zips", "out_dir": str(out_root), "unpacked_folders": unpacked}
+
+
+def phase_reload_config(args: argparse.Namespace) -> dict:
+    """Fast config-only reload: fetch latest live export rules from CRM and update local `config.json` cache."""
+    plan = _resolve_plan(args)
+    return {
+        "ok": True,
+        "phase": "reload-config",
+        "config_source": plan.get("config_source") or "local_cache",
+        "remote_error": plan.get("remote_error") or "",
+        "config_path": str(CONFIG_PATH),
+        "plan": plan,
+    }
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="CRM WeChat Daily Export Orchestrator (v2.0)")
-    ap.add_argument("--phase", choices=("check", "decrypt", "export", "finalize", "push"), default="check")
+    ap = argparse.ArgumentParser(description="CRM WeChat Daily Export Orchestrator (v2.1.2)")
+    ap.add_argument("--phase", choices=("check", "decrypt", "export", "finalize", "push", "unpack-zips", "reload-config"), default="check")
     ap.add_argument("--decrypted-dir", default="", help="解密目录路径（默认 ~/.workbuddy/crm_export_work/decrypted）")
     ap.add_argument("--work-dir", default="", help="临时工作目录（默认 ~/.workbuddy/crm_export_work）")
     ap.add_argument("--db-dir", default="", help="微信 4.x db_storage 路径（仅 --phase decrypt 可选覆盖）")
@@ -1699,6 +1758,8 @@ def main() -> int:
         "export": phase_export,
         "finalize": phase_finalize,
         "push": phase_push,
+        "unpack-zips": phase_unpack_zips,
+        "reload-config": phase_reload_config,
     }
     try:
         result = dispatch[args.phase](args)
@@ -1735,7 +1796,7 @@ import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
-SERVER_INFO = {"name": "crm-wechat-sync", "version": "2.1.1"}
+SERVER_INFO = {"name": "crm-wechat-sync", "version": "2.1.2"}
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SKILL_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = SKILL_DIR / "config.json"
@@ -1788,7 +1849,7 @@ TOOLS_SPEC = [
     },
     {
         "name": "crm_install_wechat_decrypt_skill",
-        "description": "当本机 WorkBuddy 尚未安装或需要升级 crm-wechat-sync（v2.1.1 编排技能）或 wechat-4x-decrypt（v1.2.6：支持聊天 .zip 压缩包自动解压并逐个按十类文件分类归档、增量合并导出不覆盖历史、按微信标签+备注模糊匹配筛选、语音转写、图片解密导出）时，直接通过 MCP 从 CRM 服务端拉取最新技能包并落盘到 ~/.workbuddy/skills/（自动补齐 zstandard/pycryptodome/pysilk 依赖）。",
+        "description": "当本机 WorkBuddy 尚未安装或需要升级 crm-wechat-sync（v2.1.2 编排技能）或 wechat-4x-decrypt（v1.2.7：支持聊天 .zip 压缩包与历史旧压缩包自动解压并按内含文件真实类别分别存至保单与核保理赔/体检与医疗/方案与计划书等十类目录、增量合并导出不覆盖历史、按微信标签+备注模糊匹配筛选、语音转写、图片解密导出）时，直接通过 MCP 从 CRM 服务端拉取最新技能包并落盘到 ~/.workbuddy/skills/（自动补齐 zstandard/pycryptodome/pysilk 依赖）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1894,9 +1955,9 @@ def _handle_tool_call(name: str, args: dict) -> dict:
             (decrypt_dir / "SKILL.md").is_file()
             and (decrypt_dir / "scripts" / "export_chat.py").is_file()
             and prep_f.is_file()
-            and 'SKILL_VERSION = "1.2.6"' in prep_f.read_text(encoding="utf-8", errors="ignore")
+            and 'SKILL_VERSION = "1.2.7"' in prep_f.read_text(encoding="utf-8", errors="ignore")
             and ORCHESTRATOR_SCRIPT_PATH.is_file()
-            and 'SKILL_VERSION = "2.1.1"' in ORCHESTRATOR_SCRIPT_PATH.read_text(encoding="utf-8", errors="ignore")
+            and 'SKILL_VERSION = "2.1.2"' in ORCHESTRATOR_SCRIPT_PATH.read_text(encoding="utf-8", errors="ignore")
         )
         written_count = 0
         crm_written = 0
@@ -1961,15 +2022,15 @@ def _handle_tool_call(name: str, args: dict) -> dict:
         return {
             "ok": True,
             "installed": True,
-            "version": "1.2.6",
-            "crm_skill_version": "2.1.1",
+            "version": "1.2.7",
+            "crm_skill_version": "2.1.2",
             "already_existed": already_latest,
             "skill_dir": str(decrypt_dir),
             "crm_skill_dir": str(SKILL_DIR),
             "written_count": written_count,
             "crm_written_count": crm_written,
             "deps_installed": deps_installed,
-            "message": f"crm-wechat-sync v2.1.1 与 wechat-4x-decrypt v1.2.6 技能已就绪（{SKILL_DIR}），支持自动拉取 CRM 最新标签/时间/目录配置、聊天压缩包自动解压分类归档、增量导出、语音转写、图片解密与按客户分块自动同步本地文件。",
+            "message": f"crm-wechat-sync v2.1.2 与 wechat-4x-decrypt v1.2.7 技能已就绪（{SKILL_DIR}），支持自动拉取 CRM 最新标签/时间/目录配置、聊天与历史压缩包自动解压并逐个分类归档、增量导出、语音转写、图片解密与按客户分块自动同步本地文件。",
         }
 
     if name == "crm_pull_pending_commands":
@@ -2220,7 +2281,7 @@ def build_skill_markdown(server_url: str, default_archive_dir: str = "") -> str:
 name: crm-wechat-sync
 display_name: CRM 微信客户聊天定时导出与同步
 display_name_en: CRM WeChat Client Daily Export & Sync
-description: 一键编排执行 CRM 客户微信 4.x 聊天记录导出、语音转文字、图片解密与十类往来文件分类归档，并默认在导出后自动增量推送至 CRM「客户档案与跟进」与共享知识库「客户档案」。当用户或定时任务说"执行今天的 CRM 客户微信导出任务"、"同步微信客户聊天到 CRM"、"按标签导出微信客户记录"时使用。
+description: 一键编排执行 CRM 客户微信 4.x 聊天记录导出、语音转文字、图片解密、聊天与历史 .zip 压缩包自动解压并按内含文件真实类别（保单/体检/方案等十类）分类归档，并默认在导出后自动增量推送至 CRM「客户档案与跟进」与共享知识库「客户档案」。当用户或定时任务说"执行今天的 CRM 客户微信导出任务"、"同步微信客户聊天到 CRM"、"按标签导出微信客户记录"时使用。
 version: {WORKBUDDY_SKILL_VERSION}
 ---
 
@@ -2263,8 +2324,9 @@ python3 scripts/run_crm_export.py --phase export --json
 
 单条命令自动完成全部确定性操作：
 1. 严格调用 `query_contacts_by_tag.py` 从 `contact.db` 的「标签 + 备注」模糊匹配**个人联系人**（严禁搜聊天正文、严禁导出任何群聊 `*@chatroom`），自动检测完全重名联系人并分配 `export_folder_name`；
-2. 对每位命中联系人依次执行 `prepare_images.py`（解密 `.dat` 图片）、`prepare_files.py`（自动解压聊天 `.zip` 压缩包并按十类智能分类归档，严禁 `--flat` 或 `--no-unzip`）、`prepare_voices.py`（准备语音）、`export_chat.py`（增量合并去重，严禁 `--overwrite` 或 `--no-files`）；
-3. 若无待转写语音，默认自动将导出的客户聊天记录、图片与分类文件增量推送导入 CRM「客户档案与跟进」与知识库「客户档案」。若自动同步失败，脚本将返回 `ok: false` 与 `auto_sync_failed: true`，此时必须向用户**明确抛出失败提示与原因**，严禁报喜不报忧。
+2. 对每位命中联系人依次执行 `prepare_images.py`（解密 `.dat` 图片）、`prepare_files.py`（**自动解压聊天及历史遗留的 `.zip` 客户压缩包，将包内每份文件按真实业务类别分别存入 `files/保单与核保理赔/`、`files/体检与医疗/`、`files/方案与计划书/` 等十类目录并清理原压缩包**，严禁传 `--flat` 或 `--no-unzip`）、`prepare_voices.py`（准备语音）、`export_chat.py`（增量合并去重，严禁 `--overwrite` 或 `--no-files`）；
+3. 若导出目录中已有旧版遗留未解压的客户 `.zip`（如 `本人保单.zip`、`本人体检报告.zip`），`--phase export` 与 `--phase push` 也会自动调用 `prepare_files.py --unpack-existing-only` 全部补解压并按类存放（也可单独执行 `python3 scripts/run_crm_export.py --phase unpack-zips --json`）；
+4. 若无待转写语音，默认自动将导出的客户聊天记录、图片与分类文件（含已解压文件）增量推送导入 CRM「客户档案与跟进」与知识库「客户档案」。若自动同步失败，脚本将返回 `ok: false` 与 `auto_sync_failed: true`，此时必须向用户**明确抛出失败提示与原因**，严禁报喜不报忧。
 
 ### 4. 语音转写回填（仅当有待转写语音时执行）& 自动导入汇报
 
@@ -2282,12 +2344,12 @@ python3 scripts/run_crm_export.py --phase export --json
 完成后用简洁中文向用户汇报：
 1. 本次生效的配置来源（CRM 实时配置 / 本地缓存）、匹配关键字、时间范围与导出目录；
 2. 命中的个人客户名称、微信标签/备注及重名提醒（如有）；
-3. 导出消息、图片解密、十类文件归档与语音转写概况；
+3. 导出消息、图片解密、压缩包解压拆解与十类文件分类存放明细、语音转写概况；
 4. 自动同步导入 CRM 结果（同步客户数、新增/更新跟进天数及知识库归档数）；**若自动同步失败，必须在首行醒目抛出失败原因与排查建议**。
 
 ## 硬性安全边界
 
-- **严禁删除或清空导出目录**，严禁向 `export_chat.py` 传递 `--overwrite`、`--no-files` 或 `--flat`；
+- **严禁删除或清空导出目录**，严禁向 `prepare_files.py` / `export_chat.py` 传递 `--overwrite`、`--no-files`、`--no-unzip` 或 `--flat`；
 - **严禁按聊天正文关键词筛选**，严禁导出微信群聊（`*@chatroom`）；
 - 完整鉴权密钥安全保存在同目录 `config.json`（权限 `600`），请勿在汇报中打印 `sync_token`。
 
@@ -3061,9 +3123,10 @@ def install_workbuddy_crm_skill(
             pass
 
     if final_token and not final_token.startswith("<"):
+        sync_keys = ("tags", "time_mode", "lookback_days", "export_since_date", "auto_push_after_export", "local_kb_sync_dir")
         cfg_obj = {
-            **{k: v for k, v in existing_cfg.items() if k in ("tags", "time_mode", "lookback_days", "export_since_date", "auto_push_after_export")},
-            **{k: v for k, v in defaults.items() if k in ("tags", "time_mode", "lookback_days", "export_since_date", "auto_push_after_export") and v is not None},
+            **{k: v for k, v in existing_cfg.items() if k in sync_keys},
+            **{k: v for k, v in defaults.items() if k in sync_keys and v is not None},
             "server_url": final_server,
             "sync_token": final_token,
             "archive_dir": final_dir,
@@ -3109,6 +3172,118 @@ def install_workbuddy_crm_skill(
         "mcp_registered": bool(mcp_info.get("ok")) if register_mcp else False,
         "mcp_verified": bool(mcp_info.get("mcp_verified")) if register_mcp else False,
         "mcp_tool_names": mcp_info.get("tool_names") or [],
+        "status": get_workbuddy_local_status(),
+    }
+
+
+def reload_workbuddy_skill_rules(
+    *,
+    server_url: str = "",
+    sync_token: str = "",
+    archive_dir: str = "",
+    export_defaults: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Sync updated CRM export rules into `~/.workbuddy/skills/crm-wechat-sync/config.json` AND actively
+    invoke the installed `crm-wechat-sync` skill (`run_crm_export.py --phase reload-config --json`) so
+    the skill immediately re-reads the latest rules from CRM."""
+    skills_root = Path.home() / ".workbuddy" / "skills"
+    skill_dir = skills_root / "crm-wechat-sync"
+    cfg_path = skill_dir / "config.json"
+    orchestrator = skill_dir / "scripts" / "run_crm_export.py"
+
+    existing_cfg: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                existing_cfg = parsed
+        except Exception:
+            existing_cfg = {}
+
+    final_server = (server_url or str(existing_cfg.get("server_url") or "") or "http://127.0.0.1:8787").strip().rstrip("/")
+    final_token = (sync_token or str(existing_cfg.get("sync_token") or "")).strip()
+    final_dir = (archive_dir or str(existing_cfg.get("archive_dir") or "") or suggest_default_archive_dir()).strip()
+    defaults = export_defaults if isinstance(export_defaults, dict) else {}
+
+    cfg_written = False
+    if skill_dir.is_dir() or final_token:
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        sync_keys = ("tags", "time_mode", "lookback_days", "export_since_date", "auto_push_after_export", "local_kb_sync_dir")
+        cfg_obj: dict[str, Any] = {
+            **{k: v for k, v in existing_cfg.items() if k in sync_keys},
+            **{k: v for k, v in defaults.items() if k in sync_keys and v is not None},
+            "server_url": final_server,
+            "sync_token": final_token,
+            "archive_dir": final_dir,
+        }
+        cfg_path.write_text(json.dumps(cfg_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.chmod(cfg_path, 0o600)
+        except OSError:
+            pass
+        cfg_written = True
+
+    skill_reloaded = False
+    config_source = "local_config_synced" if cfg_written else "none"
+    effective_plan: dict[str, Any] = {
+        "out_dir": final_dir,
+        "tags": list(defaults.get("tags") or []) if isinstance(defaults.get("tags"), list) else [],
+        "time_mode": str(defaults.get("time_mode") or "recent_days"),
+        "lookback_days": int(defaults.get("lookback_days") or 1),
+        "since_date": str(defaults.get("since_date") or defaults.get("export_since_date") or ""),
+    }
+    reload_error = ""
+
+    if orchestrator.is_file():
+        py_bin = _find_python_for_mcp()
+        script_txt = ""
+        try:
+            script_txt = orchestrator.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            script_txt = ""
+        phase_arg = "reload-config" if "reload-config" in script_txt else "check"
+        try:
+            proc = subprocess.run(
+                [py_bin, str(orchestrator), "--phase", phase_arg, "--json"],
+                capture_output=True,
+                text=True,
+                timeout=18,
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            )
+            raw_out = (proc.stdout or "").strip()
+            if raw_out:
+                j_start = raw_out.find("{")
+                if j_start >= 0:
+                    parsed_out = json.loads(raw_out[j_start:])
+                    if isinstance(parsed_out, dict) and parsed_out.get("ok"):
+                        skill_reloaded = True
+                        pl = parsed_out.get("plan") if isinstance(parsed_out.get("plan"), dict) else {}
+                        if pl:
+                            effective_plan = {
+                                "out_dir": pl.get("out_dir") or effective_plan["out_dir"],
+                                "tags": pl.get("tags") if isinstance(pl.get("tags"), list) else effective_plan["tags"],
+                                "time_mode": pl.get("time_mode") or effective_plan["time_mode"],
+                                "lookback_days": int(pl.get("lookback_days") or effective_plan["lookback_days"]),
+                                "since_date": pl.get("since_date") or effective_plan["since_date"],
+                            }
+                            config_source = str(pl.get("config_source") or parsed_out.get("config_source") or "crm_live")
+                    elif isinstance(parsed_out, dict) and parsed_out.get("error"):
+                        reload_error = str(parsed_out["error"])[:240]
+            elif proc.returncode != 0:
+                reload_error = (proc.stderr or "")[:240]
+        except Exception as exc:
+            reload_error = str(exc)[:240]
+
+    return {
+        "ok": True,
+        "skill_installed": orchestrator.is_file(),
+        "skill_reloaded": bool(skill_reloaded or cfg_written),
+        "live_fetched": bool(skill_reloaded and config_source == "crm_live"),
+        "config_written": cfg_written,
+        "config_path": str(cfg_path),
+        "config_source": config_source,
+        "effective_plan": effective_plan,
+        "reload_error": reload_error,
         "status": get_workbuddy_local_status(),
     }
 
@@ -3174,34 +3349,22 @@ def build_workbuddy_command_prompt(
     save_dir: str,
 ) -> str:
     target_desc = (
-        f"客户/群聊「{contact_name}」"
+        f"客户「{contact_name}」"
         if target_mode == "contact" and contact_name
-        else (f"带有标签「{'、'.join(tags)}」的联系人" if target_mode == "tags" and tags else "全部个人微信单聊")
+        else (f"微信通讯录标签或备注包含「{'、'.join(tags)}」的个人客户" if target_mode == "tags" and tags else "微信通讯录中打有标签或备注的个人客户")
     )
-    since_desc = f"从 {since_date} 起的" if since_date else "全部时间段的"
+    since_desc = f"从 {since_date} 起的" if since_date else "最新"
     out_dir = save_dir or suggest_default_archive_dir()
-    script_flags = [f'--archive-dir "{out_dir}"', "--force"]
+    extra_args: list[str] = [f'--out-dir "{out_dir}"']
     if since_date:
-        script_flags.append(f"--since {since_date}")
-    if target_mode == "contact" and contact_name:
-        script_flags.append(f'--contact "{contact_name}"')
-    elif target_mode == "tags" and tags:
-        script_flags.append(f'--tags "{",".join(tags)}"')
-    if include_groups or target_mode == "contact":
-        script_flags.append("--include-groups")
-
-    wx_flags = f'--out "{out_dir}" --skip-db'
-    if not include_groups and target_mode != "contact":
-        wx_flags += " --only-person"
-    if since_date:
-        wx_flags += f" --since {since_date}"
-    if target_mode == "contact" and contact_name:
-        export_hint = f'使用 wx4-chat-reader 技能导出 {target_desc} {since_desc}聊天记录到 "{out_dir}"（wx_export.py export --contact "{contact_name}" --out "{out_dir}"' + (f" --since {since_date}" if since_date else "") + "）"
-    else:
-        export_hint = f'使用 wx4-chat-reader 技能导出 {target_desc} {since_desc}聊天记录到 "{out_dir}"（wx_by_person.py {wx_flags}）'
+        extra_args.append(f"--since {since_date}")
+    if target_mode == "tags" and tags:
+        extra_args.append(f'--tags "{",".join(tags)}"')
+    arg_str = " ".join(extra_args)
     return (
-        f"请{export_hint}，然后运行 crm-wechat-sync 技能中的 scripts/sync_to_crm.py {' '.join(script_flags)} "
-        "将聊天记录自动归纳并归档到 CRM 共享知识库「客户档案」，完成后向我汇报本次同步的客户列表和知识库目录。"
+        f"请使用 crm-wechat-sync（v{WORKBUDDY_SKILL_VERSION}，联动 wechat-4x-decrypt v{WECHAT_DECRYPT_SKILL_VERSION}）导出 {target_desc} {since_desc}聊天记录到 \"{out_dir}\"（run_crm_export.py {arg_str}）："
+        "每次重新解密最新微信库，完整处理语音转写、图片解密，并将聊天中及目录内历史遗留的保单/体检/方案等 .zip 压缩包自动解压，把包内每份文件按真实业务类别分别存入 files/保单与核保理赔、files/体检与医疗、files/方案与计划书等十类目录（严禁 --no-unzip 或 --flat），"
+        "完成后自动增量同步导入 CRM「客户档案与跟进」和共享知识库「客户档案」，并向我汇报本次命中的客户列表、压缩包解压分类明细与同步结果。"
     )
 
 

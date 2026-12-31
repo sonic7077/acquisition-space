@@ -22,10 +22,28 @@ import wave
 from PIL import Image, ImageDraw
 
 if __package__:
+    from .jaycen_bridge import (
+        apply_jaycen_hi,
+        jaycen_ready,
+        preflight_pixel_storyboard,
+        render_jaycen_frame,
+        render_jaycen_scene_lo,
+        run_jaycen_qa_check,
+        run_official_jaycen_preflight,
+    )
     from .video_schemes import normalize_aspect_ratio, render_options, split_emphasis_terms
     from .video_story import _enrich_beat, prepare_storyboard
     from .video_validation import verify_render
 else:
+    from jaycen_bridge import (
+        apply_jaycen_hi,
+        jaycen_ready,
+        preflight_pixel_storyboard,
+        render_jaycen_frame,
+        render_jaycen_scene_lo,
+        run_jaycen_qa_check,
+        run_official_jaycen_preflight,
+    )
     from video_schemes import normalize_aspect_ratio, render_options, split_emphasis_terms
     from video_story import _enrich_beat, prepare_storyboard
     from video_validation import verify_render
@@ -301,34 +319,113 @@ def cover_title(px, canvas, title, cx, cy, width, preferred_size):
     _sticker_text_block(px, canvas, title, cx, cy, width, preferred_size, max_rows=2)
 
 
-def cover_image(px, path, size, title, sprites, character, colors, *, body='', reference_title=''):
+def _pixel_title_block(px, canvas, text, cx, cy, width, preferred_size, *,
+                       fill=(255, 224, 118), outline=(22, 18, 28), shadow=(10, 12, 20), max_rows=2):
+    """Crisp pixel-styled high-contrast title block matching dark pixel stages."""
+    text = display_text(text)
+    if not text:
+        return
+    size = preferred_size
+    rows = [text]
+    for size in range(preferred_size, 32, -2):
+        rows = list(wrap((text,), px.font(size), width))
+        if len(rows) <= max_rows:
+            break
+    if len(rows) > max_rows:
+        rows = rows[:max_rows]
+        while rows[-1] and px.font(size).getlength(rows[-1] + '…') > width:
+            rows[-1] = rows[-1][:-1]
+        rows[-1] += '…'
+    step = size * 1.18
+    font = px.font(size)
+    draw = ImageDraw.Draw(canvas)
+    outline_w = max(5, round(size * 0.09))
+    shadow_off = max(5, round(size * 0.07))
+    for index, row in enumerate(rows):
+        y = cy + (index - (len(rows) - 1) / 2) * step
+        draw.text((cx + shadow_off, y + shadow_off), row, font=font, fill=shadow + (220,),
+                  stroke_width=outline_w, stroke_fill=shadow + (220,), anchor='mm')
+        draw.text((cx, y), row, font=font, fill=fill + (255,),
+                  stroke_width=outline_w, stroke_fill=outline + (255,), anchor='mm')
+
+
+def cover_image(px, path, size, title, sprites, character, colors, *, body='', reference_title='', variant='arcade'):
     width, height = size
     portrait = height > width
-    # Clean warm-cream notebook grid paper matching the reference 3:4 & 4:3 cover pattern
-    grid_bg = (252, 249, 242)
-    grid_line = (224, 206, 178)
-    canvas = Image.new('RGBA', (width, height), grid_bg + (255,))
+    vkey = (variant or 'arcade').strip().lower()
+    if vkey == 'console':
+        bg_top, bg_bot = (12, 30, 38), (22, 54, 62)
+        grid_line = (38, 92, 98, 120)
+        title_fill, title_outline = (242, 250, 252), (10, 24, 30)
+        arrow_fill, arrow_outline = (74, 214, 188, 255), (12, 28, 34, 255)
+        plaque_fill, plaque_border, plaque_text = (16, 44, 52, 245), (74, 214, 188, 255), (242, 250, 252, 255)
+        star_colors = ((74, 214, 188, 220), (245, 194, 73, 210))
+    elif vkey == 'quest':
+        bg_top, bg_bot = (36, 26, 21), (62, 42, 30)
+        grid_line = (104, 72, 48, 95)
+        title_fill, title_outline = (255, 216, 108), (34, 20, 14)
+        arrow_fill, arrow_outline = (242, 157, 83, 255), (38, 24, 16, 255)
+        plaque_fill, plaque_border, plaque_text = (78, 46, 30, 245), (242, 192, 104, 255), (255, 244, 218, 255)
+        star_colors = ((255, 212, 102, 230), (242, 157, 83, 210))
+    else:
+        # arcade: Jaycen v5 dark dusk-city pixel stage
+        bg_top, bg_bot = (18, 27, 50), (48, 44, 76)
+        grid_line = (72, 82, 124, 90)
+        title_fill, title_outline = (255, 218, 108), (20, 16, 30)
+        arrow_fill, arrow_outline = (255, 196, 78, 255), (26, 20, 34, 255)
+        plaque_fill, plaque_border, plaque_text = (108, 44, 34, 245), (248, 198, 96, 255), (255, 246, 226, 255)
+        star_colors = ((255, 236, 168, 230), (168, 208, 255, 200))
+
+    canvas = Image.new('RGBA', (width, height), bg_top + (255,))
     draw = ImageDraw.Draw(canvas)
-    cell = 44 if portrait else 48
-    for x in range(0, width, cell):
-        draw.line((x, 0, x, height), fill=grid_line + (195,), width=2)
-    for y in range(0, height, cell):
-        draw.line((0, y, width, y), fill=grid_line + (195,), width=2)
-    # Subtle corner speckle flecks (clean breathing space)
-    rng = random.Random(2026)
-    for _ in range(18):
-        side_x = rng.randint(12, int(width * 0.08)) if rng.random() < 0.5 else rng.randint(int(width * 0.92), width - 12)
-        side_y = rng.randint(16, height - 16)
-        r = rng.choice((3, 4, 5))
-        dot_c = (242, 204, 48, 220) if rng.random() < 0.25 else (44, 38, 34, 210)
-        draw.ellipse((side_x - r, side_y - r, side_x + r, side_y + r), fill=dot_c)
+    # Stepped pixel gradient backdrop (authentic 16-bit band aesthetic)
+    band_h = 18
+    for y in range(0, height, band_h):
+        ratio = y / max(1, height - 1)
+        c = tuple(int(round(bg_top[i] + (bg_bot[i] - bg_top[i]) * ratio)) for i in range(3))
+        draw.rectangle((0, y, width, min(height, y + band_h)), fill=c + (255,))
+    if vkey == 'console':
+        step = 48
+        for x in range(0, width, step):
+            draw.line((x, 0, x, height), fill=grid_line, width=2)
+        for y in range(0, height, step):
+            draw.line((0, y, width, y), fill=grid_line, width=2)
+    else:
+        # Pixel city skyline silhouette along lower horizon
+        rng = random.Random(2026 if vkey == 'arcade' else 2027)
+        skyline_base = int(height * 0.88)
+        bx = 0
+        while bx < width:
+            bw = rng.choice((64, 80, 96, 112))
+            bh = rng.randint(int(height * 0.14), int(height * 0.30))
+            b_color = (14, 20, 38, 230) if vkey == 'arcade' else (30, 20, 16, 225)
+            draw.rectangle((bx, skyline_base - bh, bx + bw - 6, height), fill=b_color)
+            win_c = (255, 212, 118, 210) if vkey == 'arcade' else (248, 174, 86, 210)
+            for wy in range(skyline_base - bh + 18, skyline_base - 18, 26):
+                for wx in range(bx + 12, bx + bw - 22, 22):
+                    if rng.random() < 0.42:
+                        draw.rectangle((wx, wy, wx + 10, wy + 12), fill=win_c)
+            bx += bw
+        for _ in range(28):
+            sx = rng.randint(16, width - 16)
+            sy = rng.randint(16, int(height * 0.46))
+            sz = rng.choice((4, 6))
+            draw.rectangle((sx, sy, sx + sz, sy + sz), fill=rng.choice(star_colors))
 
-    # 1) Top thick white-sticker-outlined bold headline
-    top_y = int(height * (0.145 if portrait else 0.165))
-    _sticker_text_block(px, canvas, display_text(title)[:14], width // 2, top_y,
-                        int(width * 0.84), 108 if portrait else 102, max_rows=2)
+    # Outer pixel frame border
+    pad = 18
+    draw.rectangle((pad, pad, width - pad, height - pad), outline=plaque_border, width=4)
 
-    # 2) Middle paired pixel props + bidirectional comparison arrow + cream bordered label plaques
+    # 1) Top pixel-styled bold headline (strictly follows draft title verbatim)
+    top_y = int(height * (0.155 if portrait else 0.175))
+    clean_title_txt = display_text(title)
+    manual_parts = [p.strip() for p in re.split(r'[｜|]', clean_title_txt) if p.strip()]
+    top_txt = manual_parts[0][:20] if len(manual_parts) >= 2 else clean_title_txt[:24]
+    _pixel_title_block(px, canvas, top_txt, width // 2, top_y,
+                       int(width * 0.86), 94 if portrait else 88,
+                       fill=title_fill, outline=title_outline, max_rows=2)
+
+    # 2) Middle paired pixel props + bidirectional pixel arrow + dark pixel signboard plaques
     mid_y = int(height * (0.52 if portrait else 0.50))
     spread = int(width * (0.25 if portrait else 0.22))
     prop_sz = int(min(width, height) * (0.27 if portrait else 0.26))
@@ -337,7 +434,6 @@ def cover_image(px, path, size, title, sprites, character, colors, *, body='', r
     px.put(canvas, left_sprite.resize((prop_sz, prop_sz), Image.Resampling.NEAREST), width // 2 - spread, mid_y)
     px.put(canvas, right_sprite.resize((prop_sz, prop_sz), Image.Resampling.NEAREST), width // 2 + spread, mid_y)
 
-    # Crisp pixel-style bidirectional arrow ↔ between left and right prop clusters
     ay = mid_y + int(prop_sz * 0.18)
     ax = width // 2
     aw = int(width * 0.048)
@@ -348,9 +444,8 @@ def cover_image(px, path, size, title, sprites, character, colors, *, body='', r
         (ax + aw - 22, ay + ah + 8), (ax + aw - 22, ay + ah // 2),
         (ax - aw + 22, ay + ah // 2), (ax - aw + 22, ay + ah + 8),
     ]
-    draw.polygon(arrow_pts, fill=(132, 186, 255, 255), outline=(36, 32, 28, 255))
+    draw.polygon(arrow_pts, fill=arrow_fill, outline=arrow_outline)
 
-    # Cream rounded pixel-bordered label plaques underneath each prop
     lbl_l, lbl_r = _extract_cover_pair_labels(body, f'{reference_title} {title}')
     plaque_y = mid_y + prop_sz // 2 + (54 if portrait else 44)
     plaque_w = int(width * (0.37 if portrait else 0.30))
@@ -358,16 +453,16 @@ def cover_image(px, path, size, title, sprites, character, colors, *, body='', r
     plaque_font = px.font(34 if portrait else 32)
     for pcx, lbl in ((width // 2 - spread, lbl_l), (width // 2 + spread, lbl_r)):
         box = (pcx - plaque_w // 2, plaque_y - plaque_h // 2, pcx + plaque_w // 2, plaque_y + plaque_h // 2)
-        draw.rounded_rectangle((box[0] + 5, box[1] + 5, box[2] + 5, box[3] + 5), radius=14, fill=(176, 158, 132, 145))
-        draw.rounded_rectangle(box, radius=14, fill=(254, 244, 214, 255), outline=(44, 38, 34, 255), width=4)
-        draw.text((pcx, plaque_y), display_text(lbl)[:9], font=plaque_font, fill=(34, 30, 26, 255), anchor='mm')
+        draw.rectangle((box[0] + 6, box[1] + 6, box[2] + 6, box[3] + 6), fill=(10, 10, 16, 180))
+        draw.rectangle(box, fill=plaque_fill, outline=plaque_border, width=4)
+        draw.text((pcx, plaque_y), display_text(lbl)[:9], font=plaque_font, fill=plaque_text, anchor='mm')
 
-    # 3) Bottom punchy hook/question in matching white-sticker-outlined bold style
-    hook = _extract_cover_bottom_hook(title, reference_title, body)
-    if hook and hook != display_text(title):
+    # 3) Optional bottom subtitle ONLY when title explicitly uses a two-part `｜` split
+    if len(manual_parts) >= 2:
         bot_y = int(height * (0.87 if portrait else 0.875))
-        _sticker_text_block(px, canvas, hook, width // 2, bot_y,
-                            int(width * 0.78), 64 if portrait else 56, max_rows=2)
+        _pixel_title_block(px, canvas, manual_parts[1][:20], width // 2, bot_y,
+                           int(width * 0.78), 62 if portrait else 54,
+                           fill=(255, 248, 232), outline=title_outline, max_rows=2)
 
     canvas.convert('RGB').save(path, 'PNG')
 
@@ -383,9 +478,9 @@ def render_covers(px, directory, title, body, *, palette=0, variant='arcade', re
     accent = PALETTES[palette % len(PALETTES)][3]
     character, _ = variant_characters(px, variant, accent)
     cover_image(px, directory / 'cover-portrait.png', PORTRAIT_COVER, title, sprites, character, colors,
-                body=body, reference_title=reference_title)
+                body=body, reference_title=reference_title, variant=variant)
     cover_image(px, directory / 'cover-landscape.png', LANDSCAPE_COVER, title, sprites, character, colors,
-                body=body, reference_title=reference_title)
+                body=body, reference_title=reference_title, variant=variant)
 
 
 def find_transcribe_script(skill_dir: Path) -> Path | None:
@@ -425,6 +520,24 @@ def word_align_ready(skill_dir: Path) -> bool:
         and importlib.util.find_spec('faster_whisper') is not None
         and cached_whisper_model() is not None
     )
+
+
+JAYCEN_FRAME_STATS = {'jaycen': 0, 'fallback': 0, 'sidescroll': 0}
+
+
+def _write_jaycen_coverage(directory: Path) -> None:
+    """Persist real Jaycen v5 frame coverage into pixel-render.json so admins can audit full-version usage."""
+    meta_path = directory / 'pixel-render.json'
+    try:
+        meta = json.loads(meta_path.read_text(encoding='utf-8')) if meta_path.is_file() else {}
+    except (OSError, ValueError):
+        meta = {}
+    total = sum(JAYCEN_FRAME_STATS.values())
+    meta['jaycen_frames'] = dict(JAYCEN_FRAME_STATS)
+    meta['jaycen_coverage'] = round(JAYCEN_FRAME_STATS['jaycen'] / total, 4) if total else 0.0
+    if JAYCEN_FRAME_STATS['jaycen'] == 0:
+        meta['pixel_engine'] = 'pixkit'
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
 
 
 def offline_timeline(px, skill_dir, voice, body, duration):
@@ -740,11 +853,11 @@ def _build_outro_line(persona: dict | None) -> str:
     name = display_text(persona.get('name') or '')[:12]
     role = display_text(persona.get('role') or '')[:18]
     if name and role:
-        return f'我是{name}，{role}，欢迎前来咨询。'
+        return f'我是{name}，{role}。'
     if name:
-        return f'我是{name}，欢迎前来咨询。'
+        return f'我是{name}。'
     if role:
-        return f'我是{role}，欢迎前来咨询。'
+        return f'我是{role}。'
     return ''
 
 
@@ -755,12 +868,12 @@ def _draw_gold_namecard(px, canvas, persona: dict | None, t: float) -> int:
     """
     if not isinstance(persona, dict):
         return 0
-    name = display_text(persona.get('name') or '')[:10]
-    role = display_text(persona.get('role') or '')[:16]
+    name = display_text(persona.get('name') or '')[:12]
+    role = display_text(persona.get('industry') or persona.get('role') or '')[:16]
     if not name and not role:
         return 0
     if not name:
-        name, role = role[:10], ''
+        name, role = role[:12], ''
 
     landscape = px.W > px.H
     x0 = 42 if landscape else 24
@@ -773,7 +886,8 @@ def _draw_gold_namecard(px, canvas, persona: dict | None, t: float) -> int:
 
     name_w = int(px.font(name_size).getlength(name))
     tag_txt = '主理人'
-    tag_w = int(px.font(tag_size).getlength(tag_txt)) + 16 if role else 0
+    show_tag = bool(role and '主理人' not in role)
+    tag_w = int(px.font(tag_size).getlength(tag_txt)) + 16 if show_tag else 0
     role_w = int(px.font(role_size).getlength(role)) if role else 0
     text_block_w = max(name_w + (tag_w + 10 if tag_w else 0), role_w)
     card_w = min(500 if landscape else 440, max(240 if landscape else 210, medallion + 34 + text_block_w + 26))
@@ -781,15 +895,16 @@ def _draw_gold_namecard(px, canvas, persona: dict | None, t: float) -> int:
 
     layer = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
     d = ImageDraw.Draw(layer)
-    # Soft outer golden luminous halo
-    d.rounded_rectangle((x0 - 6, y0 - 6, x1 + 6, y1 + 6), radius=18, fill=(255, 208, 78, 42))
-    d.rounded_rectangle((x0 - 3, y0 - 3, x1 + 3, y1 + 3), radius=15, fill=(255, 224, 128, 78))
-    # Luxury obsidian card body + top specular gold highlight sheen
-    d.rounded_rectangle((x0, y0, x1, y1), radius=13, fill=(18, 20, 30, 236))
-    d.rounded_rectangle((x0 + 2, y0 + 2, x1 - 2, y0 + card_h // 2), radius=11, fill=(255, 226, 138, 28))
+    # Soft outer dark drop shadow + warm golden luminous halo (keeps high contrast even on light cream/kraft paper!)
+    d.rounded_rectangle((x0 - 7, y0 - 7, x1 + 7, y1 + 7), radius=19, fill=(10, 14, 24, 118))
+    d.rounded_rectangle((x0 - 4, y0 - 4, x1 + 4, y1 + 4), radius=16, fill=(255, 214, 96, 92))
+    # Opaque luxury obsidian card body (never use semi-transparent draw over the same RGBA layer which overwrites alpha!)
+    d.rounded_rectangle((x0, y0, x1, y1), radius=13, fill=(14, 18, 28, 248))
+    # Subtle pre-blended top specular gold tint (keeps alpha=248 opaque so light paper NEVER bleeds through!)
+    d.rounded_rectangle((x0 + 2, y0 + 2, x1 - 2, y0 + card_h // 2), radius=11, fill=(32, 34, 44, 248))
     # Bright metallic gold outer border + warm champagne inner highlight line
     d.rounded_rectangle((x0, y0, x1, y1), radius=13, outline=(248, 200, 76, 255), width=3)
-    d.rounded_rectangle((x0 + 3, y0 + 3, x1 - 3, y1 - 3), radius=10, outline=(255, 242, 188, 175), width=1)
+    d.rounded_rectangle((x0 + 3, y0 + 3, x1 - 3, y1 - 3), radius=10, outline=(255, 242, 188, 195), width=1)
     # Left gold vertical bar + monogram medallion
     mx0 = x0 + 14
     my0 = y0 + (card_h - medallion) // 2
@@ -809,9 +924,9 @@ def _draw_gold_namecard(px, canvas, persona: dict | None, t: float) -> int:
         name_cy = y0 + int(card_h * 0.34)
         role_cy = y0 + int(card_h * 0.72)
         px.put(canvas, px.txt(name, name_size, (255, 228, 136), stroke=0), tx, name_cy, anchor='l')
-        # Small subtle gold pill tag beside boss name
+        # Small subtle gold pill tag beside boss name (omit if role already contains 主理人)
         tag_x0 = tx + name_w + 10
-        if tag_x0 + tag_w < x1 - 14:
+        if show_tag and tag_x0 + tag_w < x1 - 14:
             tl = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
             td = ImageDraw.Draw(tl)
             td.rounded_rectangle((tag_x0, name_cy - 11, tag_x0 + tag_w, name_cy + 11), radius=6,
@@ -825,12 +940,17 @@ def _draw_gold_namecard(px, canvas, persona: dict | None, t: float) -> int:
     return x1
 
 
-def draw_variant_chrome(px, canvas, variant, accent, part, parts, t, beat_start, trigger, focus, head_img, persona=None):
+def draw_variant_chrome(px, canvas, variant, accent, part, parts, t, beat_start, trigger, focus, head_img, persona=None, *, jaycen_v5=False):
     """Draw clean variant-distinct HUD chrome + persistent top-left gold boss namecard (zero scanlines, zero overlap)."""
     draw = ImageDraw.Draw(canvas)
     landscape = px.W > px.H
     namecard_right = _draw_gold_namecard(px, canvas, persona, t)
     has_card = namecard_right > 0
+
+    # Jaycen v5 16:9 rule: NO forbidden top-right STAGE/SCORE/LV badges or intrusive full-width top bars!
+    # Keep only the persistent top-left gold boss namecard (and collapsing chapter chip drawn by Video.frame).
+    if landscape and jaycen_v5:
+        return
 
     if variant == 'console':
         if landscape:
@@ -898,7 +1018,7 @@ def draw_variant_chrome(px, canvas, variant, accent, part, parts, t, beat_start,
                                outline=(255, 232, 160, 180) if idx < done else None)
 
 
-def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis, timeline, persona=None, *, tone=None, pace=None, outro_line=''):
+def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis, timeline, persona=None, *, tone=None, pace=None, outro_line='', progress_ctrl=None):
     """Build official-grade pixel scenes supporting both 16:9 native and 9:16 portrait."""
     landscape = px.W > px.H
     backgrounds = build_stage_backgrounds(px, variant, palette, tone=tone)
@@ -952,9 +1072,9 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
         prop_lo = sprite.resize((36, 36), Image.Resampling.NEAREST)
         icon_hi = sprite.resize((72, 72), Image.Resampling.NEAREST)
 
-        # Official pixkit.SideScroll for journey beats!
+        # Official pixkit.SideScroll for journey beats only when Jaycen v5 full version is unavailable
         sidescroll = None
-        if layout == 'journey':
+        if layout == 'journey' and not (landscape and jaycen_ready()):
             orig_dims = (px.LW, px.LH)
             px.LW, px.LH = 480, 270
             try:
@@ -971,24 +1091,45 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
             finally:
                 px.LW, px.LH = orig_dims
 
+        last_jc = [None]
+
         def low(t):
             nonlocal progress
-            next_progress = int((20 + 68 * t / max(0.1, duration)) // 5) * 5
-            if next_progress > progress:
-                progress = next_progress
-                print(f'PROGRESS {progress}', flush=True)
+            if progress_ctrl is None or progress_ctrl.get('enabled', True):
+                next_progress = int((20 + 68 * t / max(0.1, duration)) // 5) * 5
+                if next_progress > progress:
+                    progress = next_progress
+                    print(f'PROGRESS {progress}', flush=True)
 
-            # Journey uses real official SideScroll scrolling world!
+            # Journey uses real official SideScroll scrolling world when Jaycen v5 is unavailable
             if sidescroll is not None:
                 orig_dims = (px.LW, px.LH)
                 px.LW, px.LH = 480, 270
                 try:
                     raw_frame = sidescroll.lo(t, walking=True)
+                    JAYCEN_FRAME_STATS['sidescroll'] += 1
                     if beat.get('level_up') and t >= trigger:
                         px.level_up_beam(raw_frame, 130, t, trigger, ground=222)
                 finally:
                     px.LW, px.LH = orig_dims
                 return _tint_and_fit_bg(px, raw_frame, variant, palette)
+
+            # True Jaycen v5 2-pass path for 16:9 (STRICT NO-DOWNGRADE: never silently fall back to legacy PPT cards!)
+            if landscape:
+                if not jaycen_ready():
+                    raise RuntimeError('Jaycen v5 像素渲染底座未就绪，已禁止降级为旧版 PPT 渲染')
+                bundle = render_jaycen_frame(
+                    variant, layout, scene_bg, t, start, end, trigger, beat, accent,
+                    part=index, parts=len(enriched_beats),
+                    title=title, persona=persona, outro_line=effective_outro,
+                )
+                if bundle is None:
+                    JAYCEN_FRAME_STATS['fallback'] += 1
+                    raise RuntimeError(f'Jaycen v5 渲染异常（{variant}/{layout} @ {t:.2f}s），已禁止降级为旧版渲染')
+                JAYCEN_FRAME_STATS['jaycen'] += 1
+                last_jc[0] = (t, bundle)
+                return bundle['lo']
+            last_jc[0] = None
 
             image = background.copy()
             draw_lo = ImageDraw.Draw(image)
@@ -1050,6 +1191,27 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
             cx = px.W // 2
             if t >= trigger:
                 px.sfx_at(trigger, sound)
+
+            # True Jaycen v5 16:9 high pass (STRICT NO-DOWNGRADE: ZERO legacy black PPT boxes & ZERO STAGE/SCORE badges!)
+            if landscape:
+                if not jaycen_ready():
+                    raise RuntimeError('Jaycen v5 像素渲染底座未就绪，已禁止降级为旧版 PPT 渲染')
+                cached = last_jc[0]
+                bundle = cached[1] if (cached is not None and abs(cached[0] - t) < 1e-4) else None
+                if bundle is None:
+                    bundle = render_jaycen_frame(
+                        variant, layout, scene_bg, t, start, end, trigger, beat, accent,
+                        part=index, parts=len(enriched_beats),
+                        title=title, persona=persona, outro_line=effective_outro,
+                    )
+                if bundle is None:
+                    raise RuntimeError(f'Jaycen v5 叠加渲染异常（{variant}/{layout} @ {t:.2f}s），已禁止降级')
+                apply_jaycen_hi(canvas, bundle, t)
+                draw_variant_chrome(
+                    px, canvas, variant, accent, index, len(enriched_beats),
+                    t, start, trigger, focus, head_img, persona=persona, jaycen_v5=True,
+                )
+                return
 
             if landscape:
                 if layout == 'hero':
@@ -1129,14 +1291,15 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                     by0 = board_cy - board_h // 2
                     n_steps = max(1, len(steps))
                     step_h = max(92, (board_h - 40) // n_steps)
-                    step_gap = min(0.32, max(0.14, (end - start) * 0.18))
+                    step_span = max(0.6, end - start)
+                    step_usable = max(0.35, step_span - 0.65)
                     step_times = []
                     for idx_s, st in enumerate(steps):
                         raw_at = st.get('at')
                         if isinstance(raw_at, (int, float)) and math.isfinite(raw_at):
                             st_at = max(start, min(end - 0.15, float(raw_at)))
                         else:
-                            st_at = reveal_t + idx_s * step_gap
+                            st_at = min(end - 0.15, reveal_t + step_usable * idx_s / n_steps)
                         step_times.append(st_at)
                     active_idx = max((i for i, at in enumerate(step_times) if t >= at), default=0)
                     draw_hi = ImageDraw.Draw(canvas)
@@ -1223,7 +1386,7 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                 else:  # summary
                     if effective_outro:
                         a, s = px.pop_k(t, start + 0.08)
-                        card_w, card_h = 1120, 390
+                        card_w, card_h = 1120, 340
                         cx0, cy0 = cx - card_w // 2, 468 - card_h // 2
                         cx1, cy1 = cx0 + card_w, cy0 + card_h
                         olay = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
@@ -1234,11 +1397,12 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                         od.rounded_rectangle((cx0 + 6, cy0 + 6, cx1 - 6, cy1 - 6), radius=16,
                                              outline=(255, 240, 186, int(170 * a)), width=1)
                         canvas.alpha_composite(olay)
-                        heading_txt = f'我是{persona_name}' if persona_name else '专业咨询'
-                        px.put(canvas, px.txt(heading_txt, 56, (255, 226, 132), stroke=2), cx, cy0 + 104, a, s)
-                        if persona_role:
-                            px.put(canvas, px.txt(persona_role, 36, (244, 248, 255), stroke=1), cx, cy0 + 196, a)
-                        _draw_pill_badge(px, canvas, cx, cy0 + 298, '欢迎前来咨询', (248, 200, 76), (26, 18, 10), font_size=32)
+                        heading_txt = f'我是{persona_name}' if persona_name else f'我是{persona_role}'
+                        if persona_name and persona_role:
+                            px.put(canvas, px.txt(heading_txt, 56, (255, 226, 132), stroke=2), cx, cy0 + 124, a, s)
+                            px.put(canvas, px.txt(persona_role, 36, (244, 248, 255), stroke=1), cx, cy0 + 226, a)
+                        else:
+                            px.put(canvas, px.txt(heading_txt, 56, (255, 226, 132), stroke=2), cx, cy0 + card_h // 2, a, s)
                     else:
                         trophy = px.ICONS.get('trophy') or icon_hi
                         px.card(canvas, t, start + 0.1, cx, 324, f'成就解锁 · {focus[:12]}', size=40, w=960, h=180,
@@ -1322,14 +1486,15 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                     by0 = board_cy - board_h // 2
                     n_steps = max(1, len(steps))
                     step_h = max(92, (board_h - 32) // n_steps)
-                    step_gap = min(0.28, max(0.12, (end - start) * 0.18))
+                    step_span = max(0.6, end - start)
+                    step_usable = max(0.35, step_span - 0.65)
                     step_times = []
                     for idx_s, st in enumerate(steps):
                         raw_at = st.get('at')
                         if isinstance(raw_at, (int, float)) and math.isfinite(raw_at):
                             st_at = max(start, min(end - 0.15, float(raw_at)))
                         else:
-                            st_at = reveal_t + idx_s * step_gap
+                            st_at = min(end - 0.15, reveal_t + step_usable * idx_s / n_steps)
                         step_times.append(st_at)
                     active_idx = max((i for i, at in enumerate(step_times) if t >= at), default=0)
                     draw_hi = ImageDraw.Draw(canvas)
@@ -1418,7 +1583,7 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                 else:  # summary
                     if effective_outro:
                         a, s = px.pop_k(t, start + 0.08)
-                        card_w, card_h = px.W - 80, 360
+                        card_w, card_h = px.W - 80, 310
                         cx0, cy0 = cx - card_w // 2, 466 - card_h // 2
                         cx1, cy1 = cx0 + card_w, cy0 + card_h
                         olay = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
@@ -1429,12 +1594,13 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
                         od.rounded_rectangle((cx0 + 5, cy0 + 5, cx1 - 5, cy1 - 5), radius=14,
                                              outline=(255, 240, 186, int(170 * a)), width=1)
                         canvas.alpha_composite(olay)
-                        heading_txt = f'我是{persona_name}' if persona_name else '专业咨询'
-                        px.put(canvas, px.txt(heading_txt, 42, (255, 226, 132), stroke=2), cx, cy0 + 86, a, s)
-                        if persona_role:
-                            title_block(px, canvas, persona_role, cx, cy0 + 178, card_w - 72, 28,
+                        heading_txt = f'我是{persona_name}' if persona_name else f'我是{persona_role}'
+                        if persona_name and persona_role:
+                            px.put(canvas, px.txt(heading_txt, 42, (255, 226, 132), stroke=2), cx, cy0 + 106, a, s)
+                            title_block(px, canvas, persona_role, cx, cy0 + 206, card_w - 72, 28,
                                         color=(244, 248, 255), stroke=1, max_rows=2)
-                        _draw_pill_badge(px, canvas, cx, cy0 + 280, '欢迎前来咨询', (248, 200, 76), (26, 18, 10), font_size=26)
+                        else:
+                            px.put(canvas, px.txt(heading_txt, 42, (255, 226, 132), stroke=2), cx, cy0 + card_h // 2, a, s)
                     else:
                         trophy = px.ICONS.get('trophy') or icon_hi
                         px.card(canvas, t, start + 0.1, cx, 326, f'成就解锁 · {focus[:10]}', size=30, w=px.W - 92, h=154,
@@ -1451,16 +1617,25 @@ def game_scenes(px, beats, captions, duration, title, variant, palette, emphasis
     return [build_scene(index, beat) for index, beat in enumerate(enriched_beats)]
 
 
+def _trim_chapter_label(text: str, max_len: int) -> str:
+    clean = display_text(text)
+    if len(clean) <= max_len:
+        return clean
+    trimmed = clean[:max_len]
+    trimmed = re.sub(r'(?:的|了|和|与|在|把|被|对|先|再|就|都|还|也|而|并|或|且|是|不|如)+$', '', trimmed).strip('· ')
+    return trimmed if len(trimmed) >= 2 else clean[:max_len]
+
+
 def pixel_chapters(beats, story_chapters=None, *, landscape=False):
-    max_len = 8 if landscape else 5
+    max_len = 10 if landscape else 5
     if story_chapters:
-        items = [(float(ch['start']), display_text(ch['title'])[:max_len])
+        items = [(float(ch['start']), _trim_chapter_label(ch['title'], max_len))
                  for ch in story_chapters[:5] if ch.get('title')]
         if items:
             return items
     count = min(5, len(beats))
     return [
-        (beats[index]['start'], display_text(beats[index].get('headline') or beats[index]['label'])[:max_len])
+        (beats[index]['start'], _trim_chapter_label(beats[index].get('headline') or beats[index]['label'], max_len))
         for index in (round(position * (len(beats) - 1) / max(1, count - 1)) for position in range(count))
     ]
 
@@ -1517,56 +1692,117 @@ def render(manifest_path: Path, skill_dir: Path):
     options = render_options(spec.get('prompt', ''))
     aspect_ratio = normalize_aspect_ratio('pixel', spec.get('aspect_ratio') or options.get('aspect_ratio'))
     landscape = aspect_ratio == '16:9'
+    if landscape and not jaycen_ready():
+        raise RuntimeError('Jaycen v5 完整渲染底座（hongguo_kit/film_kit/scene_kit/character_kit/Zpix/BGM）未就绪，严禁降级渲染')
 
     px = load_engine(skill_dir, aspect_ratio=aspect_ratio)
     voice = directory / 'narration.wav'
     with wave.open(str(voice), 'rb') as audio:
         duration = audio.getnframes() / audio.getframerate()
     generic_title = display_text(spec.get('generic_title') or spec['title'])
-    title = display_text(options.get('cover') or spec.get('cover') or generic_title or spec['title'])
+    title = display_text(options.get('cover') or spec.get('title') or generic_title or spec.get('cover') or '')
     body = spec['body']
     variant = spec.get('variant', 'arcade')
     palette = {'warm': 2, 'cool': 1}.get(options.get('tone'), {'arcade': 0, 'console': 1, 'quest': 2}.get(variant, 0))
-    story = prepare_storyboard(directory, spec)
+    captions = read_caption_rows(directory / 'captions.json', duration)
+    story = prepare_storyboard(directory, spec, pixel_v5=landscape)
+    if landscape and not spec.get('strict_ai_director'):
+        story = preflight_pixel_storyboard(
+            story, captions, duration, variant=variant, title=title, body=body, prompt=spec.get('prompt', ''),
+        )
+        (directory / 'storyboard.json').write_text(json.dumps(story, ensure_ascii=False), encoding='utf-8')
     persona = spec.get('owner_persona') or story.get('persona')
     beats = story['beats']
-    captions = read_caption_rows(directory / 'captions.json', duration)
     timeline = offline_timeline(px, skill_dir, voice, body, duration)
     (directory / 'pixel-render.json').write_text(json.dumps({
         'timing': 'offline_word_alignment' if timeline else 'measured_narration_segments',
+        'pixel_engine': 'jaycen-v5-acting-full' if landscape else 'pixkit',
         'aspect_ratio': aspect_ratio,
         'storyboard_source': story.get('source', 'rule_storyboard'),
+        'preflight': story.get('preflight'),
         'resolution': f'{px.W}x{px.H}',
         'fps': px.FPS,
     }, ensure_ascii=False), encoding='utf-8')
     if not spec.get('external_covers'):
         render_covers(px, directory, title, body, palette=palette, variant=variant, reference_title=generic_title)
     print('PROGRESS 20', flush=True)
+    progress_ctrl = {'enabled': False}
     scenes = game_scenes(
         px, beats, captions, duration, title, variant, palette,
         options.get('emphasis', ''), timeline, persona=persona,
         tone=options.get('tone'), pace=options.get('pace'),
         outro_line=spec.get('outro_line', ''),
+        progress_ctrl=progress_ctrl,
     )
     cuts = [beat['start'] for beat in beats[1:]]
-    sub_size = (46 if options.get('large_captions') else 38) if landscape else (40 if options.get('large_captions') else 34)
-    sub_y = (px.H - 76) if landscape else 1188
+    jc_active = landscape and jaycen_ready()
+    sub_size = (60 if options.get('large_captions') else 50) if jc_active else ((46 if options.get('large_captions') else 38) if landscape else (40 if options.get('large_captions') else 34))
+    sub_y = (px.H - 70) if landscape else 1188
     sub_max_w = px.W - (220 if landscape else 72)
     output = directory / 'video.mp4'
+    timed_subs = timed_subtitles(px, captions, beats, options.get('emphasis', ''), sub_size)
+    chaps = pixel_chapters(beats, story.get('chapters'), landscape=landscape)
+    official_pf = None
+    if jc_active:
+        official_pf = run_official_jaycen_preflight(
+            beats,
+            cuts,
+            chaps,
+            timed_subs,
+            duration,
+            variant=variant,
+            scenes=scenes,
+        )
+        if official_pf.get('errors'):
+            raise RuntimeError('Jaycen v5 官方预检未通过：' + '；'.join(official_pf['errors'][:4]))
+    progress_ctrl['enabled'] = True
     video = px.Video(
         scenes,
         duration,
-        timed_subtitles(px, captions, beats, options.get('emphasis', ''), sub_size),
+        timed_subs,
         str(voice),
         str(output),
-        chapters=pixel_chapters(beats, story.get('chapters'), landscape=landscape),
+        chapters=chaps,
         cuts=cuts,
         bgm=options.get('music', True),
         bgm_vol=.40,
         use_vignette=False,
+        jaycen_v5_chrome=jc_active,
+        hard_cut=(jc_active and variant == 'arcade'),
+        sfx_beats=beats if jc_active else None,
+        sfx_variant=variant,
+        chapter_accent=PALETTES[palette][3],
     )
     video.sub_y, video.sub_size, video.sub_max_w = sub_y, sub_size, sub_max_w
+    for _k in JAYCEN_FRAME_STATS:
+        JAYCEN_FRAME_STATS[_k] = 0
     video.render()
+    _write_jaycen_coverage(directory)
+    if jc_active:
+        qa_report = run_jaycen_qa_check(
+            output,
+            duration,
+            ffmpeg_bin=px.find_ffmpeg(),
+            jaycen_stats=JAYCEN_FRAME_STATS,
+            storyboard=story,
+            timed_subs=timed_subs,
+            chapters=chaps,
+            persona=persona,
+            voice_path=voice,
+        )
+        meta_path = directory / 'pixel-render.json'
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding='utf-8'))
+            except Exception:
+                meta = {}
+            meta['qa'] = qa_report
+            meta['preflight'] = story.get('preflight')
+            meta['official_preflight'] = official_pf
+            meta['pixel_engine'] = 'jaycen-v5-acting-full'
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
+        if qa_report.get('fatal_errors'):
+            raise RuntimeError('Jaycen v5 官方成片 QA 未通过：' + '；'.join(qa_report['fatal_errors'][:4]))
     print('PROGRESS 95', flush=True)
     verify_render(directory, 'pixel', duration, covers=not spec.get('external_covers'), aspect_ratio=aspect_ratio)
     print('PROGRESS 100', flush=True)

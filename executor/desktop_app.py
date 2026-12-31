@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Desktop GUI tray/menubar wrapper for the 1:1 local companion agent (Windows & macOS).
+"""Desktop GUI tray/menubar wrapper for the multi-profile, version-isolated AcquisitionAgent Shell.
 
 Features:
+- Supports frozen subprocess worker execution via `--exec-worker-script <script_path> [args...]`
+  so a single PyInstaller bundle can host multiple isolated Runtime versions (e.g. prod v3.8.0
+  alongside test v3.9.0) without external Python.
 - Runs headless/tray without a console window on Windows and as a menubar LSUIElement app on macOS.
-- Handles `acq-vcat-agent://` deep links via CLI args (`--handle-url` or positional URL) AND macOS
-  AppleEvent `kAEGetURL` (`GURL/GURL`) when already running.
-- Starts cleanly even in unpaired standby mode (no server URL / no MCP token yet) so browser
-  auto-pairing over `127.0.0.1:18899/local/pair` or `acq-vcat-agent://pair` works immediately.
-- Provides native dialogs for configuring `VCAT_MCP_TOKEN`, forcing heartbeat reconnect, unbinding,
-  and full one-click uninstall (cleaning both GUI app and legacy CLI install artifacts).
+- Runs `ShellSupervisor` owning the single `127.0.0.1:18899` unified gateway and `acq-vcat-agent://`
+  deep-link handler, routing every `(server_origin, user_id)` Profile cleanly without cross-env
+  or cross-account interference.
+- Provides native dialogs for shared `VCAT_MCP_TOKEN`, per-profile unbind/reconnect, unused Runtime
+  cache cleanup, and full one-click uninstall.
 """
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import runpy
 import struct
 import subprocess
 import sys
@@ -29,8 +32,25 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-os.environ.setdefault("ACQ_VCAT_INSTALL_KIND", "gui_app")
-os.environ["ACQ_VCAT_HOT_UPGRADE_ENABLED"] = "1"
+
+def _maybe_exec_worker_script(argv: list[str]) -> int | None:
+    """When invoked as `<frozen_exe> --exec-worker-script <path> [args...]`, execute that script directly."""
+    if len(argv) >= 3 and argv[1] == "--exec-worker-script":
+        script_path = Path(argv[2]).expanduser().resolve()
+        if not script_path.is_file():
+            print(f"Worker script not found: {script_path}", file=sys.stderr)
+            return 2
+        script_dir = str(script_path.parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        sys.argv = [str(script_path), *argv[3:]]
+        try:
+            runpy.run_path(str(script_path), run_name="__main__")
+            return 0
+        except SystemExit as exc:
+            code = exc.code
+            return int(code) if isinstance(code, int) else (0 if code is None else 1)
+    return None
 
 
 def _parse_semver_tuple(raw: str) -> tuple[int, ...]:
@@ -43,8 +63,25 @@ def _extract_agent_version_from_source(source: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+def _remove_stale_overlay(overlay_path: Path) -> None:
+    """Safely remove a stale or broken legacy hot-upgrade overlay file without touching credentials/plugins."""
+    for target in (overlay_path, overlay_path.with_suffix(".py.bak")):
+        try:
+            if target.is_file():
+                target.unlink()
+        except OSError:
+            pass
+
+
 def _load_vcat_agent_module(state_dir: Path | None = None):
-    """Load bundled vcat_agent, or a newer verified hot-upgrade overlay from user-writable state_dir/runtime/."""
+    """Load bundled vcat_agent, or a newer verified hot-upgrade overlay from user-writable state_dir/runtime/.
+
+    Self-heals automatically on conflict:
+    - Removes stale overlays whose version <= bundled version (e.g. after installer overwrite upgrade).
+    - Validates loaded overlay exports `VcatAgentRunner` and a healthy `_skill_runtime` (if present).
+    - On any import/validation failure, automatically deletes the broken overlay, cleans poisoned
+      `sys.modules`, and falls back to the bundled version so the GUI shell never crashes on startup.
+    """
     import vcat_agent as bundled_mod  # noqa: E402
 
     base_state = (
@@ -60,25 +97,36 @@ def _load_vcat_agent_module(state_dir: Path | None = None):
         overlay_ver = _extract_agent_version_from_source(src)
         bundled_ver = str(getattr(bundled_mod, "AGENT_VERSION", "0.0.0"))
         if not overlay_ver or _parse_semver_tuple(overlay_ver) <= _parse_semver_tuple(bundled_ver):
+            _remove_stale_overlay(overlay_path)
             return bundled_mod
         overlay_dir = str(overlay_path.parent)
         if overlay_dir not in sys.path:
             sys.path.insert(0, overlay_dir)
         spec = importlib.util.spec_from_file_location("vcat_agent", str(overlay_path))
         if spec is None or spec.loader is None:
+            _remove_stale_overlay(overlay_path)
             return bundled_mod
         mod = importlib.util.module_from_spec(spec)
         sys.modules["vcat_agent"] = mod
         spec.loader.exec_module(mod)
+        if not hasattr(mod, "VcatAgentRunner"):
+            raise RuntimeError("overlay vcat_agent 缺少 VcatAgentRunner")
+        sr = getattr(mod, "_skill_runtime", None)
+        if sr is not None and not all(hasattr(sr, a) for a in ("PluginManager", "LocalAssetRegistry", "SkillRunner")):
+            raise RuntimeError("overlay skill_runtime 缺少核心类 (PluginManager/LocalAssetRegistry/SkillRunner)")
         return mod
     except Exception as exc:
+        _remove_stale_overlay(overlay_path)
+        sr_mod = sys.modules.get("skill_runtime")
+        if sr_mod is not None and not all(hasattr(sr_mod, a) for a in ("PluginManager", "LocalAssetRegistry", "SkillRunner")):
+            sys.modules.pop("skill_runtime", None)
         try:
             import traceback
             log_file = base_state / "logs" / "vcat_agent.log"
             log_file.parent.mkdir(parents=True, exist_ok=True)
             with open(log_file, "a", encoding="utf-8") as fh:
                 fh.write(
-                    f"[desktop_app] 热升级覆盖层加载失败，已回退内置版本 v{getattr(bundled_mod, 'AGENT_VERSION', '?')}: "
+                    f"[desktop_app] 热升级覆盖层加载/校验失败，已自动清理冲突文件并回退内置版本 v{getattr(bundled_mod, 'AGENT_VERSION', '?')}: "
                     f"{exc!r}\n{traceback.format_exc()}\n"
                 )
         except Exception:
@@ -88,6 +136,7 @@ def _load_vcat_agent_module(state_dir: Path | None = None):
 
 
 vcat_agent = _load_vcat_agent_module()
+import shell_supervisor  # noqa: E402
 
 
 def _extract_protocol_arg(argv: list[str]) -> str:
@@ -99,6 +148,20 @@ def _extract_protocol_arg(argv: list[str]) -> str:
         if arg.lower().startswith("acq-vcat-agent://"):
             return arg.strip()
     return ""
+
+
+def _resolve_bundled_agent_script() -> Path:
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "vcat_agent.py")
+    candidates.append(_THIS_DIR / "vcat_agent.py")
+    if getattr(vcat_agent, "__file__", None):
+        candidates.append(Path(vcat_agent.__file__).resolve())
+    for p in candidates:
+        if p.is_file():
+            return p
+    return Path(vcat_agent.__file__).resolve()
 
 
 def _prompt_native_input(title: str, prompt: str, default_val: str = "") -> str | None:
@@ -139,17 +202,18 @@ def _prompt_native_input(title: str, prompt: str, default_val: str = "") -> str 
     return None
 
 
-def _confirm_native_dialog(title: str, message: str) -> bool:
+def _confirm_native_dialog(title: str, message: str, confirm_label: str = "确认") -> bool:
     sys_name = platform.system().lower()
     if sys_name == "darwin":
         safe_msg = message.replace("\\", "\\\\").replace('"', '\\"')
         safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
+        safe_btn = confirm_label.replace("\\", "\\\\").replace('"', '\\"')
         script = (
             f'display dialog "{safe_msg}" with title "{safe_title}" '
-            'buttons {"取消", "确认卸载"} default button "取消" with icon caution'
+            f'buttons {{"取消", "{safe_btn}"}} default button "取消" with icon caution'
         )
         proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=120, check=False)
-        return proc.returncode == 0 and "确认卸载" in (proc.stdout or "")
+        return proc.returncode == 0 and confirm_label in (proc.stdout or "")
 
     if sys_name.startswith("win"):
         ps = (
@@ -192,24 +256,24 @@ def _make_status_icon(color_hex: str):
     size = 64
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    # Rounded badge background + status dot
     draw.ellipse((4, 4, size - 4, size - 4), fill=color_hex, outline=(255, 255, 255, 230), width=4)
     draw.ellipse((20, 20, size - 20, size - 20), fill=(255, 255, 255, 235))
     return img
 
 
-def _status_summary_and_color(runner: vcat_agent.VcatAgentRunner) -> tuple[str, str]:
-    snap = runner.health_snapshot()
-    if not snap["paired"]:
+def _shell_status_summary_and_color(sup: shell_supervisor.ShellSupervisor) -> tuple[str, str]:
+    profiles = sup.list_profiles()
+    if not profiles:
         return "等待获客空间网页配对", "#f59e0b"
-    if snap["last_heartbeat_ok"] is False:
-        return "心跳异常（点击立即重连）", "#dc2626"
-    if snap["mcp_ready"]:
-        return f"已在线 · {snap['node_name'] or '本机执行端'}", "#10b981"
-    return "执行端在线 · 发布端未就绪", "#f59e0b"
+    alive_cnt = sum(1 for p in profiles if p.get("worker_alive"))
+    if alive_cnt == 0:
+        return f"共 {len(profiles)} 个环境（离线）", "#dc2626"
+    if not (sup.mcp_token or "").strip():
+        return f"在线 {alive_cnt}/{len(profiles)} 个环境 · 待配小V猫令牌", "#f59e0b"
+    return f"已在线 · {alive_cnt} 个环境", "#10b981"
 
 
-def _register_macos_url_handler(runner: vcat_agent.VcatAgentRunner) -> None:
+def _register_macos_url_handler(sup: shell_supervisor.ShellSupervisor) -> None:
     """Register macOS AppleEvent kAEGetURL (GURL/GURL) handler when PyObjC is present."""
     if platform.system().lower() != "darwin":
         return
@@ -228,8 +292,8 @@ def _register_macos_url_handler(runner: vcat_agent.VcatAgentRunner) -> None:
                     raw_url = str(desc.stringValue() or "").strip() if desc is not None else ""
                     if raw_url.lower().startswith("acq-vcat-agent://"):
                         threading.Thread(
-                            target=vcat_agent.handle_protocol_url_on_runner,
-                            args=(runner, raw_url),
+                            target=sup.handle_protocol_url,
+                            args=(raw_url,),
                             daemon=True,
                         ).start()
                 except Exception:
@@ -243,7 +307,6 @@ def _register_macos_url_handler(runner: vcat_agent.VcatAgentRunner) -> None:
             kInternetEventClass,
             kAEGetURL,
         )
-        # Keep strong reference alive for process lifetime
         _MACOS_URL_HANDLERS.append(handler)
     except Exception:
         pass
@@ -252,137 +315,121 @@ def _register_macos_url_handler(runner: vcat_agent.VcatAgentRunner) -> None:
 _MACOS_URL_HANDLERS: list[object] = []
 
 
+def _format_profile_label(p: dict) -> str:
+    dot = "🟢" if p.get("worker_alive") else "🔴"
+    origin = str(p.get("server_origin") or "").replace("https://", "").replace("http://", "")
+    node_name = str(p.get("node_name") or "本机").strip()
+    ver = str(p.get("worker_version") or p.get("pinned_version") or "?").strip()
+    return f"{dot} {origin} · {node_name} (v{ver})"
+
+
 def main() -> int:
-    state_dir = Path(os.environ.get("VCAT_STATE_DIR", str(Path.home() / ".acquisition-vcat-agent"))).expanduser()
-    vcat_agent._load_env_file(
-        state_dir / "vcat_agent.env",
-        override_keys={"VCAT_SERVER_URL", "VCAT_MCP_URL", "VCAT_MCP_TOKEN", "VCAT_LOCAL_PORT", "VCAT_NODE_NAME"},
-    )
+    os.environ.setdefault("ACQ_VCAT_INSTALL_KIND", "gui_app")
+    os.environ["ACQ_VCAT_HOT_UPGRADE_ENABLED"] = "1"
 
+    worker_rc = _maybe_exec_worker_script(sys.argv)
+    if worker_rc is not None:
+        return worker_rc
+
+    root_dir = Path(os.environ.get("VCAT_STATE_DIR", str(Path.home() / ".acquisition-vcat-agent"))).expanduser()
     handle_url = _extract_protocol_arg(sys.argv)
-    local_port = int(os.environ.get("VCAT_LOCAL_PORT", "18899"))
+    gateway_port = int(os.environ.get("VCAT_LOCAL_PORT", str(shell_supervisor.DEFAULT_GATEWAY_PORT)))
 
-    # If THIS same state_dir instance is already running, forward deep-link URL and exit cleanly.
-    # Never blindly forward to a foreign process or another environment's agent occupying local_port.
-    if handle_url and vcat_agent.is_same_agent_running_on_port(state_dir, local_port):
-        if vcat_agent.forward_protocol_url_to_running_instance(handle_url, local_port=local_port, state_dir=state_dir):
-            return 0
+    # If the Shell Supervisor is already running on gateway_port, forward deep-link URL and exit cleanly.
+    if handle_url and shell_supervisor.forward_protocol_url_to_shell(handle_url, gateway_port=gateway_port, root_dir=root_dir):
+        return 0
 
-    runner = vcat_agent.VcatAgentRunner(
-        server_url=os.environ.get("VCAT_SERVER_URL", ""),
-        mcp_url=os.environ.get("VCAT_MCP_URL", "http://127.0.0.1:3199/mcp"),
-        mcp_token=os.environ.get("VCAT_MCP_TOKEN", ""),
-        state_dir=state_dir,
-        mode="client_local",
-        node_name=(os.environ.get("VCAT_NODE_NAME") or "").strip(),
-        local_port=local_port,
-        poll_wait=float(os.environ.get("VCAT_POLL_WAIT", "25")),
-        min_interval_sec=float(os.environ.get("VCAT_MIN_INTERVAL", "0")),
+    sup = shell_supervisor.ShellSupervisor(
+        root_dir=root_dir,
+        gateway_port=gateway_port,
+        bundled_script_path=_resolve_bundled_agent_script(),
+        use_subprocess_workers=True,
     )
+
+    try:
+        sup.start(handle_url=handle_url, acquire_lock=True)
+    except RuntimeError as exc:
+        if handle_url and shell_supervisor.forward_protocol_url_to_shell(handle_url, gateway_port=sup.gateway_port, root_dir=root_dir):
+            return 0
+        print(str(exc), file=sys.stderr)
+        return 1
 
     stop_event = threading.Event()
 
     try:
         import pystray  # type: ignore
     except Exception:
-        # Fallback cleanly if tray library is unavailable in headless environments
-        return vcat_agent.run_agent_forever(
-            runner,
-            state_dir=state_dir,
-            poll_wait=runner.poll_wait,
-            stop_event=stop_event,
-            handle_url=handle_url,
-        )
+        try:
+            while not stop_event.is_set():
+                stop_event.wait(timeout=1.0)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            sup.stop()
+        return 0
 
-    worker_exit: list[int] = [0]
+    def _on_open_status(_icon, _item):
+        webbrowser.open(f"http://127.0.0.1:{sup.gateway_port}/")
 
-    def _run_worker() -> None:
-        grace = 3.5 if (platform.system().lower() == "darwin" and not handle_url) else 0.0
-        worker_exit[0] = vcat_agent.run_agent_forever(
-            runner,
-            state_dir=state_dir,
-            poll_wait=runner.poll_wait,
-            stop_event=stop_event,
-            handle_url=handle_url,
-            port_conflict_grace_sec=grace,
-        )
-
-    worker_thread = threading.Thread(target=_run_worker, daemon=True, name="agent-core-worker")
-    worker_thread.start()
-
-    def _on_open_status(icon, _item):
-        webbrowser.open(f"http://127.0.0.1:{runner.local_port}/")
-
-    def _on_set_token(icon, _item):
+    def _on_set_token(_icon, _item):
         def _ask():
             val = _prompt_native_input(
-                "配置本机发布端服务令牌",
-                "请粘贴本机渠道推广器服务令牌 (VCAT_MCP_TOKEN)：",
+                "配置共享本机发布端服务令牌",
+                "请粘贴本机渠道推广器服务令牌 (VCAT_MCP_TOKEN)，保存后自动同步至全部环境：",
                 "",
             )
             if val:
                 try:
-                    runner.repair_local("update_mcp_token", mcp_token=val)
+                    sup.update_shared_mcp_token(val)
                 except Exception:
                     pass
 
         threading.Thread(target=_ask, daemon=True).start()
 
-    def _on_set_port(icon, _item):
-        def _ask():
-            val = _prompt_native_input(
-                "修改本机执行端服务端口",
-                f"当前服务端口：{runner.local_port}\n请输入新的本地端口（1024-65535，如 18900）：",
-                str(runner.local_port),
-            )
-            if val:
-                try:
-                    port_num = int(val.strip())
-                    runner.rebind_local_port(port_num)
-                except Exception:
-                    pass
+    def _on_open_logs(_icon, _item):
+        _open_folder(sup.logs_dir)
 
-        threading.Thread(target=_ask, daemon=True).start()
-
-    def _on_reconnect(icon, _item):
-        threading.Thread(target=lambda: runner.repair_local("reconnect_heartbeat"), daemon=True).start()
-
-    def _on_open_logs(icon, _item):
-        _open_folder(state_dir / "logs")
-
-    def _on_open_workshop_outputs(icon, _item):
-        out_dir = state_dir / "workspace" / "outputs"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        _open_folder(out_dir)
-
-    def _on_prune_workshop_cache(icon, _item):
+    def _on_prune_runtimes(_icon, _item):
         def _do_prune():
             try:
-                if getattr(runner, "plugin_manager", None) is not None:
-                    runner.plugin_manager.prune_cache(max_scratch_age_days=0)
+                active = {w["runtime_key"] for w in sup.list_workers() if w.get("alive")}
+                sup.runtime_mgr.prune_unused(active, keep_recent=2)
             except Exception:
                 pass
+
         threading.Thread(target=_do_prune, daemon=True).start()
 
-    def _on_unbind(icon, _item):
-        try:
-            runner.node_id = ""
-            runner.node_secret = ""
-            runner.credentials_invalid = True
-            if runner.creds_path.is_file():
-                runner.creds_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+    def _make_unbind_handler(profile_id: str, label: str):
+        def _handler(_icon, _item):
+            def _confirm_and_unbind():
+                if _confirm_native_dialog(
+                    "解除环境绑定",
+                    f"确认解除该环境的本机绑定？\n\n{label}\n\n（不会影响本机已配对的其他环境或账号）",
+                    confirm_label="确认解绑",
+                ):
+                    try:
+                        sup.unbind_profile(profile_id)
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_confirm_and_unbind, daemon=True).start()
+
+        return _handler
 
     def _on_uninstall(icon, _item):
         def _ask_and_uninstall():
             ok = _confirm_native_dialog(
                 "卸载获客空间本机执行端",
-                "确认卸载获客空间本机执行端？\n\n将清理本机图形化应用、开机自启守护以及历史命令行安装残留（不会删除您的本地视频素材或渠道推广器数据）。",
+                "确认卸载获客空间本机执行端？\n\n将清理本机图形化应用、开机自启守护以及全部环境 Profile（不会删除您的本地视频素材或渠道推广器数据）。",
+                confirm_label="确认卸载",
             )
             if ok:
-                vcat_agent.schedule_detached_uninstall(state_dir, delay_sec=1.2)
+                vcat_agent.schedule_detached_uninstall(root_dir, delay_sec=1.2)
                 stop_event.set()
+                try:
+                    sup.stop()
+                except Exception:
+                    pass
                 try:
                     icon.stop()
                 except Exception:
@@ -394,85 +441,97 @@ def main() -> int:
     def _on_quit(icon, _item):
         stop_event.set()
         try:
+            sup.stop()
+        except Exception:
+            pass
+        try:
             icon.stop()
         except Exception:
             pass
 
-    def _status_text(_item) -> str:
-        text, _ = _status_summary_and_color(runner)
-        return f"状态：{text} (v{vcat_agent.AGENT_VERSION})"
+    def _build_menu():
+        text, _ = _shell_status_summary_and_color(sup)
+        profiles = sup.list_profiles()
+        workers = sup.list_workers()
+        items: list = [
+            pystray.MenuItem(f"状态：{text} (外壳 v{shell_supervisor.SHELL_VERSION})", None, enabled=False),
+            pystray.MenuItem(f"运行中版本 Worker：{len(workers)} 个", None, enabled=False),
+            pystray.Menu.SEPARATOR,
+        ]
+        if profiles:
+            for p in profiles:
+                lbl = _format_profile_label(p)
+                pid = str(p.get("profile_id") or "")
+                items.append(
+                    pystray.MenuItem(
+                        lbl,
+                        pystray.Menu(
+                            pystray.MenuItem(
+                                f"账号：{p.get('owner_user_id') or '-'} · PID {p.get('worker_pid') or '-'}",
+                                None,
+                                enabled=False,
+                            ),
+                            pystray.MenuItem(
+                                "打开该环境日志目录",
+                                lambda _i, _it, d=sup.profile_dir(pid) / "logs": _open_folder(d),
+                            ),
+                            pystray.MenuItem("解除该环境绑定…", _make_unbind_handler(pid, lbl)),
+                        ),
+                    )
+                )
+            items.append(pystray.Menu.SEPARATOR)
+        items.extend(
+            [
+                pystray.MenuItem(f"打开多环境状态页 ({sup.gateway_port})", _on_open_status),
+                pystray.MenuItem("配置共享发布端令牌 (VCAT_MCP_TOKEN)…", _on_set_token),
+                pystray.MenuItem("清理未使用的旧版本 Runtime 缓存", _on_prune_runtimes),
+                pystray.MenuItem("打开外壳日志目录", _on_open_logs),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("卸载执行端（含老版残留）…", _on_uninstall),
+                pystray.MenuItem("退出执行端", _on_quit),
+            ]
+        )
+        return pystray.Menu(*items)
 
-    def _open_status_label(_item) -> str:
-        return f"打开本机状态页 ({runner.local_port})"
-
-    def _packs_label(_item) -> str:
-        pm = getattr(runner, "plugin_manager", None)
-        if pm is None:
-            return "本机工坊插件包：未加载"
-        try:
-            installed = pm.list_installed()
-            total_mb = sum(int(v.get("size_bytes") or 0) for v in installed.values()) / (1024 * 1024)
-            return f"本机工坊插件包：已装 {len(installed)} 个 ({total_mb:.1f} MB) · 打开成品目录"
-        except Exception:
-            return "打开本机工坊成品目录"
-
-    menu = pystray.Menu(
-        pystray.MenuItem(_status_text, None, enabled=False),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem(_open_status_label, _on_open_status),
-        pystray.MenuItem(_packs_label, _on_open_workshop_outputs),
-        pystray.MenuItem("清理本机工坊临时缓存", _on_prune_workshop_cache),
-        pystray.MenuItem("修改本机服务端口…", _on_set_port),
-        pystray.MenuItem("配置发布端服务令牌 (VCAT_MCP_TOKEN)…", _on_set_token),
-        pystray.MenuItem("立即重连并上报心跳", _on_reconnect),
-        pystray.MenuItem("打开日志目录", _on_open_logs),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem("解除本机绑定（等待重新配对）", _on_unbind),
-        pystray.MenuItem("卸载执行端（含老版残留）…", _on_uninstall),
-        pystray.MenuItem("退出执行端", _on_quit),
-    )
-
-    init_text, init_color = _status_summary_and_color(runner)
+    init_text, init_color = _shell_status_summary_and_color(sup)
     icon = pystray.Icon(
         "AcquisitionAgent",
         icon=_make_status_icon(init_color),
         title=f"获客空间执行端 · {init_text}",
-        menu=menu,
+        menu=_build_menu(),
     )
 
     def _setup(tray_icon) -> None:
         tray_icon.visible = True
-        _register_macos_url_handler(runner)
+        _register_macos_url_handler(sup)
 
         def _refresh_loop() -> None:
-            last_color = init_color
+            last_sig = (init_text, init_color, len(sup.list_profiles()), len(sup.list_workers()))
             while not stop_event.is_set():
                 time.sleep(4.0)
-                if not worker_thread.is_alive():
-                    try:
-                        tray_icon.stop()
-                    except Exception:
-                        pass
-                    break
-                text, color = _status_summary_and_color(runner)
-                tray_icon.title = f"获客空间执行端 · {text}"
-                if color != last_color:
+                text, color = _shell_status_summary_and_color(sup)
+                sig = (text, color, len(sup.list_profiles()), len(sup.list_workers()))
+                if sig != last_sig:
+                    last_sig = sig
+                    tray_icon.title = f"获客空间执行端 · {text}"
                     try:
                         tray_icon.icon = _make_status_icon(color)
-                        last_color = color
                     except Exception:
                         pass
-                try:
-                    tray_icon.update_menu()
-                except Exception:
-                    pass
+                    try:
+                        tray_icon.menu = _build_menu()
+                        tray_icon.update_menu()
+                    except Exception:
+                        pass
 
         threading.Thread(target=_refresh_loop, daemon=True, name="tray-status-refresh").start()
 
-    icon.run(setup=_setup)
-    stop_event.set()
-    worker_thread.join(timeout=3.0)
-    return worker_exit[0]
+    try:
+        icon.run(setup=_setup)
+    finally:
+        stop_event.set()
+        sup.stop()
+    return 0
 
 
 if __name__ == "__main__":

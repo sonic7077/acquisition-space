@@ -47,6 +47,37 @@ jobs:
         run: |
           chmod +x executor/packaging/build_macos.sh
           OUT_DIR="$PWD/artifacts/${{ matrix.os_key }}" bash executor/packaging/build_macos.sh
+      - name: Upload ${{ matrix.os_key }} installer to Tencent COS
+        if: github.ref_name != 'test' && inputs.release_tag != 'agent-installers-test'
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          COS_BUCKET: ${{ secrets.COS_BUCKET }}
+          COS_REGION: ${{ secrets.COS_REGION }}
+          COS_ENDPOINT: ${{ secrets.COS_ENDPOINT }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [ -z "${COS_SECRET_ID}" ] || [ -z "${COS_SECRET_KEY}" ]; then
+            echo "::warning::COS_SECRET_ID / COS_SECRET_KEY not configured; skipping per-runner COS upload."
+            exit 0
+          fi
+          if [ "${INPUT_RELEASE_TAG}" = "agent-installers-test" ] || { [ -z "${INPUT_RELEASE_TAG}" ] && [ "${REF_NAME}" = "test" ]; }; then
+            COS_PREFIX="workshop-test-agent-installers"
+          else
+            COS_PREFIX="workshop-agent-installers"
+          fi
+          python3 scripts/upload_cos_installers.py \
+            --single-file "artifacts/${{ matrix.os_key }}/${{ matrix.filename }}" \
+            --object-key "${COS_PREFIX}/${{ matrix.filename }}" \
+            --part-size-mb 2 \
+            --part-workers 4 \
+            --max-attempts 12 \
+            --connect-timeout 8 \
+            --part-max-time 15 \
+            --speed-time 6
       - uses: actions/upload-artifact@v4
         with:
           name: installer-${{ matrix.os_key }}
@@ -73,6 +104,38 @@ jobs:
         run: |
           $env:OUT_DIR = "$PWD\artifacts\windows_x64"
           .\executor\packaging\build_windows.ps1
+      - name: Upload windows_x64 installer to Tencent COS
+        if: github.ref_name != 'test' && inputs.release_tag != 'agent-installers-test'
+        continue-on-error: true
+        timeout-minutes: 8
+        shell: pwsh
+        env:
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          COS_BUCKET: ${{ secrets.COS_BUCKET }}
+          COS_REGION: ${{ secrets.COS_REGION }}
+          COS_ENDPOINT: ${{ secrets.COS_ENDPOINT }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:COS_SECRET_ID) -or [string]::IsNullOrWhiteSpace($env:COS_SECRET_KEY)) {
+            Write-Host "::warning::COS_SECRET_ID / COS_SECRET_KEY not configured; skipping per-runner COS upload."
+            exit 0
+          }
+          if ($env:INPUT_RELEASE_TAG -eq "agent-installers-test" -or ([string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG) -and $env:REF_NAME -eq "test")) {
+            $CosPrefix = "workshop-test-agent-installers"
+          } else {
+            $CosPrefix = "workshop-agent-installers"
+          }
+          python scripts/upload_cos_installers.py `
+            --single-file "artifacts\windows_x64\AcquisitionAgent-Windows-x64-Setup.exe" `
+            --object-key "$CosPrefix/AcquisitionAgent-Windows-x64-Setup.exe" `
+            --part-size-mb 2 `
+            --part-workers 4 `
+            --max-attempts 12 `
+            --connect-timeout 8 `
+            --part-max-time 15 `
+            --speed-time 6
       - uses: actions/upload-artifact@v4
         with:
           name: installer-windows_x64
@@ -180,134 +243,30 @@ jobs:
           retention-days: 90
           path: bundle/*
       - name: Upload installers and manifest to Tencent COS
-        timeout-minutes: 10
+        timeout-minutes: 12
         env:
           COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
           COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
           COS_BUCKET: ${{ secrets.COS_BUCKET }}
           COS_REGION: ${{ secrets.COS_REGION }}
+          COS_ENDPOINT: ${{ secrets.COS_ENDPOINT }}
         run: |
           if [ -z "${COS_SECRET_ID}" ] || [ -z "${COS_SECRET_KEY}" ]; then
             echo "::warning::COS_SECRET_ID / COS_SECRET_KEY not configured; skipping Tencent COS upload."
             exit 0
           fi
-          python3 - <<'PY'
-          import hashlib
-          import hmac
-          import json
-          import os
-          import subprocess
-          import time
-          from pathlib import Path
-          from urllib.parse import quote
-
-          secret_id = os.environ["COS_SECRET_ID"].strip()
-          secret_key = os.environ["COS_SECRET_KEY"].strip()
-          manifest_path = Path("bundle/manifest.json")
-          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-          bucket = (os.environ.get("COS_BUCKET") or "").strip() or manifest.get("cos_bucket") or "huokekongjian-lite-1303033034"
-          region = (os.environ.get("COS_REGION") or "").strip() or manifest.get("cos_region") or "ap-beijing"
-          prefix = (manifest.get("cos_prefix") or "workshop-agent-installers").strip("/")
-          host = f"{bucket}.cos.{region}.myqcloud.com"
-
-          def presign(method: str, key: str, *, expires_in: int = 600, sign_headers: dict[str, str] | None = None) -> str:
-              uri = "/" + quote(key.lstrip("/"), safe="/")
-              now_ts = int(time.time())
-              kt = f"{now_ts - 60};{now_ts + expires_in}"
-              sign_key = hmac.new(secret_key.encode("utf-8"), kt.encode("utf-8"), hashlib.sha1).hexdigest()
-              hdrs = {"host": host}
-              if sign_headers:
-                  for hk, hv in sign_headers.items():
-                      hdrs[hk.lower().strip()] = str(hv).strip()
-              hdr_keys = sorted(hdrs.keys())
-              hdr_list = ";".join(hdr_keys)
-              http_hdrs = "&".join(f"{quote(k, safe='')}={quote(hdrs[k], safe='')}" for k in hdr_keys)
-              http_str = f"{method.lower()}\n{uri}\n\n{http_hdrs}\n"
-              sts = f"sha1\n{kt}\n{hashlib.sha1(http_str.encode('utf-8')).hexdigest()}\n"
-              sig = hmac.new(sign_key.encode("utf-8"), sts.encode("utf-8"), hashlib.sha1).hexdigest()
-              qs = (
-                  f"q-sign-algorithm=sha1"
-                  f"&q-ak={quote(secret_id, safe='')}"
-                  f"&q-sign-time={quote(kt, safe='')}"
-                  f"&q-key-time={quote(kt, safe='')}"
-                  f"&q-header-list={quote(hdr_list, safe='')}"
-                  f"&q-url-param-list="
-                  f"&q-signature={sig}"
-              )
-              return f"https://{host}{uri}?{qs}"
-
-          def head_size(key: str) -> int:
-              url = presign("HEAD", key, expires_in=120)
-              res = subprocess.run(
-                  ["curl", "-sS", "-I", "--http1.1", "--connect-timeout", "15", "--max-time", "30", url],
-                  capture_output=True,
-                  text=True,
-              )
-              if res.returncode != 0:
-                  raise RuntimeError(f"HEAD failed rc={res.returncode}: {res.stderr.strip()}")
-              for line in res.stdout.splitlines():
-                  if line.lower().startswith("content-length:"):
-                      return int(line.split(":", 1)[1].strip())
-              return -1
-
-          def upload_with_retry(local_path: Path, key: str, content_type: str) -> None:
-              local_size = local_path.stat().st_size
-              last_err = None
-              for attempt in range(1, 5):
-                  started = time.monotonic()
-                  put_url = presign(
-                      "PUT",
-                      key,
-                      expires_in=600,
-                      sign_headers={"content-length": str(local_size), "content-type": content_type},
-                  )
-                  cmd = [
-                      "curl", "-sS", "--http1.1",
-                      "--connect-timeout", "20",
-                      "--max-time", "180",
-                      "--speed-limit", "8192",
-                      "--speed-time", "30",
-                      "-X", "PUT",
-                      "-H", f"Content-Type: {content_type}",
-                      "-H", f"Content-Length: {local_size}",
-                      "--data-binary", f"@{local_path}",
-                      "-o", "/tmp/cos_put_resp.txt",
-                      "-w", "%{http_code} %{speed_upload} %{time_total}",
-                      put_url,
-                  ]
-                  res = subprocess.run(cmd, capture_output=True, text=True)
-                  elapsed = time.monotonic() - started
-                  out_parts = (res.stdout or "").strip().split()
-                  http_code = out_parts[0] if out_parts else "000"
-                  speed = out_parts[1] if len(out_parts) > 1 else "0"
-                  if res.returncode == 0 and http_code in ("200", "201", "204"):
-                      remote_size = head_size(key)
-                      if remote_size != local_size:
-                          last_err = f"size mismatch for {key}: local={local_size} remote={remote_size}"
-                      else:
-                          print(f"Uploaded {key} ({local_size} bytes in {elapsed:.1f}s, speed={float(speed)/1024:.1f} KB/s)", flush=True)
-                          return
-                  else:
-                      resp_body = Path("/tmp/cos_put_resp.txt").read_text(encoding="utf-8", errors="replace")[:300] if Path("/tmp/cos_put_resp.txt").is_file() else ""
-                      last_err = f"rc={res.returncode} http={http_code} stderr={res.stderr.strip()[:200]} body={resp_body}"
-                  print(f"Upload attempt {attempt} failed for {key} ({elapsed:.1f}s): {last_err}", flush=True)
-                  if attempt < 4:
-                      time.sleep(attempt * 5)
-              raise SystemExit(f"Failed to upload {key} to COS: {last_err}")
-
-          # Upload binary installers first so manifest.json only points to already-present COS objects.
-          for os_key, item in sorted((manifest.get("installers") or {}).items()):
-              filename = item["filename"]
-              local_file = Path("bundle") / filename
-              if not local_file.is_file():
-                  raise SystemExit(f"Missing installer artifact in bundle: {local_file}")
-              obj_key = item.get("cos_object_key") or f"{prefix}/{filename}"
-              ct = "application/vnd.microsoft.portable-executable" if filename.endswith(".exe") else "application/octet-stream"
-              upload_with_retry(local_file, obj_key, ct)
-
-          upload_with_retry(manifest_path, f"{prefix}/manifest.json", "application/json; charset=utf-8")
-          print(f"COS sync complete: bucket={bucket} region={region} prefix={prefix} source_hash={manifest.get('source_hash')}", flush=True)
-          PY
+          python3 scripts/upload_cos_installers.py \
+            --bundle-dir bundle \
+            --manifest bundle/manifest.json \
+            --verify-existing-binaries \
+            --file-workers 3 \
+            --part-workers 4 \
+            --part-size-mb 2 \
+            --max-attempts 12 \
+            --connect-timeout 8 \
+            --part-max-time 15 \
+            --speed-time 6 \
+            --cleanup-stale-uploads-hours 1
       - name: Publish installers to rolling GitHub Release
         continue-on-error: true
         env:

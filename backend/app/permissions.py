@@ -22,6 +22,7 @@ FEATURES = {
     'help': ('使用说明', '内容基础'),
     'crm-customers': ('客户档案与跟进', '客户关系管理'),
     'crm-overview': ('客户看板', '客户关系管理'),
+    'crm-analytics': ('经营看板', '客户关系管理'),
     'crm-wechat-sync': ('微信与WorkBuddy同步', '客户关系管理'),
     'crm-resources': ('客户常用资料', '客户关系管理'),
 }
@@ -52,6 +53,7 @@ _FEATURE_BY_OPS_RESOURCE = {
 _FEATURE_BY_CRM_RESOURCE = {
     'meta': 'crm-overview',
     'overview': 'crm-overview',
+    'analytics': 'crm-analytics',
     'reminders': 'crm-overview',
     'bot': 'crm-overview',
     'customers': 'crm-customers',
@@ -95,6 +97,7 @@ _SHARED_ROUTES = {
     '/api/leads/ai-review': ('materials', 'writers'),
     '/api/materials/{key}/leads': ('materials', 'drafts'),
     '/api/materials/{key}/cover': ('materials', 'drafts', 'assets'),
+    '/api/materials/{key}/source-preview': ('materials', 'drafts', 'assets'),
     '/api/leads/{key}/topic-keywords': ('materials', 'drafts'),
     '/api/knowledge/images': ('knowledge', 'assets'),
     '/api/knowledge/images/{image_id}/file': ('knowledge', 'assets'),
@@ -110,7 +113,8 @@ _SHARED_ROUTES = {
     '/api/writing/style-dna/analyze': ('writers',),
     '/api/writing/style-packs/custom': ('writers', 'drafts', 'materials'),
     '/api/writing/style-packs/custom/{pack_id}': ('writers',),
-    '/api/crm/meta': ('crm-overview', 'crm-customers', 'crm-wechat-sync', 'crm-resources'),
+    '/api/crm/meta': ('crm-overview', 'crm-analytics', 'crm-customers', 'crm-wechat-sync', 'crm-resources'),
+    '/api/crm/analytics': ('crm-analytics', 'crm-overview'),
     '/api/crm/files/{file_id}': ('crm-customers', 'knowledge', 'crm-resources'),
     '/api/crm/wechat-sync/config': ('crm-wechat-sync', 'crm-customers', 'knowledge'),
     '/api/crm/wechat-sync/local-host/status': ('crm-wechat-sync', 'crm-customers', 'knowledge'),

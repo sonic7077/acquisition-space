@@ -701,7 +701,7 @@ class TransportRouter:
             return True
         if node.status != "online" or not node.last_heartbeat_at:
             return False
-        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat()
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat()
         return node.last_heartbeat_at >= cutoff
 
     def _is_node_ready(self, node: ExecutorNode | None) -> bool:

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -40,7 +41,66 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.8.0"
+AGENT_VERSION = "3.9.0"
+
+_VCAT_READONLY_TOOL_PREFIXES = (
+    "vcat_list_",
+    "vcat_get_",
+    "vcat_search_",
+    "vcat_query_",
+    "vcat_check_",
+)
+
+
+def _is_vcat_write_tool(tool_name: str) -> bool:
+    name = (tool_name or "").strip().lower()
+    if not name:
+        return False
+    return not any(name.startswith(p) for p in _VCAT_READONLY_TOOL_PREFIXES)
+
+
+@contextmanager
+def _shared_vcat_write_lock(lock_path: Path | None):
+    """Cross-process exclusive file lock to serialize write operations against local Xiaovmao MCP."""
+    if lock_path is None:
+        yield
+        return
+    lp = Path(lock_path).expanduser()
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lp, "a+", encoding="utf-8")
+    try:
+        if os.name == "nt":
+            import msvcrt  # type: ignore
+
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if os.name == "nt":
+                import msvcrt  # type: ignore
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            fh.close()
+        except Exception:
+            pass
 
 _EMBEDDED_WORKBUDDY_BRIDGE_B64: str = ""  # __EMBED_WORKBUDDY_BRIDGE__
 _EMBEDDED_SKILL_RUNTIME_B64: str = ""  # __EMBED_SKILL_RUNTIME__
@@ -70,37 +130,78 @@ def _ensure_pillow_available() -> bool:
     return False
 
 
+_SKILL_RUNTIME_REQUIRED_ATTRS = ("PluginManager", "LocalAssetRegistry", "SkillRunner")
+_SKILL_RUNTIME_LOAD_ERROR: str = ""
+
+
+def _is_valid_skill_runtime(mod: Any) -> bool:
+    return mod is not None and all(hasattr(mod, attr) for attr in _SKILL_RUNTIME_REQUIRED_ATTRS)
+
+
+def _restore_sys_module(name: str, prev_mod: Any) -> None:
+    if prev_mod is not None:
+        sys.modules[name] = prev_mod
+    else:
+        sys.modules.pop(name, None)
+
+
 def _load_skill_runtime() -> Any | None:
-    """Load skill_runtime from embedded hot-upgrade payload (highest priority), bundle, or sibling file."""
+    """Load skill_runtime from embedded hot-upgrade payload (highest priority), bundle, or sibling file.
+
+    Always restores `sys.modules['skill_runtime']` on failure so a half-executed module can never
+    poison subsequent fallback imports and crash runner initialization with AttributeError.
+    """
+    global _SKILL_RUNTIME_LOAD_ERROR
+    _SKILL_RUNTIME_LOAD_ERROR = ""
+
     if _EMBEDDED_SKILL_RUNTIME_B64:
+        _prev = sys.modules.get("skill_runtime")
         try:
             _src = base64.b64decode(_EMBEDDED_SKILL_RUNTIME_B64.encode("ascii")).decode("utf-8")
             _mod = types.ModuleType("skill_runtime")
             _mod.__file__ = str(Path(__file__).resolve().parent / "skill_runtime.py")
             sys.modules["skill_runtime"] = _mod
             exec(compile(_src, "<embedded:skill_runtime.py>", "exec"), _mod.__dict__)
+            if not _is_valid_skill_runtime(_mod):
+                raise RuntimeError("embedded skill_runtime 缺少 PluginManager/LocalAssetRegistry/SkillRunner")
             return _mod
-        except Exception:
-            pass
+        except Exception as _exc:
+            _SKILL_RUNTIME_LOAD_ERROR = f"embedded: {_exc!r}"
+            _restore_sys_module("skill_runtime", _prev if _is_valid_skill_runtime(_prev) else None)
+
+    if "skill_runtime" in sys.modules and not _is_valid_skill_runtime(sys.modules.get("skill_runtime")):
+        sys.modules.pop("skill_runtime", None)
+
     try:
         import skill_runtime as _sr  # type: ignore
-        return _sr
+
+        if _is_valid_skill_runtime(_sr):
+            return _sr
     except Exception:
         pass
     try:
         from . import skill_runtime as _sr  # type: ignore
-        return _sr
+
+        if _is_valid_skill_runtime(_sr):
+            return _sr
     except Exception:
         pass
     try:
         _sibling = Path(__file__).resolve().parent / "skill_runtime.py"
         if _sibling.is_file():
-            _spec = importlib.util.spec_from_file_location("skill_runtime", str(_sibling))
-            if _spec is not None and _spec.loader is not None:
-                _mod = importlib.util.module_from_spec(_spec)
-                sys.modules["skill_runtime"] = _mod
-                _spec.loader.exec_module(_mod)
-                return _mod
+            _prev = sys.modules.get("skill_runtime")
+            try:
+                _spec = importlib.util.spec_from_file_location("skill_runtime", str(_sibling))
+                if _spec is not None and _spec.loader is not None:
+                    _mod = importlib.util.module_from_spec(_spec)
+                    sys.modules["skill_runtime"] = _mod
+                    _spec.loader.exec_module(_mod)
+                    if not _is_valid_skill_runtime(_mod):
+                        raise RuntimeError("sibling skill_runtime 缺少核心类")
+                    return _mod
+            except Exception as _exc:
+                _SKILL_RUNTIME_LOAD_ERROR = _SKILL_RUNTIME_LOAD_ERROR or f"sibling: {_exc!r}"
+                _restore_sys_module("skill_runtime", _prev if _is_valid_skill_runtime(_prev) else None)
     except Exception:
         pass
     return None
@@ -130,15 +231,20 @@ def _load_workbuddy_bridge() -> Any | None:
     try:
         _sibling = Path(__file__).resolve().parent / "workbuddy_bridge.py"
         if _sibling.is_file():
-            _spec = importlib.util.spec_from_file_location("workbuddy_bridge", str(_sibling))
-            if _spec is not None and _spec.loader is not None:
-                _mod = importlib.util.module_from_spec(_spec)
-                sys.modules["workbuddy_bridge"] = _mod
-                _spec.loader.exec_module(_mod)
-                return _mod
+            _prev = sys.modules.get("workbuddy_bridge")
+            try:
+                _spec = importlib.util.spec_from_file_location("workbuddy_bridge", str(_sibling))
+                if _spec is not None and _spec.loader is not None:
+                    _mod = importlib.util.module_from_spec(_spec)
+                    sys.modules["workbuddy_bridge"] = _mod
+                    _spec.loader.exec_module(_mod)
+                    return _mod
+            except Exception:
+                _restore_sys_module("workbuddy_bridge", _prev)
     except Exception:
         pass
     if _EMBEDDED_WORKBUDDY_BRIDGE_B64:
+        _prev = sys.modules.get("workbuddy_bridge")
         try:
             _src = base64.b64decode(_EMBEDDED_WORKBUDDY_BRIDGE_B64.encode("ascii")).decode("utf-8")
             _mod = types.ModuleType("workbuddy_bridge")
@@ -147,11 +253,104 @@ def _load_workbuddy_bridge() -> Any | None:
             exec(compile(_src, "<embedded:workbuddy_bridge.py>", "exec"), _mod.__dict__)
             return _mod
         except Exception:
-            sys.modules.pop("workbuddy_bridge", None)
+            _restore_sys_module("workbuddy_bridge", _prev)
     return None
 
 
 workbuddy_bridge: Any | None = _load_workbuddy_bridge()
+
+
+def _validate_upgrade_script_compatibility(new_code: bytes) -> None:
+    """Preflight-check a candidate hot-upgrade `vcat_agent.py` BEFORE writing it to disk.
+
+    Verifies:
+    1. UTF-8 decoding and Python syntax compilation of `vcat_agent.py`.
+    2. Top-level imports required by `vcat_agent.py` exist in the current Python / frozen shell.
+    3. Any embedded `_EMBEDDED_SKILL_RUNTIME_B64` compiles and executes cleanly in an isolated
+       namespace AND exposes PluginManager/LocalAssetRegistry/SkillRunner (never poisons sys.modules).
+    4. Any embedded `_EMBEDDED_WORKBUDDY_BRIDGE_B64` compiles cleanly.
+    """
+    import ast
+
+    try:
+        src = new_code.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"升级包编码异常，已中止热升级: {exc}") from exc
+
+    try:
+        compile(src, "vcat_agent.py", "exec")
+    except SyntaxError as exc:
+        raise ValueError(f"升级包语法校验失败，已中止热升级: {exc}") from exc
+
+    _ignored_top = {
+        "__future__",
+        "vcat_agent",
+        "skill_runtime",
+        "workbuddy_bridge",
+        "shell_supervisor",
+        "msvcrt",
+        "winreg",
+        "fcntl",
+    }
+    try:
+        tree = ast.parse(src, filename="vcat_agent.py")
+    except SyntaxError as exc:
+        raise ValueError(f"升级包 AST 解析失败，已中止热升级: {exc}") from exc
+
+    missing_mods: list[str] = []
+    for node in tree.body:
+        mod_names: list[str] = []
+        if isinstance(node, ast.Import):
+            mod_names = [a.name for a in node.names if a.name]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            mod_names = [node.module]
+        for mname in mod_names:
+            root_mod = mname.split(".", 1)[0]
+            if root_mod in _ignored_top or mname in sys.modules or root_mod in sys.builtin_module_names:
+                continue
+            try:
+                if importlib.util.find_spec(mname) is None and importlib.util.find_spec(root_mod) is None:
+                    missing_mods.append(mname)
+            except Exception:
+                missing_mods.append(mname)
+    if missing_mods:
+        raise ValueError(
+            f"当前客户端外壳缺少依赖模块 ({', '.join(sorted(set(missing_mods)))})，已中止热升级以避免启动失败，请点击网页「下载 / 重装」安装最新客户端"
+        )
+
+    m_sr = re.search(
+        r'^_EMBEDDED_SKILL_RUNTIME_B64(?:\s*:\s*str)?\s*=\s*"([^"]+)"',
+        src,
+        re.M,
+    )
+    if m_sr:
+        probe_name = f"_vcat_upgrade_probe_sr_{secrets.token_hex(4)}"
+        try:
+            sr_src = base64.b64decode(m_sr.group(1).encode("ascii")).decode("utf-8")
+            probe_mod = types.ModuleType(probe_name)
+            probe_mod.__file__ = "<upgrade-preflight:skill_runtime.py>"
+            sys.modules[probe_name] = probe_mod
+            exec(compile(sr_src, "<upgrade-preflight:skill_runtime.py>", "exec"), probe_mod.__dict__)
+            if not _is_valid_skill_runtime(probe_mod):
+                raise RuntimeError("内嵌 skill_runtime 缺少核心类 (PluginManager/LocalAssetRegistry/SkillRunner)")
+        except Exception as exc:
+            raise ValueError(
+                f"当前客户端外壳与新版 skill_runtime 不兼容 ({exc!r})，已中止热升级以避免启动崩溃，请点击网页「下载 / 重装」安装最新客户端"
+            ) from exc
+        finally:
+            sys.modules.pop(probe_name, None)
+
+    m_wb = re.search(
+        r'^_EMBEDDED_WORKBUDDY_BRIDGE_B64(?:\s*:\s*str)?\s*=\s*"([^"]+)"',
+        src,
+        re.M,
+    )
+    if m_wb:
+        try:
+            wb_src = base64.b64decode(m_wb.group(1).encode("ascii")).decode("utf-8")
+            compile(wb_src, "<upgrade-preflight:workbuddy_bridge.py>", "exec")
+        except Exception as exc:
+            raise ValueError(f"新版内嵌 workbuddy_bridge 校验失败 ({exc!r})，已中止热升级") from exc
 
 
 def _raise_for_status(resp: Any) -> Any:
@@ -1835,6 +2034,7 @@ class VcatAgentRunner:
         node_secret: str = "",
         node_id: str = "",
         node_name: str = "",
+        owner_user_id: str = "",
         machine_id: str | None = None,
         explicit_node_name: bool = False,
         local_port: int = 18899,
@@ -1847,6 +2047,8 @@ class VcatAgentRunner:
         vcat_home: Path | None = None,
         vcat_inspector: Any = None,
         vcat_launcher: Any = None,
+        write_lock_path: Path | None = None,
+        shell_upgrade_callback: Any = None,
     ) -> None:
         self.server_url = (server_url or "").strip().rstrip("/")
         self.mcp_url = mcp_url
@@ -1862,6 +2064,16 @@ class VcatAgentRunner:
         self.local_port = int(local_port)
         self.node_secret = node_secret
         self.node_id = node_id
+        self.owner_user_id = (owner_user_id or "").strip()
+        self.last_expected_agent_version: str | None = None
+        self.last_expected_package_sha256: str | None = None
+        env_wlock = (os.environ.get("VCAT_WRITE_LOCK_PATH") or "").strip()
+        self.write_lock_path: Path | None = (
+            Path(write_lock_path).expanduser()
+            if write_lock_path is not None
+            else (Path(env_wlock).expanduser() if env_wlock else None)
+        )
+        self._shell_upgrade_callback = shell_upgrade_callback
         explicit_mid = (machine_id or os.environ.get("VCAT_MACHINE_ID") or "").strip()
         self.machine_id = explicit_mid[:128] if explicit_mid else resolve_machine_id(self.state_dir)
         self.min_interval_sec = max(0.0, float(min_interval_sec))
@@ -1877,6 +2089,12 @@ class VcatAgentRunner:
         self._throttled_gate = _PriorityMcpGate()
         self._mcp_pool: httpx.Client | None = None
         self._mcp_pool_lock = threading.Lock()
+        self._server_pool: httpx.Client | None = None
+        self._server_pool_base_url: str = ""
+        self._server_pool_lock = threading.Lock()
+        self._active_skill_jobs: int = 0
+        self._active_skill_jobs_lock = threading.Lock()
+        self._last_heartbeat_mono: float = 0.0
         self._server_client = server_http_client
         self._mcp_client = mcp_http_client
         self._vcat_home = vcat_home
@@ -1910,13 +2128,19 @@ class VcatAgentRunner:
         self._last_account_snapshot_sent_ts: float = 0.0
         self._last_account_snapshot_hash: str = ""
         self._account_snapshot_dirty: bool = True
-        self.plugin_manager = _skill_runtime.PluginManager(self.state_dir) if _skill_runtime else None
-        self.local_assets = _skill_runtime.LocalAssetRegistry(self.state_dir) if _skill_runtime else None
+        _sr_valid = _is_valid_skill_runtime(_skill_runtime)
+        self.plugin_manager = _skill_runtime.PluginManager(self.state_dir) if _sr_valid else None
+        self.local_assets = _skill_runtime.LocalAssetRegistry(self.state_dir) if _sr_valid else None
         self.skill_runner = (
             _skill_runtime.SkillRunner(self.state_dir, self.plugin_manager, self.local_assets)
-            if (_skill_runtime and self.plugin_manager and self.local_assets)
+            if (_sr_valid and self.plugin_manager and self.local_assets)
             else None
         )
+        if not _sr_valid and _SKILL_RUNTIME_LOAD_ERROR:
+            logging.getLogger("vcat_agent").warning(
+                "skill_runtime 未能完整加载，已降级禁用本机工坊能力: %s",
+                _SKILL_RUNTIME_LOAD_ERROR,
+            )
         self._cached_host_caps: dict[str, Any] = {}
         self._cached_host_caps_ts: float = 0.0
 
@@ -1929,6 +2153,8 @@ class VcatAgentRunner:
         if not self.node_secret and saved:
             self.node_secret = saved.get("node_secret", "")
             self.node_id = saved.get("node_id", "")
+        if not self.owner_user_id and saved:
+            self.owner_user_id = str(saved.get("owner_user_id") or "").strip()
 
         saved_name = str(saved.get("node_name") or "").strip()
         saved_configured = str(saved.get("configured_node_name") or "").strip()
@@ -1944,22 +2170,45 @@ class VcatAgentRunner:
     def _save_credentials(self) -> None:
         if not self.node_id and not self.node_secret:
             return
+        payload: dict[str, Any] = {
+            "node_id": self.node_id,
+            "node_secret": self.node_secret,
+            "node_name": self.node_name,
+            "configured_node_name": self.configured_node_name,
+        }
+        if self.owner_user_id:
+            payload["owner_user_id"] = self.owner_user_id
         self.creds_path.write_text(
-            json.dumps(
-                {
-                    "node_id": self.node_id,
-                    "node_secret": self.node_secret,
-                    "node_name": self.node_name,
-                    "configured_node_name": self.configured_node_name,
-                },
-                ensure_ascii=False,
-            ),
+            json.dumps(payload, ensure_ascii=False),
             encoding="utf-8",
         )
         os.chmod(self.creds_path, 0o600)
 
     def _srv_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.node_secret}"}
+
+    def _get_server_pool(self) -> httpx.Client:
+        base = (self.server_url or "").strip().rstrip("/")
+        if self._server_pool is not None and self._server_pool_base_url == base:
+            return self._server_pool
+        with self._server_pool_lock:
+            if self._server_pool is not None and self._server_pool_base_url == base:
+                return self._server_pool
+            if self._server_pool is not None:
+                try:
+                    self._server_pool.close()
+                except Exception:
+                    pass
+                self._server_pool = None
+            self._server_pool = httpx.Client(
+                base_url=base,
+                timeout=30.0,
+                follow_redirects=False,
+                trust_env=False,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            )
+            self._server_pool_base_url = base
+            return self._server_pool
 
     def _get_server(
         self,
@@ -1970,8 +2219,8 @@ class VcatAgentRunner:
     ) -> httpx.Response:
         if self._server_client is not None:
             return self._server_client.get(path, headers=self._srv_headers(), params=params)
-        with httpx.Client(base_url=self.server_url, timeout=timeout, follow_redirects=False, trust_env=False) as c:
-            return c.get(path, headers=self._srv_headers(), params=params)
+        pool = self._get_server_pool()
+        return pool.get(path, headers=self._srv_headers(), params=params, timeout=timeout)
 
     def _post_server(
         self,
@@ -1983,8 +2232,8 @@ class VcatAgentRunner:
     ) -> httpx.Response:
         if self._server_client is not None:
             return self._server_client.post(path, headers=self._srv_headers(), json=json_body, params=params)
-        with httpx.Client(base_url=self.server_url, timeout=timeout, follow_redirects=False, trust_env=False) as c:
-            return c.post(path, headers=self._srv_headers(), json=json_body, params=params)
+        pool = self._get_server_pool()
+        return pool.post(path, headers=self._srv_headers(), json=json_body, params=params, timeout=timeout)
 
     def _report_progress(
         self,
@@ -1996,6 +2245,7 @@ class VcatAgentRunner:
         downloaded_bytes: int = 0,
         total_bytes: int = 0,
         extend_lease_sec: int = 300,
+        eta_seconds: int | None = None,
     ) -> None:
         if callable(self._on_tick):
             try:
@@ -2014,6 +2264,13 @@ class VcatAgentRunner:
             }
             if percent is not None:
                 body["percent"] = max(0, min(100, int(percent)))
+            eff_eta = eta_seconds
+            if eff_eta is None and message:
+                m_eta = re.search(r"预计剩余\s*(\d+)\s*s", str(message))
+                if m_eta:
+                    eff_eta = int(m_eta.group(1))
+            if eff_eta is not None and eff_eta >= 0:
+                body["eta_seconds"] = min(86400, int(eff_eta))
             self._post_server(
                 f"/internal/agents/commands/{action_id}/progress",
                 body,
@@ -2138,27 +2395,162 @@ class VcatAgentRunner:
             cancelled = self.skill_runner.cancel_job(str(raw_args.get("job_id") or "").strip())
             return {"cancelled": cancelled}
         if tool_name == "skill_plan_run":
-            resolved_args = self._resolve_media_for_mcp(action_id, raw_args, cmd.get("media_refs") or [])
-            job_id = str(resolved_args.get("job_id") or action_id)
-            plan = resolved_args.get("plan") or {}
-            ensure_packs = resolved_args.get("ensure_packs") or []
-            res = self.skill_runner.run_plan(
-                job_id=job_id,
-                plan=plan,
-                ensure_packs=ensure_packs,
-                download_pack_fn=self._download_pack_from_server,
-                progress_cb=lambda stage, pct, detail: self._report_progress(
+            with self._active_skill_jobs_lock:
+                self._active_skill_jobs += 1
+            stop_keepalive = threading.Event()
+            last_prog_lock = threading.Lock()
+            last_prog_state: dict[str, Any] = {
+                "stage": "rendering",
+                "pct": 10,
+                "detail": "本机正在执行渲染任务…",
+                "ts": time.monotonic(),
+            }
+
+            def _wrapped_progress(stage: str, pct: int, detail: str) -> None:
+                with last_prog_lock:
+                    last_prog_state["stage"] = stage
+                    last_prog_state["pct"] = pct
+                    last_prog_state["detail"] = detail
+                    last_prog_state["ts"] = time.monotonic()
+                self._report_progress(
                     action_id,
                     stage,
                     message=detail,
                     percent=pct,
                     extend_lease_sec=600,
-                ),
+                )
+
+            def _keep_workshop_alive() -> None:
+                while not stop_keepalive.wait(20.0):
+                    with last_prog_lock:
+                        stale = (time.monotonic() - float(last_prog_state["ts"])) >= 18.0
+                        cur_stage = str(last_prog_state["stage"])
+                        cur_pct = int(last_prog_state["pct"])
+                        cur_detail = str(last_prog_state["detail"])
+                    if stale:
+                        self._report_progress(
+                            action_id,
+                            cur_stage,
+                            message=cur_detail,
+                            percent=cur_pct,
+                            extend_lease_sec=600,
+                        )
+                        with last_prog_lock:
+                            last_prog_state["ts"] = time.monotonic()
+                    self.wake_heartbeat()
+
+            keepalive_t = threading.Thread(
+                target=_keep_workshop_alive,
+                daemon=True,
+                name=f"skill-keepalive-{action_id[:12]}",
             )
-            if res.get("installed_packs"):
-                self.wake_heartbeat()
-            return res
+            keepalive_t.start()
+            try:
+                resolved_args = self._resolve_media_for_mcp(action_id, raw_args, cmd.get("media_refs") or [])
+                job_id = str(resolved_args.get("job_id") or action_id)
+                plan = resolved_args.get("plan") or {}
+                ensure_packs = resolved_args.get("ensure_packs") or []
+                res = self.skill_runner.run_plan(
+                    job_id=job_id,
+                    plan=plan,
+                    ensure_packs=ensure_packs,
+                    download_pack_fn=self._download_pack_from_server,
+                    progress_cb=_wrapped_progress,
+                )
+                cloud_upload = raw_args.get("cloud_upload")
+                if isinstance(cloud_upload, dict) and cloud_upload.get("enabled"):
+                    res["cloud_uploads"] = self._upload_workshop_artifacts(action_id, res, cloud_upload)
+                if res.get("installed_packs"):
+                    self.wake_heartbeat()
+                return res
+            finally:
+                stop_keepalive.set()
+                keepalive_t.join(timeout=1.5)
+                with self._active_skill_jobs_lock:
+                    self._active_skill_jobs = max(0, self._active_skill_jobs - 1)
         raise RuntimeError(f"未识别的本机工坊工具: {tool_name}")
+
+    def _upload_workshop_artifacts(
+        self,
+        action_id: str,
+        run_result: dict[str, Any],
+        cloud_upload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Upload locally rendered workshop/timeline outputs to server or presigned COS URLs."""
+        targets = cloud_upload.get("targets") if isinstance(cloud_upload.get("targets"), dict) else {}
+        if not targets:
+            return {}
+        outputs = run_result.get("outputs") if isinstance(run_result.get("outputs"), list) else []
+        by_role: dict[str, dict[str, Any]] = {}
+        for out in outputs:
+            if not isinstance(out, dict):
+                continue
+            role = str(out.get("role") or "").strip()
+            if role:
+                by_role[role] = out
+            elif out.get("modality") == "video" and "video" not in by_role:
+                by_role["video"] = out
+
+        uploaded: dict[str, Any] = {}
+        upload_started = time.monotonic()
+        for role, spec in targets.items():
+            if not isinstance(spec, dict):
+                continue
+            entry = by_role.get(role)
+            if not entry:
+                continue
+            fpath = Path(str(entry.get("local_path") or ""))
+            if not fpath.is_file():
+                continue
+            ctype = str(spec.get("content_type") or entry.get("mime_type") or "application/octet-stream")
+            file_size = fpath.stat().st_size
+            self._report_progress(
+                action_id,
+                "uploading",
+                message=f"正在回传成片素材 ({role}, {file_size / (1024 * 1024):.1f} MB)...",
+                percent=97,
+                extend_lease_sec=600,
+            )
+            server_path = str(spec.get("server_path") or "").strip()
+            put_url = str(spec.get("put_url") or "").strip()
+            if server_path.startswith("/internal/agents/"):
+                url = server_path if self._server_client is not None else f"{self.server_url}{server_path}"
+                headers = {
+                    **self._auth_headers(),
+                    "Content-Type": ctype,
+                    "X-Action-Id": action_id,
+                    "X-File-Sha256": _skill_runtime._sha256_file(fpath),
+                }
+                if self._server_client is not None:
+                    resp = self._server_client.put(url, content=fpath.read_bytes(), headers=headers, timeout=300.0)
+                else:
+                    with httpx.Client(timeout=httpx.Timeout(connect=15.0, read=300.0, write=300.0, pool=15.0)) as hc:
+                        with fpath.open("rb") as fh:
+                            resp = hc.put(url, content=fh, headers=headers)
+                _raise_for_status(resp)
+                payload = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+                uploaded[role] = {
+                    "ok": True,
+                    "mode": "server",
+                    "size_bytes": file_size,
+                    "response": payload,
+                }
+            elif put_url.startswith(("http://", "https://")):
+                extra_headers = dict(spec.get("headers") or {})
+                extra_headers.setdefault("Content-Type", ctype)
+                with httpx.Client(timeout=httpx.Timeout(connect=15.0, read=300.0, write=300.0, pool=15.0)) as hc:
+                    with fpath.open("rb") as fh:
+                        resp = hc.put(put_url, content=fh, headers=extra_headers)
+                _raise_for_status(resp)
+                uploaded[role] = {
+                    "ok": True,
+                    "mode": "cos_presigned",
+                    "object_key": str(spec.get("object_key") or ""),
+                    "size_bytes": file_size,
+                }
+        if isinstance(run_result.get("metrics"), dict):
+            run_result["metrics"]["upload_elapsed_sec"] = round(time.monotonic() - upload_started, 2)
+        return uploaded
 
     @property
     def is_paired(self) -> bool:
@@ -2206,6 +2598,12 @@ class VcatAgentRunner:
             self.node_secret = data["node_secret"]
             self.node_name = str(data.get("node_name") or node_name).strip()
             self.configured_node_name = str(node_name or self.node_name).strip()
+            if data.get("owner_user_id"):
+                self.owner_user_id = str(data.get("owner_user_id") or "").strip()
+            if data.get("expected_agent_version"):
+                self.last_expected_agent_version = str(data.get("expected_agent_version") or "").strip() or None
+            if data.get("package_sha256"):
+                self.last_expected_package_sha256 = str(data.get("package_sha256") or "").strip().lower() or None
             self._pending_name_sync = False
             self.credentials_invalid = False
             self._save_credentials()
@@ -2302,6 +2700,14 @@ class VcatAgentRunner:
                 except Exception:
                     pass
                 self._mcp_pool = None
+        with self._server_pool_lock:
+            if self._server_pool is not None:
+                try:
+                    self._server_pool.close()
+                except Exception:
+                    pass
+                self._server_pool = None
+                self._server_pool_base_url = ""
 
     def _mcp_post(self, payload: dict[str, Any], notification: bool = False, timeout: float = 30.0) -> dict[str, Any]:
         headers = {
@@ -2353,32 +2759,34 @@ class VcatAgentRunner:
             return self._mcp_session_id
 
     def _call_mcp_tool(self, tool_name: str, args: dict[str, Any], *, timeout: float) -> dict[str, Any]:
-        self._ensure_mcp_session(force_reinit=False)
-        for attempt in range(2):
-            req_id = self._next_req_id()
-            try:
-                return self._mcp_post(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "method": "tools/call",
-                        "params": {"name": tool_name, "arguments": args},
-                    },
-                    timeout=timeout,
-                )
-            except httpx.HTTPStatusError as exc:
-                if attempt == 0 and exc.response.status_code in (400, 404):
-                    self._ensure_mcp_session(force_reinit=True)
-                    continue
-                raise
-            except (httpx.ConnectError, httpx.RemoteProtocolError):
-                if attempt == 0:
-                    self._ensure_mcp_session(force_reinit=True)
-                    continue
-                raise
-        raise RuntimeError("MCP 工具调用重试失败")
+        lock_target = self.write_lock_path if _is_vcat_write_tool(tool_name) else None
+        with _shared_vcat_write_lock(lock_target):
+            self._ensure_mcp_session(force_reinit=False)
+            for attempt in range(2):
+                req_id = self._next_req_id()
+                try:
+                    return self._mcp_post(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "method": "tools/call",
+                            "params": {"name": tool_name, "arguments": args},
+                        },
+                        timeout=timeout,
+                    )
+                except httpx.HTTPStatusError as exc:
+                    if attempt == 0 and exc.response.status_code in (400, 404):
+                        self._ensure_mcp_session(force_reinit=True)
+                        continue
+                    raise
+                except (httpx.ConnectError, httpx.RemoteProtocolError):
+                    if attempt == 0:
+                        self._ensure_mcp_session(force_reinit=True)
+                        continue
+                    raise
+            raise RuntimeError("MCP 工具调用重试失败")
 
-    def probe_local_mcp(self, *, reuse_session: bool = False) -> tuple[bool, dict[str, Any]]:
+    def probe_local_mcp(self, *, reuse_session: bool = False, timeout: float = 8.0) -> tuple[bool, dict[str, Any]]:
         host, port = _parse_mcp_host_port(self.mcp_url)
         token_configured = bool((self.mcp_token or "").strip())
         port_open = True if self._mcp_client is not None else _probe_tcp_port(host, port, timeout=0.6)
@@ -2412,13 +2820,14 @@ class VcatAgentRunner:
                 "tool_count": 0,
             }
 
+        eff_timeout = max(1.5, float(timeout))
         try:
             # Fast path: reuse live Mcp-Session-Id during periodic heartbeats without tearing down concurrent callers
             if reuse_session and self._mcp_session_id:
                 try:
                     tl = self._mcp_post(
                         {"jsonrpc": "2.0", "id": self._next_req_id(), "method": "tools/list", "params": {}},
-                        timeout=8.0,
+                        timeout=eff_timeout,
                     )
                     tools = (tl.get("result") or {}).get("tools") or []
                     self.last_mcp_ready = True
@@ -2450,10 +2859,10 @@ class VcatAgentRunner:
                             "clientInfo": {"name": "vcat-agent", "version": AGENT_VERSION},
                         },
                     },
-                    timeout=8.0,
+                    timeout=eff_timeout,
                 )
-                self._mcp_post({"jsonrpc": "2.0", "method": "notifications/initialized"}, notification=True, timeout=8.0)
-                tl = self._mcp_post({"jsonrpc": "2.0", "id": self._next_req_id(), "method": "tools/list", "params": {}}, timeout=8.0)
+                self._mcp_post({"jsonrpc": "2.0", "method": "notifications/initialized"}, notification=True, timeout=eff_timeout)
+                tl = self._mcp_post({"jsonrpc": "2.0", "id": self._next_req_id(), "method": "tools/list", "params": {}}, timeout=eff_timeout)
             tools = (tl.get("result") or {}).get("tools") or []
             self.last_mcp_ready = True
             self.last_mcp_port_open = True
@@ -2510,12 +2919,15 @@ class VcatAgentRunner:
         seen_uids: set[str] = set()
         page = 1
         page_size = 100
+        deadline = time.monotonic() + 5.0
         try:
             while page <= 10:
+                if time.monotonic() >= deadline:
+                    break
                 mcp_res = self._call_mcp_tool(
                     "vcat_list_accounts",
                     {"page": page, "pageSize": page_size},
-                    timeout=8.0,
+                    timeout=3.0,
                 )
                 if "error" in mcp_res:
                     return None, None
@@ -2567,16 +2979,22 @@ class VcatAgentRunner:
             return None, None
         return items, digest
 
-    def heartbeat_once(self) -> dict[str, Any]:
+    def heartbeat_once(self, *, fast_keepalive: bool = False) -> dict[str, Any]:
         if not self.node_secret or (not self.server_url and self._server_client is None):
             raise RuntimeError("本机执行端尚未完成配对")
-        ready, caps = self.probe_local_mcp(reuse_session=True)
+        ready, caps = self.probe_local_mcp(reuse_session=True, timeout=2.5 if fast_keepalive else 4.0)
         daemon_ok = detect_daemon_installed(self.state_dir)
         gui_hot_upgrade = (
             self.install_kind != "gui_app"
             or os.environ.get("ACQ_VCAT_HOT_UPGRADE_ENABLED") == "1"
         )
-        workshop_caps = self._collect_workshop_caps()
+        if fast_keepalive and self._cached_host_caps and self.plugin_manager:
+            workshop_caps = {
+                **self._cached_host_caps,
+                "installed_packs": self.plugin_manager.list_installed(),
+            }
+        else:
+            workshop_caps = self._collect_workshop_caps()
         caps = {
             **caps,
             **workshop_caps,
@@ -2603,14 +3021,14 @@ class VcatAgentRunner:
             "capabilities": caps,
         }
         snapshot_digest: str | None = None
-        if ready:
+        if ready and not fast_keepalive:
             snap_items, snapshot_digest = self._collect_account_snapshot_for_heartbeat()
             if snap_items:
                 payload["accounts_snapshot"] = snap_items
         if self._pending_name_sync and self.node_name:
             payload["node_name"] = self.node_name
         try:
-            resp = self._post_server("/internal/agents/heartbeat", payload)
+            resp = self._post_server("/internal/agents/heartbeat", payload, timeout=15.0)
             _raise_for_status(resp)
             data = resp.json()
         except httpx.HTTPStatusError as exc:
@@ -2628,6 +3046,7 @@ class VcatAgentRunner:
             self.last_heartbeat_error = f"心跳上报失败: {str(exc)[:160]}"
             raise
 
+        self._last_heartbeat_mono = time.monotonic()
         self.last_heartbeat_at = datetime.now(timezone.utc).isoformat()
         self.last_heartbeat_ok = True
         self.last_heartbeat_error = None
@@ -2638,6 +3057,9 @@ class VcatAgentRunner:
             self._last_account_snapshot_sent_ts = time.monotonic()
             self._account_snapshot_dirty = False
         srv_name = str(data.get("node_name") or "").strip()
+        srv_owner = str(data.get("owner_user_id") or "").strip()
+        srv_exp_ver = str(data.get("expected_agent_version") or "").strip()
+        srv_pkg_sha = str(data.get("package_sha256") or "").strip().lower()
         changed = False
         with self._state_lock:
             if self._pending_name_sync:
@@ -2646,6 +3068,13 @@ class VcatAgentRunner:
             if srv_name and srv_name != self.node_name:
                 self.node_name = srv_name
                 changed = True
+            if srv_owner and srv_owner != self.owner_user_id:
+                self.owner_user_id = srv_owner
+                changed = True
+            if srv_exp_ver:
+                self.last_expected_agent_version = srv_exp_ver
+            if srv_pkg_sha:
+                self.last_expected_package_sha256 = srv_pkg_sha
             if changed and self.node_secret:
                 self._save_credentials()
         return data
@@ -2741,7 +3170,10 @@ class VcatAgentRunner:
             "machine_id": self.machine_id or None,
             "node_id": self.node_id or None,
             "node_name": self.node_name or None,
+            "owner_user_id": self.owner_user_id or None,
             "server_url": self.server_url or None,
+            "expected_agent_version": self.last_expected_agent_version,
+            "expected_package_sha256": self.last_expected_package_sha256,
             "local_port": self.local_port,
             "mcp_ready": self.last_mcp_ready,
             "mcp_port_open": self.last_mcp_port_open,
@@ -3422,8 +3854,27 @@ class VcatAgentRunner:
         if header_sha and actual_sha != header_sha:
             raise ValueError("Agent 升级包 SHA-256 与响应头不匹配，已中止升级")
 
-        # Compile check before overwriting current script
-        compile(new_code.decode("utf-8"), "vcat_agent.py", "exec")
+        # Compile + runtime compatibility preflight BEFORE overwriting disk or restarting
+        _validate_upgrade_script_compatibility(new_code)
+
+        resolved_target_ver = target_version or (resp.headers.get("X-Agent-Version") or AGENT_VERSION)
+        if callable(self._shell_upgrade_callback):
+            cb_res = self._shell_upgrade_callback(
+                target_version=resolved_target_ver,
+                sha256=actual_sha,
+                code_bytes=new_code,
+                should_restart=should_restart,
+            )
+            return {
+                "upgraded": True,
+                "previous_version": AGENT_VERSION,
+                "target_version": resolved_target_ver,
+                "sha256": actual_sha,
+                "gui_hot_upgrade": True,
+                "worker_profile_migration": True,
+                "restarting": False,
+                **(cb_res if isinstance(cb_res, dict) else {}),
+            }
 
         is_gui_overlay = False
         if self.upgrade_target_path is not None:
@@ -3443,12 +3894,20 @@ class VcatAgentRunner:
             backup_file = target_file.with_suffix(".py.bak")
             shutil.copy2(target_file, backup_file)
         tmp_file = target_file.parent / f".vcat_agent_upgrade_{secrets.token_hex(4)}.tmp"
-        tmp_file.write_bytes(new_code)
         try:
-            os.chmod(tmp_file, 0o755)
-        except OSError:
-            pass
-        os.replace(tmp_file, target_file)
+            tmp_file.write_bytes(new_code)
+            try:
+                os.chmod(tmp_file, 0o755)
+            except OSError:
+                pass
+            os.replace(tmp_file, target_file)
+        except Exception:
+            try:
+                if tmp_file.exists():
+                    tmp_file.unlink()
+            except OSError:
+                pass
+            raise
 
         if should_restart:
             def _delayed_restart() -> None:
@@ -4301,6 +4760,22 @@ def start_local_helper_server(runner: VcatAgentRunner, server_url: str = "", por
                     self._send_json(500, {"detail": str(exc)}, origin=origin)
                 return
 
+            if self.path == "/local/workbuddy/reload-rules":
+                if workbuddy_bridge is None:
+                    self._send_json(501, {"detail": "当前执行端缺少 workbuddy_bridge 模块，请点击「一键升级」更新执行端"}, origin=origin)
+                    return
+                try:
+                    res = workbuddy_bridge.reload_workbuddy_skill_rules(
+                        server_url=str(payload.get("server_url") or runner.server_url or "").strip(),
+                        sync_token=str(payload.get("sync_token") or "").strip(),
+                        archive_dir=str(payload.get("archive_dir") or "").strip(),
+                        export_defaults=payload.get("export_defaults") if isinstance(payload.get("export_defaults"), dict) else None,
+                    )
+                    self._send_json(200, {**res, "node_id": runner.node_id}, origin=origin)
+                except Exception as exc:
+                    self._send_json(500, {"detail": str(exc)}, origin=origin)
+                return
+
             if self.path == "/local/workbuddy/read-export-dir":
                 if workbuddy_bridge is None:
                     self._send_json(501, {"detail": "当前执行端缺少 workbuddy_bridge 模块，请点击「一键升级」更新执行端"}, origin=origin)
@@ -4464,48 +4939,10 @@ def persist_agent_env(state_dir: Path, server_url: str, *, local_port: int = 188
     for k, v in updates.items():
         os.environ[k] = v
 
-    if (
-        sync_user_env
-        and os.environ.get("ACQ_SKIP_USER_ENV") != "1"
-        and not os.environ.get("PYTEST_CURRENT_TEST")
-    ):
-        if is_win:
-            for k in ("ACQ_VCAT_AGENT_HOME", "ACQ_VCAT_AGENT_BIN", "ACQ_VCAT_AGENT_PYTHON", "VCAT_SERVER_URL"):
-                if k in updates:
-                    try:
-                        subprocess.run(["setx", k, updates[k]], check=False, capture_output=True)
-                    except Exception:
-                        pass
-        else:
-            sys_name = platform.system().lower()
-            rc_path = Path.home() / (".zshrc" if sys_name == "darwin" else ".bashrc")
-            try:
-                text = rc_path.read_text(encoding="utf-8") if rc_path.is_file() else ""
-                block = "\n".join(
-                    [
-                        "# >>> acquisition-vcat-agent env >>>",
-                        f"export ACQ_VCAT_AGENT_HOME={shlex.quote(str(agent_home))}",
-                        f"export ACQ_VCAT_AGENT_BIN={shlex.quote(str(agent_bin))}",
-                        f"export ACQ_VCAT_AGENT_PYTHON={shlex.quote(str(python_bin))}",
-                        f"export VCAT_SERVER_URL={shlex.quote(str(updates.get('VCAT_SERVER_URL', '')))}",
-                        "# <<< acquisition-vcat-agent env <<<",
-                    ]
-                )
-                pattern = re.compile(
-                    r"# >>> acquisition-vcat-agent env >>>.*?# <<< acquisition-vcat-agent env <<<\n?",
-                    re.S,
-                )
-                cleaned = pattern.sub("", text).rstrip()
-                rc_path.write_text((cleaned + "\n\n" + block + "\n") if cleaned else (block + "\n"), encoding="utf-8")
-            except Exception:
-                pass
-            if sys_name == "darwin":
-                for k in ("ACQ_VCAT_AGENT_HOME", "ACQ_VCAT_AGENT_BIN", "ACQ_VCAT_AGENT_PYTHON", "VCAT_SERVER_URL"):
-                    if k in updates:
-                        try:
-                            subprocess.run(["launchctl", "setenv", k, updates[k]], check=False, capture_output=True)
-                        except Exception:
-                            pass
+    # Note: deliberately do NOT write VCAT_SERVER_URL / ACQ_VCAT_AGENT_* into ~/.zshrc,
+    # ~/.bashrc, macOS launchctl setenv, or Windows setx. Global shell/OS env writes cause
+    # cross-environment interference when prod and test coexist on the same computer.
+    _ = sync_user_env
     return updates
 
 
@@ -4716,7 +5153,11 @@ def start_background_heartbeat_thread(
             runner._hb_wake.clear()
             if runner.is_paired:
                 try:
-                    runner.heartbeat_once()
+                    fast_mode = bool(
+                        runner._active_skill_jobs > 0
+                        or (runner._last_heartbeat_mono > 0 and (time.monotonic() - runner._last_heartbeat_mono) >= 25.0)
+                    )
+                    runner.heartbeat_once(fast_keepalive=fast_mode)
                 except Exception as exc:
                     logger.warning("心跳上报异常: %s", exc)
             else:
@@ -4960,17 +5401,434 @@ def run_agent_forever(
     return 0
 
 
+class _MountedProfileSlot:
+    """Single isolated Profile running inside a shared-version Worker process."""
+
+    def __init__(
+        self,
+        *,
+        profile_id: str,
+        runner: VcatAgentRunner,
+        helper_srv: ThreadingHTTPServer,
+        internal_port: int,
+        stop_event: threading.Event,
+        threads: list[threading.Thread],
+    ) -> None:
+        self.profile_id = profile_id
+        self.runner = runner
+        self.helper_srv = helper_srv
+        self.internal_port = internal_port
+        self.stop_event = stop_event
+        self.threads = threads
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.runner.wake_heartbeat()
+        for t in self.threads:
+            t.join(timeout=1.5)
+        try:
+            self.runner.close()
+        except Exception:
+            pass
+        try:
+            self.helper_srv.shutdown()
+            self.helper_srv.server_close()
+        except Exception:
+            pass
+
+
+class MultiProfileWorkerHost:
+    """Host multiple same-version Profiles inside one isolated OS Worker process."""
+
+    def __init__(
+        self,
+        *,
+        runtime_key: str,
+        control_port: int,
+        control_token: str,
+        shell_callback_url: str = "",
+        shell_callback_token: str = "",
+        shared_root: Path | None = None,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.runtime_key = runtime_key
+        self.control_port = int(control_port)
+        self.control_token = control_token
+        self.shell_callback_url = (shell_callback_url or "").strip().rstrip("/")
+        self.shell_callback_token = (shell_callback_token or "").strip()
+        self.shared_root = Path(shared_root).expanduser() if shared_root else None
+        self.logger = logger or logging.getLogger(f"vcat_worker.{runtime_key}")
+        self._lock = threading.RLock()
+        self._slots: dict[str, _MountedProfileSlot] = {}
+        self._stop_event = threading.Event()
+        self._control_srv: ThreadingHTTPServer | None = None
+
+    def _notify_shell_profile_upgrade(
+        self,
+        profile_id: str,
+        *,
+        target_version: str,
+        sha256: str,
+        code_bytes: bytes,
+        should_restart: bool = True,
+    ) -> dict[str, Any]:
+        if not self.shared_root:
+            raise RuntimeError("Worker 缺少 shared_root，无法落盘版本化 Runtime")
+        runtime_key = f"{target_version}-{sha256[:12]}"
+        rt_dir = self.shared_root / "runtimes" / runtime_key
+        rt_dir.mkdir(parents=True, exist_ok=True)
+        rt_script = rt_dir / "vcat_agent.py"
+        if not rt_script.is_file() or hashlib.sha256(rt_script.read_bytes()).hexdigest() != sha256:
+            tmp = rt_dir / f".vcat_agent_{secrets.token_hex(4)}.tmp"
+            tmp.write_bytes(code_bytes)
+            try:
+                os.chmod(tmp, 0o755)
+            except OSError:
+                pass
+            os.replace(tmp, rt_script)
+        meta_path = rt_dir / "meta.json"
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "version": target_version,
+                    "sha256": sha256,
+                    "runtime_key": runtime_key,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        if should_restart and self.shell_callback_url:
+            def _trigger_migration() -> None:
+                time.sleep(0.4)
+                try:
+                    headers = {"Content-Type": "application/json"}
+                    if self.shell_callback_token:
+                        headers["X-Shell-Token"] = self.shell_callback_token
+                    with httpx.Client(timeout=15.0, trust_env=False) as c:
+                        c.post(
+                            f"{self.shell_callback_url}/_internal/profile-upgrade",
+                            headers=headers,
+                            json={
+                                "profile_id": profile_id,
+                                "version": target_version,
+                                "sha256": sha256,
+                                "runtime_key": runtime_key,
+                                "runtime_path": str(rt_script),
+                            },
+                        )
+                except Exception as exc:
+                    self.logger.warning("通知外壳迁移 Profile[%s] 失败: %s", profile_id, exc)
+
+            threading.Thread(target=_trigger_migration, daemon=True, name=f"migrate-{profile_id[:16]}").start()
+        return {"runtime_key": runtime_key, "target_file": str(rt_script)}
+
+    def mount_profile(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        profile_id = str(cfg.get("profile_id") or "").strip()
+        if not profile_id:
+            raise ValueError("缺少 profile_id")
+        profile_dir = Path(str(cfg["profile_dir"])).expanduser()
+        server_url = str(cfg.get("server_url") or "").strip().rstrip("/")
+        mcp_url = str(cfg.get("mcp_url") or "http://127.0.0.1:3199/mcp").strip()
+        mcp_token = str(cfg.get("mcp_token") or "").strip()
+        node_name = str(cfg.get("node_name") or "").strip()
+        owner_user_id = str(cfg.get("owner_user_id") or "").strip()
+        machine_id = str(cfg.get("machine_id") or "").strip() or None
+        gateway_port = int(cfg.get("gateway_port") or 18899)
+        poll_wait = float(cfg.get("poll_wait") if cfg.get("poll_wait") is not None else 25.0)
+        fast_workers = int(cfg.get("fast_workers") or 2)
+        wlock_raw = str(cfg.get("write_lock_path") or "").strip()
+        write_lock_path = Path(wlock_raw).expanduser() if wlock_raw else (
+            (self.shared_root / "shared" / "vcat_write.lock") if self.shared_root else None
+        )
+
+        with self._lock:
+            existing = self._slots.get(profile_id)
+            if existing is not None:
+                # Re-mount / refresh live config
+                existing.runner.mcp_url = mcp_url
+                if mcp_token:
+                    existing.runner.mcp_token = mcp_token
+                if server_url:
+                    existing.runner.server_url = server_url
+                if owner_user_id:
+                    existing.runner.owner_user_id = owner_user_id
+                existing.runner.local_port = gateway_port
+                # Reload credentials from disk if newly written by shell pairing
+                if existing.runner.creds_path.is_file():
+                    try:
+                        saved = json.loads(existing.runner.creds_path.read_text(encoding="utf-8"))
+                        if saved.get("node_secret"):
+                            existing.runner.node_id = str(saved.get("node_id") or "")
+                            existing.runner.node_secret = str(saved.get("node_secret") or "")
+                            existing.runner.node_name = str(saved.get("node_name") or node_name or existing.runner.node_name)
+                            if saved.get("owner_user_id"):
+                                existing.runner.owner_user_id = str(saved.get("owner_user_id") or "")
+                            existing.runner.credentials_invalid = False
+                    except Exception:
+                        pass
+                existing.runner.wake_heartbeat()
+                return {
+                    "ok": True,
+                    "profile_id": profile_id,
+                    "internal_port": existing.internal_port,
+                    "version": AGENT_VERSION,
+                    "health": existing.runner.health_snapshot(),
+                }
+
+            def _upgrade_cb(**kwargs: Any) -> dict[str, Any]:
+                return self._notify_shell_profile_upgrade(profile_id, **kwargs)
+
+            runner = VcatAgentRunner(
+                server_url=server_url,
+                mcp_url=mcp_url,
+                mcp_token=mcp_token,
+                state_dir=profile_dir,
+                mode="client_local",
+                node_name=node_name,
+                owner_user_id=owner_user_id,
+                machine_id=machine_id,
+                local_port=gateway_port,
+                poll_wait=poll_wait,
+                fast_workers=max(1, min(fast_workers, 4)),
+                write_lock_path=write_lock_path,
+                shell_upgrade_callback=_upgrade_cb,
+            )
+            helper_srv = start_local_helper_server(runner, server_url, port=0)
+            if helper_srv is None:
+                raise RuntimeError(f"无法为 Profile[{profile_id}] 启动内部助手端口")
+            internal_port = int(helper_srv.server_address[1])
+            runner._helper_server = helper_srv
+
+            slot_stop = threading.Event()
+            threads: list[threading.Thread] = []
+            hb_thread = start_background_heartbeat_thread(runner, slot_stop, self.logger, interval_sec=15.0)
+            threads.append(hb_thread)
+
+            def _lane_worker(w_name: str, l_param: str) -> None:
+                fail_streak = 0
+                while not slot_stop.is_set() and not self._stop_event.is_set():
+                    if not runner.is_paired:
+                        slot_stop.wait(timeout=1.0)
+                        continue
+                    try:
+                        worked = runner.poll_once(lanes=l_param)
+                        fail_streak = 0
+                    except Exception as exc:
+                        self.logger.warning("[%s:%s] 指令轮询异常: %s", profile_id, w_name, exc)
+                        worked = False
+                        fail_streak += 1
+                    if fail_streak > 0:
+                        slot_stop.wait(timeout=min(10.0, float(2 ** min(fail_streak - 1, 3))))
+                    elif runner.poll_wait > 0:
+                        slot_stop.wait(timeout=0.02 if worked else 0.05)
+                    else:
+                        slot_stop.wait(timeout=0.2 if worked else 1.5)
+
+            for idx in range(runner.fast_workers):
+                t = threading.Thread(
+                    target=_lane_worker,
+                    args=(f"fast-{idx + 1}", "instant_read"),
+                    daemon=True,
+                    name=f"wp-{profile_id[:12]}-fast-{idx + 1}",
+                )
+                t.start()
+                threads.append(t)
+            for w_name, l_param in (("throttled", "throttled"), ("heavy-publish", "heavy_publish"), ("skill-exec", "skill_exec")):
+                t = threading.Thread(
+                    target=_lane_worker,
+                    args=(w_name, l_param),
+                    daemon=True,
+                    name=f"wp-{profile_id[:12]}-{w_name}",
+                )
+                t.start()
+                threads.append(t)
+
+            slot = _MountedProfileSlot(
+                profile_id=profile_id,
+                runner=runner,
+                helper_srv=helper_srv,
+                internal_port=internal_port,
+                stop_event=slot_stop,
+                threads=threads,
+            )
+            self._slots[profile_id] = slot
+            runner.wake_heartbeat()
+            return {
+                "ok": True,
+                "profile_id": profile_id,
+                "internal_port": internal_port,
+                "version": AGENT_VERSION,
+                "health": runner.health_snapshot(),
+            }
+
+    def unmount_profile(self, profile_id: str) -> dict[str, Any]:
+        with self._lock:
+            slot = self._slots.pop(profile_id, None)
+        if slot is not None:
+            slot.stop()
+        with self._lock:
+            remaining = len(self._slots)
+        return {"ok": True, "profile_id": profile_id, "remaining_profiles": remaining}
+
+    def update_shared_mcp(self, *, mcp_token: str = "", mcp_url: str = "") -> dict[str, Any]:
+        updated = 0
+        with self._lock:
+            slots = list(self._slots.values())
+        for slot in slots:
+            if mcp_token:
+                slot.runner.mcp_token = mcp_token
+            if mcp_url:
+                slot.runner.mcp_url = mcp_url
+            slot.runner._mcp_session_id = None
+            slot.runner.wake_heartbeat()
+            updated += 1
+        return {"ok": True, "updated_profiles": updated}
+
+    def status_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            items = {
+                pid: {
+                    "internal_port": slot.internal_port,
+                    "health": slot.runner.health_snapshot(),
+                }
+                for pid, slot in self._slots.items()
+            }
+        return {
+            "ok": True,
+            "runtime_key": self.runtime_key,
+            "version": AGENT_VERSION,
+            "pid": os.getpid(),
+            "profile_count": len(items),
+            "profiles": items,
+        }
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            slots = list(self._slots.values())
+            self._slots.clear()
+        for slot in slots:
+            slot.stop()
+        srv = self._control_srv
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+            self._control_srv = None
+
+    def serve_forever(self) -> int:
+        host = self
+
+        class ControlHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _send(self, code: int, payload: dict[str, Any]) -> None:
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                try:
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def _check_auth(self) -> bool:
+                if not host.control_token:
+                    return True
+                got = (self.headers.get("X-Worker-Token") or "").strip()
+                if not hmac.compare_digest(got, host.control_token):
+                    self._send(401, {"detail": "invalid worker token"})
+                    return False
+                return True
+
+            def do_GET(self) -> None:
+                if not self._check_auth():
+                    return
+                if self.path == "/_worker/status":
+                    self._send(200, host.status_snapshot())
+                    return
+                self._send(404, {"detail": "not found"})
+
+            def do_POST(self) -> None:
+                if not self._check_auth():
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    raw = self.rfile.read(min(length, 1024 * 1024)) if length > 0 else b"{}"
+                    body = json.loads(raw.decode("utf-8")) if raw else {}
+                    if not isinstance(body, dict):
+                        body = {}
+                except Exception:
+                    self._send(400, {"detail": "invalid json"})
+                    return
+
+                try:
+                    if self.path == "/_worker/profiles/mount":
+                        self._send(200, host.mount_profile(body))
+                        return
+                    if self.path == "/_worker/profiles/unmount":
+                        self._send(200, host.unmount_profile(str(body.get("profile_id") or "")))
+                        return
+                    if self.path == "/_worker/shared/mcp-token":
+                        self._send(
+                            200,
+                            host.update_shared_mcp(
+                                mcp_token=str(body.get("mcp_token") or ""),
+                                mcp_url=str(body.get("mcp_url") or ""),
+                            ),
+                        )
+                        return
+                    if self.path == "/_worker/shutdown":
+                        self._send(200, {"ok": True})
+                        threading.Thread(target=host.shutdown, daemon=True).start()
+                        return
+                    self._send(404, {"detail": "not found"})
+                except Exception as exc:
+                    self._send(422, {"detail": str(exc)})
+
+        srv = ThreadingHTTPServer(("127.0.0.1", self.control_port), ControlHandler)
+        self._control_srv = srv
+        self.control_port = int(srv.server_address[1])
+        self.logger.info(
+            "vcat_agent Worker 已启动 | runtime_key=%s | version=%s | control_port=%d | pid=%d",
+            self.runtime_key,
+            AGENT_VERSION,
+            self.control_port,
+            os.getpid(),
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True, name="worker-control-http")
+        t.start()
+        try:
+            while not self._stop_event.is_set():
+                self._stop_event.wait(timeout=1.0)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.shutdown()
+        return 0
+
+
 def main() -> int:
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--env-file", default="")
+    pre.add_argument("--worker-mode", action="store_true")
     known, _ = pre.parse_known_args()
     default_state_dir = Path(os.environ.get("VCAT_STATE_DIR", str(Path.home() / ".acquisition-vcat-agent"))).expanduser()
-    if known.env_file:
-        _load_env_file(Path(known.env_file).expanduser())
-    else:
-        _load_env_file(default_state_dir / "vcat_agent.env")
-        _load_env_file(Path(__file__).resolve().parent / "vcat_agent.env")
-        _load_env_file(Path(__file__).resolve().parent.parent / ".env")
+    if not known.worker_mode:
+        if known.env_file:
+            _load_env_file(Path(known.env_file).expanduser())
+        else:
+            _load_env_file(default_state_dir / "vcat_agent.env")
+            _load_env_file(Path(__file__).resolve().parent / "vcat_agent.env")
+            _load_env_file(Path(__file__).resolve().parent.parent / ".env")
 
     parser = argparse.ArgumentParser(description="1:1 local companion execution agent for acquisition-space", parents=[pre])
     parser.add_argument("--mode", default=os.environ.get("VCAT_AGENT_MODE", "client_local"))
@@ -4986,11 +5844,40 @@ def main() -> int:
     parser.add_argument("--poll-wait", type=float, default=float(os.environ.get("VCAT_POLL_WAIT", "25")))
     parser.add_argument("--min-interval", type=float, default=float(os.environ.get("VCAT_MIN_INTERVAL", "0")))
     parser.add_argument("--fast-workers", type=int, default=int(os.environ.get("VCAT_FAST_WORKERS", "4")))
+    parser.add_argument("--runtime-key", default="", help="Worker mode: version-sha runtime key")
+    parser.add_argument("--control-port", type=int, default=0, help="Worker mode: loopback control port")
+    parser.add_argument("--control-token", default="", help="Worker mode: shared secret for control HTTP")
+    parser.add_argument("--shell-callback-url", default="", help="Worker mode: shell internal callback URL")
+    parser.add_argument("--shell-callback-token", default="", help="Worker mode: shell internal callback token")
+    parser.add_argument("--shared-root", default="", help="Worker mode: shared ~/.acquisition-vcat-agent root")
     parser.add_argument(
         "--state-dir",
         default=str(default_state_dir),
     )
     args = parser.parse_args()
+
+    if args.worker_mode:
+        shared_root = Path(args.shared_root or args.state_dir).expanduser()
+        log_dir = shared_root / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        rt_key = (args.runtime_key or f"{AGENT_VERSION}-local").strip()
+        w_logger = logging.getLogger(f"vcat_worker.{rt_key}")
+        w_logger.setLevel(logging.INFO)
+        if not w_logger.handlers:
+            safe_rt = re.sub(r"[^a-zA-Z0-9._-]+", "_", rt_key)
+            fh = RotatingFileHandler(log_dir / f"worker-{safe_rt}.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+            fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+            w_logger.addHandler(fh)
+        worker_host = MultiProfileWorkerHost(
+            runtime_key=rt_key,
+            control_port=int(args.control_port or 0),
+            control_token=(args.control_token or os.environ.get("ACQ_WORKER_CONTROL_TOKEN") or "").strip(),
+            shell_callback_url=args.shell_callback_url,
+            shell_callback_token=(args.shell_callback_token or os.environ.get("ACQ_SHELL_CALLBACK_TOKEN") or "").strip(),
+            shared_root=shared_root,
+            logger=w_logger,
+        )
+        return worker_host.serve_forever()
 
     state_dir = Path(args.state_dir).expanduser()
     if args.server:

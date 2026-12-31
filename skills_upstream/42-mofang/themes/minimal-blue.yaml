@@ -1,0 +1,16 @@
+# 简约·宝石蓝
+# 专业科技蓝调
+name: minimal-blue
+display: "简约·宝石蓝"
+
+palette:
+  primary: "#4B6EF5"
+  accent: "#3751b4"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f9fafb"
+  quote_bg: "#2c2c2c"
+  highlight_bg: "rgba(75, 110, 245, 0.18)"
+  divider: "#c5d0fa"

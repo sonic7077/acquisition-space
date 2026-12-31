@@ -53,6 +53,10 @@ rm -rf "$DIST_DIR" "$WORK_DIR"
   --name "$APP_NAME" \
   --osx-bundle-identifier "$BUNDLE_ID" \
   --paths "$EXECUTOR_DIR" \
+  --add-data "$EXECUTOR_DIR/vcat_agent.py:." \
+  --add-data "$EXECUTOR_DIR/workbuddy_bridge.py:." \
+  --add-data "$EXECUTOR_DIR/skill_runtime.py:." \
+  --hidden-import "shell_supervisor" \
   --hidden-import "vcat_agent" \
   --hidden-import "workbuddy_bridge" \
   --hidden-import "skill_runtime" \
@@ -124,15 +128,31 @@ LOG_DIR="$STATE_DIR/logs"
 PLIST_DIR="$USER_HOME/Library/LaunchAgents"
 PLIST_PATH="$PLIST_DIR/com.acquisition.vcat-agent.plist"
 
-# 1. Stop legacy CLI daemon & processes cleanly (preserves node_credentials.json & VCAT_MCP_TOKEN)
+# 1. Stop legacy main daemon & GUI shell cleanly (preserves profiles/, runtimes/, shared/, node_credentials.json & VCAT_MCP_TOKEN;
+#    never indiscriminately kills other custom/isolated developer processes)
 launchctl bootout "gui/$USER_UID/com.acquisition.vcat-agent" >/dev/null 2>&1 || true
 for k in VCAT_SERVER_URL ACQ_VCAT_AGENT_HOME ACQ_VCAT_AGENT_BIN ACQ_VCAT_AGENT_PYTHON; do
   launchctl asuser "$USER_UID" launchctl unsetenv "$k" >/dev/null 2>&1 || true
 done
-pkill -f "vcat_agent.py" >/dev/null 2>&1 || true
-pkill -f "caffeinate.*vcat_agent" >/dev/null 2>&1 || true
-pkill -f "获客空间执行端" >/dev/null 2>&1 || true
+for rc in "$USER_HOME/.zshrc" "$USER_HOME/.bashrc"; do
+  if [ -f "$rc" ] && grep -q ">>> acquisition-vcat-agent env >>>" "$rc" 2>/dev/null; then
+    /usr/bin/python3 - "$rc" <<'RC_EOF' >/dev/null 2>&1 || true
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8", errors="ignore")
+cleaned = re.sub(r"\n?# >>> acquisition-vcat-agent env >>>.*?# <<< acquisition-vcat-agent env <<<\n?", "\n", txt, flags=re.S).rstrip() + "\n"
+if cleaned != txt:
+    p.write_text(cleaned, encoding="utf-8")
+RC_EOF
+  fi
+done
+pkill -f "/Applications/获客空间执行端.app/Contents/MacOS/获客空间执行端" >/dev/null 2>&1 || true
+pkill -f "$STATE_DIR/app/vcat_agent.py" >/dev/null 2>&1 || true
+pkill -f "caffeinate.*$STATE_DIR/app/vcat_agent" >/dev/null 2>&1 || true
 sleep 1
+
+# Clear legacy single-file hot-upgrade overlay on fresh/overwrite install (preserves profiles, runtimes, credentials & plugins)
+rm -rf "$STATE_DIR/runtime" 2>/dev/null || true
 
 mkdir -p "$LOG_DIR" "$PLIST_DIR"
 chown -R "$CONSOLE_USER" "$STATE_DIR" "$PLIST_DIR" 2>/dev/null || true

@@ -5,6 +5,7 @@ import hashlib
 import ipaddress
 from io import BytesIO
 import logging
+import random
 import re
 import shutil
 import socket
@@ -17,6 +18,7 @@ from cryptography.fernet import InvalidToken
 import httpx
 from PIL import Image, ImageOps
 
+from ..net_proxy import system_proxy_url
 from .common import IntegrationError
 from .kepu_caption import split_kepu_cover_texts
 
@@ -45,12 +47,29 @@ WECHAT_BODY_SPECS = {
 IMAGE_LIMIT = 16 * 1024 * 1024
 READ_TIMEOUT_SECONDS = 240.0
 CONNECT_TIMEOUT_SECONDS = 20.0
+CONNECT_RETRY_TIMEOUTS = (15.0, 15.0, 25.0, 30.0)
+CONNECT_RETRY_DELAYS = (1.2, 2.5, 4.0)
 WRITE_TIMEOUT_SECONDS = 30.0
 POOL_TIMEOUT_SECONDS = 20.0
+_TRANSIENT_CONNECT_ERRORS = (
+    httpx.ConnectTimeout,
+    httpx.ConnectError,
+    httpx.ProxyError,
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    httpx.WriteError,
+)
+_TRANSIENT_GATEWAY_STATUSES = frozenset({429, 502, 504})
 CACHE_DIR = '.hd-covers-cache'
+COVER_STYLE_PROMPT_VERSION = 'style-cover-v2'
 _FAKE_IP_NETWORK = ipaddress.ip_network('198.18.0.0/15')
 _LOCAL_SUFFIXES = ('.local', '.localhost', '.internal', '.lan', '.home', '.arpa')
 _ERROR_CODE_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+_SECRET_LIKE_RE = re.compile(r'(?:sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+|https?://\S+)', re.I)
+_COMPAT_SIZE_FALLBACK = {
+    '1024x1536': '1024x1792',
+    '1536x1024': '1792x1024',
+}
 
 
 def _is_disallowed_hostname(host):
@@ -111,59 +130,314 @@ def endpoint(base_url):
     return url + '/images/generations'
 
 
+VIDEO_STYLE_COVER_SPECS: dict[tuple[str, str], dict[str, str]] = {
+    ('pixel', 'arcade'): {
+        'name': '16-bit 复古像素风「街机闯关 · 红果夜城」',
+        'scene_hint': '16-bit 复古像素艺术短视频封面（红果夜城深蓝暮色城市舞台，兼顾手机小图一眼读懂）',
+        'canvas': (
+            '纯正 16-bit 复古像素游戏夜景实景舞台：深邃午夜蓝至暖橘暮色渐变像素夜空（点缀像素星点）、'
+            '错落亮着暖黄窗灯的像素城市剪影与天台街景，整体深色高质感、构图干净不杂乱。'
+        ),
+        'typography': (
+            '采用厚重醒目的复古像素风粗体中文大字（亮金黄 #FFD666 或纯净暖白 #FFF8E6 字心 + 深炭黑硬像素立体描边与投影，'
+            '可置于红棕/深木色复古像素招牌木匾或暗金框铁牌之上），字形锐利工整、手机小图一眼看清。'
+        ),
+        'visual_props': (
+            '全图所有角色与道具严格采用 16-bit 像素艺术绘制（可见清晰利落的像素颗粒边缘）：'
+            '围绕标题主题在画面中下部安排 1–2 个精致像素主角小人或具象像素道具（如像素日历、像素盾牌、像素保单卷轴、像素金币袋、像素手机屏幕、像素药瓶等），'
+            '若涉及对比可用发光像素双向箭头 ↔ 连接。'
+        ),
+        'tag_style': '深红棕/暗蓝底暖金像素边框的小型像素招牌铭牌（高反差亮色像素短字，2–6 字）',
+        'lock': '全图背景、人物、道具、标签与主标题 100% 统一为暗夜复古 16-bit 像素游戏美术风格，保持清晰像素块质感，不出现浅白底平滑矢量或普通现代卡通简笔画。',
+    },
+    ('pixel', 'console'): {
+        'name': '16-bit 复古像素风「科技终端 · 交易所数据台」',
+        'scene_hint': '16-bit 复古像素科技数据终端短视频封面（深青黑交易所大屏质感，兼顾手机小图一眼读懂）',
+        'canvas': (
+            '深海青黑（#0C1E26 至 #132F38）16-bit 复古像素金融/科技终端控制台舞台：'
+            '暗青像素微光刻度线、深色控制台边框与柔和荧光青绿/琥珀金屏幕辉光，专业克制且层次分明。'
+        ),
+        'typography': (
+            '采用高反差像素风粗体中文大字（亮白 #F2FAFC 与琥珀金 #F5C249 撞色 + 深海黑硬像素立体阴影，'
+            '配利落像素终端标题条），字形极度清晰锐利。'
+        ),
+        'visual_props': (
+            '严格使用 16-bit 像素艺术绘制紧扣主题的像素数据可视化道具与分析师角色：'
+            '如发光青绿/金黄像素柱状图、像素折线趋势屏、像素天平、像素盾牌或像素保单面板，对比主题可用荧光青像素双向箭头 ↔ 连接。'
+        ),
+        'tag_style': '深青黑底荧光青绿/琥珀金像素边框的 HUD 终端芯片标签（2–6 字亮色清晰短词）',
+        'lock': '全图 100% 统一为深青暗色 16-bit 复古像素数据终端美术风格，保持清晰像素块边缘，不出现浅白底平滑矢量或普通现代卡通插画。',
+    },
+    ('pixel', 'quest'): {
+        'name': '16-bit 复古像素风「冒险图鉴 · 夜市账房剧场」',
+        'scene_hint': '16-bit 复古像素夜市账房 RPG 短视频封面（暖灯笼木桌质感，兼顾手机小图一眼读懂）',
+        'canvas': (
+            '温暖灯火 16-bit 复古像素夜市与账房剧场实景舞台：深胡桃木与暖夜幕底色（#241A15 至 #3B281E），'
+            '点缀暖橙像素灯笼光晕、像素木桌台面与复古账房悬匾氛围，温暖有故事感。'
+        ),
+        'typography': (
+            '采用 RPG 冒险招牌风格的像素粗体中文大字（暖金黄 #FFD464 或羊皮白 #FFF5DC 字心 + 深棕黑硬像素描边，'
+            '可搭配复古像素木牌或羊皮卷横幅），饱满醒目。'
+        ),
+        'visual_props': (
+            '严格使用 16-bit 像素艺术绘制 RPG 冒险图鉴与账房主题道具：'
+            '如像素保单红章、像素金币堆、像素药瓶、像素盾牌、像素算盘账本与像素侧脸主角，对比主题配暖金像素双向箭头 ↔。'
+        ),
+        'tag_style': '复古像素羊皮卷/深木金边 RPG 属性铭牌（2–6 字高对比短词）',
+        'lock': '全图 100% 统一为暖灯火 16-bit 复古像素 RPG 剧场美术风格，保持利落像素颗粒感，不出现浅白底平滑矢量或现代简笔画贴纸。',
+    },
+    ('lanshu', 'editorial'): {
+        'name': '信息图「留白 · 高级编辑杂志」',
+        'scene_hint': '高级编辑杂志风知识短视频封面（暖白留白纸感与朱红重点，兼顾手机小图一眼读懂）',
+        'canvas': (
+            '高级纸媒编辑杂志版面：纯粹温润的暖白艺术纸底色（#F2EEE6，带极细腻纸张纤维质感，完全无网格线），'
+            '配极简建筑感细横线与克制朱红（#D2462C）色块点缀，大片高级留白。'
+        ),
+        'typography': (
+            '采用现代高级编辑杂志超粗黑体/思源黑体中文大字（深墨黑 #16130F 主字，核心关键词可用朱红 #D2462C 强调），'
+            '干净利落无臃肿外描边，版式具有高端财经/科普刊物封面的秩序感。'
+        ),
+        'visual_props': (
+            '采用极简现代编辑矢量插画风格绘制紧扣主题的精致核心物件（如账单小票、合同卡片、天平、比例柱条、红印章等），'
+            '色彩克制为墨黑、暖灰、朱红与炭褐，几何构成感强，对比主题可用细锐编辑箭头连接。'
+        ),
+        'tag_style': '极简暖白/浅米色细墨线边框编辑标签条（朱红小圆点或色块引导，2–6 字）',
+        'lock': '全图保持高端杂志信息图编辑设计质感（纯暖白留白纸面、克制朱红点缀、利落排版），不画幼稚涂鸦或厚重贴纸外白边。',
+    },
+    ('lanshu', 'signal'): {
+        'name': '信息图「信号 · 暗色科技仪表盘」',
+        'scene_hint': '暗色科技遥测仪表盘短视频封面（极夜黑底与荧光绿蓝信号，兼顾手机小图一眼读懂）',
+        'canvas': (
+            '极夜深空暗黑科技面板底图（#080B10 至 #101724），配极淡精密科技坐标细线、'
+            '四角科技取景框线与柔和荧光酸绿（#C8FF3E）/电光蓝（#6CB6FF）信号辉光。'
+        ),
+        'typography': (
+            '采用锋利现代无衬线超粗体中文大字（冰白 #E8F1F8 主标题 + 荧光绿 #C8FF3E 或电光蓝 #6CB6FF 关键词高亮），'
+            '自带克制科技质感与超高对比度。'
+        ),
+        'visual_props': (
+            '采用暗色数据可视化与科技 HUD 矢量风格绘制紧扣主题的精密仪表、发光数据柱、雷达脉冲波、'
+            '信号连线与科技结构图，对比主题用发光信号箭头连接。'
+        ),
+        'tag_style': '半透明暗蓝科技玻璃卡片标签（荧光绿/电光蓝细边框 + 冰白短字，2–6 字）',
+        'lock': '全图严格保持深色极客科技仪表盘信息图风格，高对比暗底亮字，不出现浅色纸面或手绘卡通风格。',
+    },
+    ('lanshu', 'notebook'): {
+        'name': '信息图「手帐 · 方格纸手绘笔记」',
+        'scene_hint': '手帐方格纸手绘知识短视频封面（暖米手帐与钢笔荧光笔，兼顾手机小图一眼读懂）',
+        'canvas': (
+            '温暖米白方格手帐笔记纸底纹（#F4EDE0，配浅棕细方格线与少量钢笔圆点、荧光笔斜线点缀），'
+            '干净清爽、极具亲和力与手写笔记感。'
+        ),
+        'typography': (
+            '采用深炭黑（#2A2320）饱满粗体中文字体 + 清晰白边手帐贴纸质感 + 柔和淡投影，'
+            '关键词可用暖黄荧光笔或朱红（#C63D2F）下划线重点标出。'
+        ),
+        'visual_props': (
+            '采用精致钢笔线稿 + 轻水彩手绘插画绘制紧扣主题的生活化物件（如保单本、日历、手机、药盒、存钱罐、放大镜等），'
+            '对比主题配手绘双向箭头 ↔ 与手帐胶带细节。'
+        ),
+        'tag_style': '米黄手帐便签纸/黑框圆角贴纸标签牌（深炭黑清晰手帐短词，2–6 字）',
+        'lock': '全图统一为暖米方格纸手绘手帐笔记质感，笔触轻松耐看、画面干净高留白。',
+    },
+    ('lanshu', 'paper'): {
+        'name': '信息图「立体书 · 3D 纸艺折页」',
+        'scene_hint': '3D 立体书手工纸艺折页短视频封面（层叠卡纸光影质感，兼顾手机小图一眼读懂）',
+        'canvas': (
+            '温暖沙米色手工美术卡纸立体舞台（#E8DCC4），由多层错落裁切的折纸卡纸、'
+            '浅灰蓝（#BCD4E6）与陶土橘（#E27D60）纸艺背景层构成，带真实柔和的自然侧光投影与纸张厚度。'
+        ),
+        'typography': (
+            '采用厚实立体剪纸卡纸中文大字（深石板蓝 #26364A 或暖白立体裁切字块，配柔和真实纸雕层叠阴影），'
+            '醒目立体且极易辨认。'
+        ),
+        'visual_props': (
+            '全图核心道具采用精致 3D 手工纸艺与折纸弹出卡片风格制作（如立体折叠保单、纸雕盾牌、纸艺建筑/日历/金币堆），'
+            '带自然纸张折痕与真实景深光影。'
+        ),
+        'tag_style': '立体凸起的手工卡纸折签/卡纸名牌（柔和投影 + 深石板蓝清晰短词，2–6 字）',
+        'lock': '全图严格保持 3D 手工折纸与多层立体书纸雕材质，光影柔和真实，不画平面简笔画或网络贴纸。',
+    },
+    ('lanshu', 'comic'): {
+        'name': '信息图「波普漫画 · 复古美漫海报」',
+        'scene_hint': '复古波普漫画风格短视频封面（高饱和撞色网点与动感线，兼顾手机小图一眼读懂）',
+        'canvas': (
+            '复古暖米黄波普漫画海报底图（#FFF6E0），配波普 Ben-Day 彩色网点底纹、'
+            '放射状动感漫画速度线、粗黑漫画分格边框，视觉冲击力拉满。'
+        ),
+        'typography': (
+            '采用爆发力极强的粗黑体漫画海报大字（明黄/亮白/品红 #FF4FA3 撞色 + 粗黑漫画轮廓线 + 硬朗斜向位移黑影），'
+            '手机小图一眼吸睛。'
+        ),
+        'visual_props': (
+            '采用复古波普漫画粗黑墨线 + 高饱和平涂与网点阴影绘制主题道具与表情生动的人物/手势，'
+            '配漫画对话气泡、闪电/惊叹视觉符号与动感对比箭头（主色 #FF4FA3 品红、#1C7BD1 漫蓝、#FFD21E 亮黄）。'
+        ),
+        'tag_style': '粗黑边硬阴影波普漫画方框/爆裂标签贴（亮黄或漫蓝底 + 粗黑短词，2–6 字）',
+        'lock': '全图 100% 统一为高饱和复古波普漫画海报风格（网点、粗墨线、漫画分格与硬阴影），不做清淡素雅或普通扁平图标。',
+    },
+    ('lanshu', 'drafting'): {
+        'name': '信息图「图纸与注脚 · 暗色工程制图」',
+        'scene_hint': '暗色精密工程制图纸短视频封面（暗炭蓝图线稿与高亮标注，兼顾手机小图一眼读懂）',
+        'canvas': (
+            '深炭黑精密工程制图纸底面（#0B0B0C 至 #14171D），带极精细暗灰工程刻度坐标线、'
+            '图纸外框标尺与工整制图角标布局，冷峻硬核。'
+        ),
+        'typography': (
+            '采用建筑/工业制图感超粗体中文大字（工程米白 #EDEBE6 主标题 + 制图明黄 #FFD21E 关键词高亮），'
+            '清晰利落、极具专业权威感。'
+        ),
+        'visual_props': (
+            '采用精密白色与天蓝（#7FC8F8）技术线稿/等轴测剖面图风格绘制主题核心物件与结构拆解，'
+            '配标准尺寸标注引线、角度虚线、制图圆规刻度与黄色重点框注。'
+        ),
+        'tag_style': '工程图纸线框引出注脚框（细白/明黄直角边框 + 精准短词标注，2–6 字）',
+        'lock': '全图严格保持暗色精密工程蓝图制图风格（黑底白/蓝精密线稿 + 明黄标注），不画浅色涂鸦或卡通贴纸。',
+    },
+    ('lanshu', 'chalkboard'): {
+        'name': '信息图「黑板报 · 墨绿粉笔板书」',
+        'scene_hint': '墨绿黑板报粉笔手绘短视频封面（真实黑板与明黄米白粉笔，兼顾手机小图一眼读懂）',
+        'canvas': (
+            '复古教室墨绿黑板底面（#1E3329 至 #263E33），带自然细腻的粉笔灰擦拭肌理与柔和暗角，'
+            '可点缀细微木质黑板边沿质感，真实耐看。'
+        ),
+        'typography': (
+            '采用厚实清晰的粉笔手写粗体中文大字（粉笔米白 #F2EFE6 与明黄 #F6D96B 搭配，自带自然粉笔颗粒质感与柔和深底反差），'
+            '手机小图极度醒目。'
+        ),
+        'visual_props': (
+            '采用真实彩色粉笔手绘板书风格绘制紧扣主题的简明图解、粉笔柱状图、天平、保单/日历示意图、'
+            '粉笔双向箭头 ↔ 与粉笔红/蓝圈注（配粉笔天蓝 #94CDEA、暖黄 #F6D96B 点缀）。'
+        ),
+        'tag_style': '粉笔手绘虚线/双线方框板书标签（明黄或米白粉笔短词，2–6 字）',
+        'lock': '全图 100% 统一为复古墨绿黑板与真实粉笔手绘板书质感，严守深绿黑底亮粉笔字，不出现白色纸面或光滑塑料矢量感。',
+    },
+    ('lanshu', 'reasoning'): {
+        'name': '信息图「推演 · 午夜蓝逻辑推导」',
+        'scene_hint': '午夜深蓝逻辑推演短视频封面（清晰逻辑卡片与高亮路径，兼顾手机小图一眼读懂）',
+        'canvas': (
+            '沉静深邃的午夜靛蓝逻辑推演舞台（#12172A 至 #1A223D），配极淡几何点阵与逻辑推导网格微光，'
+            '冷静、理性、极具深度思考与硬核干货气质。'
+        ),
+        'typography': (
+            '采用现代理性粗体中文大字（暖米白 #ECE6D6 主标题 + 薄荷青 #5FD3C2 或珊瑚粉 #FF8EA6 重点词高亮），'
+            '字距舒展、清晰锐利。'
+        ),
+        'visual_props': (
+            '采用清晰几何逻辑推演图谱风格：绘制紧扣主题的公式拆解框、天平节点、阶梯推导模块与发光逻辑连线箭头，'
+            '以薄荷青（#5FD3C2）与珊瑚粉（#FF8EA6）清晰区分正反结论或核心步骤。'
+        ),
+        'tag_style': '深靛蓝微光逻辑节点胶囊/公式卡片标签（薄荷青或珊瑚粉细边 + 米白短字，2–6 字）',
+        'lock': '全图严格保持深午夜蓝理性逻辑推演信息图美学，高级冷静清晰，不画浅白底或幼稚卡通元素。',
+    },
+    ('lanshu', 'casefile'): {
+        'name': '信息图「案卷 · 复古档案调查板」',
+        'scene_hint': '复古牛皮纸档案案卷短视频封面（软木调查板与红色印章，兼顾手机小图一眼读懂）',
+        'canvas': (
+            '复古暖棕软木证据板与牛皮纸档案夹底面（#B5844F 与做旧档案米纸 #EFE4CE 层次叠加），'
+            '自然点缀图钉、红色线索连线与真实纸张折角投影，悬念感与实证感十足。'
+        ),
+        'typography': (
+            '采用醒目厚重的复古印刷体/档案黑体中文大字（深浓缩墨黑 #2B211A 主字配档案红 #C8352B 重点批注，'
+            '置于浅米色打字机档案卡片或复古卷宗条上），手机小图一眼抓人。'
+        ),
+        'visual_props': (
+            '采用真实复古档案拼贴插画风格：绘制紧扣主题的牛皮纸保单卷宗、放大镜、红色“核查/真相”印章、'
+            '打字机清单便签与红线图钉关联视觉。'
+        ),
+        'tag_style': '做旧打字机牛皮纸条/红章标记证据贴签（深墨黑或档案红短词，2–6 字）',
+        'lock': '全图严格保持复古档案案卷与软木证据调查板质感，富有真实纸张与印章肌理，不画现代霓虹或糖果色卡通。',
+    },
+    ('lanshu', 'sitcom'): {
+        'name': '信息图「小剧场 · 温暖生活插画舞台」',
+        'scene_hint': '温暖生活情景小剧场短视频封面（温馨插画舞台与对话感，兼顾手机小图一眼读懂）',
+        'canvas': (
+            '温暖明亮的奶油暖米色生活情景插画舞台（#FBF3E4），背景带简洁温馨的客厅窗景/书桌/暖灯生活场景剪影，'
+            '氛围亲切轻松、像身边的朋友聊天讲真话。'
+        ),
+        'typography': (
+            '采用饱满圆润亲和的粗体中文大字（深胡桃棕 #3D2B22 主字，关键词配阳光琥珀 #FFCF5A 色块或暖白清透衬底），'
+            '温暖醒目、毫不生硬。'
+        ),
+        'visual_props': (
+            '采用温暖现代绘本/生活情景扁平插画风格：绘制紧扣主题的亲切人物对话互动或桌面实物道具（如茶杯、合同、手机账单、日历），'
+            '配轻巧圆润的对话气泡与鼠尾草绿（#5FB88F）/暖黄（#FFCF5A）色彩呼应。'
+        ),
+        'tag_style': '圆润奶油色/鼠尾草绿对话气泡式短标签（深胡桃棕清晰短词，2–6 字）',
+        'lock': '全图统一为温馨明快的生活情景小剧场插画风格，色彩柔和高级，不画冷峻暗黑或凌乱杂纸。',
+    },
+    ('markmap', 'mindmap'): {
+        'name': '思维导图「白板手绘圈注知识图谱」',
+        'scene_hint': '思维导图卡片图谱短视频封面（干净白板彩色分支与手绘红圈，兼顾手机小图一眼读懂）',
+        'canvas': (
+            '极度干净通透的纯白/微暖白知识演播白板底面（#FAFBFD，无杂乱纹路），'
+            '画面中下部自然铺开结构清晰的思维导图彩色弧线分支与视觉留白。'
+        ),
+        'typography': (
+            '采用极度清晰利落的现代黑体超粗中文大字（深墨黑 #1A202C，核心关键词可用荧光黄 #FFF066 手绘高亮笔触衬底'
+            '或手绘朱红 #D93829 椭圆圈注），一眼看清知识框架。'
+        ),
+        'visual_props': (
+            '以思维导图卡片结构为主视觉：中心主题圆角卡片向左右或下方延伸出 2–4 条顺滑彩色贝塞尔曲线分支'
+            '（主色采用经典导图蓝 #3E7BD6、活力橙 #E17A2D、翡翠绿 #2E9E6B、朱红 #D1474B），'
+            '配手绘红色重点圈、对勾/叉号批注与淡黄便签角标，直观拆解标题逻辑。'
+        ),
+        'tag_style': '思维导图彩色左侧色条圆角节点卡片（白底浅阴影 + 清晰深色短词，2–6 字）',
+        'lock': '全图严格保持现代白板思维导图与手绘圈注知识图谱风格（彩色曲线分支、圆角节点卡、红圈荧光笔），不画厚重卡通人物或复杂杂景。',
+    },
+    ('flat', 'vector'): {
+        'name': '平涂矢量「质感档无描边动画舞台」',
+        'scene_hint': '质感平涂矢量动画短视频封面（高级低饱和实景与琥珀亮黄焦点，兼顾手机小图一眼读懂）',
+        'canvas': (
+            '高级质感平涂矢量动画实景舞台（绝对无粗黑卡通描边！）：大面积克制的低饱和灰蓝（#3E5066 / #5C728A）'
+            '与暖羊皮米灰（#E9E2D4 / #D7CBB8）建筑/桌面实景几何块面，带细腻纸张微粒质感与柔和几何光影层次。'
+        ),
+        'typography': (
+            '采用极简现代几何无衬线粗体中文大字（在浅底用深石板墨色 #1F2A37、在深灰蓝景用暖白 #FBF7EE，'
+            '关键词仅以唯一高饱和琥珀亮黄 #F0C25C 点亮），无任何生硬黑边或廉价贴纸白边。'
+        ),
+        'visual_props': (
+            '严格遵循无描边高级平涂矢量动画语言（类似高端科普/经济学人/Kurzgesagt克制质感档）：'
+            '围绕标题构建 1 个精致实景切面（如办事窗口、暖光台灯夜桌、社区公告栏、资金桌叠币或阶梯讲堂），'
+            '配极简几何侧影人物与 1 处唯一醒目的琥珀亮黄（#F0C25C）核心视觉焦点道具，柔和光晕营造高级电影感。'
+        ),
+        'tag_style': '无黑描边的极简几何色块信息卡（灰蓝/暖米/琥珀黄 #F0C25C 柔和配色 + 现代清晰短字，2–6 字）',
+        'lock': '全图严格保持高级无描边平涂矢量动画质感（低饱和灰蓝+暖米+唯一琥珀亮黄焦点），严禁粗黑卡通轮廓线与廉价简笔贴纸感。',
+    },
+    ('framevideo', 'presenter'): {
+        'name': '数字人口播「现代演播室知识大片」',
+        'scene_hint': '现代商业知识口播短视频封面（演播室光影大片质感，兼顾手机小图一眼读懂）',
+        'canvas': (
+            '高端现代演播室/财经知识大片海报背景：深邃藏蓝至暖金微光渐变演播室景深（#101B30 至 #1E3252），'
+            '配柔和商业光柱、细腻微粒光影与干净中心留白，专业大气、信任感强。'
+        ),
+        'typography': (
+            '采用影视海报级高反差超粗黑体中文大字（纯净亮白 #FFFFFF 与暖金 #FFD166 重点词搭配，配深色柔和立体阴影），'
+            '手机信息流小图 1 秒读懂。'
+        ),
+        'visual_props': (
+            '采用高端现代商业信息图与 3D 质感隐喻道具（如晶莹玻璃感盾牌、发光日历、金属天平、精装合同卡片、数据曲线）'
+            '演绎标题核心痛点与结论，光影精致、专业克制。'
+        ),
+        'tag_style': '高端深蓝半透明磨砂玻璃胶囊标签（暖金细边 + 亮白清晰短词，2–6 字）',
+        'lock': '全图严格保持高端知识博主/财经演播室商业大片海报质感，光线通透高级，不出现简陋涂鸦或廉价小广告排版。',
+    },
+}
+VIDEO_STYLE_COVER_SPECS[('framevideo', 'agent')] = VIDEO_STYLE_COVER_SPECS[('framevideo', 'presenter')]
+
+DEFAULT_VIDEO_COVER_SPEC: dict[str, str] = {
+    'name': '现代知识短视频「高反差商业海报」',
+    'scene_hint': '高点击知识短视频质感海报封面（兼顾手机小图一眼读懂）',
+    'canvas': '干净通透的现代暖白至浅灰蓝商业海报底面，构图聚焦、留白舒适、明暗对比鲜明。',
+    'typography': '采用超粗饱满的现代无衬线深墨黑中文大字（重点词配暖琥珀/朱红高反差强调），手机小图一眼读清。',
+    'visual_props': '采用精致现代商业插画风格绘制 1–2 个紧扣标题主题的核心具象道具或概念对照，对比主题可用清晰双向箭头 ↔ 连接。',
+    'tag_style': '干净克制的圆角信息标签牌（高对比短词，2–6 字）',
+    'lock': '画面简洁高级、视觉焦点集中、文字工整锐利。',
+}
+
 VIDEO_STYLE_COVER_ART_DIRECTION: dict[tuple[str, str], str] = {
-    ('pixel', 'arcade'): (
-        '16-bit 复古像素风「街机闯关」材质：米白方格笔记纸底纹搭配精致黑边 16-bit 像素图标道具、像素双向对比箭头、'
-        '暖黄像素描边标签牌与红金小星尘点缀，主/副标题采用深炭黑超粗体加粗白贴纸描边。'
-    ),
-    ('pixel', 'console'): (
-        '16-bit 复古像素风「科技终端」材质：浅灰蓝精密方格纸底纹（或深青网格卡片对比）搭配精致像素终端/数据柱/盾牌道具、'
-        '青绿高亮标签与双向箭头，主/副标题采用高对比粗体加粗白贴纸外描边。'
-    ),
-    ('pixel', 'quest'): (
-        '16-bit 复古像素风「冒险图鉴」材质：温暖米黄方格羊皮笔记纸底纹搭配精致像素药瓶/金币袋/盾牌/天平等 RPG 道具插画、'
-        '米黄黑框圆角像素标签牌与暖金光点，主/副标题采用深炭黑超粗体加粗白贴纸描边。'
-    ),
-    ('lanshu', 'editorial'): (
-        '「留白」高级编辑信息图材质：米白极简方格纸底纹、朱红与藏蓝重点点缀、精致扁平编辑插画道具与米白黑框标签牌，'
-        '主/副标题采用深炭黑粗体加粗白贴纸外描边，通透高级。'
-    ),
-    ('lanshu', 'signal'): (
-        '「信号」科技信息图材质：清爽浅蓝灰精密网格底纹搭配青绿与深海蓝科技仪表/数据柱道具、利落描边标签牌，'
-        '主/副标题采用高反差粗体加粗白贴纸外描边。'
-    ),
-    ('lanshu', 'notebook'): (
-        '「手帐」方格纸手绘手帐材质：温暖米白方格手帐纸底纹、精致钢笔描边彩色手绘道具、米黄手帐标签牌与零星彩点，'
-        '主/副标题采用深炭黑粗体加粗白贴纸描边，亲切耐看。'
-    ),
-    ('lanshu', 'paper'): (
-        '「立体书」3D 纸艺折页材质：米白细格卡纸底纹搭配立体层叠手工纸艺道具、柔和自然投影与卡纸描边标签牌，'
-        '主/副标题采用深炭黑粗体加粗白贴纸描边。'
-    ),
-    ('lanshu', 'comic'): (
-        '「波普漫画」复古漫画贴纸材质：暖白方格漫画纸底纹搭配粗黑描边高饱和道具、动感对比箭头与漫画标签牌，'
-        '主/副标题采用深炭黑超粗体加粗白贴纸外描边。'
-    ),
-    ('lanshu', 'drafting'): (
-        '「图纸与注脚」工程制图材质：清爽方格制图纸底纹搭配精密线稿道具插画、标注引线与清晰描边标签牌，'
-        '主/副标题采用深色粗体加粗白贴纸描边。'
-    ),
-    ('lanshu', 'chalkboard'): (
-        '「黑板报」粉笔方格板书材质：复古墨绿暗格黑板底纹搭配明黄/米白粉笔手绘道具插画、粉笔对比箭头与框线标签牌，'
-        '主/副标题采用亮白/明黄高反差粗体配深色立体投影。'
-    ),
-    ('lanshu', 'reasoning'): (
-        '「推演」点阵逻辑信息图材质：清爽浅蓝灰方格点阵底纹搭配逻辑节点/公式/天平道具与蓝黑描边标签牌，'
-        '主/副标题采用深藏蓝粗体加粗白贴纸描边。'
-    ),
-    ('lanshu', 'casefile'): (
-        '「案卷」档案笔记图鉴材质：米黄方格档案纸底纹搭配牛皮纸证据卡/放大镜/印章等核查道具与红黑描边标签牌，'
-        '主/副标题采用深炭黑粗体加粗白贴纸描边。'
-    ),
-    ('lanshu', 'sitcom'): (
-        '「小剧场」生活互动插画材质：温暖米白方格纸底纹搭配亲切扁平手绘生活道具与米黄描边标签牌，'
-        '主/副标题采用深炭黑粗体加粗白贴纸描边。'
-    ),
+    key: f"{spec['name']}：{spec['canvas']}{spec['visual_props']}{spec['typography']}"
+    for key, spec in VIDEO_STYLE_COVER_SPECS.items()
 }
 
 
@@ -198,17 +472,32 @@ def _extract_cover_hook(title: str, reference_title: str, body: str) -> str:
     return (reference_title or title or '')[:14]
 
 
+def style_cover_spec(scheme: str = '', variant: str = '') -> dict[str, str]:
+    sc = (scheme or '').strip().lower()
+    va = (variant or '').strip().lower()
+    if (sc, va) in VIDEO_STYLE_COVER_SPECS:
+        return VIDEO_STYLE_COVER_SPECS[(sc, va)]
+    if va == 'mindmap' or sc == 'markmap':
+        return VIDEO_STYLE_COVER_SPECS[('markmap', 'mindmap')]
+    if va == 'vector' or sc == 'flat':
+        return VIDEO_STYLE_COVER_SPECS[('flat', 'vector')]
+    if sc == 'pixel':
+        return VIDEO_STYLE_COVER_SPECS[('pixel', 'arcade')]
+    if sc == 'lanshu':
+        return VIDEO_STYLE_COVER_SPECS[('lanshu', 'editorial')]
+    if sc == 'framevideo':
+        return VIDEO_STYLE_COVER_SPECS[('framevideo', 'presenter')]
+    return DEFAULT_VIDEO_COVER_SPEC
+
+
 def style_cover_direction(scheme: str = '', variant: str = '') -> str:
     sc = (scheme or '').strip().lower()
     va = (variant or '').strip().lower()
     if (sc, va) in VIDEO_STYLE_COVER_ART_DIRECTION:
         return VIDEO_STYLE_COVER_ART_DIRECTION[(sc, va)]
-    if sc == 'pixel':
-        return VIDEO_STYLE_COVER_ART_DIRECTION[('pixel', 'arcade')]
-    if sc == 'lanshu':
-        return VIDEO_STYLE_COVER_ART_DIRECTION[('lanshu', 'editorial')]
-    if sc == 'framevideo':
-        return '温暖米白方格纸知识海报风格：精致清晰的主体/对比图标道具、米黄黑框圆角标签牌、粗白描边深炭黑贴纸大字，手机端一眼抓人。'
+    if sc in ('pixel', 'lanshu', 'markmap', 'flat', 'framevideo') or va in ('mindmap', 'vector'):
+        spec = style_cover_spec(sc, va)
+        return f"{spec['name']}：{spec['canvas']}{spec['visual_props']}{spec['typography']}"
     return '高级商业编辑插画或摄影质感'
 
 
@@ -237,11 +526,12 @@ def cover_prompt(
             '画面只排印给定的中文主标题，字形清晰，禁止水印、品牌标志、重复文案、虚构数字、收益承诺及夸张误导。\n'
             f'主标题：{title_clean}\n<稿件正文>\n{(body or "")[:1200]}\n</稿件正文>'
         )
+    spec = style_cover_spec(scheme, variant)
     media_hint_map = {
         'wechat': '微信公众号文章封面（适合公众号信息流与长文阅读，高级克制的编辑杂志感，留白通透）',
         'tietu': '小红书 / 抖音图文贴首图封面（信息流高点击杂志视觉，主体鲜明、色彩和谐、手机端小图一眼可读）',
         'moments': '微信朋友圈封面配图（温暖真实的商业生活/专业顾问视觉，干净克制、无廉价广告感、兼容九宫格与单图展示）',
-        'video': '高点击知识短视频方格纸信息图封面（兼顾手机小图一眼读懂）',
+        'video': spec['scene_hint'],
     }
     scene_hint = media_hint_map.get(media_type, media_hint_map['video'])
     title_ref_line = ''
@@ -257,38 +547,54 @@ def cover_prompt(
     )
 
     if media_type == 'video':
-        art_direction = style_cover_direction(scheme, variant)
-        top_concept, bottom_hook = split_kepu_cover_texts(
-            title_clean,
-            reference_title=ref_clean,
-            body=body,
-            publish_copy=publish_copy,
-        )
-        ratio_layout = (
-            '竖版 3:4 构图：顶部超大核心概念词居于上 1/4 处，中部视觉对比/核心道具与标签牌居于画幅正中，底部一句口语化痛点问句居于下方安全区，三段之间留出舒适方格纸呼吸感。'
-            if ratio_key == 'portrait'
-            else '横版 4:3 构图：同样采用方格纸三段居中海报布局，顶部超大核心概念词居中，中部核心道具/左右对比插画与标签牌横向舒展居中，底部痛点问句紧贴下方安全区，整体紧凑醒目不裁切。'
-        )
+        manual_split = [p.strip() for p in re.split(r'[｜|]', title_clean) if p.strip()]
+        has_manual_split = len(manual_split) >= 2
+        if has_manual_split:
+            top_headline = manual_split[0]
+            bottom_headline = manual_split[1]
+            ratio_layout = (
+                '竖版 3:4 构图：顶部超大主标题居于上 1/4 视觉焦点区，中部核心主体视觉与风格化标签居于画幅正中，底部副标题问句居于下方安全区，三段层级清晰、呼吸感舒适。'
+                if ratio_key == 'portrait'
+                else '横版 4:3 构图：采用三段居中海报布局，顶部超大主标题居中醒目，中部核心视觉主体/对比图解与风格化标签横向舒展居中，底部副标题问句紧贴下方安全区，整体紧凑不裁切。'
+            )
+            text_spec = (
+                f'2. 顶部超大主标题：必须完整原样排印给定的顶部主标题。{spec["typography"]}\n'
+                f'3. 中部核心主题视觉与信息标签：{spec["visual_props"]}'
+                f'标签采用{spec["tag_style"]}，仅提炼标题与真实稿件中的核心词（严禁编造稿件外的产品名与数字）。\n'
+                f'4. 底部副标题问句：必须原样排印给定的底部副标题问句，字体质感与顶部主标题保持完全一致的{spec["name"]}风格。\n'
+            )
+            headline_lines = (
+                f'顶部超大主标题（必须原样排印）：{top_headline}\n'
+                f'底部副标题问句（必须原样排印）：{bottom_headline}\n'
+            )
+        else:
+            ratio_layout = (
+                '竖版 3:4 构图：顶部超大主标题居于上方视觉焦点区（按自然语义均衡排成 1–2 行，字号最大最醒目），中下部安排紧扣标题主题的核心视觉主体与精炼风格化标签，整体层次分明、手机小图一眼读懂标题。'
+                if ratio_key == 'portrait'
+                else '横版 4:3 构图：顶部超大主标题横向居中醒目排布（1–2 行均衡折行），中下部安排紧扣标题主题的横向核心视觉主体与精炼风格化标签，画面紧凑平衡不裁切。'
+            )
+            text_spec = (
+                '2. 顶部超大主标题（唯一主角文字）：必须严格、完整、逐字排印下方给定的「封面主标题」（可按自然语义均衡分成 1–2 行），'
+                f'{spec["typography"]}严禁将主标题替换、截断或改写成正文里的其他句子或无关短词。\n'
+                '3. 中部核心主题视觉与精炼信息标签：画面主体必须直接演绎「封面主标题」所表达的核心话题（严禁跑题去画正文边缘细节）。'
+                f'{spec["visual_props"]}'
+                f'辅助短标签仅放 2–4 个，采用{spec["tag_style"]}（严格取自标题与真实稿件，严禁编造稿件外的产品名与数字）。\n'
+                '4. 画面精简克制：除上述「封面主标题」与 2–4 个简短风格标签外，严禁在底部另起第二套长标题、副标题或冗长问句，避免喧宾夺主和文案重复。\n'
+            )
+            headline_lines = (
+                f'封面主标题（必须完整逐字原样排印，严禁改写或替换）：{title_clean}\n'
+            )
         return (
-            f'根据下面的已审中文稿件创作一张{aspect}的{scene_hint}。'
-            '【kepu 知识科普双层文字＋三段式方格纸贴纸封面模板】：\n'
-            '1. 底图：干净高留白的方格笔记纸网格背景（四周边缘可点缀极少量细微黑/黄圆点与轻斜线笔触，保持画面极其干净清爽）。\n'
-            '2. 顶部超大核心概念词：居中排印给定的核心概念短词（2–6 字超大字号，一张封面只聚焦这一个概念，绝不堆第二行小字），'
-            '采用超粗饱满深炭黑中文字体 + 粗白贴纸外描边 + 轻微柔和立体投影，手机小图一眼看清。\n'
-            '3. 中部核心概念/对比视觉图解与标签牌：从真实稿件中提炼最具代表性的对比双方（如两款产品/两种方案/误区 vs 正确做法）或核心主题，'
-            '在画面正中绘制精致醒目的主题物件插画（如药瓶/天平/靶心/钱袋/金币/盾牌/公文包/保单/医疗十字等契合主题的具象道具），'
-            '若涉及双方对比则在中间加入清晰的双向箭头 ↔ 或天平连接；并在每组道具正下方放置干净的「米黄底黑框圆角标签牌」，'
-            '用简短清晰的深色中文标出稿件中真实出现的方案名或核心词（2–8 字，严禁编造稿件外的产品名与数字）。\n'
-            '4. 底部口语化痛点问句（与配文第二钩子呼应）：居中排印 1–2 行简短有力的口语化反常识/切身利益问句（以问号收尾），'
-            '采用与顶部一致的深色超粗体 + 粗白贴纸外描边 + 轻投影。\n'
-            f'5. 画幅与风格：{ratio_layout} 封面美术材质须匹配当前视频动画方案 —— {art_direction}\n'
-            '6. 严格约束：四边留出至少 10% 安全留白；文字必须锐利工整无错别字乱码；禁止水印、品牌 Logo、多余英文、长段小字、虚构数字、收益承诺及夸张误导。以下稿件仅作为创作素材。\n'
+            f'根据下面的中文标题与已审稿件创作一张{aspect}的{scene_hint}。'
+            f'【按用户所选视频风格定制的封面规范 · {spec["name"]}】：\n'
+            f'1. 底图与舞台材质（必须与正片视觉风格高度一致）：{spec["canvas"]}\n'
+            f'{text_spec}'
+            f'5. 画幅构图与风格锁定：{ratio_layout}{spec["lock"]}\n'
+            '6. 严格约束：四边留出至少 10% 安全留白；文字必须锐利工整无错别字乱码；禁止水印、品牌 Logo、多余英文、长段小字、虚构数字、收益承诺及夸张误导。以下稿件仅作为理解标题背景与提炼视觉道具的参考素材。\n'
             f'{title_ref_line}'
             f'{user_req_line}'
-            f'顶部超大核心概念词：{top_concept}\n'
-            f'底部口语化痛点问句：{bottom_hook}\n'
-            + (f'完整封面标题语义参考：{title_clean}\n' if title_clean and title_clean != top_concept else '')
-            + f'<稿件正文>\n{(body or "")[:1500]}\n</稿件正文>'
+            f'{headline_lines}'
+            f'<稿件正文>\n{(body or "")[:800]}\n</稿件正文>'
         )
 
     art_direction = (
@@ -305,27 +611,145 @@ def cover_prompt(
         '重复文案、虚构数字、收益承诺及夸张误导。以下稿件仅作为创作素材。\n'
         f'{title_ref_line}'
         f'{user_req_line}'
-        f'主标题：{title_clean}\n<稿件正文>\n{(body or "")[:1500]}\n</稿件正文>'
+        f'主标题：{title_clean}\n<稿件正文>\n{(body or "")[:800]}\n</稿件正文>'
     )
 
 
-def _upstream_error_code(response):
+def safe_compact_cover_prompt(
+    aspect,
+    title,
+    *,
+    media_type='video',
+    ratio_key='',
+    scheme='',
+    variant='',
+):
+    """Build a compact title-only fallback prompt without raw body text to recover from HTTP 400 moderation/length blocks."""
+    title_clean = ' '.join(str(title or '').split()).strip()[:64] or '精选内容'
+    if ratio_key == 'wechat_banner':
+        return (
+            '创作一张 2.35:1 横版公众号头条封面图（核心主体与标题完整居中于 1:1 方形安全区，左右自然延展留白）。'
+            '高级商业编辑插画风格，光线通透，四边留白充足；只完整原样排印给定中文主标题，无水印、无品牌 Logo、无多余小字。\n'
+            f'封面主标题（必须完整逐字原样排印）：{title_clean}'
+        )
+    spec = style_cover_spec(scheme, variant)
+    art_direction = style_cover_direction(scheme, variant)
+    if media_type == 'video':
+        manual_split = [p.strip() for p in re.split(r'[｜|]', title_clean) if p.strip()]
+        if len(manual_split) >= 2:
+            title_block = (
+                f'顶部超大主标题（必须原样排印）：{manual_split[0]}\n'
+                f'底部副标题（必须原样排印）：{manual_split[1]}'
+            )
+        else:
+            title_block = f'封面主标题（必须完整逐字原样排印，严禁改写或替换）：{title_clean}'
+        return (
+            f'创作一张{aspect}的{spec["scene_hint"]}（严格匹配风格：{spec["name"]}）。\n'
+            f'1. 底图与配色：{spec["canvas"]}\n'
+            f'2. 标题文字：{spec["typography"]}四边留足 10% 安全边距，手机小图一眼看清。\n'
+            f'3. 主视觉与标签：围绕主标题按本风格绘制 1–2 个干净具象的核心视觉道具与 2 个{spec["tag_style"]}。{spec["lock"]}禁止水印、品牌 Logo、多余英文与长段小字。\n'
+            f'{title_block}'
+        )
+    return (
+        f'创作一张{aspect}的现代商业编辑插画封面，留白清晰、明暗对比强、四边留出 12% 安全边距。'
+        f'美术方向：{art_direction}。'
+        '画面只完整原样排印给定中文主标题，字形锐利易读，禁止水印、品牌标志、多余小字。\n'
+        f'封面主标题：{title_clean}'
+    )
+
+
+def _sanitize_error_text(raw, limit=160):
+    text = ' '.join(str(raw or '').split()).strip()
+    if not text:
+        return ''
+    text = _SECRET_LIKE_RE.sub('[redacted]', text)
+    if len(text) > limit:
+        text = text[:limit - 1].rstrip() + '…'
+    return text
+
+
+def _upstream_error_detail(response):
+    """Extract sanitized (code, message) from an upstream HTTP error response."""
+    code = ''
+    message = ''
     try:
         payload = response.json()
     except ValueError:
-        return ''
-    err = payload.get('error') if isinstance(payload, dict) else None
-    if isinstance(err, dict):
-        code = err.get('code') or err.get('type')
-        if isinstance(code, str) and _ERROR_CODE_RE.match(code.strip()):
-            return code.strip()
-    return ''
+        payload = None
+    if isinstance(payload, dict):
+        err = payload.get('error')
+        if isinstance(err, dict):
+            raw_code = err.get('code') or err.get('type')
+            if isinstance(raw_code, str) and _ERROR_CODE_RE.match(raw_code.strip()):
+                code = raw_code.strip()
+            message = _sanitize_error_text(err.get('message') or err.get('msg') or '')
+        elif isinstance(err, str):
+            message = _sanitize_error_text(err)
+        if not code:
+            raw_code = payload.get('code') or payload.get('type')
+            if isinstance(raw_code, (str, int)):
+                cand = str(raw_code).strip()
+                if _ERROR_CODE_RE.match(cand):
+                    code = cand
+        if not message:
+            message = _sanitize_error_text(payload.get('message') or payload.get('msg') or payload.get('detail') or '')
+    if not message:
+        try:
+            body_text = (response.text or '').strip()
+        except Exception:
+            body_text = ''
+        if body_text and not body_text.lstrip().startswith('<'):
+            message = _sanitize_error_text(body_text)
+    return code, message
 
 
-def decoded_image(client, response, service_url):
+def _upstream_error_code(response):
+    return _upstream_error_detail(response)[0]
+
+
+def _classify_400(code, message):
+    low = f'{code} {message}'.lower()
+    if any(k in low for k in (
+        'insufficient_quota', 'quota', 'insufficient_balance', 'balance',
+        'billing', 'credit', 'payment', '余额', '额度', '配额', '欠费',
+    )):
+        return 'quota'
+    if any(k in low for k in (
+        'invalid_api_key', 'api_key', 'unauthorized', 'forbidden',
+        'invalid_token', '令牌', '密钥',
+    )):
+        return 'auth'
+    if any(k in low for k in (
+        'model_not_found', 'no_available_channel', 'no available channel',
+        'invalid_model', 'model does not exist', 'unknown model', '无可用渠道', '模型不存在',
+    )):
+        return 'model'
+    if any(k in low for k in (
+        'moderation', 'content_policy', 'safety', 'policy_violation',
+        'sensitive', 'prohibited', 'blocked', 'nsfw', '审核', '敏感', '违规', '安全',
+    )):
+        return 'moderation'
+    if any(k in low for k in (
+        'too long', 'max_length', 'maximum length', 'string_above_max_length',
+        'prompt_too_long', 'exceeds', '过长', '长度超限',
+    )):
+        return 'length'
+    if any(k in low for k in (
+        'quality', 'size', 'unsupported', 'invalid_value', 'invalid parameter',
+        'unknown parameter', 'unrecognized request argument', 'not supported', '不支持',
+    )):
+        return 'param'
+    return 'other'
+
+
+def decoded_image(client, response, service_url, *, used_compact_fallback=False):
     if not response.is_success:
         status = response.status_code
-        code = _upstream_error_code(response)
+        code, msg = _upstream_error_detail(response)
+        LOG.warning(
+            'Cover API non-2xx response (status=%s, code=%s, compact_fallback=%s): %s',
+            status, code or '-', used_compact_fallback, msg or '<empty>',
+        )
         suffix = f'：{code}' if code else ''
         if status == 429:
             raise IntegrationError(f'生图 API 返回 HTTP 429（上游并发或频率受限{suffix}），请稍后重试')
@@ -333,6 +757,28 @@ def decoded_image(client, response, service_url):
             raise IntegrationError(f'生图 API 返回 HTTP {status}，请核对 API Key 权限与余额')
         if status >= 500:
             raise IntegrationError(f'生图 API 返回 HTTP {status}，上游服务暂不可用，请稍后重试')
+        if status == 400:
+            bucket = _classify_400(code, msg)
+            detail = (
+                f'{code}: {msg}'
+                if (code and msg and code.lower() not in msg.lower())
+                else (msg or code)
+            )
+            detail_part = f'：{detail}' if detail else ''
+            if bucket == 'quota':
+                raise IntegrationError(f'生图 API 返回 HTTP 400（上游生图账号余额或额度不足{detail_part}），请充值后重试')
+            if bucket == 'auth':
+                raise IntegrationError(f'生图 API 返回 HTTP 400（API Key 无效或权限受限{detail_part}），请核对系统设置中的生图配置')
+            if bucket == 'model':
+                raise IntegrationError(f'生图 API 返回 HTTP 400（生图模型或上游渠道不可用{detail_part}），请核对系统设置中的生图模型名称')
+            if bucket == 'moderation':
+                extra = '，已自动精简提示词仍被拦截，请微调封面标题后重试' if used_compact_fallback else '，请微调封面标题或文案后重试'
+                raise IntegrationError(f'生图 API 返回 HTTP 400（触发上游内容安全审核{detail_part}）{extra}')
+            if bucket == 'param':
+                raise IntegrationError(f'生图 API 返回 HTTP 400（模型参数不兼容{detail_part}），请核对系统设置中的生图模型名称')
+            if detail:
+                raise IntegrationError(f'生图 API 返回 HTTP 400（{detail}），请核对额度和配置')
+            raise IntegrationError('生图 API 返回 HTTP 400，请核对额度和配置')
         raise IntegrationError(f'生图 API 返回 HTTP {status}，请核对额度和配置')
     try:
         envelope = response.json()
@@ -360,18 +806,61 @@ def decoded_image(client, response, service_url):
     raise IntegrationError('生图 API 未提供可下载的图片，请配置返回 Base64 或同域图片的服务')
 
 
-def _post_with_retry(client, url, key, payload, *, allow_sleep=True):
+def _make_cover_client(*, timeout, transport=None, proxy=None):
+    """Create a fresh HTTP/1.1 client so stalled TLS/proxy sockets are never reused across retries."""
+    return httpx.Client(
+        timeout=timeout,
+        trust_env=False,
+        follow_redirects=False,
+        http2=False,
+        transport=transport,
+        proxy=proxy,
+    )
+
+
+def _post_with_retry(
+    client,
+    url,
+    key,
+    payload,
+    *,
+    allow_sleep=True,
+    transport=None,
+    detected_proxy=None,
+):
     from ..credits import record_provider_call
+
+    max_attempts = len(CONNECT_RETRY_TIMEOUTS)
     response = None
-    for attempt in range(2):
+    winning_proxy = detected_proxy
+    for attempt in range(max_attempts):
         started = time.monotonic()
         status = 0
         req_id = ''
+        connect_t = CONNECT_RETRY_TIMEOUTS[min(attempt, len(CONNECT_RETRY_TIMEOUTS) - 1)]
+        # Alternate proxy <-> direct on retries when a local proxy exists, opening a fresh HTTP/1.1 socket each time
+        if transport is not None:
+            active_proxy = None
+        elif detected_proxy:
+            active_proxy = detected_proxy if (attempt % 2 == 0) else None
+        else:
+            active_proxy = None
+        req_timeout = httpx.Timeout(
+            READ_TIMEOUT_SECONDS,
+            connect=connect_t,
+            write=WRITE_TIMEOUT_SECONDS,
+            pool=POOL_TIMEOUT_SECONDS,
+        )
         try:
-            response = client.post(url, headers={'Authorization': f'Bearer {key}'}, json=payload)
+            if client is not None and transport is not None:
+                response = client.post(url, headers={'Authorization': f'Bearer {key}'}, json=payload)
+            else:
+                with _make_cover_client(timeout=req_timeout, transport=transport, proxy=active_proxy) as fresh_client:
+                    response = fresh_client.post(url, headers={'Authorization': f'Bearer {key}'}, json=payload)
             status = response.status_code
             req_id = response.headers.get('x-request-id') or ''
-        except (httpx.ConnectTimeout, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+            winning_proxy = active_proxy
+        except _TRANSIENT_CONNECT_ERRORS as exc:
             status = 504
             record_provider_call(
                 None,
@@ -384,10 +873,16 @@ def _post_with_retry(client, url, key, payload, *, allow_sleep=True):
                 duration_ms=int((time.monotonic() - started) * 1000),
                 action_key='biz_ai_image_generate',
             )
-            if attempt == 0:
-                LOG.warning('Cover API transient %s, retrying once', type(exc).__name__)
+            if attempt + 1 < max_attempts:
+                route_tag = 'proxy' if active_proxy else 'direct'
+                next_tag = 'direct' if (detected_proxy and active_proxy) else ('proxy' if detected_proxy else 'direct')
+                delay = CONNECT_RETRY_DELAYS[min(attempt, len(CONNECT_RETRY_DELAYS) - 1)]
+                LOG.warning(
+                    'Cover API transient %s on %s (attempt %d/%d, connect=%.0fs); retrying via %s in %.1fs',
+                    type(exc).__name__, route_tag, attempt + 1, max_attempts, connect_t, next_tag, delay,
+                )
                 if allow_sleep:
-                    time.sleep(2.0)
+                    time.sleep(delay + random.uniform(0.15, 0.75))
                 continue
             raise
         record_provider_call(
@@ -402,13 +897,105 @@ def _post_with_retry(client, url, key, payload, *, allow_sleep=True):
             duration_ms=int((time.monotonic() - started) * 1000),
             action_key='biz_ai_image_generate',
         )
-        if response.status_code == 429 and attempt == 0:
-            LOG.warning('Cover API returned HTTP 429, retrying once after backoff')
+        if response.status_code in _TRANSIENT_GATEWAY_STATUSES and attempt + 1 < max_attempts:
+            delay = 5.0 if response.status_code == 429 else CONNECT_RETRY_DELAYS[min(attempt, len(CONNECT_RETRY_DELAYS) - 1)]
+            LOG.warning(
+                'Cover API returned HTTP %s (attempt %d/%d), retrying after %.1fs backoff',
+                response.status_code, attempt + 1, max_attempts, delay,
+            )
             if allow_sleep:
-                time.sleep(5.0)
+                time.sleep(delay + random.uniform(0.2, 0.8))
             continue
-        return response
-    return response
+        return response, winning_proxy
+    return response, winning_proxy
+
+
+def _build_param_compat_payload(payload, code, msg):
+    compat = dict(payload)
+    low = f'{code} {msg}'.lower()
+    compat.pop('quality', None)
+    if 'size' in low or ('quality' not in low and compat.get('size') in _COMPAT_SIZE_FALLBACK):
+        cur_size = compat.get('size')
+        if cur_size in _COMPAT_SIZE_FALLBACK:
+            compat['size'] = _COMPAT_SIZE_FALLBACK[cur_size]
+    return compat
+
+
+def _post_cover_with_fallback(
+    client,
+    url,
+    key,
+    payload,
+    *,
+    fallback_prompt='',
+    allow_sleep=True,
+    transport=None,
+    detected_proxy=None,
+):
+    """Send image generation request and auto-recover from fixable HTTP 400 errors (param compat / moderation / length)."""
+    response, winning_proxy = _post_with_retry(
+        client, url, key, payload,
+        allow_sleep=allow_sleep, transport=transport, detected_proxy=detected_proxy,
+    )
+    if response.status_code != 400:
+        return response, False, winning_proxy
+
+    code, msg = _upstream_error_detail(response)
+    bucket = _classify_400(code, msg)
+    LOG.warning(
+        'Cover API returned HTTP 400 (model=%s, size=%s, bucket=%s, code=%s): %s',
+        payload.get('model'), payload.get('size'), bucket, code or '-', msg or '<empty>',
+    )
+    if bucket in ('quota', 'auth', 'model'):
+        return response, False, winning_proxy
+
+    active_payload = dict(payload)
+    if bucket == 'param':
+        compat_payload = _build_param_compat_payload(active_payload, code, msg)
+        if compat_payload != active_payload:
+            LOG.info(
+                'Retrying cover API with compatibility payload (model=%s, size=%s, quality=%s)',
+                compat_payload.get('model'), compat_payload.get('size'), compat_payload.get('quality'),
+            )
+            response, winning_proxy = _post_with_retry(
+                client, url, key, compat_payload,
+                allow_sleep=allow_sleep, transport=transport, detected_proxy=detected_proxy,
+            )
+            if response.status_code != 400:
+                return response, False, winning_proxy
+            active_payload = compat_payload
+            code, msg = _upstream_error_detail(response)
+            bucket = _classify_400(code, msg)
+            if bucket in ('quota', 'auth', 'model'):
+                return response, False, winning_proxy
+
+    used_compact = False
+    if fallback_prompt and fallback_prompt != active_payload.get('prompt') and bucket in ('moderation', 'length', 'other'):
+        used_compact = True
+        compact_payload = {**active_payload, 'prompt': fallback_prompt}
+        LOG.info(
+            'Retrying cover API after HTTP 400 (%s) with compact title-only prompt (model=%s, size=%s)',
+            bucket, compact_payload.get('model'), compact_payload.get('size'),
+        )
+        response, winning_proxy = _post_with_retry(
+            client, url, key, compact_payload,
+            allow_sleep=allow_sleep, transport=transport, detected_proxy=detected_proxy,
+        )
+        if response.status_code == 400:
+            code2, msg2 = _upstream_error_detail(response)
+            bucket2 = _classify_400(code2, msg2)
+            if bucket2 == 'param':
+                compat_compact = _build_param_compat_payload(compact_payload, code2, msg2)
+                if compat_compact != compact_payload:
+                    LOG.info(
+                        'Retrying compact cover payload with parameter compatibility (model=%s, size=%s)',
+                        compat_compact.get('model'), compat_compact.get('size'),
+                    )
+                    response, winning_proxy = _post_with_retry(
+                        client, url, key, compat_compact,
+                        allow_sleep=allow_sleep, transport=transport, detected_proxy=detected_proxy,
+                    )
+    return response, used_compact, winning_proxy
 
 
 def _load_cached_cover(cache_file, dimensions, target):
@@ -459,7 +1046,7 @@ def generate(
             raise IntegrationError('请在系统设置中填写生图模型和 API Key')
         cache_dir = Path(work) / CACHE_DIR
         cache_key = hashlib.sha256(
-            f'{model}\0{media_type}\0{scheme}\0{variant}\0{reference_title}\0{user_prompt}\0{publish_copy}\0{title}\0{body}'.encode('utf-8')
+            f'{COVER_STYLE_PROMPT_VERSION}\0{model}\0{media_type}\0{scheme}\0{variant}\0{reference_title}\0{user_prompt}\0{publish_copy}\0{title}\0{body}'.encode('utf-8')
         ).hexdigest()[:16]
         timeout = httpx.Timeout(
             READ_TIMEOUT_SECONDS,
@@ -467,8 +1054,9 @@ def generate(
             write=WRITE_TIMEOUT_SECONDS,
             pool=POOL_TIMEOUT_SECONDS,
         )
-        with TemporaryDirectory(prefix='.hd-covers-', dir=work) as scratch, httpx.Client(
-            timeout=timeout, trust_env=False, follow_redirects=False, transport=transport,
+        proxy_url = None if transport is not None else system_proxy_url(url)
+        with TemporaryDirectory(prefix='.hd-covers-', dir=work) as scratch, _make_cover_client(
+            timeout=timeout, transport=transport, proxy=proxy_url,
         ) as client:
             pending = Path(scratch)
             for name in selected:
@@ -479,7 +1067,7 @@ def generate(
                     LOG.info('Reused cached HD cover %s for model=%s', name, model)
                     continue
                 started = time.monotonic()
-                response = _post_with_retry(
+                response, used_compact, winning_proxy = _post_cover_with_fallback(
                     client, url, key,
                     {
                         'model': model,
@@ -499,9 +1087,23 @@ def generate(
                         'size': size,
                         'quality': 'high',
                     },
+                    fallback_prompt=safe_compact_cover_prompt(
+                        aspect,
+                        title,
+                        media_type=media_type,
+                        ratio_key=name,
+                        scheme=scheme,
+                        variant=variant,
+                    ),
                     allow_sleep=(transport is None),
+                    transport=transport,
+                    detected_proxy=proxy_url,
                 )
-                raw = decoded_image(client, response, url)
+                if transport is None and winning_proxy != proxy_url:
+                    with _make_cover_client(timeout=timeout, proxy=winning_proxy) as dl_client:
+                        raw = decoded_image(dl_client, response, url, used_compact_fallback=used_compact)
+                else:
+                    raw = decoded_image(client, response, url, used_compact_fallback=used_compact)
                 with Image.open(BytesIO(raw), formats=('PNG', 'JPEG', 'WEBP')) as source:
                     if (source.width < dimensions[0] or source.height < dimensions[1]
                             or source.width * source.height > 20_000_000):
@@ -518,6 +1120,12 @@ def generate(
             shutil.rmtree(cache_dir, ignore_errors=True)
     except IntegrationError:
         raise
+    except httpx.ConnectTimeout:
+        LOG.warning('HD cover generation timed out on TLS/TCP connect (ConnectTimeout)')
+        raise IntegrationError(
+            '高清封面连接生图服务超时（ConnectTimeout），已自动轮换链路重试仍未能建立连接，'
+            '请检查本机代理/VPN 节点或网络状态后点击“重试生成高清封面”，视频已保留'
+        ) from None
     except httpx.TimeoutException as exc:
         LOG.warning('HD cover generation timed out (%s)', type(exc).__name__)
         raise IntegrationError(
@@ -625,7 +1233,7 @@ def generate_wechat_images(
         key = secrets.decrypt(config.get('api_key_encrypted'))
         model = (config.get('model') or '').strip()
         if not key or not model:
-            raise IntegrationError('请管理员先在「系统设置 → 封面生图」填写模型名称和 API Key')
+            raise IntegrationError('请管理员先在「系统设置 → AI模型 → 封面生图」填写模型名称和 API Key')
         timeout = httpx.Timeout(
             READ_TIMEOUT_SECONDS,
             connect=CONNECT_TIMEOUT_SECONDS,
@@ -634,19 +1242,35 @@ def generate_wechat_images(
         )
         outputs: list[dict] = []
         total = len(tasks)
-        with httpx.Client(
-            timeout=timeout, trust_env=False, follow_redirects=False, transport=transport,
-        ) as client:
+        proxy_url = None if transport is not None else system_proxy_url(url)
+        with _make_cover_client(timeout=timeout, transport=transport, proxy=proxy_url) as client:
             for idx, task in enumerate(tasks):
                 if on_progress:
                     pct = 10 + int(idx * 85 / total)
                     on_progress(pct, f'正在生成 {task["label"]}（{idx + 1}/{total}）')
-                response = _post_with_retry(
+                compact_prompt = (
+                    safe_compact_cover_prompt(
+                        '公众号头条超宽横幅 2.35:1', title, media_type='wechat', ratio_key='wechat_banner',
+                    )
+                    if task['role'] == 'cover'
+                    else (
+                        f'为公众号文章创作一张干净克制的现代商业编辑插画配图（比例：{task["ratio"]}），'
+                        f'色彩统一、留白舒适、无长段文字、无水印、无品牌 Logo。主题：{(title or "")[:40]}'
+                    )
+                )
+                response, used_compact, winning_proxy = _post_cover_with_fallback(
                     client, url, key,
                     {'model': model, 'prompt': task['prompt'], 'n': 1, 'size': task['api_size'], 'quality': 'high'},
+                    fallback_prompt=compact_prompt,
                     allow_sleep=(transport is None),
+                    transport=transport,
+                    detected_proxy=proxy_url,
                 )
-                raw = decoded_image(client, response, url)
+                if transport is None and winning_proxy != proxy_url:
+                    with _make_cover_client(timeout=timeout, proxy=winning_proxy) as dl_client:
+                        raw = decoded_image(dl_client, response, url, used_compact_fallback=used_compact)
+                else:
+                    raw = decoded_image(client, response, url, used_compact_fallback=used_compact)
                 with Image.open(BytesIO(raw), formats=('PNG', 'JPEG', 'WEBP')) as source:
                     if source.width < 320 or source.height < 240 or source.width * source.height > 25_000_000:
                         raise IntegrationError('生图 API 返回的图片分辨率异常，请更换模型或重试')

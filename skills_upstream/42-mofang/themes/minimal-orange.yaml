@@ -1,0 +1,16 @@
+# 简约·暖阳橙
+# 明快活力橙调
+name: minimal-orange
+display: "简约·暖阳橙"
+
+palette:
+  primary: "#F89A3A"
+  accent: "#7e4e1e"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f9fafb"
+  quote_bg: "#2c2c2c"
+  highlight_bg: "rgba(248, 154, 58, 0.18)"
+  divider: "#e3cfba"

@@ -72,6 +72,8 @@ def unwrap(response):
         if payload.get('code', 200) != 200:
             raise IntegrationError(f'TikHub 业务错误（代码 {int(payload.get("code", -1))}）；未自动重试')
         data = payload['data']
+        if isinstance(data, list):
+            return {'data': data}
         if not isinstance(data, dict) or data.get('status_code', 0) != 0:
             raise ValueError()
         return data

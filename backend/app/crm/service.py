@@ -30,6 +30,7 @@ from .ai_pipeline import (
     DEFAULT_SUMMARY_SKILL_PROMPT,
     EXCHANGE_FILE_CATEGORIES,
     EXCHANGE_FILE_CATEGORY_MAP,
+    FOLLOWUP_SKILL_VERSION,
     MEDIA_IMAGE_EXTENSIONS,
     analyze_customer_mindset_and_daily_logs,
     classify_customer_exchange_file,
@@ -38,11 +39,14 @@ from .ai_pipeline import (
     get_owner_manual_context,
     infer_source_from_tags,
     is_raw_chat_markdown_summary,
+    is_substantive_day_chat,
     normalize_conversation_item,
     parse_media_filename_meta,
     process_wechat_conversation,
+    sanitize_followup_summary_pii,
     split_chat_text_by_day,
     summarize_medical_report,
+    synthesize_clean_followup_summary,
 )
 from .file_extractor import (
     EXTRACTABLE_FILE_EXTENSIONS,
@@ -881,22 +885,33 @@ def create_followup(db, user, customer_row: Record, data: dict[str, Any]) -> Rec
         if not (customer_row.payload or {}).get('kb_category_id'):
             customer_row.payload = {**(customer_row.payload or {}), 'kb_category_id': dest['category_id'], 'kb_category_path': dest['category_path']}
 
+    clean_summary = summary or raw_content[:260]
+    clean_next_action = str(data.get('next_action') or '').strip()[:300]
+    if record_type in ('wechat_daily', 'wechat_ai'):
+        clean_summary = sanitize_followup_summary_pii(clean_summary) or clean_summary
+        clean_next_action = sanitize_followup_summary_pii(clean_next_action)
+
     payload = {
         'customer_id': customer_row.id,
         'record_type': record_type,
         'contact_date': contact_date,
-        'summary': summary or raw_content[:260],
+        'summary': clean_summary,
         'thought_analysis': str(data.get('thought_analysis') or '').strip()[:400],
         'intent_analysis': str(data.get('intent_analysis') or '').strip()[:400],
         'message_count': int(data.get('message_count') or 0),
         'day_hash': str(data.get('day_hash') or '').strip()[:80],
         'raw_content': raw_content,
-        'next_action': str(data.get('next_action') or '').strip()[:300],
+        'next_action': clean_next_action,
+        'conflict_note': str(data.get('conflict_note') or '').strip()[:240],
+        'is_substantive': bool(data.get('is_substantive', True)),
+        'chitchat_filtered': bool(data.get('chitchat_filtered', False)),
         'next_follow_up_at': next_follow_up,
         'source_ref': str(data.get('source_ref') or '').strip()[:120],
         'attachments': data.get('attachments') if isinstance(data.get('attachments'), list) else [],
         'kb_doc_id': kb_doc_id,
     }
+    if data.get('followup_skill_version'):
+        payload['followup_skill_version'] = str(data['followup_skill_version']).strip()[:48]
     row = Record(kind='crm_followup', ip_id=None, owner_id=user.id, payload=payload)
     db.add(row)
 
@@ -2135,6 +2150,7 @@ def ingest_wechat_daily_to_followups(
         'days_created': 0,
         'days_updated': 0,
         'days_unchanged': 0,
+        'days_skipped_chitchat': 0,
         'kb_docs_written': 0,
         'kb_dirs_created': 0,
         'zip_unpacked_files': 0,
@@ -2221,16 +2237,37 @@ def ingest_wechat_daily_to_followups(
                     f'WorkBuddy 拉取到的「{wname}」与系统中手动创建的同名客户名称完全一致，已自动关联并合并跟进，如非同一人请修改名称区分。'
                 )
 
-        # Incremental plan: index this customer's stored per-day follow-ups, then decide which days really changed.
+        # Incremental plan: index this customer's stored per-day follow-ups & manual remarks, then decide which days really changed.
         existing_by_day: dict[str, Record] = {}
+        manual_followups: list[dict[str, Any]] = []
         if not is_new_customer:
             for frow in visible_crm(db, user, 'crm_followup'):
                 fp = frow.payload or {}
-                if fp.get('customer_id') == cust.id and fp.get('record_type') in ('wechat_daily', 'wechat_ai'):
+                if fp.get('customer_id') != cust.id:
+                    continue
+                rtype = fp.get('record_type')
+                if rtype in ('wechat_daily', 'wechat_ai'):
                     cdate = str(fp.get('contact_date') or '').strip()
                     if cdate and cdate not in existing_by_day:
                         existing_by_day[cdate] = frow
+                elif rtype in ('manual', 'meeting_minutes', 'proposal_comm'):
+                    m_sum = str(fp.get('summary') or '').strip()
+                    m_raw = str(fp.get('raw_content') or '').strip()
+                    if m_sum or m_raw:
+                        manual_followups.append({
+                            'contact_date': str(fp.get('contact_date') or '').strip(),
+                            'summary': m_sum,
+                            'raw_content': m_raw[:260],
+                            'next_follow_up_at': str(fp.get('next_follow_up_at') or '').strip(),
+                            'record_type': rtype,
+                        })
+            manual_followups.sort(key=lambda x: x.get('contact_date') or '', reverse=True)
         prev_cp = dict(cust.payload or {})
+        skipped_chitchat_hashes: dict[str, str] = (
+            dict(prev_cp.get('skipped_chitchat_hashes') or {})
+            if isinstance(prev_cp.get('skipped_chitchat_hashes'), dict)
+            else {}
+        )
         watermark = '' if (force or is_new_customer) else str(prev_cp.get('last_chat_msg_at') or '').strip()
         wm_date = watermark[:10] if re.fullmatch(r'20\d{2}-\d{2}-\d{2}.*', watermark) else ''
         day_plan: list[tuple[dict[str, Any], Record | None]] = []
@@ -2238,8 +2275,8 @@ def ingest_wechat_daily_to_followups(
         for bucket in daily_buckets:
             day_str = bucket['date']
             prev_fu = existing_by_day.get(day_str)
-            if wm_date and day_str < wm_date and prev_fu is not None:
-                # Days fully before the last synced message were already imported -> never re-process / overwrite them
+            if wm_date and day_str < wm_date and (prev_fu is not None or day_str in skipped_chitchat_hashes):
+                # Days fully before the last synced message were already imported/judged -> never re-process / overwrite them
                 cust_days_unchanged += 1
                 continue
             if prev_fu is not None:
@@ -2261,6 +2298,9 @@ def ingest_wechat_daily_to_followups(
                     prev_fu,
                 ))
             else:
+                if not force and skipped_chitchat_hashes.get(day_str) == bucket['day_hash']:
+                    cust_days_unchanged += 1
+                    continue
                 day_plan.append((bucket, None))
 
         sync_clock = local_now_seconds()
@@ -2517,6 +2557,7 @@ def ingest_wechat_daily_to_followups(
                 or not (cust.payload or {}).get('ai_insight')
             )
             insight_obj = dict((cust.payload or {}).get('ai_insight') or {})
+            fresh_cust_sum = ''
             if should_refresh_ai and analysis_buckets:
                 media_excerpts = collect_customer_kb_media_excerpts(
                     db,
@@ -2524,6 +2565,7 @@ def ingest_wechat_daily_to_followups(
                     customer_id=cust.id,
                     category_id=dest['category_id'],
                 )
+                customer_context = _collect_customer_archive_context(db, user, cust)
                 analysis = analyze_customer_mindset_and_daily_logs(
                     app,
                     db,
@@ -2535,9 +2577,16 @@ def ingest_wechat_daily_to_followups(
                     existing_customer=cust.payload if not is_new_customer else None,
                     wechat_tags=conv.get('wechat_tags') or [],
                     media_excerpts=media_excerpts,
+                    manual_followups=manual_followups,
+                    customer_context=customer_context,
                 )
+                fresh_cust_sum = sanitize_followup_summary_pii(
+                    str(analysis.get('customer_summary') or analysis.get('thought_process') or '').strip()
+                )[:220]
                 insight_obj = {
                     'ai_mode': analysis.get('ai_mode') or 'heuristic',
+                    'followup_skill_version': analysis.get('followup_skill_version') or FOLLOWUP_SKILL_VERSION,
+                    'customer_summary': fresh_cust_sum,
                     'thought_process': analysis['thought_process'],
                     'intent_level': analysis['intent_level'],
                     'intent_signals': analysis['intent_signals'],
@@ -2555,6 +2604,8 @@ def ingest_wechat_daily_to_followups(
             cp_now = dict(cust.payload or {})
             if insight_obj:
                 cp_now['ai_insight'] = insight_obj
+            if fresh_cust_sum:
+                cp_now['summary'] = fresh_cust_sum
             cp_now['last_chat_sync_at'] = sync_clock
             cust.payload = cp_now
             cust.updated_at = now()
@@ -2615,7 +2666,8 @@ def ingest_wechat_daily_to_followups(
             'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
         })
 
-        # Step 2: Analyze customer mindset, intent & per-day summaries using BOTH chat logs AND extracted file/OCR contents
+        # Step 2: Analyze customer mindset, intent & per-day summaries using BOTH chat logs, archive context AND extracted file/OCR contents
+        customer_context = _collect_customer_archive_context(db, user, cust)
         analysis = analyze_customer_mindset_and_daily_logs(
             app,
             db,
@@ -2627,6 +2679,8 @@ def ingest_wechat_daily_to_followups(
             existing_customer=cust.payload if not is_new_customer else None,
             wechat_tags=conv.get('wechat_tags') or [],
             media_excerpts=media_excerpts,
+            manual_followups=manual_followups,
+            customer_context=customer_context,
         )
 
         _emit({
@@ -2640,8 +2694,13 @@ def ingest_wechat_daily_to_followups(
             'completed_customers': idx - 1,
             'days_processed': stats['days_created'] + stats['days_updated'] + stats['days_unchanged'],
         })
+        fresh_cust_sum = sanitize_followup_summary_pii(
+            str(analysis.get('customer_summary') or analysis.get('thought_process') or '').strip()
+        )[:220]
         insight_obj = {
             'ai_mode': analysis.get('ai_mode') or 'heuristic',
+            'followup_skill_version': analysis.get('followup_skill_version') or FOLLOWUP_SKILL_VERSION,
+            'customer_summary': fresh_cust_sum,
             'thought_process': analysis['thought_process'],
             'intent_level': analysis['intent_level'],
             'intent_signals': analysis['intent_signals'],
@@ -2668,7 +2727,7 @@ def ingest_wechat_daily_to_followups(
             cp['source'] = tag_derived_source
             cp['follow_level'] = analysis.get('suggested_follow_level') or 'B-持续跟进'
             cp['next_follow_up_at'] = analysis.get('suggested_next_follow_up') or None
-            cp['summary'] = analysis['thought_process'][:300]
+            cp['summary'] = fresh_cust_sum
             cp['last_contact_at'] = latest_day
         else:
             merged_tags = list(dict.fromkeys([*(cp.get('wechat_tags') or []), *conv_tag_list]))
@@ -2681,8 +2740,8 @@ def ingest_wechat_daily_to_followups(
                 cp['wechat_id'] = conv['wechat_id']
             if latest_day >= str(cp.get('last_contact_at') or ''):
                 cp['last_contact_at'] = latest_day
-            if not cp.get('summary'):
-                cp['summary'] = analysis['thought_process'][:300]
+            if fresh_cust_sum:
+                cp['summary'] = fresh_cust_sum
         cp['ai_insight'] = insight_obj
         cust.payload = cp
         cust.updated_at = ts_now
@@ -2690,16 +2749,50 @@ def ingest_wechat_daily_to_followups(
 
         cust_days_created = 0
         cust_days_updated = 0
+        cust_days_skipped_chitchat = 0
         daily_notes = analysis.get('daily_notes') or {}
         stats['days_unchanged'] += cust_days_unchanged
 
         for bucket, prev_fu in day_plan:
             day_str = bucket['date']
             d_note = daily_notes.get(day_str) or {}
-            d_summary = str(d_note.get('summary') or f'{day_str} 微信沟通（{bucket["message_count"]} 条消息）').strip()
-            d_thought = str(d_note.get('thought_analysis') or '').strip()
-            d_intent = str(d_note.get('intent_analysis') or '').strip()
-            d_next = str(d_note.get('next_action') or '').strip()
+            is_sub = (
+                bool(d_note.get('is_substantive'))
+                if isinstance(d_note.get('is_substantive'), bool)
+                else is_substantive_day_chat(bucket['raw_text'])
+            )
+            if not is_sub:
+                cust_days_skipped_chitchat += 1
+                stats['days_skipped_chitchat'] += 1
+                skipped_chitchat_hashes[day_str] = bucket['day_hash']
+                if prev_fu is not None:
+                    prev_p = dict(prev_fu.payload or {})
+                    prev_p.update({
+                        'record_type': 'wechat_daily',
+                        'contact_date': day_str,
+                        'is_substantive': False,
+                        'chitchat_filtered': True,
+                        'followup_skill_version': FOLLOWUP_SKILL_VERSION,
+                        'message_count': bucket['message_count'],
+                        'day_hash': bucket['day_hash'],
+                        'raw_content': bucket['raw_text'],
+                        'next_action': '',
+                        'thought_analysis': '',
+                        'intent_analysis': '',
+                        'conflict_note': '',
+                    })
+                    prev_fu.payload = prev_p
+                    prev_fu.updated_at = ts_now
+                continue
+
+            skipped_chitchat_hashes.pop(day_str, None)
+            d_summary = sanitize_followup_summary_pii(
+                str(d_note.get('summary') or f'{day_str} 微信沟通（{bucket["message_count"]} 条消息）').strip()
+            ) or f'{day_str} 微信沟通（{bucket["message_count"]} 条消息）'
+            d_thought = sanitize_followup_summary_pii(str(d_note.get('thought_analysis') or '').strip())
+            d_intent = sanitize_followup_summary_pii(str(d_note.get('intent_analysis') or '').strip())
+            d_next = sanitize_followup_summary_pii(str(d_note.get('next_action') or '').strip())
+            d_conflict = sanitize_followup_summary_pii(str(d_note.get('conflict_note') or '').strip())
             source_ref = f'微信按天导入（{day_str} · {bucket["message_count"]}条消息）'
 
             if prev_fu is not None:
@@ -2712,6 +2805,10 @@ def ingest_wechat_daily_to_followups(
                     'thought_analysis': d_thought,
                     'intent_analysis': d_intent,
                     'next_action': d_next,
+                    'conflict_note': d_conflict,
+                    'is_substantive': True,
+                    'chitchat_filtered': False,
+                    'followup_skill_version': FOLLOWUP_SKILL_VERSION,
                     'message_count': bucket['message_count'],
                     'day_hash': bucket['day_hash'],
                     'raw_content': bucket['raw_text'],
@@ -2734,6 +2831,10 @@ def ingest_wechat_daily_to_followups(
                         'thought_analysis': d_thought,
                         'intent_analysis': d_intent,
                         'next_action': d_next,
+                        'conflict_note': d_conflict,
+                        'is_substantive': True,
+                        'chitchat_filtered': False,
+                        'followup_skill_version': FOLLOWUP_SKILL_VERSION,
                         'next_follow_up_at': analysis.get('suggested_next_follow_up') if day_str == latest_day else '',
                         'message_count': bucket['message_count'],
                         'day_hash': bucket['day_hash'],
@@ -2747,7 +2848,12 @@ def ingest_wechat_daily_to_followups(
 
         # Record per-customer sync clock (second precision) + watermark of the latest imported message
         new_wm = max([watermark, *(latest_message_time(b['date'], b['raw_text']) for b, _ in day_plan)])
-        cust.payload = {**(cust.payload or {}), 'last_chat_sync_at': sync_clock, 'last_chat_msg_at': new_wm}
+        cust.payload = {
+            **(cust.payload or {}),
+            'last_chat_sync_at': sync_clock,
+            'last_chat_msg_at': new_wm,
+            'skipped_chitchat_hashes': skipped_chitchat_hashes,
+        }
         cust.updated_at = now()
         db.flush()
 
@@ -2761,6 +2867,7 @@ def ingest_wechat_daily_to_followups(
             'days_created': cust_days_created,
             'days_updated': cust_days_updated,
             'days_unchanged': cust_days_unchanged,
+            'days_skipped_chitchat': cust_days_skipped_chitchat,
             'media_archived': cust_media_archived,
             'zip_unpacked_files': cust_zip_unpacked,
             'policies_imported': cust_policies_imported,
@@ -2821,6 +2928,8 @@ def ingest_wechat_daily_to_followups(
             run_id,
         )
     extra_dispatch_bits: list[str] = []
+    if stats['days_skipped_chitchat']:
+        extra_dispatch_bits.append(f'自动跳过纯寒暄 {stats["days_skipped_chitchat"]} 天')
     if stats['zip_unpacked_files']:
         extra_dispatch_bits.append(f'解压拆解 {stats["zip_unpacked_files"]} 份压缩包文件')
     if stats['policies_imported']:
@@ -2844,19 +2953,138 @@ def ingest_wechat_daily_to_followups(
     return stats
 
 
-def reanalyze_customer_intent(app, db, user, customer_row: Record, *, audit_fn=None) -> dict[str, Any]:
-    """Re-analyze a customer's thought process, mindset & true intent across all their follow-up & chat records."""
+def _begin_immediate_sqlite(db) -> None:
+    """Acquire a fresh SQLite write transaction (`BEGIN IMMEDIATE`) with brief retry to avoid WAL snapshot conflicts."""
+    import time as _t
+    from sqlalchemy.exc import OperationalError as SAOperationalError
+
+    bind = db.get_bind()
+    if bind is None or bind.dialect.name != 'sqlite':
+        return
+    for attempt in range(5):
+        try:
+            if db.in_transaction():
+                db.rollback()
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            return
+        except SAOperationalError as exc:
+            msg = str(exc).lower()
+            if attempt < 4 and ('locked' in msg or 'busy' in msg):
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                _t.sleep(0.15 * (attempt + 1))
+                continue
+            raise
+
+
+def _collect_customer_archive_context(db, user, customer_row: Record) -> dict[str, Any]:
+    """Collect a non-PII snapshot of a customer's family members, policies, medical reports & proposals."""
+    cid = customer_row.id
+    cp = customer_row.payload or {}
+    policies_out: list[dict[str, Any]] = []
+    for pr in visible_crm(db, user, 'crm_policy'):
+        pp = pr.payload or {}
+        if pp.get('customer_id') != cid:
+            continue
+        policies_out.append({
+            'insured_name': str(pp.get('member_name') or pp.get('insured_name') or pp.get('relation') or '').strip(),
+            'category': str(pp.get('category') or '').strip(),
+            'product_name': str(pp.get('product_name') or '').strip(),
+            'insurer': str(pp.get('insurer') or '').strip(),
+            'status': str(pp.get('status') or '').strip(),
+            'renewal_date': str(pp.get('renewal_date') or '').strip(),
+        })
+    meds_out: list[dict[str, Any]] = []
+    for mr in visible_crm(db, user, 'crm_medical_report'):
+        mp = mr.payload or {}
+        if mp.get('customer_id') != cid:
+            continue
+        td = mp.get('timeline_data') if isinstance(mp.get('timeline_data'), dict) else {}
+        oj = td.get('overall_judgments') if isinstance(td.get('overall_judgments'), list) else []
+        ab_items = mp.get('abnormal_items') if isinstance(mp.get('abnormal_items'), list) else []
+        brief = ''
+        if oj:
+            brief = '；'.join(str(x).strip() for x in oj[:2] if str(x).strip())
+        elif ab_items:
+            brief = '、'.join(
+                str(it.get('item') or it.get('name') or '').strip()
+                for it in ab_items[:4]
+                if isinstance(it, dict) and (it.get('item') or it.get('name'))
+            )
+        else:
+            brief = str(mp.get('summary') or '').strip()[:120]
+        meds_out.append({
+            'member_name': str(mp.get('member_name') or '').strip(),
+            'checkup_date': str(mp.get('checkup_date') or '').strip(),
+            'overall_risk': str(mp.get('overall_risk') or '').strip(),
+            'summary': brief[:160],
+        })
+    props_out: list[dict[str, Any]] = []
+    for ppr in visible_crm(db, user, 'crm_proposal'):
+        ppp = ppr.payload or {}
+        if ppp.get('customer_id') != cid:
+            continue
+        props_out.append({
+            'title': str(ppp.get('title') or '').strip()[:80],
+            'status': str(ppp.get('status') or '').strip(),
+        })
+    return {
+        'follow_level': str(cp.get('follow_level') or '').strip(),
+        'proposal_need': str(cp.get('proposal_need') or '').strip(),
+        'deal_status': str(cp.get('deal_status') or '').strip(),
+        'budget': str(cp.get('budget') or '').strip(),
+        'next_follow_up_at': str(cp.get('next_follow_up_at') or '').strip(),
+        'family_members': cp.get('family_members') if isinstance(cp.get('family_members'), list) else [],
+        'policies': policies_out,
+        'medical_reports': meds_out,
+        'proposals': props_out,
+    }
+
+
+def reanalyze_customer_intent(
+    app,
+    db,
+    user,
+    customer_row: Record,
+    *,
+    audit_fn=None,
+    force_refresh_summaries: bool = True,
+    release_snapshot_for_llm: bool = False,
+) -> dict[str, Any]:
+    """Re-analyze a customer's summary, mindset, intent & upgrade wechat_daily follow-ups to `insurance-crm-followup-v3`."""
+    cid = customer_row.id
     followups = [
         r for r in visible_crm(db, user, 'crm_followup')
-        if (r.payload or {}).get('customer_id') == customer_row.id
+        if (r.payload or {}).get('customer_id') == cid
     ]
     if not followups:
         raise HTTPException(422, '该客户暂无聊天或跟进记录，请先同步微信聊天记录或添加一条沟通记录')
     followups.sort(key=lambda r: ((r.payload or {}).get('contact_date') or '', r.created_at or ''))
 
+    wechat_followups = [
+        r for r in followups if (r.payload or {}).get('record_type') in ('wechat_daily', 'wechat_ai')
+    ]
+    wechat_fu_ids = [r.id for r in wechat_followups]
+    manual_followups = [
+        {
+            'contact_date': str((r.payload or {}).get('contact_date') or '').strip(),
+            'summary': str((r.payload or {}).get('summary') or '').strip(),
+            'raw_content': str((r.payload or {}).get('raw_content') or '').strip()[:260],
+            'next_follow_up_at': str((r.payload or {}).get('next_follow_up_at') or '').strip(),
+            'record_type': str((r.payload or {}).get('record_type') or 'manual'),
+        }
+        for r in followups
+        if (r.payload or {}).get('record_type') in ('manual', 'meeting_minutes', 'proposal_comm')
+        and (str((r.payload or {}).get('summary') or '').strip() or str((r.payload or {}).get('raw_content') or '').strip())
+    ]
+    manual_followups.sort(key=lambda x: x.get('contact_date') or '', reverse=True)
+
+    source_rows = wechat_followups if wechat_followups else followups
     by_day: dict[str, list[str]] = {}
     msg_by_day: dict[str, int] = {}
-    for r in followups:
+    for r in source_rows:
         fp = r.payload or {}
         day = str(fp.get('contact_date') or business_today())[:10]
         body = str(fp.get('raw_content') or fp.get('summary') or '').strip()
@@ -2874,18 +3102,27 @@ def reanalyze_customer_intent(app, db, user, customer_row: Record, *, audit_fn=N
         for d, txts in sorted(by_day.items())
     ]
     cp = dict(customer_row.payload or {})
+    prev_insight_ver = str((cp.get('ai_insight') or {}).get('followup_skill_version') or '')
     wname = str(cp.get('wechat_name') or cp.get('name') or '微信客户')
     cfg = dict(get_sync_config_row(db, user).payload or {})
     owner_manual = get_owner_manual_context(db, user)
 
     # Backfill OCR / multi-format extraction on any legacy archived files/images before collecting excerpts
-    backfill_customer_media_extractions(app, db, user, customer_row)
+    if not release_snapshot_for_llm:
+        backfill_customer_media_extractions(app, db, user, customer_row)
     media_excerpts = collect_customer_kb_media_excerpts(
         db,
         user,
-        customer_id=customer_row.id,
+        customer_id=cid,
         category_id=cp.get('kb_category_id'),
     )
+    customer_context = _collect_customer_archive_context(db, user, customer_row)
+    if release_snapshot_for_llm:
+        # Release any SQLite read snapshot BEFORE the multi-second LLM HTTP call to avoid WAL BUSY_SNAPSHOT
+        if db.new or db.dirty or db.deleted:
+            db.commit()
+        elif db.in_transaction():
+            db.rollback()
 
     analysis = analyze_customer_mindset_and_daily_logs(
         app,
@@ -2898,10 +3135,30 @@ def reanalyze_customer_intent(app, db, user, customer_row: Record, *, audit_fn=N
         existing_customer=cp,
         wechat_tags=cp.get('wechat_tags') or [],
         media_excerpts=media_excerpts,
+        manual_followups=manual_followups,
+        customer_context=customer_context,
     )
+    if release_snapshot_for_llm:
+        # Discard the stale read snapshot opened by get_llm_config() and open a fresh BEGIN IMMEDIATE write transaction
+        _begin_immediate_sqlite(db)
+        refreshed_cust = db.get(Record, cid)
+        if not live_record(refreshed_cust, 'crm_customer'):
+            db.rollback()
+            raise HTTPException(404, '客户档案不存在或已被删除')
+        customer_row = refreshed_cust
+        cp = dict(customer_row.payload or {})
+        wechat_followups = [
+            r for fid in wechat_fu_ids
+            if (r := db.get(Record, fid)) is not None and live_record(r, 'crm_followup')
+        ]
     ts_now = now()
+    fresh_cust_sum = sanitize_followup_summary_pii(
+        str(analysis.get('customer_summary') or analysis.get('thought_process') or '').strip()
+    )[:220]
     insight_obj = {
         'ai_mode': analysis.get('ai_mode') or 'heuristic',
+        'followup_skill_version': analysis.get('followup_skill_version') or FOLLOWUP_SKILL_VERSION,
+        'customer_summary': fresh_cust_sum,
         'thought_process': analysis['thought_process'],
         'intent_level': analysis['intent_level'],
         'intent_signals': analysis['intent_signals'],
@@ -2917,34 +3174,251 @@ def reanalyze_customer_intent(app, db, user, customer_row: Record, *, audit_fn=N
         'analyzed_at': ts_now,
     }
     cp['ai_insight'] = insight_obj
-    customer_row.payload = cp
-    customer_row.updated_at = ts_now
-    # Also repair/upgrade any `wechat_daily` / `wechat_ai` follow-up rows whose summary still leaked raw chat markdown
+    cur_cust_summary = str(cp.get('summary') or '').strip()
+    should_refresh_cust_summary = (
+        force_refresh_summaries
+        or prev_insight_ver != FOLLOWUP_SKILL_VERSION
+        or not cur_cust_summary
+        or is_raw_chat_markdown_summary(cur_cust_summary)
+    )
+    if should_refresh_cust_summary and fresh_cust_sum:
+        cp['summary'] = fresh_cust_sum
+    elif cur_cust_summary:
+        cp['summary'] = sanitize_followup_summary_pii(cur_cust_summary)[:220] or cur_cust_summary[:220]
+
+    # Upgrade `wechat_daily` / `wechat_ai` follow-up rows to the frontline-agent note style (never touching manual records!)
     daily_notes = analysis.get('daily_notes') or {}
-    for fu_row in followups:
+    upgraded_followups = 0
+    filtered_chitchat_days = 0
+    for fu_row in wechat_followups:
         fp = dict(fu_row.payload or {})
-        if fp.get('record_type') not in ('wechat_daily', 'wechat_ai'):
-            continue
         day_k = str(fp.get('contact_date') or '')[:10]
         d_note = daily_notes.get(day_k)
-        if not isinstance(d_note, dict):
-            continue
         cur_sum = str(fp.get('summary') or '').strip()
-        if is_raw_chat_markdown_summary(cur_sum) or (analysis.get('ai_mode') == 'llm' and not fp.get('thought_analysis')):
-            fp['summary'] = str(d_note.get('summary') or cur_sum).strip()[:360]
-            if d_note.get('thought_analysis'):
-                fp['thought_analysis'] = str(d_note['thought_analysis']).strip()[:300]
-            if d_note.get('intent_analysis'):
-                fp['intent_analysis'] = str(d_note['intent_analysis']).strip()[:300]
-            if d_note.get('next_action'):
-                fp['next_action'] = str(d_note['next_action']).strip()[:240]
+        raw_txt = str(fp.get('raw_content') or '')
+        needs_upgrade = (
+            force_refresh_summaries
+            or fp.get('followup_skill_version') != FOLLOWUP_SKILL_VERSION
+            or is_raw_chat_markdown_summary(cur_sum)
+        )
+        if not needs_upgrade:
+            continue
+        if isinstance(d_note, dict):
+            is_sub = (
+                bool(d_note.get('is_substantive'))
+                if isinstance(d_note.get('is_substantive'), bool)
+                else is_substantive_day_chat(raw_txt or cur_sum)
+            )
+            if not is_sub:
+                fp['is_substantive'] = False
+                fp['chitchat_filtered'] = True
+                fp['followup_skill_version'] = FOLLOWUP_SKILL_VERSION
+                fp['next_action'] = ''
+                fp['thought_analysis'] = ''
+                fp['intent_analysis'] = ''
+                fp['conflict_note'] = ''
+                fu_row.payload = fp
+                fu_row.updated_at = ts_now
+                filtered_chitchat_days += 1
+                continue
+            cand_sum = sanitize_followup_summary_pii(str(d_note.get('summary') or '').strip())
+            if not cand_sum or is_raw_chat_markdown_summary(cand_sum):
+                cand_sum = sanitize_followup_summary_pii(
+                    synthesize_clean_followup_summary(
+                        raw_txt or cur_sum,
+                        wechat_name=wname,
+                        message_count=int(fp.get('message_count') or 0),
+                    )
+                )
+            fp['summary'] = (cand_sum or sanitize_followup_summary_pii(cur_sum) or cur_sum)[:360]
+            fp['thought_analysis'] = sanitize_followup_summary_pii(str(d_note.get('thought_analysis') or '').strip())[:300]
+            fp['intent_analysis'] = sanitize_followup_summary_pii(str(d_note.get('intent_analysis') or '').strip())[:300]
+            # Explicitly apply `next_action` (including empty string to wipe legacy AI-fabricated next steps!)
+            fp['next_action'] = sanitize_followup_summary_pii(str(d_note.get('next_action') or '').strip())[:240]
+            fp['conflict_note'] = sanitize_followup_summary_pii(str(d_note.get('conflict_note') or '').strip())[:200]
+            fp['is_substantive'] = True
+            fp['chitchat_filtered'] = False
+            fp['followup_skill_version'] = FOLLOWUP_SKILL_VERSION
             fu_row.payload = fp
             fu_row.updated_at = ts_now
+            upgraded_followups += 1
+        elif is_raw_chat_markdown_summary(cur_sum):
+            fp['summary'] = sanitize_followup_summary_pii(
+                synthesize_clean_followup_summary(
+                    raw_txt or cur_sum,
+                    wechat_name=wname,
+                    message_count=int(fp.get('message_count') or 0),
+                )
+            )[:360]
+            fp['is_substantive'] = is_substantive_day_chat(raw_txt or cur_sum)
+            fp['chitchat_filtered'] = not fp['is_substantive']
+            fp['followup_skill_version'] = FOLLOWUP_SKILL_VERSION
+            fu_row.payload = fp
+            fu_row.updated_at = ts_now
+            if fp['chitchat_filtered']:
+                filtered_chitchat_days += 1
+            else:
+                upgraded_followups += 1
+
+    customer_row.payload = cp
+    customer_row.updated_at = ts_now
     purge_duplicate_chat_kb_docs(db, user, customer_id=customer_row.id, category_id=cp.get('kb_category_id'))
     db.flush()
     if audit_fn:
-        audit_fn(db, user, f'刷新客户「{wname}」想法思路与沟通意图分析', customer_row.id)
-    return {'ok': True, 'ai_insight': insight_obj, 'customer': as_record(customer_row)}
+        audit_fn(
+            db,
+            user,
+            f'刷新客户「{wname}」跟进提炼与意图分析（升级 {upgraded_followups} 条，过滤纯寒暄 {filtered_chitchat_days} 天）',
+            customer_row.id,
+        )
+    return {
+        'ok': True,
+        'ai_insight': insight_obj,
+        'customer': as_record(customer_row),
+        'upgraded_followups': upgraded_followups,
+        'filtered_chitchat_days': filtered_chitchat_days,
+    }
+
+
+def upgrade_existing_customers_followups(
+    app,
+    db,
+    user=None,
+    *,
+    force: bool = False,
+    limit: int = 200,
+    commit_each: bool = False,
+    audit_fn=None,
+) -> dict[str, Any]:
+    """Idempotently upgrade existing customers' `wechat_daily`/`wechat_ai` follow-ups to `FOLLOWUP_SKILL_VERSION`.
+
+    When `user` is provided, only upgrades live customers visible & writable to `user`.
+    When `user` is None (startup migration), scans all live customers across owners.
+    """
+    if user is not None:
+        customers = [c for c in visible_crm(db, user, 'crm_customer') if can_record(db, user, c, write=True)]
+        all_fus = visible_crm(db, user, 'crm_followup')
+    else:
+        customers = [
+            r for r in db.scalars(select(Record).where(Record.kind == 'crm_customer').order_by(Record.updated_at.desc()))
+            if live_record(r, 'crm_customer')
+        ]
+        all_fus = [
+            r for r in db.scalars(select(Record).where(Record.kind == 'crm_followup'))
+            if live_record(r, 'crm_followup')
+        ]
+
+    all_fus_by_cid: dict[str, list[Record]] = {}
+    wechat_fus_by_cid: dict[str, list[Record]] = {}
+    for fu in all_fus:
+        fp = fu.payload or {}
+        cid = str(fp.get('customer_id') or '').strip()
+        if not cid:
+            continue
+        all_fus_by_cid.setdefault(cid, []).append(fu)
+        if fp.get('record_type') in ('wechat_daily', 'wechat_ai'):
+            wechat_fus_by_cid.setdefault(cid, []).append(fu)
+
+    result: dict[str, Any] = {
+        'ok': True,
+        'skill_version': FOLLOWUP_SKILL_VERSION,
+        'total_scanned': 0,
+        'upgraded_customers': 0,
+        'upgraded_followups': 0,
+        'filtered_chitchat_days': 0,
+        'skipped_already_upgraded': 0,
+        'skipped_no_wechat': 0,
+        'failed_customers': 0,
+        'details': [],
+    }
+
+    candidate_specs: list[tuple[str, str]] = []
+    for cust in customers[:limit]:
+        result['total_scanned'] += 1
+        cfus = all_fus_by_cid.get(cust.id) or []
+        if not cfus:
+            result['skipped_no_wechat'] += 1
+            continue
+        wfus = wechat_fus_by_cid.get(cust.id) or []
+        cp = cust.payload or {}
+        insight_ver = str((cp.get('ai_insight') or {}).get('followup_skill_version') or '')
+        needs_upgrade = force or insight_ver != FOLLOWUP_SKILL_VERSION or any(
+            (fu.payload or {}).get('followup_skill_version') != FOLLOWUP_SKILL_VERSION
+            or is_raw_chat_markdown_summary(str((fu.payload or {}).get('summary') or ''))
+            for fu in wfus
+        )
+        if not needs_upgrade:
+            result['skipped_already_upgraded'] += 1
+            continue
+        cname = str(cp.get('name') or cp.get('wechat_name') or cust.id[:8])
+        candidate_specs.append((cust.id, cname))
+
+    if commit_each and db.in_transaction():
+        db.rollback()
+
+    for cid, cname in candidate_specs:
+        cust_row = db.get(Record, cid)
+        if not live_record(cust_row, 'crm_customer'):
+            continue
+        owner_user = user if user is not None else (db.get(User, cust_row.owner_id) if cust_row.owner_id else None)
+        if not owner_user:
+            continue
+        try:
+            if commit_each:
+                res = reanalyze_customer_intent(
+                    app,
+                    db,
+                    owner_user,
+                    cust_row,
+                    audit_fn=None,
+                    force_refresh_summaries=True,
+                    release_snapshot_for_llm=True,
+                )
+                db.commit()
+            else:
+                with db.begin_nested():
+                    res = reanalyze_customer_intent(
+                        app,
+                        db,
+                        owner_user,
+                        cust_row,
+                        audit_fn=None,
+                        force_refresh_summaries=True,
+                    )
+            up_n = int(res.get('upgraded_followups') or 0)
+            ch_n = int(res.get('filtered_chitchat_days') or 0)
+            result['upgraded_customers'] += 1
+            result['upgraded_followups'] += up_n
+            result['filtered_chitchat_days'] += ch_n
+            result['details'].append({
+                'customer_id': cid,
+                'name': cname,
+                'ai_mode': (res.get('ai_insight') or {}).get('ai_mode') or 'heuristic',
+                'upgraded_followups': up_n,
+                'filtered_chitchat_days': ch_n,
+            })
+        except Exception as exc:
+            if commit_each:
+                db.rollback()
+            result['failed_customers'] += 1
+            result['details'].append({
+                'customer_id': cid,
+                'name': cname,
+                'error': str(exc)[:200],
+            })
+
+    if audit_fn and user is not None and result['upgraded_customers'] > 0:
+        if commit_each:
+            _begin_immediate_sqlite(db)
+        audit_fn(
+            db,
+            user,
+            f'批量升级 {result["upgraded_customers"]} 位既有客户跟进摘要至 {FOLLOWUP_SKILL_VERSION}（升级 {result["upgraded_followups"]} 条，过滤纯寒暄 {result["filtered_chitchat_days"]} 天）',
+            'crm-followup-upgrade',
+        )
+        if commit_each:
+            db.commit()
+    return result
 
 
 def get_crm_dashboard_summary(db, user) -> dict[str, Any]:

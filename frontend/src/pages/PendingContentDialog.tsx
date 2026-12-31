@@ -9,7 +9,6 @@ import PendingDraftReview from "./PendingDraftReview";
 import { IllustratedBody } from "./ReviewImages";
 import {
   FORMAT_NAMES,
-  formatGenerateButtonLabel,
   formatName,
   type Format,
 } from "./publishDraftLabel";
@@ -36,7 +35,6 @@ export default function PendingContentDialog({
   onJumpToMaterial,
   onClose,
   onGenerated,
-  onUpload,
   onTeleprompter,
   canReview,
 }: {
@@ -46,12 +44,12 @@ export default function PendingContentDialog({
   onJumpToMaterial?: (page: string, materialId: string) => void;
   onClose: () => void;
   onGenerated: () => void;
-  onUpload?: () => void;
   onTeleprompter?: () => void;
   canReview?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [headerActionsEl, setHeaderActionsEl] = useState<HTMLDivElement | null>(null);
   const referenceText = String(item.reference || "").trim();
   const hasReference = Boolean(referenceText);
   const [showCompare, setShowCompare] = useState(() => !item.publish_derivative && hasReference);
@@ -116,6 +114,7 @@ export default function PendingContentDialog({
     <Modal
       className={`modal-wide pending-content-modal${compareActive ? " is-comparing" : ""}`}
       title={item.title}
+      headerActionsRef={canReview ? setHeaderActionsEl : undefined}
       onClose={() => {
         if (!busy) onClose();
       }}
@@ -184,14 +183,9 @@ export default function PendingContentDialog({
               <span>{compareActive ? "收起逐字稿对比" : "对照原始逐字稿"}</span>
             </button>
           )}
-          {item.publish_derivative && onTeleprompter && (
+          {onTeleprompter && (
             <button type="button" disabled={busy} onClick={onTeleprompter}>
               提词器
-            </button>
-          )}
-          {item.publish_derivative && onUpload && (
-            <button type="button" className="primary" aria-haspopup="dialog" disabled={busy} onClick={onUpload}>
-              {formatGenerateButtonLabel(item.skill)}
             </button>
           )}
         </div>
@@ -253,6 +247,7 @@ export default function PendingContentDialog({
                   setBusy={setBusy}
                   renderCopy={draftCopy}
                   onApproved={onClose}
+                  headerActionsTarget={headerActionsEl}
                 />
               ) : (
                 draftCopy(item)
@@ -275,6 +270,7 @@ export default function PendingContentDialog({
           setBusy={setBusy}
           renderCopy={draftCopy}
           onApproved={onClose}
+          headerActionsTarget={headerActionsEl}
         />
       ) : (
         draftCopy(item)

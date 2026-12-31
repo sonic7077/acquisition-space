@@ -195,6 +195,9 @@ def _assemble_sse_response(
         delta = c0.get('delta') if isinstance(c0.get('delta'), dict) else {}
         if isinstance(delta.get('content'), str) and delta['content']:
             content_parts.append(delta['content'])
+        elif isinstance(delta.get('content'), list):
+            content_parts.extend(part['text'] for part in delta['content'] if isinstance(part, dict)
+                                 and part.get('type') in ('text', 'output_text') and isinstance(part.get('text'), str))
         if isinstance(delta.get('reasoning_content'), str) and delta['reasoning_content']:
             reasoning_parts.append(delta['reasoning_content'])
         if isinstance(delta.get('tool_calls'), list):
@@ -304,7 +307,8 @@ def post_chat_completions(
     from ..net_proxy import system_proxy_url
     proxy = None if (client is not None or transport is not None) else system_proxy_url(url)
     own_client = client is None
-    cli = client or httpx.Client(transport=transport, proxy=proxy, timeout=timeout, follow_redirects=False, trust_env=False)
+    eff_timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(float(timeout), connect=20.0)
+    cli = client or httpx.Client(transport=transport, proxy=proxy, http2=False, timeout=eff_timeout, follow_redirects=False, trust_env=False)
     status = 0
     body_json = None
     req_id = ''

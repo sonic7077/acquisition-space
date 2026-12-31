@@ -133,11 +133,11 @@ def test_stage2_all_13_legacy_skills_copy_audit_refactor_verify_tag_publish(tmp_
         assert "pack-media-core" in pack_ids_built
         assert "pack-web-render" in pack_ids_built
 
-        # 1. Batch read-only copy import of ALL 13 existing legacy Skills
+        # 1. Batch read-only copy import of ALL existing legacy Skills (13 original + flat + markmap = 15)
         imp = client.post("/api/admin/local-workshop/studio/import/legacy", json={"import_all": True})
         assert imp.status_code == 200, imp.text
         imported = imp.json()["imported"]
-        assert len(imported) == 13
+        assert len(imported) == 15
 
         # Verify static tool audit detected legacy conflicts on media skills
         by_id = {s["id"]: s for s in imported}

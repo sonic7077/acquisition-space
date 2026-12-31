@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Flat Vector StageKit Renderer</title>
+<link rel="stylesheet" href="./fonts.css">
+<style>
+  html, body {
+    margin: 0; padding: 0; background: #000; overflow: hidden;
+    font-family: "Noto Sans SC Variable", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  }
+  #viewport { width: 1920px; height: 1080px; transform-origin: top left; }
+  svg { display: block; width: 1920px; height: 1080px; }
+</style>
+</head>
+<body>
+<div id="viewport">
+  <svg id="root" width="1920" height="1080" viewBox="0 0 1920 1080" xmlns="http://www.w3.org/2000/svg">
+    <defs id="defs"></defs>
+  </svg>
+</div>
+<script type="module" src="./engine/flat_player.js"></script>
+</body>
+</html>

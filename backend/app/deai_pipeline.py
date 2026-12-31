@@ -33,7 +33,7 @@ DEAI_VOICE_CALIBRATION = (
     '- ❌ AI 客服腔（严禁这么写）：「三千九百一十三元摊到每个月大约是三百二十六元，这个数仅作家庭预算参考，不代表保费可以按月交。建议您联系参保地经办人员确认参保状态。今晚请拿出纸笔写下一个数。」\n'
     '- ✅ 真人顾问腔（要这样写）：「一年三千九百多块，摊下来其实不重，关键是这笔钱不能买偏了。先把医保这道地基打稳，地基不垫，后面买商业医疗险的价格和报销完全是两码事。」\n'
     '去 AI 味红线：\n'
-    '1. 不要在正文每段后面插免责补丁（禁止反复写「以下仅作演示」「不代表实时报价」「问参保地经办人员」「请留好书面答复」）；合规边界只在整篇结尾用 1 句自然口语点明（如「具体能不能买、怎么报，还是以合同条款和正式审核为准」），把详细待核事项全部放进 fact_check 字段。\n'
+    '1. 不要在正文每段后面插免责补丁（禁止反复写「以下仅作演示」「不代表实时报价」「问参保地经办人员」「请留好书面答复」）；合规边界只在整篇结尾用 1 句自然口语点明（如「具体能不能买、怎么报，还是以合同条款和最终承保结果为准」），把详细待核事项全部放进 fact_check 字段。\n'
     '2. 禁用 AI 套词与模板句：接住、稳稳地、拉满、极其、松弛、给到、扎心、硬核、反直觉、反常识、算一笔账、立住了、兜底、钩子、锚点、底层逻辑、收束、口径；禁用「不是……而是……」「先说结论」「不绕弯子」「今晚拿纸笔写下」和排比说教。\n'
     '3. 保留核心生活比喻和算账逻辑，用大白话把道理讲透，绝不洗成空洞的条款说明书。'
 )
@@ -42,6 +42,12 @@ DEAI_VOICE_CALIBRATION = (
 def is_reasoning_model_name(model_name: str) -> bool:
     low = (model_name or '').lower()
     return any(tok in low for tok in ('deepseek-flash', 'deepseek-v4', 'deepseek-r1', 'reasoner', 'qwq'))
+
+
+def needs_large_output_budget(model_name: str) -> bool:
+    """Models whose internal reasoning/thinking tokens count against `max_tokens`."""
+    low = (model_name or '').lower()
+    return is_reasoning_model_name(low) or any(tok in low for tok in ('gemini-3.1-pro', 'gemini-3-pro', 'gemini-3.5'))
 
 
 def _is_apikey_fan(base_url: str) -> bool:
@@ -107,32 +113,54 @@ def extract_deai_logic_outline(
     }
     if is_reasoning_model_name(model_name) and _is_apikey_fan(base_url):
         payload['thinking'] = {'type': 'disabled'}
-    try:
-        resp = post_chat_completions(
-            app,
-            base_url=base_url,
-            api_key=api_key,
-            model=model_name,
-            payload=payload,
-            timeout=60,
-            user_id=user_id,
-            user_role=user_role,
-            action_key='non_billable_rule_extract',
-            ref_kind='deai_outline_extract',
-            ref_id=skill,
-        )
-        if not resp.is_success:
-            LOGGER.warning('Stage-1 deai outline extract returned HTTP %s; falling back to single-pass', resp.status_code)
+    import httpx
+    from .net_proxy import system_proxy_url
+
+    transport = getattr(getattr(app, 'state', None), 'integration_transport', None) if app is not None else None
+    detected_proxy = None if transport is not None else system_proxy_url(base_url)
+    for attempt in range(1, 3):
+        try:
+            proxy = detected_proxy if (detected_proxy and attempt % 2 == 1) else None
+            with httpx.Client(
+                transport=transport,
+                proxy=proxy,
+                http2=False,
+                timeout=httpx.Timeout(60.0, connect=25.0),
+                follow_redirects=False,
+                trust_env=False,
+            ) as cli:
+                resp = post_chat_completions(
+                    app,
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model_name,
+                    payload=payload,
+                    client=cli,
+                    user_id=user_id,
+                    user_role=user_role,
+                    action_key='non_billable_rule_extract',
+                    ref_kind='deai_outline_extract',
+                    ref_id=skill,
+                )
+            if not resp.is_success:
+                LOGGER.warning('Stage-1 deai outline extract returned HTTP %s; falling back to single-pass', resp.status_code)
+                return None
+            data = resp.json()
+            content = str(((data.get('choices') or [{}])[0].get('message') or {}).get('content') or '').strip()
+            if len(content) < 120:
+                LOGGER.warning('Stage-1 deai outline too short (%d chars); falling back to single-pass', len(content))
+                return None
+            return content[:4500]
+        except (httpx.ConnectTimeout, httpx.ConnectError, httpx.ProxyError, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
+            if attempt < 2:
+                LOGGER.warning('Stage-1 deai outline extract transient error (%s); retrying once', type(exc).__name__)
+                continue
+            LOGGER.warning('Stage-1 deai outline extract failed (%s); falling back to single-pass', type(exc).__name__)
             return None
-        data = resp.json()
-        content = str(((data.get('choices') or [{}])[0].get('message') or {}).get('content') or '').strip()
-        if len(content) < 120:
-            LOGGER.warning('Stage-1 deai outline too short (%d chars); falling back to single-pass', len(content))
+        except Exception as exc:
+            LOGGER.warning('Stage-1 deai outline extract failed (%s); falling back to single-pass', type(exc).__name__)
             return None
-        return content[:4500]
-    except Exception as exc:
-        LOGGER.warning('Stage-1 deai outline extract failed (%s); falling back to single-pass', type(exc).__name__)
-        return None
+    return None
 
 
 def _extract_owner_manual_brief(ctx: dict[str, Any]) -> str:
@@ -269,7 +297,7 @@ def build_deai_writing_prompt(ctx: dict[str, Any], outline: str) -> tuple[str, s
             '（「核保」说「看身体状况/能不能过」，「核对」说「对一遍/查一遍」，「核心」说「关键」）；'
             '直接用短句自然口播，只放拍摄时可直接朗读的正文，不放 #话题 标签。'
         )
-    hygiene.append('严禁承诺「一定赔 / 保证收益 / 绝对能过」；结尾用一句自然口语提醒以合同条款和实际审核为准即可。')
+    hygiene.append('严禁承诺「一定赔 / 保证收益 / 绝对能过」；结尾用一句自然口语提醒以合同条款和最终承保结果为准即可。')
     sections.append('【格式与合规底线】\n' + '\n'.join(f'{i}. {line}' for i, line in enumerate(hygiene, 1)))
 
     demand_hl_hint = (

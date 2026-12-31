@@ -1,0 +1,4 @@
+interface:
+  display_name: "保险客户跟进摘要"
+  short_description: "按天提炼保险客户的聊天进展，生成可直接粘贴到 CRM 的跟进备注"
+  default_prompt: "用 $insurance-crm-followup 把我发的聊天记录按天整理成 CRM 跟进摘要。"

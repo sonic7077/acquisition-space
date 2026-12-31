@@ -12,23 +12,24 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from time import monotonic
-from typing import Literal
+from time import monotonic, sleep
+from typing import Any, Literal
 import wave
 
 from fastapi import Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from .chanjing_person import effective_chanjing_settings, official_person, person_binding
 from .chanjing_voice import (
     effective_chanjing_audio_settings,
     official_voice,
+    prewarm_chanjing_preview_async,
     resolve_chanjing_audio_credentials_for_job,
     voice_binding,
 )
-from .db import Record, User, live_record, now, uid
+from .db import ExecutorNode, Record, User, live_record, now, uid
 from .minimax_voice import (
     effective_minimax_settings,
     list_user_voices,
@@ -44,9 +45,14 @@ from .integrations.common import IntegrationError
 from .integrations.transcript import ffmpeg_executable, pyav_available
 from .security import admin_only, can_record, require_record
 from .video_director import (
+    analyze_video_for_calibration,
     append_owner_outro,
+    audit_markmap_preview_frames,
     author_lanshu_beats_js,
     build_owner_outro_line,
+    direct_flat_storyboard,
+    direct_markmap_outline,
+    direct_markmap_storyboard,
     direct_storyboard,
     extract_owner_persona,
     llm_director_ready,
@@ -64,29 +70,75 @@ from scripts.video_schemes import (
 
 ROOT = Path(__file__).resolve().parents[2]
 KIND = 'pixel_media_jobs'
+MAX_SHORT_VIDEO_BODY_CHARS = 3000
 SHORT_SKILLS = {'original-video-writer', 'viral-rewrite-writer'}
-RUNNING = {'narrating', 'presenting', 'rendering', 'covering'}
+RUNNING = {'calibrating', 'narrating', 'presenting', 'rendering', 'covering'}
 VOICE_DIR = Path.home() / '.local/share/acquisition-space/pixel-tts'
 REFERENCE_LIMIT = 10 * 1024 * 1024
+CUSTOM_AUDIO_LIMIT = 50 * 1024 * 1024
+CUSTOM_SRT_LIMIT = 2 * 1024 * 1024
+CUSTOM_AUDIO_EXTS = {'.mp3', '.wav', '.m4a', '.aac', '.flac'}
 MEDIA_LIMIT = 100 * 1024 * 1024
 OUTPUTS = {
     'video': ('video.mp4', 'video/mp4'),
     'portrait': ('cover-portrait.png', 'image/png'),
     'landscape': ('cover-landscape.png', 'image/png'),
 }
+MARKMAP_DELIVERABLES = {
+    'mindmap_html': ('mindmap.html', 'text/html; charset=utf-8'),
+    'mindmap_overview': ('mindmap-overview.png', 'image/png'),
+    'markmap_outline': ('markmap_outline.md', 'text/markdown; charset=utf-8'),
+    'narration_srt': ('narration.srt', 'text/plain; charset=utf-8'),
+}
+CALIBRATION_ARTIFACTS = (
+    'narration.wav',
+    'captions.json',
+    'whisper_words.json',
+    'storyboard.json',
+    'flat_plan.json',
+    'markmap_outline.md',
+    'markmap_storyboard_plan.json',
+    'markmap_qa_report.json',
+    'markmap-render.json',
+    'mindmap.html',
+    'mindmap-overview.png',
+    'narration.srt',
+    'custom_audio_meta.json',
+    'custom_beats.js',
+    'script_orchestration.json',
+)
 FRAMEVIDEO_SOURCES = ('narration.wav', 'presenter-source.mp4')
 TRANSITION_SOURCES = ('explainer-source.mp4', 'narration.wav', 'captions.json')
 FRAMEVIDEO_RENDER_TIMEOUT = 4650
 LANSHU_RENDER_TIMEOUT = 2400
+MARKMAP_RENDER_TIMEOUT = 2400
+FLAT_RENDER_TIMEOUT = 3600
 DEFAULT_CLOUD_VIDEO_CONCURRENCY = 5
 MAX_CLOUD_VIDEO_CONCURRENCY = 8
 MAX_RESTART_RETRIES = 2
 LANSHU_UNAVAILABLE = '请管理员启用视频生成，并检查蓝书 HyperFrames 运行环境和中文字体'
+MARKMAP_UNAVAILABLE = '请管理员启用视频生成，并等待 Markmap 思维导图运行环境补齐完成'
+FLAT_UNAVAILABLE = '请管理员启用视频生成，并等待平涂矢量运行环境补齐完成'
 LOG = logging.getLogger(__name__)
 _COMPOSE_THREAD_LOCK = __import__('threading').Lock()
 _ACTIVE_STATE_LOCK = __import__('threading').Lock()
 _ACTIVE_JOBS: dict[str, str] = {}
 _ACTIVE_PROCS: set[subprocess.Popen] = set()
+_JOB_CONTEXT = __import__('threading').local()
+
+
+def _frames_detail(line: bytes) -> str:
+    """`FRAMES <done> <total> <eta_seconds>` -> human readable render detail."""
+    try:
+        parts = line.decode('utf-8', 'replace').split()
+        done, total = int(parts[1]), int(parts[2])
+        eta = int(parts[3]) if len(parts) > 3 else -1
+    except (IndexError, ValueError):
+        return ''
+    text = f'已渲染 {done}/{total} 帧'
+    if eta >= 0 and done < total:
+        text += f'，预计还需 {max(1, round(eta / 60))} 分钟' if eta >= 60 else f'，预计还需 {max(1, eta)} 秒'
+    return text
 
 
 def cloud_video_concurrency() -> int:
@@ -99,7 +151,12 @@ def cloud_video_concurrency() -> int:
 
 
 def job_lane(payload: dict | None) -> Literal['cloud', 'local']:
-    return 'cloud' if (payload or {}).get('scheme') == 'framevideo' else 'local'
+    p = payload or {}
+    if p.get('scheme') == 'framevideo':
+        return 'cloud'
+    if p.get('prefer_client_lane') and p.get('scheme') in ('flat', 'markmap', 'lanshu'):
+        return 'cloud'
+    return 'local'
 
 
 def lane_slots(lane: Literal['cloud', 'local']) -> tuple[str, ...]:
@@ -130,6 +187,66 @@ CHANJING_AUDIO_VOICES = ('chanjing', 'chanjing_male', 'chanjing_female')
 class AttachInput(BaseModel):
     cover: Literal['portrait', 'landscape'] | None = None
     covers: list[Literal['portrait', 'landscape']] | None = None
+
+
+class CalibrateInput(BaseModel):
+    feedback: str = Field(..., min_length=2, max_length=1200)
+    keep_audio: bool = True
+    keep_covers: bool = True
+    scheme: Literal['pixel', 'lanshu', 'markmap', 'flat', 'framevideo'] | None = None
+    variant: str | None = None
+    quality: Literal['ai', 'refined'] | None = None
+    focus_times: list[float] | None = None
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _copy_previous_plan(source_work: Path, target_work: Path) -> None:
+    for fname, dst_name in (
+        ('markmap_storyboard_plan.json', 'calibration_prev_plan.json'),
+        ('flat_plan.json', 'calibration_prev_plan.json'),
+        ('storyboard.json', 'calibration_prev_plan.json'),
+        ('markmap_outline.md', 'calibration_prev_plan.md'),
+    ):
+        src = source_work / fname
+        if src.is_file():
+            try:
+                shutil.copy2(src, target_work / dst_name)
+                break
+            except OSError:
+                pass
+    # Also preserve whisper_words.json when reusing audio so calibration skips re-running Whisper!
+    ww = source_work / 'whisper_words.json'
+    if ww.is_file():
+        try:
+            shutil.copy2(ww, target_work / 'whisper_words.json')
+        except OSError:
+            pass
+
+
+def _load_calibration_previous_plan(work: Path) -> dict | str | None:
+    json_path = work / 'calibration_prev_plan.json'
+    if json_path.is_file():
+        try:
+            data = json.loads(json_path.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+    md_path = work / 'calibration_prev_plan.md'
+    if md_path.is_file():
+        try:
+            return md_path.read_text(encoding='utf-8')
+        except OSError:
+            pass
+    return None
 
 
 def normalize_cover_ratios(raw):
@@ -242,19 +359,40 @@ def render_ready():
 def lanshu_engine_mode():
     from scripts.lanshu_runtime import runtime_ready
     from scripts.lanshu_video import cover_font
-    from scripts.lanshu_builtin import builtin_ready
 
     if not audio_ready():
         return 'none'
     if runtime_ready() and cover_font():
         return 'hyperframes'
-    if os.environ.get('ACQUISITION_LANSHU_RUNTIME', '').strip():
-        return 'none'
-    return 'builtin' if builtin_ready() else 'none'
+    return 'none'
 
 
 def lanshu_runtime_ready():
-    return lanshu_engine_mode() != 'none'
+    return lanshu_engine_mode() == 'hyperframes'
+
+
+def markmap_runtime_ready():
+    try:
+        from scripts.markmap_runtime import runtime_ready as mm_ready
+        return bool(audio_ready() and mm_ready())
+    except Exception:
+        return False
+
+
+def flat_runtime_ready():
+    try:
+        from scripts.flat_runtime import runtime_ready as fl_ready
+        return bool(audio_ready() and fl_ready())
+    except Exception:
+        return False
+
+
+def jaycen_pixel_ready():
+    try:
+        from scripts.jaycen_bridge import jaycen_ready
+        return bool(render_ready() and jaycen_ready())
+    except Exception:
+        return False
 
 
 def pixel_word_align_ready():
@@ -364,7 +502,9 @@ def clone_runtime(engine):
 
 def settings(db):
     row = db.get(Record, 'system-settings')
-    return row.payload.get('pixel_media', {}) if row else {}
+    saved = dict(row.payload.get('pixel_media') or {}) if (row and isinstance(row.payload, dict)) else {}
+    saved.setdefault('enabled', True)
+    return saved
 
 
 def cover_settings(db):
@@ -393,8 +533,25 @@ def completed_cloud_video(payload):
     return payload.get('progress', 0) >= 75
 
 
-def queue_info_for_job(db, row) -> dict:
-    """Compute per-lane FIFO queue rank and tasks ahead for a queued video generation job."""
+def _is_admin(user) -> bool:
+    return bool(user is not None and getattr(user, 'role', None) == 'admin')
+
+
+def can_cancel_job(user, row) -> bool:
+    payload = row.payload or {}
+    if payload.get('status') not in RUNNING | {'queued'}:
+        return False
+    return _is_admin(user) or (user is not None and payload.get('requested_by') == user.id)
+
+
+def queue_info_for_job(db, row, viewer=None) -> dict:
+    """Compute per-lane FIFO queue rank and tasks ahead for a queued video generation job.
+
+    `queue_ahead` keeps its legacy meaning (running blockers + queued jobs ahead that cannot start yet),
+    while `queue_waiting_ahead` only counts queued jobs ahead and `queue_blocker` describes the job
+    currently occupying the lane so the UI can say "waiting for the running task (63%)" instead of the
+    contradictory "position 1 · 1 task ahead".
+    """
     payload = row.payload or {}
     if payload.get('status') != 'queued':
         return {}
@@ -407,36 +564,98 @@ def queue_info_for_job(db, row) -> dict:
         )
         if job_lane(cand.payload) == lane
     ]
-    running_in_lane = sum(
-        1 for cand in db.scalars(jobs().where(Record.payload['status'].as_string().in_(RUNNING)))
+    running_rows = [
+        cand for cand in db.scalars(
+            jobs().where(Record.payload['status'].as_string().in_(RUNNING))
+            .order_by(Record.created_at, Record.id)
+        )
         if job_lane(cand.payload) == lane
-    )
+    ]
+    running_in_lane = len(running_rows)
     pos = next((idx for idx, cand in enumerate(queued_in_lane, start=1) if cand.id == row.id), None)
     if pos is None:
         pos = len(queued_in_lane) + 1
     free_slots = max(0, capacity - running_in_lane)
     ahead = max(0, pos - free_slots)
-    return {
+    info = {
         'queue_position': pos,
         'queue_ahead': ahead,
+        'queue_waiting_ahead': max(0, pos - 1),
         'queue_total': max(len(queued_in_lane), pos),
         'queue_lane': lane,
         'queue_running': running_in_lane,
         'queue_capacity': capacity,
     }
+    if running_rows and free_slots == 0:
+        blocker = running_rows[0]
+        bp = blocker.payload or {}
+        view = {
+            'id': blocker.id,
+            'status': bp.get('status'),
+            'progress': int(bp.get('progress') or 0),
+            'detail': bp.get('render_detail') or '',
+            'mine': bool(viewer is not None and bp.get('requested_by') == getattr(viewer, 'id', None)),
+        }
+        if _is_admin(viewer):
+            owner = db.get(User, bp.get('requested_by'))
+            draft = db.get(Record, bp.get('draft_id')) if bp.get('draft_id') else None
+            view['owner_name'] = (getattr(owner, 'name', '') or getattr(owner, 'username', '')) if owner else ''
+            view['title'] = str(((draft.payload or {}).get('title') if draft else '') or '')[:60]
+            view['updated_at'] = blocker.updated_at
+        info['queue_blocker'] = view
+        info['queue_can_cancel_blocker'] = bool(_is_admin(viewer) or view['mine'])
+    return info
 
 
-def job_view(row, *, db=None):
+def job_view(row, *, db=None, viewer=None, app=None):
     fields = ('draft_id', 'version', 'status', 'progress', 'error', 'cover', 'covers', 'cover_ratios',
-              'scheme', 'variant', 'aspect_ratio', 'quality', 'director_mode', 'render_engine',
+              'scheme', 'variant', 'aspect_ratio', 'quality', 'director_mode', 'render_engine', 'director_brief',
+              'render_mode', 'render_node_name', 'render_metrics',
               'beats_source', 'word_timing', 'voice', 'prompt', 'replace_job_id',
               'transition_person', 'transition_gender', 'public_avatar_id', 'framevideo_self',
               'personal_voice_name', 'minimax_voice_name', 'minimax_voice_record_id',
-              'chanjing_voice_name', 'cover_source', 'cover_error')
+              'chanjing_voice_name', 'cover_source', 'cover_error', 'render_detail', 'cancel_requested',
+              'calibration_of', 'calibration_round', 'calibration_feedback',
+              'calibration_diagnosis', 'calibration_history', 'reuse_audio', 'reused_covers',
+              'markmap_style', 'markmap_badge_enabled', 'markmap_badge_org', 'markmap_badge_license',
+              'markmap_qa', 'use_draft_script', 'custom_audio_name', 'custom_srt_name')
     payload = row.payload
-    view = {'id': row.id, 'saved_voice': bool(payload.get('saved_voice')), **{field: payload[field] for field in fields if field in payload}}
+    view = {
+        'id': row.id,
+        'created_at': row.created_at,
+        'updated_at': row.updated_at,
+        'saved_voice': bool(payload.get('saved_voice')),
+        **{field: payload[field] for field in fields if field in payload},
+    }
+    if payload.get('status') not in RUNNING:
+        view.pop('render_detail', None)
+    if viewer is not None and payload.get('requested_by') == viewer.id and payload.get('flat_lesson'):
+        view['learning'] = {**payload.get('learning_stats', {}),
+                            'tracks': len(payload['flat_lesson']['tracks']),
+                            'components': len(payload['flat_lesson'].get('components', [])),
+                            'disabled': bool(payload.get('learning_disabled'))}
+    if viewer is not None:
+        view['can_cancel'] = can_cancel_job(viewer, row)
+    if app is not None and payload.get('status') in ('ready', 'attached'):
+        work = job_root(app, row.id)
+        view['can_calibrate'] = (work / 'video.mp4').is_file()
+        view['can_reuse_audio'] = bool(_saved_narration_valid(work) and payload.get('scheme') != 'framevideo')
+        ratios = job_cover_ratios(payload)
+        view['can_reuse_covers'] = bool(ratios and all((work / OUTPUTS[c][0]).is_file() for c in ratios))
+        if payload.get('scheme') == 'markmap':
+            view['markmap_deliverables'] = {
+                k: (work / fn).is_file()
+                for k, (fn, _) in MARKMAP_DELIVERABLES.items()
+            }
+            if 'markmap_qa' not in view and (work / 'markmap-render.json').is_file():
+                try:
+                    mm_meta = json.loads((work / 'markmap-render.json').read_text(encoding='utf-8'))
+                    if isinstance(mm_meta, dict) and isinstance(mm_meta.get('qa'), dict):
+                        view['markmap_qa'] = mm_meta['qa']
+                except (OSError, ValueError):
+                    pass
     if db is not None and payload.get('status') == 'queued':
-        view.update(queue_info_for_job(db, row))
+        view.update(queue_info_for_job(db, row, viewer))
     if payload['status'] == 'failed' and completed_cloud_video(payload):
         view.update(recoverable=True, video_task_id=payload['video_task_id'])
     return view
@@ -590,11 +809,16 @@ def register(app, get_db, current, audit):
         )
         chanjing_audio_enabled = bool(chanjing_audio_source != 'none' and chanjing_audio_creds)
         any_audio_enabled = minimax_enabled or chanjing_audio_enabled
-        pixel_env_ok = render_ready()
+        pixel_env_ok = jaycen_pixel_ready()
+        jaycen_env_ok = pixel_env_ok
         lanshu_env_ok = lanshu_runtime_ready()
+        markmap_env_ok = markmap_runtime_ready()
+        flat_env_ok = flat_runtime_ready()
         pixel = bool(saved.get('enabled') and pixel_env_ok and any_audio_enabled)
         lanshu = bool(saved.get('enabled') and lanshu_env_ok and any_audio_enabled)
-        local = pixel or lanshu
+        markmap = bool(saved.get('enabled') and markmap_env_ok and any_audio_enabled)
+        flat = bool(saved.get('enabled') and flat_env_ok and any_audio_enabled)
+        local = pixel or lanshu or markmap or flat
         frame_config, frame_credentials, chanjing_cred_source = effective_chanjing_settings(db, user, app.state.secrets)
         _, agent_credentials, _ = effective_chanjing_settings(db, user, app.state.secrets, agent=True)
         sys_frame_on = bool(framevideo_settings(db).get('enabled') or framevideo_settings(db, agent=True).get('enabled'))
@@ -623,15 +847,31 @@ def register(app, get_db, current, audit):
                             if saved.get('enabled') and lanshu_env_ok and not any_audio_enabled
                             else LANSHU_UNAVAILABLE
                         )
+                elif scheme['id'] == 'markmap':
+                    variant['available'] = markmap
+                    if not markmap:
+                        variant['description'] = (
+                            '请管理员先在「系统设置 → 音频配置」启用音频，或在「数字人」测试连接并开通禅境音频'
+                            if saved.get('enabled') and markmap_env_ok and not any_audio_enabled
+                            else MARKMAP_UNAVAILABLE
+                        )
+                elif scheme['id'] == 'flat':
+                    variant['available'] = flat
+                    if not flat:
+                        variant['description'] = (
+                            '请管理员先在「系统设置 → 音频配置」启用音频，或在「数字人」测试连接并开通禅境音频'
+                            if saved.get('enabled') and flat_env_ok and not any_audio_enabled
+                            else FLAT_UNAVAILABLE
+                        )
                 if style_demo_file(scheme['id'], variant['id']) or (
                     auto_demo_enabled()
-                    and scheme['id'] in ('pixel', 'lanshu')
+                    and scheme['id'] in ('pixel', 'lanshu', 'markmap', 'flat')
                     and variant.get('available') is not False
                 ):
                     url = str(app.url_path_for('style_demo', scheme=scheme['id'], variant=variant['id']))
                     if auto_demo_enabled():
-                        from scripts.style_demos import DEMO_VERSION
-                        url = f'{url}?v={DEMO_VERSION}'
+                        from scripts.style_demos import demo_version_for
+                        url = f'{url}?v={demo_version_for(scheme["id"])}'
                     variant['demo_url'] = url
         user_voices = list_user_voices(db, user) if minimax_enabled else []
         default_voice = next((v for v in user_voices if v.get('is_default')), user_voices[0] if user_voices else None)
@@ -645,9 +885,9 @@ def register(app, get_db, current, audit):
         if not any_audio_enabled:
             unavailable_reasons.append('系统级「音频配置」未启用，且「数字人」尚未通过 API 测试开通禅境音频')
         if not saved.get('enabled') and not frame_on:
-            unavailable_reasons.append('系统设置中「像素视频」和「数字人」开关均未开启')
+            unavailable_reasons.append('系统视频生成未启用且数字人开关未开启')
         elif not enabled:
-            if saved.get('enabled') and not pixel_env_ok and not lanshu_env_ok:
+            if saved.get('enabled') and not pixel_env_ok and not lanshu_env_ok and not markmap_env_ok and not flat_env_ok:
                 if not audio_ok:
                     unavailable_reasons.append('运行主机缺少音视频编解码组件（FFmpeg / PyAV）')
                 if not pixkit_ok:
@@ -665,16 +905,30 @@ def register(app, get_db, current, audit):
         lanshu_mode = lanshu_engine_mode()
         word_align_ok = pixel_word_align_ready()
         director_ok = llm_director_ready(app)
+        client_timeline_node = _find_online_timeline_client_info(db, user)
         rt_setup = video_runtime_status(app.state.data_dir, include_logs=(user.role == 'admin'))
         if user.role != 'admin':
             rt_setup = {**rt_setup, 'error': None}
+        from scripts.markmap_runtime import markmap_environment_diagnostics
+        mm_env = markmap_environment_diagnostics()
+        user_persona = _resolve_owner_persona_for_draft(db, user, None)
+        chanjing_preview_url = str(chanjing_audio_cfg.get('voice_preview_url') or '').strip() if chanjing_audio_enabled else ''
+        if chanjing_preview_url:
+            prewarm_chanjing_preview_async(app.state.data_dir, chanjing_preview_url)
         return {
             'enabled': enabled,
             'unavailable_reasons': unavailable_reasons,
             'using_system_media': user.role != 'admin',
             'lanshu_engine': lanshu_mode,
+            'markmap_ready': markmap_env_ok,
+            'markmap_env': mm_env,
+            'custom_audio_available': True,
+            'owner_persona': user_persona,
+            'flat_ready': flat_env_ok,
+            'jaycen_ready': jaycen_env_ok,
             'llm_director_ready': director_ok,
             'pixel_word_align_ready': word_align_ok,
+            'client_timeline_node': client_timeline_node,
             'runtime_setup': rt_setup,
             'diagnostics': {
                 'minimax_ready': minimax_enabled,
@@ -682,11 +936,16 @@ def register(app, get_db, current, audit):
                 'pixel_enabled': bool(saved.get('enabled')),
                 'audio_backend': audio_backend_name(),
                 'pixkit_ready': pixkit_ok,
+                'jaycen_ready': jaycen_env_ok,
                 'python_ready': py_ok,
                 'pixel_ready': pixel,
                 'lanshu_ready': lanshu,
+                'markmap_ready': markmap,
+                'flat_ready': flat,
                 'lanshu_engine': lanshu_mode,
                 'lanshu_hyperframes_ready': lanshu_mode == 'hyperframes',
+                'markmap_engine_ready': markmap_env_ok,
+                'flat_engine_ready': flat_env_ok,
                 'pixel_word_align_ready': word_align_ok,
                 'llm_director_ready': director_ok,
                 'frame_enabled': frame_on,
@@ -842,7 +1101,7 @@ def register(app, get_db, current, audit):
     @app.get('/api/assets/pixel/demos/{scheme}/{variant}')
     def style_demo(scheme: str, variant: str, user=Depends(current), db=Depends(get_db)):
         path = style_demo_file(scheme, variant)
-        if path is None and auto_demo_enabled() and scheme in ('pixel', 'lanshu') and variant in STYLES.get(scheme, {}):
+        if path is None and auto_demo_enabled() and scheme in ('pixel', 'lanshu', 'markmap', 'flat') and variant in STYLES.get(scheme, {}):
             db.commit()
             try:
                 from scripts.style_demos import ensure_style_demo
@@ -866,8 +1125,8 @@ def register(app, get_db, current, audit):
         calibration = prepare_tts_pronunciation(str((draft.payload or {}).get('body') or ''))
         row = current_job(db, draft_id, version)
         if not row:
-            return {'job': None, 'pronunciation_calibration': calibration}
-        job = job_view(row, db=db)
+            return {'job': None, 'versions': [], 'pronunciation_calibration': calibration}
+        job = job_view(row, db=db, viewer=user, app=app)
         if row.payload['status'] == 'attached' and not package_assets(db, app, user, draft, row):
             job = {**job, 'status': 'failed', 'error': '已关联媒体已被删除，可以重新生成'}
         previous = db.scalar(jobs().where(
@@ -875,19 +1134,73 @@ def register(app, get_db, current, audit):
             Record.payload['version'].as_integer() == version,
             Record.payload['status'].as_string().in_(('ready', 'attached')),
         ).order_by(Record.created_at.desc(), Record.id.desc()).limit(1))
+        completed_rows = list(db.scalars(jobs().where(
+            Record.payload['draft_id'].as_string() == draft_id,
+            Record.payload['version'].as_integer() == version,
+            Record.payload['status'].as_string().in_(('ready', 'attached')),
+        ).order_by(Record.created_at.desc(), Record.id.desc()).limit(12)))
+        completed_rows.reverse()
+        versions = []
+        for idx, vrow in enumerate(completed_rows, start=1):
+            if (job_root(app, vrow.id) / 'video.mp4').is_file():
+                v_view = job_view(vrow, viewer=user, app=app)
+                v_view['version_index'] = idx
+                versions.append(v_view)
         return {
             'job': job,
+            'versions': versions,
             'pronunciation_calibration': calibration,
-            **({'previous': job_view(previous)} if previous else {}),
+            **({'previous': job_view(previous, app=app)} if previous else {}),
+        }
+
+    @app.post('/api/assets/pixel/markmap-outline-preview')
+    def preview_markmap_outline(data: dict, user=Depends(current), db=Depends(get_db)):
+        draft_id = str((data or {}).get('draft_id') or '').strip()
+        try:
+            ver = int((data or {}).get('version') or 0)
+        except (TypeError, ValueError):
+            raise HTTPException(422, '稿件版本号无效')
+        if not draft_id or ver <= 0:
+            raise HTTPException(422, '缺少 draft_id 或 version')
+        draft = draft_for(db, user, draft_id, ver)
+        prompt_text = str((data or {}).get('prompt') or '').strip()[:600]
+        owner_persona = _resolve_owner_persona_for_draft(db, user, draft)
+        title = str(draft.payload.get('title') or '').strip()
+        body = str(draft.payload.get('body') or '').strip()
+        db.commit()
+        if not llm_director_ready(app):
+            raise HTTPException(409, '请先配置文字模型，无法自动提炼导图大纲')
+        source = 'ai_markmap_outline'
+        outline_md = direct_markmap_outline(
+            app, title=title, body=body, captions=[], prompt=prompt_text, owner_persona=owner_persona,
+        )
+        if not outline_md:
+            raise HTTPException(502, 'AI 导演提炼思维导图大纲失败，请稍后重试或检查模型配置')
+        content_lines = [ln for ln in outline_md.splitlines() if ln.startswith(('#', '-', '  -'))]
+        chapter_count = sum(1 for ln in content_lines if ln.startswith('## '))
+        return {
+            'outline_md': outline_md,
+            'source': source,
+            'node_count': len(content_lines),
+            'chapter_count': chapter_count,
+            'two_sided': 'layout: two-sided' in outline_md,
         }
 
     @app.post('/api/assets/pixel', status_code=202)
     def enqueue(draft_id: str = Form(...), version: int = Form(...),
-                voice: Literal['male', 'female', 'clone', 'minimax', 'chanjing_self', 'chanjing', 'chanjing_male', 'chanjing_female'] = Form(...),
+                voice: Literal['male', 'female', 'clone', 'minimax', 'chanjing_self', 'chanjing', 'chanjing_male', 'chanjing_female', 'custom_audio'] = Form(...),
                 reference_audio: UploadFile | None = File(None), reference_text: str = Form(''),
                 authorized: bool = Form(False), use_saved_reference: bool = Form(False),
                 voice_record_id: str = Form('', max_length=120),
-                scheme: Literal['pixel', 'lanshu', 'framevideo'] = Form('pixel'), variant: str = Form('', max_length=50),
+                custom_audio: UploadFile | None = File(None),
+                custom_srt: UploadFile | None = File(None),
+                use_draft_script: bool = Form(True),
+                markmap_style: Literal['clean', 'rich'] = Form('clean'),
+                markmap_badge_enabled: bool = Form(False),
+                markmap_badge_org: str = Form('', max_length=40),
+                markmap_badge_license: str = Form('', max_length=48),
+                custom_outline_md: str = Form('', max_length=20000),
+                scheme: Literal['pixel', 'lanshu', 'markmap', 'flat', 'framevideo'] = Form('pixel'), variant: str = Form('', max_length=50),
                 aspect_ratio: str = Form('', max_length=16),
                 quality: Literal['ai', 'refined'] = Form('ai'),
                 prompt: str = Form('', max_length=600), replace_job_id: str = Form('', max_length=100),
@@ -895,6 +1208,7 @@ def register(app, get_db, current, audit):
                 transition_gender: Literal['male', 'female'] | None = Form(None),
                 public_avatar_id: str = Form('', max_length=128), framevideo_self: bool = Form(False),
                 cover_ratios: str | None = Form(None),
+                render_mode: Literal['auto', 'cloud_only'] = Form('auto'),
                 user=Depends(current), db=Depends(get_db)):
         draft = draft_for(db, user, draft_id, version, write=True)
         existing = current_job(db, draft_id, version)
@@ -911,13 +1225,19 @@ def register(app, get_db, current, audit):
         )
         chanjing_audio_enabled = bool(chanjing_audio_source != 'none' and chanjing_audio_creds)
         using_chanjing_voice = voice in CHANJING_AUDIO_VOICES
+        using_custom_audio = voice == 'custom_audio'
         variant = variant or next(iter(STYLES[scheme]))
         framevideo = scheme == 'framevideo'
         if variant not in STYLES[scheme]:
             raise HTTPException(422, '请选择当前方案支持的风格')
         if voice in ('clone', 'chanjing_self'):
-            raise HTTPException(422, '本地音色克隆与独立数字人音色已下线，请统一使用「音频配置」或「禅境音频」配音')
-        if using_chanjing_voice:
+            raise HTTPException(422, '本地音色克隆与独立数字人音色已下线，请统一使用「音频配置」「禅境音频」或「自录配音」')
+        if using_custom_audio:
+            if framevideo:
+                raise HTTPException(422, '自录配音（MP3/SRT）适用于动画与思维导图方案，数字人口播请改选 MiniMax 或禅境音频')
+            if not custom_audio:
+                raise HTTPException(422, '请上传真人配音文件（支持 MP3、WAV、M4A、AAC、FLAC）')
+        elif using_chanjing_voice:
             if not chanjing_audio_enabled:
                 if user.role == 'admin':
                     raise HTTPException(409, '请先在「系统设置 → 数字人」启用配置并通过 API 测试确认有可用禅境音色')
@@ -947,7 +1267,7 @@ def register(app, get_db, current, audit):
                 raise HTTPException(409, '请管理员检查 FFmpeg 运行环境后再将音频接入数字人')
         transition = transition_person != 'none'
         if transition and framevideo:
-            raise HTTPException(422, '数字人转场适用于像素风或蓝书图解，当前口播方案已使用数字人')
+            raise HTTPException(422, '数字人转场适用于动画方案，当前口播方案已使用数字人')
         if transition and not transition_runtime_ready():
             raise HTTPException(409, '请管理员检查 FFmpeg 运行环境后再使用数字人转场')
         if framevideo_self and (not framevideo or variant != 'presenter'):
@@ -977,11 +1297,15 @@ def register(app, get_db, current, audit):
         requested_covers = normalize_cover_ratios(cover_ratios)
         if scheme == 'lanshu' and (not saved.get('enabled') or not lanshu_runtime_ready()):
             raise HTTPException(409, LANSHU_UNAVAILABLE)
-        if scheme == 'pixel' and (not saved.get('enabled') or not render_ready()):
-            raise HTTPException(409, '请管理员启用视频生成并检查运行环境')
+        if scheme == 'markmap' and (not saved.get('enabled') or not markmap_runtime_ready()):
+            raise HTTPException(409, MARKMAP_UNAVAILABLE)
+        if scheme == 'flat' and (not saved.get('enabled') or not flat_runtime_ready()):
+            raise HTTPException(409, FLAT_UNAVAILABLE)
+        if scheme == 'pixel' and (not saved.get('enabled') or not jaycen_pixel_ready()):
+            raise HTTPException(409, '像素风 Jaycen v5 完整运行环境未就绪（严禁降级渲染），请管理员检查运行环境')
         body = (draft.payload.get('body') or '').strip()
-        if not body or len(body) > 1500:
-            raise HTTPException(422, '请输入 1 至 1500 字的短视频正文')
+        if not body or len(body) > MAX_SHORT_VIDEO_BODY_CHARS:
+            raise HTTPException(422, f'请输入 1 至 {MAX_SHORT_VIDEO_BODY_CHARS} 字的短视频正文')
         prompt = prompt.strip()
         options = render_options(prompt)
         effective_aspect = normalize_aspect_ratio(scheme, aspect_ratio or options.get('aspect_ratio'))
@@ -1021,7 +1345,10 @@ def register(app, get_db, current, audit):
         payload = {'draft_id': draft_id, 'version': version, 'voice': voice, 'requested_by': user.id,
                    'status': 'queued', 'progress': 0, 'scheme': scheme, 'variant': variant,
                    'aspect_ratio': effective_aspect, 'quality': effective_quality,
+                   'render_mode': render_mode,
                    'prompt': prompt, 'saved_voice': use_saved_reference, 'cover_ratios': requested_covers}
+        if scheme in ('flat', 'markmap', 'lanshu') and render_mode != 'cloud_only' and _find_online_timeline_client_info(db, user):
+            payload['prefer_client_lane'] = True
         if transition:
             payload['transition_person'] = transition_person
         if allow_transition_gender:
@@ -1054,9 +1381,43 @@ def register(app, get_db, current, audit):
                     payload['chanjing_voice_name'] = '禅境默认公共音色'
             else:
                 payload['chanjing_voice_name'] = '禅境公共男声' if voice == 'chanjing_male' else '禅境公共女声'
-        else:
+        elif not using_custom_audio:
             payload['minimax_credential_scope'] = minimax_cred_source
+        if scheme == 'markmap':
+            payload['markmap_style'] = markmap_style
+            payload['markmap_badge_enabled'] = bool(markmap_badge_enabled)
+            if markmap_badge_org.strip():
+                payload['markmap_badge_org'] = markmap_badge_org.strip()[:28]
+            if markmap_badge_license.strip():
+                payload['markmap_badge_license'] = markmap_badge_license.strip()[:36]
+        if using_custom_audio:
+            payload['use_draft_script'] = bool(use_draft_script)
         clip = b''
+        custom_audio_bytes = b''
+        custom_srt_bytes = b''
+        clean_custom_outline = ''
+        if using_custom_audio:
+            ca_ext = Path(custom_audio.filename or '').suffix.lower()
+            if ca_ext not in CUSTOM_AUDIO_EXTS:
+                raise HTTPException(422, '自录配音支持 MP3、WAV、M4A、AAC、FLAC 格式')
+            custom_audio_bytes = custom_audio.file.read(CUSTOM_AUDIO_LIMIT + 1)
+            if not 0 < len(custom_audio_bytes) <= CUSTOM_AUDIO_LIMIT:
+                raise HTTPException(422, '自录配音文件须大于 0 且不超过 50 MB')
+            payload['custom_audio_file'] = 'custom-audio' + ca_ext
+            payload['custom_audio_name'] = Path(custom_audio.filename or ('custom-audio' + ca_ext)).name[:80]
+            if custom_srt is not None and (custom_srt.filename or ''):
+                srt_ext = Path(custom_srt.filename or '').suffix.lower()
+                if srt_ext != '.srt':
+                    raise HTTPException(422, '配套字幕仅支持 .srt 文件')
+                custom_srt_bytes = custom_srt.file.read(CUSTOM_SRT_LIMIT + 1)
+                if not 0 < len(custom_srt_bytes) <= CUSTOM_SRT_LIMIT:
+                    raise HTTPException(422, 'SRT 字幕文件须大于 0 且不超过 2 MB')
+                payload['custom_srt_file'] = 'custom-subtitles.srt'
+                payload['custom_srt_name'] = Path(custom_srt.filename or 'custom-subtitles.srt').name[:80]
+        if scheme == 'markmap' and custom_outline_md.strip():
+            from scripts.markmap_runtime import sanitize_outline_md
+            clean_custom_outline = sanitize_outline_md(custom_outline_md, fallback_title=str(draft.payload.get('title') or ''))
+            payload['custom_outline_provided'] = True
         if voice == 'minimax':
             if use_saved_reference:
                 chosen_voice = resolve_voice_for_user(db, user, voice_record_id)
@@ -1084,10 +1445,17 @@ def register(app, get_db, current, audit):
                 if not 0 < len(clip) <= minimax_tts.CLONE_AUDIO_LIMIT:
                     raise HTTPException(422, '参考音频须大于 0 且不超过 20 MB')
                 payload['reference_file'] = 'reference' + extension
-        if 'reference_file' in payload:
-            work.mkdir(parents=True, mode=0o700)
+        if ('reference_file' in payload) or ('custom_audio_file' in payload) or clean_custom_outline:
+            work.mkdir(parents=True, exist_ok=True, mode=0o700)
             try:
-                (work / payload['reference_file']).write_bytes(clip)
+                if 'reference_file' in payload:
+                    (work / payload['reference_file']).write_bytes(clip)
+                if 'custom_audio_file' in payload:
+                    (work / payload['custom_audio_file']).write_bytes(custom_audio_bytes)
+                if 'custom_srt_file' in payload and custom_srt_bytes:
+                    (work / payload['custom_srt_file']).write_bytes(custom_srt_bytes)
+                if clean_custom_outline:
+                    (work / 'markmap_outline.md').write_text(clean_custom_outline, encoding='utf-8')
             except OSError:
                 shutil.rmtree(work, ignore_errors=True)
                 raise
@@ -1169,7 +1537,14 @@ def register(app, get_db, current, audit):
         if not cover_settings(db).get('enabled'):
             raise HTTPException(409, '请管理员先启用封面生图')
         cov_units = max(1, len(job_cover_ratios(row.payload)))
-        next_payload = {**row.payload, 'cover_only': True, 'cover_error': None, 'status': 'queued', 'progress': 0}
+        next_payload = {
+            **row.payload,
+            'cover_only': True,
+            'reused_covers': False,
+            'cover_error': None,
+            'status': 'queued',
+            'progress': 0,
+        }
         credits_svc = getattr(app.state, 'credits', None)
         if credits_svc is not None:
             hold = credits_svc.reserve_credits(
@@ -1187,6 +1562,46 @@ def register(app, get_db, current, audit):
         audit(db, user, '提交高清封面生成', draft.id)
         db.commit()
         return job_view(row, db=db)
+
+    @app.post('/api/assets/pixel/{key}/cancel')
+    def cancel(key: str, user=Depends(current), db=Depends(get_db)):
+        """Stop a queued/running video job (job owner or admin). Frees the render lane for the next user."""
+        row = db.get(Record, key)
+        if not live_record(row, KIND):
+            raise HTTPException(404, '生成任务不存在')
+        payload = row.payload or {}
+        if not (_is_admin(user) or payload.get('requested_by') == user.id):
+            raise HTTPException(403, '只有任务提交人或管理员可以终止该任务')
+        status_now = payload.get('status')
+        if status_now not in RUNNING | {'queued'}:
+            return job_view(row, db=db, viewer=user)
+        by_admin = _is_admin(user) and payload.get('requested_by') != user.id
+        message = '任务已被管理员终止，可重新提交生成' if by_admin else '任务已手动终止，可重新提交生成'
+        work = job_root(app, key)
+        owner_slot = payload.get('worker_slot')
+        lease_expired = str(payload.get('lease_until') or '') < now()
+        worker_gone = status_now in RUNNING and (
+            lease_expired
+            or not payload.get('worker_lock')
+            or (_lock_file_free(_slot_lock_path(app.state.data_dir, owner_slot)) if owner_slot else False)
+        )
+        op_id = None
+        if status_now == 'queued' or worker_gone:
+            op_id = payload.get('cover_credits_op_id' if payload.get('cover_only') else 'credits_op_id')
+            fail_job(row, work, message)
+        else:
+            row.payload = {**payload, 'cancel_requested': True, 'cancel_message': message,
+                           'cancel_by': user.id}
+            row.updated_at = now()
+        audit(db, user, '终止视频生成任务', payload.get('draft_id') or key)
+        db.commit()
+        credits_svc = getattr(app.state, 'credits', None)
+        if op_id and credits_svc is not None:
+            try:
+                credits_svc.settle_by_op_id(op_id, success=False, error_message=message)
+            except Exception as exc:  # pragma: no cover - credit settlement must not block the stop action
+                LOG.warning('Credit settle on cancel failed for %s: %s', key, exc)
+        return job_view(row, db=db, viewer=user)
 
     @app.post('/api/assets/pixel/{key}/recover', status_code=202)
     def recover(key: str, user=Depends(current), db=Depends(get_db)):
@@ -1221,6 +1636,248 @@ def register(app, get_db, current, audit):
         db.commit()
         return job_view(row, db=db)
 
+    @app.post('/api/assets/pixel/{key}/calibrate', status_code=202)
+    def calibrate(key: str, data: CalibrateInput, user=Depends(current), db=Depends(get_db)):
+        """Attach an existing rendered video + user adjustment prompt to start an iterative calibration round."""
+        source_row, draft = require_job(key, db, user, write=True)
+        src_p = dict(source_row.payload or {})
+        if src_p.get('status') not in ('ready', 'attached'):
+            raise HTTPException(409, '请等待当前视频生成完成后再进行视频校准')
+        head = current_job(db, draft.id, src_p['version'])
+        if head and head.payload.get('status') in RUNNING | {'queued'}:
+            raise HTTPException(409, '当前已有视频生成或校准任务正在进行中，请等待完成后再提交')
+        source_work = job_root(app, source_row.id)
+        source_video = source_work / OUTPUTS['video'][0]
+        if not source_video.is_file():
+            raise HTTPException(409, '原视频文件已不可用，请使用重新生成')
+
+        feedback = data.feedback.strip()
+        if len(feedback) < 2:
+            raise HTTPException(422, '请填写至少 2 个字的校准调整要求')
+
+        saved = settings(db)
+        target_scheme = data.scheme or src_p.get('scheme') or 'pixel'
+        target_variant = (data.variant or '').strip()
+        if not target_variant:
+            target_variant = (
+                src_p.get('variant')
+                if target_scheme == src_p.get('scheme') and src_p.get('variant') in STYLES.get(target_scheme, {})
+                else next(iter(STYLES[target_scheme]))
+            )
+        if target_variant not in STYLES.get(target_scheme, {}):
+            raise HTTPException(422, '请选择当前方案支持的风格')
+        target_quality = normalize_quality(data.quality or src_p.get('quality') or 'ai')
+        target_aspect = normalize_aspect_ratio(target_scheme, src_p.get('aspect_ratio') or '16:9')
+        framevideo = target_scheme == 'framevideo'
+        transition = bool(src_p.get('transition_person')) and not framevideo
+        voice = str(src_p.get('voice') or 'male')
+        using_chanjing_voice = voice in CHANJING_AUDIO_VOICES
+
+        if target_scheme == 'lanshu' and (not saved.get('enabled') or not lanshu_runtime_ready()):
+            raise HTTPException(409, LANSHU_UNAVAILABLE)
+        if target_scheme == 'markmap' and (not saved.get('enabled') or not markmap_runtime_ready()):
+            raise HTTPException(409, MARKMAP_UNAVAILABLE)
+        if target_scheme == 'flat' and (not saved.get('enabled') or not flat_runtime_ready()):
+            raise HTTPException(409, FLAT_UNAVAILABLE)
+        if target_scheme == 'pixel' and (not saved.get('enabled') or not jaycen_pixel_ready()):
+            raise HTTPException(409, '像素风 Jaycen v5 完整运行环境未就绪（严禁降级渲染），请管理员检查运行环境')
+
+        source_has_audio = _saved_narration_valid(source_work)
+        effective_keep_audio = bool(data.keep_audio and source_has_audio and not framevideo)
+        requested_covers = job_cover_ratios(src_p)
+        source_has_covers = bool(
+            requested_covers and all((source_work / OUTPUTS[kind][0]).is_file() for kind in requested_covers)
+        )
+        style_changed = (
+            target_scheme != (src_p.get('scheme') or '')
+            or target_variant != (src_p.get('variant') or '')
+        )
+        effective_keep_covers = bool(data.keep_covers and source_has_covers and not style_changed)
+
+        minimax_cfg, minimax_cred_source = effective_minimax_settings(db, user, app.state.secrets)
+        chanjing_audio_cfg, chanjing_audio_creds, chanjing_audio_source = effective_chanjing_audio_settings(
+            db, user, app.state.secrets,
+        )
+        f_source = 'none'
+        if framevideo or transition:
+            agent = target_variant == 'agent'
+            _, f_creds, f_source = effective_chanjing_settings(db, user, app.state.secrets, agent=agent)
+            if f_source == 'none' or not f_creds or (framevideo and not framevideo_runtime_ready()):
+                raise HTTPException(409, '请先在「个人配置 → 禅境数字人」或「系统设置 → 数字人」启用凭证并检查渲染环境')
+            if not transition_runtime_ready():
+                raise HTTPException(409, '请管理员检查 FFmpeg 运行环境后再提交')
+
+        if not effective_keep_audio:
+            if voice == 'custom_audio':
+                raise HTTPException(409, '自录配音校准请保持勾选「保留当前配音与字幕时间轴」，或返回表单重新上传音频')
+            if using_chanjing_voice:
+                if chanjing_audio_source == 'none' or not chanjing_audio_creds:
+                    raise HTTPException(409, '需要重新合成配音，但当前未开通可用的禅境音频')
+            elif minimax_cred_source == 'none':
+                raise HTTPException(409, '需要重新合成配音，但当前未配置可用的音频服务')
+
+        if db.scalar(jobs().where(
+            Record.payload['status'].as_string() == 'queued',
+            Record.payload['requested_by'].as_string() == user.id,
+        ).limit(20).offset(19)):
+            raise HTTPException(409, '当前账号视频生成任务较多，请稍后再试')
+
+        new_key = uid()
+        work = job_root(app, new_key)
+        work.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            _link_or_copy(source_video, work / 'calibration_source.mp4')
+            _copy_previous_plan(source_work, work)
+            if effective_keep_audio:
+                _link_or_copy(source_work / 'narration.wav', work / 'narration.wav')
+                shutil.copy2(source_work / 'captions.json', work / 'captions.json')
+                for extra_audio_art in ('script_orchestration.json', 'custom_audio_meta.json', 'narration.srt', 'whisper_words.json'):
+                    if (source_work / extra_audio_art).is_file():
+                        shutil.copy2(source_work / extra_audio_art, work / extra_audio_art)
+            if effective_keep_covers:
+                for kind in requested_covers:
+                    _link_or_copy(source_work / OUTPUTS[kind][0], work / OUTPUTS[kind][0])
+        except OSError:
+            shutil.rmtree(work, ignore_errors=True)
+            raise HTTPException(500, '准备视频校准参考附件失败，请稍后重试')
+
+        prev_round = int(src_p.get('calibration_round') or 0)
+        next_round = prev_round + 1
+        prev_history = list(src_p.get('calibration_history') or [])
+        base_prompt = str(src_p.get('prompt') or '').strip()
+        if framevideo:
+            # Keep only recognized framevideo tokens in prompt while preserving full feedback separately
+            merged_prompt = base_prompt
+        else:
+            merged_prompt = (f'{base_prompt}\n【第{next_round}轮校准】{feedback}' if base_prompt else feedback)[:1200]
+        clean_focus = []
+        for t in (data.focus_times or [])[:8]:
+            try:
+                val = float(t)
+                if val >= 0:
+                    clean_focus.append(round(val, 2))
+            except (TypeError, ValueError):
+                pass
+        history_entry = {
+            'round': next_round,
+            'source_job_id': source_row.id,
+            'feedback': feedback,
+            'scheme': target_scheme,
+            'variant': target_variant,
+            'keep_audio': effective_keep_audio,
+            'keep_covers': effective_keep_covers,
+            'created_at': now(),
+        }
+        payload: dict = {
+            'draft_id': draft.id,
+            'version': src_p['version'],
+            'voice': voice,
+            'requested_by': user.id,
+            'status': 'queued',
+            'progress': 0,
+            'scheme': target_scheme,
+            'variant': target_variant,
+            'aspect_ratio': target_aspect,
+            'quality': target_quality,
+            'prompt': merged_prompt,
+            'saved_voice': bool(src_p.get('saved_voice')),
+            'cover_ratios': requested_covers,
+            'replace_job_id': source_row.id,
+            'calibration_of': source_row.id,
+            'calibration_round': next_round,
+            'calibration_feedback': feedback,
+            'calibration_focus_times': clean_focus,
+            'calibration_history': [*prev_history, history_entry],
+            'reuse_audio': effective_keep_audio,
+            'reused_covers': effective_keep_covers,
+        }
+        if effective_keep_covers:
+            payload['cover_source'] = src_p.get('cover_source') or 'image_api'
+        for inherit_field in (
+            'transition_gender', 'public_avatar_id', 'personal_avatar_id',
+            'personal_voice_id', 'personal_voice_name', 'personal_voice_source',
+            'minimax_voice_id', 'minimax_voice_name', 'minimax_voice_record_id',
+            'minimax_credential_scope', 'chanjing_voice_id', 'chanjing_voice_name',
+            'chanjing_voice_source', 'chanjing_audio_credential_scope',
+            'markmap_style', 'markmap_badge_enabled', 'markmap_badge_org', 'markmap_badge_license',
+            'use_draft_script', 'custom_audio_name', 'custom_srt_name',
+        ):
+            if inherit_field in src_p:
+                payload[inherit_field] = src_p[inherit_field]
+        if transition:
+            payload['transition_person'] = src_p['transition_person']
+        if framevideo and src_p.get('framevideo_self'):
+            payload['framevideo_self'] = True
+        if using_chanjing_voice and 'chanjing_audio_credential_scope' not in payload:
+            payload['chanjing_audio_credential_scope'] = chanjing_audio_source
+        elif not using_chanjing_voice and 'minimax_credential_scope' not in payload:
+            payload['minimax_credential_scope'] = minimax_cred_source
+
+        # Pure visual calibration reusing audio & covers avoids double-charging business credits;
+        # paid cloud digital-human / re-TTS / re-cover regeneration still reserves credits normally.
+        needs_paid_credits = framevideo or (not effective_keep_audio) or (bool(requested_covers) and not effective_keep_covers)
+        credits_svc = getattr(app.state, 'credits', None)
+        if credits_svc is not None and needs_paid_credits:
+            video_action_key = 'biz_digital_human_video' if framevideo else 'biz_video_generate'
+            is_personal_ch = (
+                (f_source == 'personal')
+                if framevideo
+                else (chanjing_audio_source == 'personal' if using_chanjing_voice else minimax_cred_source == 'personal')
+            )
+            hold = credits_svc.reserve_credits(
+                user_id=user.id,
+                user_role=user.role,
+                team_id=user.team_id,
+                action_key=video_action_key,
+                ref_kind='video_job',
+                ref_id=new_key,
+                channel_mode='personal_credential' if is_personal_ch else 'platform_official',
+            )
+            payload['credits_op_id'] = hold.op_id
+
+        row = Record(id=new_key, kind=KIND, owner_id=draft.owner_id, ip_id=draft.ip_id, payload=payload)
+        db.add(row)
+        db.flush()
+        from .customer_corrections import record_customer_correction, resolve_skill_label
+        cal_changes = [
+            {'field': f'第 {next_round} 轮视频校准提示词', 'before': f'附带参考视频 {source_row.id[:8]}', 'after': feedback, 'force': True},
+        ]
+        if src_p.get('scheme') != target_scheme or src_p.get('variant') != target_variant:
+            cal_changes.append({
+                'field': '视频动画方案',
+                'before': f"{src_p.get('scheme')}/{src_p.get('variant')}",
+                'after': f'{target_scheme}/{target_variant}',
+            })
+        record_customer_correction(
+            db,
+            user,
+            module='video_media',
+            skill_id=target_scheme,
+            skill_name=resolve_skill_label(target_scheme),
+            target_id=draft.id,
+            target_title=str((draft.payload or {}).get('title') or '未命名短视频'),
+            target_page='assets',
+            action_label=f'第 {next_round} 轮视频校准',
+            summary=f'对「{resolve_skill_label(target_scheme)}」生成视频发起第 {next_round} 轮校准：{feedback[:60]}',
+            changes=cal_changes,
+            ip_id=draft.ip_id,
+        )
+        audit(db, user, f'提交第 {next_round} 轮视频校准', draft.id)
+        db.commit()
+        return job_view(row, db=db, viewer=user, app=app)
+
+    @app.post('/api/assets/pixel/{key}/learning')
+    def set_learning(key: str, enabled: bool, user=Depends(current), db=Depends(get_db)):
+        row, draft = require_job(key, db, user, write=True)
+        if row.payload.get('requested_by') != user.id:
+            raise HTTPException(403, '只可管理本人的学习记录')
+        if not row.payload.get('flat_lesson') or row.payload.get('status') not in ('ready', 'attached'):
+            raise HTTPException(409, '该版本无可用学习记录')
+        row.payload = {**row.payload, 'learning_disabled': not enabled}
+        audit(db, user, '恢复视频学习' if enabled else '撤销视频学习', draft.id)
+        db.commit()
+        return job_view(row, db=db, viewer=user, app=app)
+
     @app.post('/api/assets/pixel/{key}/attach')
     def attach(key: str, data: AttachInput, user=Depends(current), db=Depends(get_db)):
         row, draft = require_job(key, db, user, write=True)
@@ -1239,14 +1896,15 @@ def register(app, get_db, current, audit):
             if attached_cover_list(p) != selected_covers:
                 raise HTTPException(409, '此任务已关联另一张封面')
             if package_assets(db, app, user, draft, row):
-                return job_view(row)
+                return job_view(row, viewer=user, app=app)
             raise HTTPException(409, '已关联媒体已被删除')
         if p['status'] != 'ready':
             raise HTTPException(409, '请等待视频和封面生成完成')
-        if current_job(db, draft.id, p['version']).id != row.id:
-            raise HTTPException(409, '已有更新的生成任务，请刷新后选择最新预览')
+        head = current_job(db, draft.id, p['version'])
+        if head and head.id != row.id and head.payload.get('status') in RUNNING | {'queued'}:
+            raise HTTPException(409, '当前有新版本正在生成，请等待完成后再关联')
         source_dir = job_root(app, row.id)
-        label = {'framevideo': '数字人', 'lanshu': '蓝书'}.get(p.get('scheme'), '像素')
+        label = {'framevideo': '数字人', 'lanshu': '蓝书', 'markmap': '思维导图', 'flat': '平涂矢量'}.get(p.get('scheme'), '像素')
         video_name = f'{label}口播.mp4' if p.get('scheme') == 'framevideo' else f'{label}短视频.mp4'
         media = [('video', 'video', video_name)]
         for index, cover_kind in enumerate(selected_covers):
@@ -1298,21 +1956,35 @@ def register(app, get_db, current, audit):
                 else:
                     path.unlink(missing_ok=True)
             raise
-        return job_view(row)
+        return job_view(row, viewer=user, app=app)
 
     @app.get('/api/assets/pixel/{key}/{output}')
-    def preview(key: str, output: Literal['video', 'portrait', 'landscape'],
+    def preview(key: str, output: Literal['video', 'portrait', 'landscape', 'mindmap_html', 'mindmap_overview', 'markmap_outline', 'narration_srt'],
+                download: bool = False,
                 user=Depends(current), db=Depends(get_db)):
         row, _ = require_job(key, db, user)
         video_ready = output == 'video' and (row.payload.get('cover_only') or row.payload['status'] == 'covering')
         if row.payload['status'] not in ('ready', 'attached') and not video_ready:
             raise HTTPException(404, '预览文件尚未生成')
-        filename, mime = OUTPUTS[output]
+        if output in OUTPUTS:
+            filename, mime = OUTPUTS[output]
+        else:
+            filename, mime = MARKMAP_DELIVERABLES[output]
         path = job_root(app, row.id) / filename
         if not path.is_file():
             raise HTTPException(404, '预览文件不可用')
         db.commit()
-        return FileResponse(path, media_type=mime)
+        download_names = {
+            'mindmap_html': '思维导图.html',
+            'mindmap_overview': '导图全览.png',
+            'markmap_outline': '导图大纲.md',
+            'narration_srt': '口播字幕.srt',
+        }
+        return FileResponse(
+            path,
+            media_type=mime,
+            filename=(download_names.get(output, filename) if download else None),
+        )
 
 
 def run_command(command, work, timeout, error, progress=None, *, exit_errors=None):
@@ -1323,6 +1995,7 @@ def run_command(command, work, timeout, error, progress=None, *, exit_errors=Non
         'ACQUISITION_DATA_DIR', 'ACQUISITION_VIDEO_RUNTIME_DIR', 'ACQUISITION_WHISPER_LOCK',
         'HYPERFRAMES_FFMPEG_PATH', 'HYPERFRAMES_FFPROBE_PATH',
         'ACQUISITION_PRESENTER_FONT', 'ACQUISITION_LANSHU_RUNTIME', 'ACQUISITION_LANSHU_FONT',
+        'ACQUISITION_MARKMAP_RUNTIME',
         'ACQUISITION_PIXEL_TTS_DIR', 'ACQUISITION_PIXEL_SKILL',
         'FRAMEVIDEO_RUNTIME_DIR', 'FRAMEVIDEO_BROWSER_PATH', 'PYTHONPATH',
     ) if key in os.environ}
@@ -1338,8 +2011,12 @@ def run_command(command, work, timeout, error, progress=None, *, exit_errors=Non
     env['PYTHONPATH'] = f'{ROOT}{os.pathsep}{existing_pp}' if existing_pp else str(ROOT)
     log_path = work / 'output.log'
     deadline = monotonic() + timeout
+    ctx_cancel = getattr(_JOB_CONTEXT, 'cancel_check', None)
+    ctx_detail = getattr(_JOB_CONTEXT, 'detail', None)
+    poll = 3 if (progress or ctx_cancel or ctx_detail) else None
     with log_path.open('ab') as log, log_path.open('rb') as reader:
         reader.seek(0, os.SEEK_END)
+        start_offset = reader.tell()
         proc = subprocess.Popen(command, cwd=work, env=env, stdout=log, stderr=log, start_new_session=True)
         with _ACTIVE_STATE_LOCK:
             _ACTIVE_PROCS.add(proc)
@@ -1349,26 +2026,40 @@ def run_command(command, work, timeout, error, progress=None, *, exit_errors=Non
                 if remaining <= 0:
                     raise RenderError('生成超时，请缩短正文或检查生成环境')
                 try:
-                    code = proc.wait(timeout=min(remaining, 3) if progress else remaining)
+                    code = proc.wait(timeout=min(remaining, poll) if poll else remaining)
                     if code:
-                        tail = ''
-                        try:
-                            raw_log = log_path.read_text(encoding='utf-8', errors='replace')
-                            lines = [ln.strip() for ln in raw_log.splitlines() if ln.strip()][-12:]
-                            if lines:
-                                tail = ' | '.join(lines)[-800:]
-                        except OSError:
-                            pass
-                        LOG.warning('Pixel media job %s: %s exited with status %s%s',
-                                    work.name, Path(command[1]).name, code, f' — {tail}' if tail else '')
-                        raise RenderError((exit_errors or {}).get(code, error))
+                        reader.seek(0, os.SEEK_END)
+                        reader.seek(max(start_offset, reader.tell() - 8192))
+                        tail = reader.read().decode('utf-8', errors='replace')
+                        reason = next((msg for marker, msg in (
+                            ('static frames', '成片画面长时间静止，未通过动态检查，请调整分镜后重新生成'),
+                            ('video duration differs', '成片与口播时长不一致，请检查配音和字幕时间轴'),
+                            ('expected one video and one audio', '成片缺少有效的视频或音频轨道'),
+                            ('unexpected canvas or frame rate', '成片画幅或帧率与所选规格不一致'),
+                            ('未通过 HyperFrames', '蓝书动效未通过 HyperFrames 校验，请重新编排'),
+                            ('Jaycen v5 官方预检', '像素分镜未通过动作或画面预检，请重新编排'),
+                            ('Jaycen v5 官方成片 QA', '像素成片未通过画质检查，请调整镜头后重试'),
+                            ('思维导图预览或视觉审片未通过', '思维导图预览或视觉审片未通过，请重新编排'),
+                            ('No space left on device', '渲染空间不足，请释放磁盘空间后重试'),
+                        ) if marker in tail), error)
+                        LOG.warning('Media job %s: %s exited with status %s', work.name, Path(command[1]).name, code)
+                        raise RenderError((exit_errors or {}).get(code, reason))
                     return
                 except subprocess.TimeoutExpired:
+                    if ctx_cancel is not None:
+                        stop_message = ctx_cancel()
+                        if stop_message:
+                            raise RenderError(stop_message)
+                    new_lines = reader.readlines()
                     if progress:
-                        values = [int(line[9:]) for line in reader.readlines()
+                        values = [int(line[9:]) for line in new_lines
                                   if line.startswith(b'PROGRESS ') and line[9:].strip().isdigit()]
                         if values:
                             progress(45 + min(100, max(values)) * 53 // 100)
+                    if ctx_detail is not None:
+                        frames = [line for line in new_lines if line.startswith(b'FRAMES ')]
+                        if frames:
+                            ctx_detail(_frames_detail(frames[-1]))
         finally:
             with _ACTIVE_STATE_LOCK:
                 _ACTIVE_PROCS.discard(proc)
@@ -1658,7 +2349,7 @@ def recover_framevideo(work, payload, stage, *, credentials):
 def compose_framevideo(work, payload, stage):
     stage('rendering', 75)
     manifest = {key: payload[key] for key in ('title', 'cover', 'body', 'prompt', 'external_covers')}
-    (work / 'job.json').write_text(json.dumps({**manifest, 'aspect_ratio': '9:16'}, ensure_ascii=False), encoding='utf-8')
+    (work / 'job.json').write_text(json.dumps({**manifest, 'aspect_ratio': normalize_aspect_ratio('framevideo', payload.get('aspect_ratio'))}, ensure_ascii=False), encoding='utf-8')
     # Serialize only the brief local FFmpeg/PyAV mux step across concurrent cloud digital-human workers
     # so multiple cloud waits remain parallel without spiking local CPU/RAM.
     compose_lock_path = work.parent.parent / 'pixel-media-compose.lock' if work.parent.name == 'pixel-media' else None
@@ -1735,6 +2426,10 @@ def compose_transition(work, payload, stage):
     if payload.get('scheme') == 'lanshu':
         from scripts.lanshu_runtime import style_background
         background = style_background(payload['variant'])
+    elif payload.get('scheme') == 'markmap':
+        background = '#ffffff'
+    elif payload.get('scheme') == 'flat':
+        background = '#f7f1e5'
     run_command([sys.executable, str(ROOT / 'scripts/chanjing_transition.py'), str(work), str(hook_end), background],
                 work, 900, '数字人转场合成失败，请检查视频环境')
 
@@ -1762,8 +2457,115 @@ def _resolve_generic_title_for_draft(db, draft: Record) -> str:
 
 
 def _resolve_owner_persona_for_draft(db, user: User | None, draft: Record) -> dict[str, str] | None:
-    """Resolve boss name & role from the verified 老板说明书 linked to this draft or user."""
-    # 1. Check owner_manual_integrated on draft or its parent/root draft
+    """Resolve fixed boss name & industry identity strictly from the current account's 老板说明书.
+
+    Priority:
+      1. Current account's own 老板说明书 profile (`writers` owned by `user.id`, non-archived).
+      2. Current account's own `owner-manual` knowledge doc (`knowledge` owned by `user.id`,
+         excluding any CRM customer archive docs).
+      3. Only when current account has NO own 老板说明书 at all: draft's linked `owner-manual`
+         knowledge doc owned by current user or system (`owner_id in (user.id, None)`), never
+         another teammate's manual or any customer archive document.
+    """
+    from .knowledge import is_customer_archive_document, verified_document
+
+    target_user = user
+    if target_user is None and draft is not None and draft.owner_id:
+        target_user = db.get(User, draft.owner_id)
+
+    def _persona_from_writer(wrow: Record) -> dict[str, str] | None:
+        wp = wrow.payload or {}
+        w_name = str(wp.get('name') or '').strip()
+        w_industry = str(wp.get('industry') or '').strip()
+        w_text = str(wp.get('skill_text') or '')
+        linked_id = wp.get('owner_manual_doc_id')
+        if isinstance(linked_id, str) and linked_id:
+            linked_doc = db.get(Record, linked_id)
+            if (
+                live_record(linked_doc, 'knowledge')
+                and not is_customer_archive_document(linked_doc)
+                and (target_user is None or linked_doc.owner_id in (target_user.id, None))
+            ):
+                ldp = linked_doc.payload or {}
+                if not w_industry:
+                    w_industry = str(ldp.get('industry') or '').strip()
+                if not w_text:
+                    w_text = str(ldp.get('text') or '')
+        if not w_text:
+            answers = wp.get('answers')
+            if isinstance(answers, list) and answers and str(answers[0] or '').strip():
+                w_text = f'### 1. 你是谁？\n{str(answers[0]).strip()}'
+        return extract_owner_persona(w_name, w_text, industry=w_industry, fixed_name=w_name)
+
+    def _persona_from_owner_doc(doc: Record) -> dict[str, str] | None:
+        if not live_record(doc, 'knowledge') or is_customer_archive_document(doc):
+            return None
+        dp = doc.payload or {}
+        if dp.get('category_id') != 'owner-manual':
+            return None
+        d_name = str(dp.get('source_writer_name') or '').strip()
+        d_industry = str(dp.get('industry') or '').strip()
+        src_wid = dp.get('source_writer_id')
+        if isinstance(src_wid, str) and src_wid:
+            src_w = db.get(Record, src_wid)
+            if live_record(src_w, 'writers') and (target_user is None or src_w.owner_id == target_user.id):
+                swp = src_w.payload or {}
+                if not d_name:
+                    d_name = str(swp.get('name') or '').strip()
+                if not d_industry:
+                    d_industry = str(swp.get('industry') or '').strip()
+        return extract_owner_persona(
+            str(dp.get('title') or ''),
+            str(dp.get('text') or ''),
+            industry=d_industry,
+            fixed_name=d_name,
+        )
+
+    # 1. Current account's own 老板说明书 writer profile (direct name & industry)
+    if target_user is not None:
+        own_writers = [
+            w for w in db.scalars(
+                select(Record).where(Record.kind == 'writers', Record.owner_id == target_user.id)
+            )
+            if live_record(w, 'writers') and (w.payload or {}).get('status') != 'archived'
+        ]
+        own_writers.sort(
+            key=lambda w: (
+                1 if (w.payload or {}).get('status') == 'active' else 0,
+                1 if (w.payload or {}).get('is_default') else 0,
+                str(w.updated_at or w.created_at or ''),
+                w.id,
+            ),
+            reverse=True,
+        )
+        for wrow in own_writers:
+            persona = _persona_from_writer(wrow)
+            if persona:
+                return persona
+
+        # 2. Current account's own owner-manual document in knowledge base
+        own_docs = [
+            d for d in db.scalars(
+                select(Record).where(Record.kind == 'knowledge', Record.owner_id == target_user.id)
+            )
+            if live_record(d, 'knowledge')
+            and not is_customer_archive_document(d)
+            and (d.payload or {}).get('category_id') == 'owner-manual'
+        ]
+        own_docs.sort(
+            key=lambda d: (
+                1 if verified_document(d) else 0,
+                str(d.updated_at or d.created_at or ''),
+                d.id,
+            ),
+            reverse=True,
+        )
+        for doc in own_docs:
+            persona = _persona_from_owner_doc(doc)
+            if persona:
+                return persona
+
+    # 3. Fallback: draft's linked owner-manual ONLY if owned by current user or system (owner_id=None)
     cur = draft
     visited = set()
     for _ in range(5):
@@ -1776,9 +2578,12 @@ def _resolve_owner_persona_for_draft(db, user: User | None, draft: Record) -> di
             doc_id = om.get('id') or om.get('doc_id')
             if doc_id:
                 doc = db.get(Record, doc_id)
-                if live_record(doc, 'knowledge') and (user is None or can_record(db, user, doc)):
-                    dp = doc.payload or {}
-                    persona = extract_owner_persona(str(dp.get('title') or om.get('title') or ''), str(dp.get('text') or ''))
+                if (
+                    doc is not None
+                    and (target_user is None or doc.owner_id in (target_user.id, None))
+                    and (user is None or can_record(db, user, doc))
+                ):
+                    persona = _persona_from_owner_doc(doc)
                     if persona:
                         return persona
         parent_id = p.get('parent_draft_id') or p.get('root_draft_id')
@@ -1786,27 +2591,6 @@ def _resolve_owner_persona_for_draft(db, user: User | None, draft: Record) -> di
             break
         cur = db.get(Record, parent_id)
 
-    # 2. Fall back to user's latest verified owner-manual document in knowledge base
-    if user is not None:
-        try:
-            from .demand_analysis import _latest_owner_manual_context
-            manual_title, manual_text = _latest_owner_manual_context(db, user)
-            if manual_title or manual_text:
-                persona = extract_owner_persona(manual_title, manual_text)
-                if persona:
-                    return persona
-        except Exception as exc:
-            LOG.debug('Owner manual lookup for video skipped: %s', exc)
-
-    # 3. Last fallback: personal writer snapshot attached to the draft
-    ws = (draft.payload or {}).get('writer_snapshot')
-    if isinstance(ws, dict) and not ws.get('is_system'):
-        wname = str(ws.get('name') or '').strip()
-        answers = ws.get('answers')
-        intro = str(answers[0]).strip() if isinstance(answers, list) and answers else str(ws.get('skill_text') or '')[:400]
-        persona = extract_owner_persona(wname, intro)
-        if persona:
-            return persona
     return None
 
 
@@ -1977,75 +2761,683 @@ def requeue_active_jobs_on_shutdown(app) -> int:
     return requeued
 
 
-def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=None, secrets=None, app=None):
+def _find_online_timeline_client_info(db, user: User | None) -> dict[str, Any] | None:
+    """Return online thick client info supporting `render.timeline_video` for this user, or None."""
+    if user is None:
+        return None
+    from .local_workshop.service import list_workshop_nodes
+
+    nodes = list_workshop_nodes(db, user=user)
+    for n in nodes:
+        if not n.get('workshop_ready'):
+            continue
+        # Only pick nodes owned by the user (or shared/unowned) that explicitly declare render.timeline_video
+        if n.get('owner_user_id') and n.get('owner_user_id') != user.id:
+            continue
+        node_row = db.get(ExecutorNode, n['id']) if n.get('id') else None
+        caps = dict((node_row.capabilities_json if node_row else None) or {})
+        supported_ops = caps.get('supported_ops') or []
+        if 'render.timeline_video' in supported_ops:
+            return {
+                'online': True,
+                'node_id': n['id'],
+                'node_name': n['name'],
+                'platform_key': n.get('platform_key') or '',
+                'engines': list(caps.get('timeline_video_engines') or ('flat', 'markmap', 'lanshu')),
+                'node_info': n,
+            }
+    return None
+
+
+def _try_render_timeline_via_client(
+    app,
+    work: Path,
+    payload: dict[str, Any],
+    stage,
+) -> bool:
+    """Attempt client-side thick-agent rendering for flat/markmap/lanshu; return False to fall back to cloud."""
+    scheme = str(payload.get('scheme') or '').strip().lower()
+    if scheme not in ('flat', 'markmap', 'lanshu'):
+        return False
+    if payload.get('render_mode') == 'cloud_only' or app is None:
+        return False
+    requested_by = str(payload.get('requested_by') or '').strip()
+    if not requested_by:
+        return False
+
+    from .db import AgentCommand
+    from .local_workshop.service import enqueue_agent_workshop_command
+    from .local_workshop.timeline_bundler import build_timeline_dispatch_payload, prepare_timeline_bundle
+    from scripts.video_validation import verify_render
+
+    with app.state.Session() as db:
+        req_user = db.get(User, requested_by)
+        client_info = _find_online_timeline_client_info(db, req_user)
+    if not client_info:
+        return False
+
+    node_id = client_info['node_id']
+    node_name = client_info['node_name']
+    job_id = Path(work).name
+    action_id = f'pm-timeline-{job_id}-{uid()[:6]}'
+    write_detail = getattr(_JOB_CONTEXT, 'detail', None)
+    cancel_check = getattr(_JOB_CONTEXT, 'cancel_check', None)
+
+    try:
+        stage('rendering', 43)
+        if callable(write_detail):
+            write_detail(f'云端正在准备舞台渲染包，即将派发本机【{node_name}】加速渲染...')
+        bundle_info = prepare_timeline_bundle(scheme, work, payload, node_info=client_info['node_info'])
+        dispatch = build_timeline_dispatch_payload(
+            data_dir=app.state.data_dir,
+            job_id=job_id,
+            bundle_info=bundle_info,
+            node_info=client_info['node_info'],
+            generate_covers=not bool(payload.get('external_covers')),
+            upload_to_server=True,
+        )
+        with app.state.Session() as db:
+            cmd = enqueue_agent_workshop_command(
+                app,
+                db,
+                node_id=node_id,
+                action_id=action_id,
+                tool_name='skill_plan_run',
+                arguments={
+                    'job_id': job_id,
+                    'plan': dispatch['plan'],
+                    'ensure_packs': dispatch['ensure_packs'],
+                    'cloud_upload': dispatch['cloud_upload'],
+                },
+                media_refs=dispatch['media_refs'],
+            )
+            cmd_id = cmd.id
+            row = db.get(Record, job_id)
+            if row and row.kind == KIND:
+                row.payload = {
+                    **row.payload,
+                    'render_node_name': node_name,
+                    'render_detail': f'已派发本机【{node_name}】加速渲染...',
+                }
+                row.updated_at = now()
+                db.commit()
+
+        stage('rendering', 45)
+        t_start = monotonic()
+        last_activity = t_start
+        last_prog_sig = ''
+        stall_limit = 180.0
+        total_limit = 2400.0
+
+        while True:
+            if callable(cancel_check):
+                stop_msg = cancel_check()
+                if stop_msg:
+                    try:
+                        with app.state.Session() as db:
+                            enqueue_agent_workshop_command(
+                                app, db, node_id=node_id, action_id=f'cancel-{action_id}',
+                                tool_name='skill_plan_cancel', arguments={'job_id': job_id},
+                            )
+                    except Exception:
+                        pass
+                    raise RenderError(stop_msg)
+
+            with app.state.Session() as db:
+                cmd_row = db.get(AgentCommand, cmd_id)
+                if not cmd_row:
+                    LOG.warning('Client timeline render command %s disappeared; falling back to cloud', cmd_id)
+                    return False
+                c_status = str(cmd_row.status or '')
+                c_prog = dict(cmd_row.progress_json or {})
+                c_res = dict(cmd_row.result_json or {})
+
+            prog_sig = f"{c_status}:{c_prog.get('percent')}:{c_prog.get('message')}:{c_prog.get('updated_at')}"
+            if prog_sig != last_prog_sig:
+                last_prog_sig = prog_sig
+                last_activity = monotonic()
+                msg = str(c_prog.get('message') or '').strip()
+                raw_pct = int(c_prog.get('percent') or 0)
+                mapped_pct = min(97, max(45, 45 + int(raw_pct * 52 / 100)))
+                stage('rendering', mapped_pct)
+                if callable(write_detail) and msg:
+                    write_detail(f'本机加速（{node_name}）· {msg}')
+
+            if c_status == 'succeeded':
+                res_payload = c_res.get('payload') if isinstance(c_res.get('payload'), dict) else {}
+                metrics = res_payload.get('metrics') if isinstance(res_payload.get('metrics'), dict) else {}
+                expected_dur = float(bundle_info['duration_sec'])
+                verify_render(
+                    work,
+                    scheme,
+                    expected_dur,
+                    covers=not bool(payload.get('external_covers')),
+                    aspect_ratio='16:9',
+                )
+                meta = {
+                    **bundle_info['render_meta'],
+                    'render_node_name': node_name,
+                    'render_metrics': metrics,
+                }
+                (work / f'{scheme}-render.json').write_text(
+                    json.dumps(meta, ensure_ascii=False, indent=2), encoding='utf-8'
+                )
+                for tmp_name in ('timeline-bundle.tar.gz', 'mix.m4a'):
+                    (work / tmp_name).unlink(missing_ok=True)
+                stage('rendering', 98)
+                return True
+
+            if c_status in ('failed', 'expired', 'unknown'):
+                err_msg = str(c_res.get('error_message') or c_status)[:180]
+                LOG.warning('Client timeline render %s failed (%s); falling back to cloud', job_id, err_msg)
+                break
+
+            now_m = monotonic()
+            if (now_m - last_activity) > stall_limit or (now_m - t_start) > total_limit:
+                LOG.warning('Client timeline render %s stalled/timed out on node %s; falling back to cloud', job_id, node_name)
+                try:
+                    with app.state.Session() as db:
+                        enqueue_agent_workshop_command(
+                            app, db, node_id=node_id, action_id=f'cancel-{action_id}',
+                            tool_name='skill_plan_cancel', arguments={'job_id': job_id},
+                        )
+                except Exception:
+                    pass
+                break
+            sleep(1.5)
+    except RenderError:
+        raise
+    except Exception as exc:
+        LOG.warning('Client timeline render skipped/failed for %s (%s): %s; falling back to cloud', job_id, type(exc).__name__, str(exc)[:200])
+
+    for tmp_name in ('timeline-bundle.tar.gz', 'mix.m4a', 'video.mp4', 'cover-portrait.png', 'cover-landscape.png'):
+        (work / tmp_name).unlink(missing_ok=True)
+    if callable(write_detail):
+        write_detail('本机渲染未完成，正在云端使用相同分镜和画质继续生成…')
+    return False
+
+
+def _inspect_narration(path):
+    """Read complete PCM frames once per compilation, never on progress polling."""
+    digest = hashlib.sha256()
+    try:
+        with wave.open(str(path), 'rb') as wf:
+            rate, frames = wf.getframerate(), wf.getnframes()
+            stride = wf.getsampwidth() * wf.getnchannels()
+            if not rate or not 0 < frames <= 600 * rate:
+                raise RenderError('配音时长无效，请检查音频文件')
+            first_frame, varying = None, False
+            remaining = frames
+            while remaining:
+                count = min(remaining, 32768)
+                chunk = wf.readframes(count)
+                if len(chunk) != count * stride:
+                    raise RenderError('配音文件不完整，请重新上传或生成配音')
+                digest.update(chunk)
+                if not varying:
+                    first_frame = first_frame or chunk[:stride]
+                    varying = chunk != first_frame * count
+                remaining -= count
+            if not varying:
+                raise RenderError('配音全程静音或没有有效波形，请重新上传或生成配音')
+            return frames / rate, digest.hexdigest()
+    except (OSError, EOFError, wave.Error):
+        raise RenderError('配音文件缺失或损坏，请重新上传或生成配音') from None
+
+
+def _director_outputs(payload):
+    scheme = payload.get('scheme')
+    if scheme == 'markmap':
+        return ['markmap_outline.md', 'markmap_storyboard_plan.json', 'markmap_qa_report.json',
+                'markmap-project/dist/mindmap.html', 'markmap-project/assets/audio/demo_tts.wav',
+                *('markmap-project/video/' + name for name in (
+                    'timeline.json', 'player.html', 'storyboard.json', 'stage_meta.json', 'layout.json', 'timing.json'))]
+    if scheme == 'flat':
+        return ['flat_plan.json']
+    if scheme == 'lanshu' and payload.get('quality') == 'refined':
+        return ['storyboard.json', 'custom_beats.js']
+    return ['storyboard.json']
+
+
+def _director_checkpoint(work, payload, signature):
+    outputs = {}
+    for name in _director_outputs(payload):
+        path = work / name
+        if not path.stat().st_size:
+            raise ValueError('分镜或渲染文件为空')
+        digest = hashlib.sha256()
+        with path.open('rb') as stream:
+            for block in iter(lambda: stream.read(262144), b''):
+                digest.update(block)
+        outputs[name] = digest.hexdigest()
+    return {'version': 1, 'inputs': signature, 'outputs': outputs}
+
+
+def _can_resume_director(work, payload, checkpoint, signature):
+    try:
+        previous = json.loads(checkpoint.read_text(encoding='utf-8'))
+        return (isinstance(previous, dict) and previous.get('inputs') == signature
+                and previous == _director_checkpoint(work, payload, signature))
+    except (OSError, ValueError):
+        return False
+
+
+def _verified_markmap_plan(work):
+    try:
+        qa = json.loads((work / 'markmap_qa_report.json').read_text(encoding='utf-8'))
+        plan = json.loads((work / 'markmap_storyboard_plan.json').read_text(encoding='utf-8'))
+        from scripts.markmap_runtime import valid_preview_report
+        return (valid_preview_report(qa) and isinstance(plan, dict)
+                and isinstance(plan.get('shots'), list) and bool(plan['shots'])
+                and (work / 'markmap_outline.md').is_file())
+    except (OSError, ValueError):
+        return False
+
+
+def require_video_director(app, payload):
+    if not llm_director_ready(app):
+        raise RenderError('请在系统设置中启用文字模型，AI 导演就绪后再生成视频')
+    if payload.get('scheme') == 'lanshu' and not lanshu_runtime_ready():
+        raise RenderError(LANSHU_UNAVAILABLE)
+    payload['strict_ai_director'] = True
+
+
+def direct_video_inputs(app, work, payload, stage):
     resuming = bool(payload.get('_resuming'))
-    if resuming and _saved_narration_valid(work):
-        LOG.info('Resuming pixel media job %s: reusing saved narration.wav & captions.json', Path(work).name)
-        stage('rendering', 40)
+    is_calibration = bool(payload.get('calibration_of'))
+    captions_path = work / 'captions.json'
+    if not captions_path.is_file():
+        raise RenderError('缺少口播字幕时间轴，无法编排分镜')
+    if app is not None:
+        try:
+            from scripts.video_story import caption_intervals
+            audio_duration, audio_digest = _inspect_narration(work / 'narration.wav')
+            try:
+                captions = json.loads(captions_path.read_text(encoding='utf-8'))
+                caption_intervals(captions, audio_duration)
+            except (ValueError, TypeError, OverflowError):
+                raise RenderError('配音字幕时间轴无效，请检查字幕顺序和音频时长') from None
+            inputs = {key: payload.get(key) for key in (
+                'title', 'generic_title', 'body', 'scheme', 'variant', 'quality', 'prompt', 'owner_persona',
+                'aspect_ratio', 'markmap_style', 'markmap_badge_enabled', 'custom_outline_provided',
+                'calibration_of', 'calibration_feedback', 'calibration_round', 'calibration_history',
+                'calibration_focus_times',
+            )}
+            if payload.get('scheme') == 'flat':
+                inputs['flat_scene_policy'] = 'drawn-scenes-1'
+            signature = hashlib.sha256(json.dumps(
+                [inputs, captions, audio_duration, audio_digest], sort_keys=True, allow_nan=False,
+            ).encode()).hexdigest()
+            checkpoint = work / 'director-checkpoint.json'
+            resuming = resuming and _can_resume_director(work, payload, checkpoint, signature)
+            if not resuming:
+                checkpoint.unlink(missing_ok=True)
+                (work / 'markmap_qa_report.json').unlink(missing_ok=True)
+            calibration_context = None
+            if is_calibration:
+                diag_path = work / 'calibration_diagnosis.json'
+                diagnosis = None
+                if resuming and diag_path.is_file():
+                    try:
+                        parsed_diag = json.loads(diag_path.read_text(encoding='utf-8'))
+                        if isinstance(parsed_diag, dict):
+                            diagnosis = parsed_diag
+                    except (OSError, ValueError):
+                        diagnosis = None
+                previous_plan = _load_calibration_previous_plan(work)
+                if diagnosis is None:
+                    stage('calibrating', 24)
+                    detail_cb = getattr(_JOB_CONTEXT, 'detail', None)
+                    if detail_cb:
+                        detail_cb('正在附带原视频抽帧审片，定位内容与进度偏差…')
+                    diagnosis = analyze_video_for_calibration(
+                        app,
+                        video_path=(work / 'calibration_source.mp4') if (work / 'calibration_source.mp4').is_file() else None,
+                        scheme=payload.get('scheme', 'pixel'),
+                        variant=payload.get('variant', 'arcade'),
+                        title=payload.get('title') or '',
+                        body=payload.get('body') or '',
+                        captions=captions,
+                        previous_plan=previous_plan,
+                        feedback=payload.get('calibration_feedback') or payload.get('prompt') or '',
+                        history=payload.get('calibration_history') or [],
+                        duration=audio_duration,
+                        focus_times=payload.get('calibration_focus_times') or [],
+                        calibration_round=int(payload.get('calibration_round') or 1),
+                    )
+                    diag_path.write_text(json.dumps(diagnosis, ensure_ascii=False), encoding='utf-8')
+                    on_diag = getattr(_JOB_CONTEXT, 'on_diagnosis', None)
+                    if on_diag:
+                        on_diag(diagnosis)
+                calibration_context = {
+                    'round': int(payload.get('calibration_round') or 1),
+                    'feedback': payload.get('calibration_feedback') or payload.get('prompt') or '',
+                    'history': payload.get('calibration_history') or [],
+                    'focus_times': payload.get('calibration_focus_times') or [],
+                    'diagnosis': diagnosis,
+                    'previous_plan': previous_plan,
+                }
+                stage('calibrating', 36)
+                detail_cb = getattr(_JOB_CONTEXT, 'detail', None)
+                if detail_cb:
+                    detail_cb('已完成审片诊断，正在重排校准分镜…')
+            stage('rendering', 40)
+            if payload.get('scheme') == 'markmap':
+                mm_style = str(payload.get('markmap_style') or 'clean').strip().lower()
+                if mm_style not in ('clean', 'rich'):
+                    mm_style = 'clean'
+                mm_badge_enabled = payload.get('markmap_badge_enabled')
+                outline_path = work / 'markmap_outline.md'
+                keep_existing_outline = bool(
+                    (resuming and outline_path.is_file())
+                    or (payload.get('custom_outline_provided') and outline_path.is_file())
+                )
+                if not keep_existing_outline:
+                    mm_outline = direct_markmap_outline(
+                        app,
+                        title=payload.get('title') or '',
+                        body=payload.get('body') or '',
+                        captions=captions,
+                        prompt=payload.get('prompt', ''),
+                        owner_persona=payload.get('owner_persona'),
+                        calibration_context=calibration_context,
+                    )
+                    if not mm_outline:
+                        raise RenderError('思维导图 AI 大纲提炼失败（已禁止静默降级为规则模式），请重试或检查 AI 模型配置')
+                    outline_path.write_text(mm_outline, encoding='utf-8')
+                sb_plan_path = work / 'markmap_storyboard_plan.json'
+                if not (resuming and _verified_markmap_plan(work)):
+                    from scripts.markmap_runtime import (
+                        build_markmap_player_and_preview,
+                        prepare_markmap_stage,
+                    )
+                    detail_cb = getattr(_JOB_CONTEXT, 'detail', None)
+                    if detail_cb:
+                        detail_cb('正在执行离线语音句级对齐与导图坐标测量…')
+                    mm_layout, mm_timing, _ = prepare_markmap_stage(
+                        work, allow_rule_fallback=False,
+                        title=payload.get('title') or '',
+                        body=payload.get('body') or '',
+                        captions=captions,
+                    )
+                    stage('rendering', 42)
+                    if detail_cb:
+                        detail_cb('AI 导演正在按对齐时间轴编排思维导图镜头与手绘笔迹…')
+                    mm_sb = direct_markmap_storyboard(
+                        app,
+                        layout=mm_layout,
+                        timing=mm_timing,
+                        title=payload.get('title') or '',
+                        body=payload.get('body') or '',
+                        prompt=payload.get('prompt', ''),
+                        owner_persona=payload.get('owner_persona'),
+                        calibration_context=calibration_context,
+                        markmap_style=mm_style,
+                    )
+                    if not mm_sb:
+                        raise RenderError('思维导图 AI 分镜编排失败（已禁止静默降级为规则模式），请重试或检查 AI 模型配置')
+                    sb_plan_path.write_text(json.dumps(mm_sb, ensure_ascii=False), encoding='utf-8')
+
+                    # Pre-render strict 0-warning timeline + preview.mjs extraction + VLM visual QA loop!
+                    if detail_cb:
+                        detail_cb('正在执行时间轴 0 警告校验与 preview.mjs 关键帧视觉验收…')
+                    solved_sb, _tl, preview_frames = build_markmap_player_and_preview(
+                        work,
+                        mm_layout,
+                        mm_timing,
+                        ai_plan=mm_sb,
+                        owner_persona=payload.get('owner_persona'),
+                        prompt=payload.get('prompt', ''),
+                        markmap_style=mm_style,
+                        badge_enabled=mm_badge_enabled,
+                        allow_rule_fallback=False,
+                        max_preview_frames=7,
+                    )
+                    vlm_qa = audit_markmap_preview_frames(
+                        app,
+                        preview_frames=preview_frames,
+                        layout=mm_layout,
+                        timing=mm_timing,
+                        storyboard=solved_sb,
+                        title=payload.get('title') or '',
+                        markmap_style=mm_style,
+                    )
+                    auto_repaired = False
+                    if vlm_qa.get('vision_used') and not vlm_qa.get('passed'):
+                        if detail_cb:
+                            detail_cb('视觉抽帧发现排版问题，AI 导演正在自动返修分镜…')
+                        qa_cal_ctx = {
+                            'round': int((calibration_context or {}).get('round') or 1),
+                            'feedback': f"成片前视觉抽帧 QA 发现问题：{vlm_qa.get('summary') or ''}",
+                            'diagnosis': vlm_qa,
+                            'previous_plan': solved_sb,
+                        }
+                        repaired_sb = direct_markmap_storyboard(
+                            app,
+                            layout=mm_layout,
+                            timing=mm_timing,
+                            title=payload.get('title') or '',
+                            body=payload.get('body') or '',
+                            prompt=payload.get('prompt', ''),
+                            owner_persona=payload.get('owner_persona'),
+                            calibration_context=qa_cal_ctx,
+                            markmap_style=mm_style,
+                            max_attempts=1,
+                        )
+                        if repaired_sb:
+                            solved_sb, _tl, preview_frames = build_markmap_player_and_preview(
+                                work,
+                                mm_layout,
+                                mm_timing,
+                                ai_plan=repaired_sb,
+                                owner_persona=payload.get('owner_persona'),
+                                prompt=payload.get('prompt', ''),
+                                markmap_style=mm_style,
+                                badge_enabled=mm_badge_enabled,
+                                allow_rule_fallback=False,
+                                max_preview_frames=7,
+                            )
+                            auto_repaired = True
+                            vlm_qa = audit_markmap_preview_frames(
+                                app,
+                                preview_frames=preview_frames,
+                                layout=mm_layout,
+                                timing=mm_timing,
+                                storyboard=solved_sb,
+                                title=payload.get('title') or '',
+                                markmap_style=mm_style,
+                            )
+                    if not vlm_qa.get('passed') or (auto_repaired and not vlm_qa.get('vision_used')):
+                        raise RenderError('导图关键帧视觉检查未通过，已停止渲染，请调整分镜后重试')
+                    (work / 'markmap_qa_report.json').write_text(
+                        json.dumps({
+                            'pre_render_qa_done': True,
+                            'timeline_warnings': 0,
+                            'preview_frames': [{'time': f['time'], 'mean_luma': f['mean_luma']} for f in preview_frames],
+                            'vlm_qa_used': bool(vlm_qa.get('vision_used')),
+                            'vlm_qa_passed': bool(vlm_qa.get('vision_used') and vlm_qa.get('passed')),
+                            'vlm_qa_summary': str(vlm_qa.get('summary') or ''),
+                            'vlm_qa_issues': vlm_qa.get('issues') or [],
+                            'auto_repaired': auto_repaired,
+                        }, ensure_ascii=False, indent=2),
+                        encoding='utf-8',
+                    )
+            elif payload.get('scheme') == 'flat':
+                flat_plan_path = work / 'flat_plan.json'
+                from scripts.flat_runtime import require_flat_plan
+                cached_plan = None
+                if resuming and flat_plan_path.is_file():
+                    try:
+                        from .video_director import validate_flat_creation
+                        candidate = require_flat_plan(json.loads(flat_plan_path.read_text(encoding='utf-8')), audio_duration)
+                        validate_flat_creation(candidate, payload.get('body'))
+                        cached_plan = candidate
+                    except (OSError, ValueError, TypeError):
+                        LOG.info('Discarding invalid flat plan for %s', work.name)
+                if not cached_plan:
+                    flat_plan = direct_flat_storyboard(
+                        app, requester=payload.get('requested_by'), draft_id=payload.get('draft_id'),
+                        title=payload.get('title') or '',
+                        body=payload.get('body') or '',
+                        captions=captions,
+                        duration=audio_duration,
+                        prompt=payload.get('prompt', ''),
+                        owner_persona=payload.get('owner_persona'),
+                        calibration_context=calibration_context,
+                    )
+                    require_flat_plan(flat_plan, audio_duration)
+                    flat_plan_path.write_text(json.dumps(flat_plan, ensure_ascii=False), encoding='utf-8')
+            else:
+                from scripts.video_story import require_directed_storyboard
+                storyboard_path = work / 'storyboard.json'
+                directed = None
+                if resuming and storyboard_path.is_file():
+                    try:
+                        cached_sb = json.loads(storyboard_path.read_text(encoding='utf-8'))
+                        require_directed_storyboard(cached_sb, audio_duration, payload.get('quality'))
+                        if cached_sb:
+                            if payload.get('owner_persona'):
+                                cached_sb['persona'] = dict(payload['owner_persona'])
+                            else:
+                                cached_sb.pop('persona', None)
+                            directed = cached_sb
+                            LOG.info('Resuming pixel media job %s: reusing saved storyboard.json', Path(work).name)
+                    except (OSError, ValueError):
+                        directed = None
+                if directed is None:
+                    directed = direct_storyboard(
+                        app,
+                        title=payload.get('title') or '',
+                        body=payload.get('body') or '',
+                        captions=captions,
+                        scheme=payload.get('scheme', 'pixel'),
+                        variant=payload.get('variant', 'arcade'),
+                        aspect_ratio=normalize_aspect_ratio(payload.get('scheme', 'pixel'), payload.get('aspect_ratio')),
+                        prompt=payload.get('prompt', ''),
+                        quality=payload.get('quality', 'ai'),
+                        owner_persona=payload.get('owner_persona'),
+                        generic_title=payload.get('generic_title') or '',
+                        audio_duration=audio_duration,
+                        calibration_context=calibration_context,
+                    )
+                    require_directed_storyboard(directed, audio_duration, payload.get('quality'))
+                    (work / 'custom_beats.js').unlink(missing_ok=True)
+                    storyboard_path.write_text(json.dumps(directed, ensure_ascii=False), encoding='utf-8')
+                custom_file = work / 'custom_beats.js'
+                if payload.get('scheme') == 'lanshu' and payload.get('quality') == 'refined':
+                    from .video_director import validate_custom_beats_js
+                    if resuming and custom_file.is_file() and validate_custom_beats_js(custom_file.read_text())[0]:
+                        return
+                    stage('rendering', 43)
+                    custom_js = author_lanshu_beats_js(
+                        app,
+                        title=payload.get('title') or '',
+                        variant=payload.get('variant', 'editorial'),
+                        storyboard=directed,
+                        captions=captions,
+                        prompt=payload.get('prompt', ''),
+                        owner_persona=payload.get('owner_persona'),
+                        calibration_context=calibration_context,
+                    )
+                    if not custom_js or not validate_custom_beats_js(custom_js)[0]:
+                        raise RenderError('蓝书精修动效未生成或脚本校验失败，已停止生成')
+                    custom_file.write_text(custom_js, encoding='utf-8')
+            if payload.get('scheme') == 'markmap' and not _verified_markmap_plan(work):
+                raise RenderError('导图未通过预览和时间轴校验，请重新编排')
+            record = _director_checkpoint(work, payload, signature)
+            temporary = checkpoint.with_suffix('.tmp')
+            temporary.write_text(json.dumps(record), encoding='utf-8')
+            temporary.replace(checkpoint)
+        except RenderError:
+            raise
+        except Exception as exc:
+            LOG.warning('AI video director failed for %s (%s)', work.name, type(exc).__name__)
+            reason = str(exc).splitlines()[0][:160] if isinstance(exc, ValueError) and str(exc) else type(exc).__name__
+            if isinstance(exc, RuntimeError):
+                reason = str(exc).split('：', 1)[0][:80] if str(exc).startswith(('导图', '思维导图', 'Markmap ', '缺少')) else '渲染准备失败，请检查运行环境'
+            if any(part in reason.lower() for part in ('http', 'token', 'api_key', 'authorization', 'secret')):
+                reason = '模型请求失败，请检查模型配置和连接'
+            raise RenderError(f'AI 导演编排失败：{reason}') from None
+
+
+def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=None, secrets=None, app=None):
+    if app is not None:
+        require_video_director(app, payload)
+    resuming = bool(payload.get('_resuming'))
+    is_calibration = bool(payload.get('calibration_of'))
+    saved_audio = (resuming or payload.get('reuse_audio')) and _saved_narration_valid(work)
+    if payload.get('reuse_audio') and not saved_audio:
+        raise RenderError('已选复用的配音或字幕损坏，未重新扣费合成，请检查原任务')
+    if saved_audio:
+        LOG.info(
+            '%s pixel media job %s: reusing saved narration.wav & captions.json',
+            'Calibrating' if is_calibration else 'Resuming',
+            Path(work).name,
+        )
+        stage('calibrating' if is_calibration else 'rendering', 20 if is_calibration else 40)
+    elif payload.get('voice') == 'custom_audio':
+        from scripts.markmap_runtime import ingest_custom_audio_and_srt
+        stage('narrating', 18)
+        detail_cb = getattr(_JOB_CONTEXT, 'detail', None)
+        if detail_cb:
+            detail_cb('正在解析自录配音与字幕时间轴（优先以当前审批稿件为基准）…')
+        audio_file = work / str(payload.get('custom_audio_file') or '')
+        srt_file = (work / str(payload['custom_srt_file'])) if payload.get('custom_srt_file') else None
+        try:
+            ingest_custom_audio_and_srt(
+                audio_file,
+                srt_path=srt_file,
+                draft_body=payload.get('body') or '',
+                use_draft_script=bool(payload.get('use_draft_script', True)),
+                work_dir=work,
+            )
+        except Exception as exc:
+            raise RenderError(str(exc) or '自录配音解析失败') from None
+        stage('narrating', 34)
     elif payload.get('voice') in CHANJING_AUDIO_VOICES:
         generate_chanjing_narration(work, payload, chanjing_audio_creds, stage)
     else:
         generate_minimax_narration(work, payload, minimax_config or {}, secrets, stage)
-    captions_path = work / 'captions.json'
-    if app is not None and captions_path.is_file():
-        try:
-            captions = json.loads(captions_path.read_text(encoding='utf-8'))
-            stage('rendering', 40)
-            storyboard_path = work / 'storyboard.json'
-            directed = None
-            if resuming and storyboard_path.is_file():
-                try:
-                    cached_sb = json.loads(storyboard_path.read_text(encoding='utf-8'))
-                    if isinstance(cached_sb, dict) and isinstance(cached_sb.get('beats'), list) and cached_sb['beats']:
-                        directed = cached_sb
-                        LOG.info('Resuming pixel media job %s: reusing saved storyboard.json', Path(work).name)
-                except (OSError, ValueError):
-                    directed = None
-            if directed is None:
-                directed = direct_storyboard(
-                    app,
-                    title=payload.get('title') or '',
-                    body=payload.get('body') or '',
-                    captions=captions,
-                    scheme=payload.get('scheme', 'pixel'),
-                    variant=payload.get('variant', 'arcade'),
-                    aspect_ratio=payload.get('aspect_ratio') or ('16:9' if payload.get('scheme') == 'lanshu' else '9:16'),
-                    prompt=payload.get('prompt', ''),
-                    quality=payload.get('quality', 'ai'),
-                    owner_persona=payload.get('owner_persona'),
-                    generic_title=payload.get('generic_title') or '',
-                )
-                storyboard_path.write_text(json.dumps(directed, ensure_ascii=False), encoding='utf-8')
-            if (payload.get('scheme') == 'lanshu'
-                    and payload.get('quality') == 'refined'
-                    and lanshu_engine_mode() == 'hyperframes'
-                    and not (resuming and (work / 'custom_beats.js').is_file())):
-                stage('rendering', 43)
-                custom_js = author_lanshu_beats_js(
-                    app,
-                    title=payload.get('title') or '',
-                    variant=payload.get('variant', 'editorial'),
-                    storyboard=directed,
-                    captions=captions,
-                    prompt=payload.get('prompt', ''),
-                    owner_persona=payload.get('owner_persona'),
-                )
-                if custom_js:
-                    (work / 'custom_beats.js').write_text(custom_js, encoding='utf-8')
-        except Exception as exc:
-            LOG.warning('AI video director skipped for %s (%s): %s', work.name, type(exc).__name__, str(exc)[:180])
+    if app is not None:
+        direct_video_inputs(app, work, payload, stage)
     manifest = work / 'job.json'
     manifest.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
-    if payload.get('scheme') == 'lanshu':
-        stage('rendering', 45)
-        run_command([sys.executable, str(ROOT / 'scripts/lanshu_video.py'), '--manifest', str(manifest)],
-                    work, LANSHU_RENDER_TIMEOUT, '蓝书完整渲染失败，请联系管理员检查 HyperFrames 运行环境',
-                    progress=lambda percent: stage('rendering', percent))
+    if payload.get('scheme') in ('lanshu', 'markmap', 'flat'):
+        if _try_render_timeline_via_client(app, work, payload, stage):
+            return
+
+    def _run_server_renderer():
+        if payload.get('scheme') == 'lanshu':
+            stage('rendering', 45)
+            run_command([sys.executable, str(ROOT / 'scripts/lanshu_video.py'), '--manifest', str(manifest)],
+                        work, LANSHU_RENDER_TIMEOUT, '蓝书完整渲染失败，请联系管理员检查 HyperFrames 运行环境',
+                        progress=lambda percent: stage('rendering', percent))
+        elif payload.get('scheme') == 'markmap':
+            stage('rendering', 45)
+            run_command([sys.executable, str(ROOT / 'scripts/markmap_video.py'), '--manifest', str(manifest)],
+                        work, MARKMAP_RENDER_TIMEOUT, '思维导图视频渲染失败，请联系管理员检查 Markmap 运行环境',
+                        progress=lambda percent: stage('rendering', percent))
+        elif payload.get('scheme') == 'flat':
+            stage('rendering', 45)
+            run_command([sys.executable, str(ROOT / 'scripts/flat_video.py'), '--manifest', str(manifest)],
+                        work, FLAT_RENDER_TIMEOUT, '平涂矢量视频渲染失败，请联系管理员检查平涂渲染环境',
+                        progress=lambda percent: stage('rendering', percent))
+        else:
+            stage('rendering', 45)
+            run_command([render_python(), str(ROOT / 'scripts/pixel_video.py'), '--manifest', str(manifest),
+                         '--skill-dir', str(skill_dir())], work, 1800, '视频渲染失败，请联系管理员',
+                        progress=lambda percent: stage('rendering', percent))
+
+    if payload.get('prefer_client_lane') and app is not None:
+        # Guard 4C server CPU when a client-lane job falls back to local server rendering
+        with _slot_lock_path(app.state.data_dir, 'local').open('a') as fallback_lock:
+            fcntl.flock(fallback_lock, fcntl.LOCK_EX)
+            try:
+                _run_server_renderer()
+            finally:
+                fcntl.flock(fallback_lock, fcntl.LOCK_UN)
     else:
-        stage('rendering', 45)
-        run_command([render_python(), str(ROOT / 'scripts/pixel_video.py'), '--manifest', str(manifest),
-                     '--skill-dir', str(skill_dir())], work, 1800, '视频渲染失败，请联系管理员',
-                    progress=lambda percent: stage('rendering', percent))
+        _run_server_renderer()
 
 
 def still_writable(db, row):
@@ -2084,7 +3476,7 @@ def clean_job_files(work, keep=()):
 def fail_job(row, work, error):
     if (row.payload.get('cover_only') or row.payload['status'] == 'covering') and files_ready(work, ('video.mp4',)):
         row.payload = {**row.payload, 'cover_only': False, 'cover_error': error}
-        clean_job_files(work, {filename for filename, _ in OUTPUTS.values()})
+        clean_job_files(work, {filename for filename, _ in OUTPUTS.values()} | set(CALIBRATION_ARTIFACTS))
         finish(row, 'ready')
         return
     if completed_cloud_video(row.payload):
@@ -2173,6 +3565,13 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                     # Legacy pre-slot job used global pixel-media.lock
                     is_dead = _lock_file_free(app.state.data_dir / 'pixel-media.lock')
 
+            if is_dead and running.payload.get('cancel_requested'):
+                running_work = job_root(app, running.id)
+                op_key = 'cover_credits_op_id' if running.payload.get('cover_only') else 'credits_op_id'
+                if running.payload.get(op_key):
+                    stale_video_ops.append(running.payload.get(op_key))
+                fail_job(running, running_work, running.payload.get('cancel_message') or '任务已被终止')
+                continue
             if is_dead:
                 running_work = job_root(app, running.id)
                 is_cover_stage = running.payload.get('status') == 'covering' or bool(running.payload.get('cover_only'))
@@ -2280,10 +3679,13 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
         transition = bool(row.payload.get('transition_person'))
         recovering = row.payload.get('recovering') and completed_cloud_video(row.payload)
         local_recovery = recovering and cloud_sources_ready(work, transition)
+        is_calibration = bool(row.payload.get('calibration_of'))
+        reuse_audio = bool(row.payload.get('reuse_audio') and _saved_narration_valid(work) and not framevideo)
+        reused_covers = bool(row.payload.get('reused_covers'))
         personal_id = row.payload.get('personal_avatar_id')
         personal_voice_id = row.payload.get('personal_voice_id')
-        using_chanjing_audio = not (recovering or cover_only) and row.payload.get('voice') in CHANJING_AUDIO_VOICES
-        using_minimax = not (recovering or cover_only) and row.payload.get('voice') in ('minimax', 'male', 'female')
+        using_chanjing_audio = not (recovering or cover_only or reuse_audio) and row.payload.get('voice') in CHANJING_AUDIO_VOICES
+        using_minimax = not (recovering or cover_only or reuse_audio) and row.payload.get('voice') in ('minimax', 'male', 'female')
         chanjing_audio_job_scope = row.payload.get('chanjing_audio_credential_scope')
         chanjing_audio_creds = (
             resolve_chanjing_audio_credentials_for_job(db, minimax_job_owner, chanjing_audio_job_scope, app.state.secrets)
@@ -2291,7 +3693,11 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
         )
         agent = framevideo and row.payload.get('variant') == 'agent'
         ready = saved.get('enabled') and not recovering and not framevideo and (
-            lanshu_runtime_ready() if scheme == 'lanshu' else render_ready())
+            lanshu_runtime_ready() if scheme == 'lanshu'
+            else flat_runtime_ready() if scheme == 'flat'
+            else markmap_runtime_ready() if scheme == 'markmap'
+            else jaycen_pixel_ready() if scheme == 'pixel' else render_ready()
+        )
         chanjing_cred_source = 'none'
         job_requester = db.get(User, row.payload.get('requested_by'))
         if (framevideo or transition) and not cover_only:
@@ -2340,11 +3746,20 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
             requested_covers = job_cover_ratios(row.payload)
             generic_title = _resolve_generic_title_for_draft(db, draft)
             owner_persona = _resolve_owner_persona_for_draft(db, job_requester, draft)
-            payload = {'title': draft.payload['title'], 'generic_title': generic_title,
+            if row.payload.get('markmap_badge_org') or row.payload.get('markmap_badge_license'):
+                owner_persona = dict(owner_persona or {})
+                if row.payload.get('markmap_badge_org'):
+                    owner_persona['org'] = str(row.payload['markmap_badge_org'])[:28]
+                if row.payload.get('markmap_badge_license'):
+                    owner_persona['license_no'] = str(row.payload['markmap_badge_license'])[:36]
+            payload = {'title': draft.payload['title'], 'generic_title': generic_title, 'draft_id': draft.id,
                        'body': draft.payload['body'],
                        'cover': draft.payload.get('cover') or '',
                        'publish_copy': draft.payload.get('publish_copy') or '',
                        'voice': row.payload['voice'],
+                       'requested_by': row.payload.get('requested_by'),
+                       'render_mode': row.payload.get('render_mode', 'auto'),
+                       'prefer_client_lane': bool(row.payload.get('prefer_client_lane')),
                        'scheme': row.payload.get('scheme', 'pixel'), 'variant': row.payload.get('variant', 'arcade'),
                        'aspect_ratio': normalize_aspect_ratio(row.payload.get('scheme', 'pixel'), row.payload.get('aspect_ratio')),
                        'quality': normalize_quality(row.payload.get('quality')),
@@ -2353,7 +3768,12 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                        'external_covers': (not requested_covers) or api_covers}
             for field in ('transition_gender', 'public_avatar_id', 'personal_voice_id', 'personal_voice_name',
                           'personal_voice_source', 'minimax_voice_id', 'reference_file',
-                          'chanjing_voice_id', 'chanjing_voice_name', 'chanjing_voice_source'):
+                          'chanjing_voice_id', 'chanjing_voice_name', 'chanjing_voice_source',
+                          'calibration_of', 'calibration_round', 'calibration_feedback',
+                          'calibration_focus_times', 'calibration_history', 'reuse_audio', 'reused_covers',
+                          'markmap_style', 'markmap_badge_enabled', 'markmap_badge_org', 'markmap_badge_license',
+                          'custom_outline_provided', 'use_draft_script',
+                          'custom_audio_file', 'custom_srt_file', 'custom_audio_name', 'custom_srt_name'):
                 if field in row.payload:
                     payload[field] = row.payload[field]
             if personal_id:
@@ -2381,19 +3801,69 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
             if not early_failed:
                 resuming_job = int(row.payload.get('restart_retries') or 0) > 0
                 payload['_resuming'] = resuming_job
-                row.payload = {**row.payload, 'status': 'covering' if cover_only else 'narrating', 'progress': 10,
+                init_status = 'covering' if cover_only else ('calibrating' if is_calibration else 'narrating')
+                row.payload = {**row.payload, 'status': init_status, 'progress': 10,
                                'worker_lock': True, 'worker_slot': slot,
                                'lease_until': (datetime.now(timezone.utc) + timedelta(minutes=105 if framevideo or transition
-                                                                                    else 65 if scheme == 'lanshu' else 50)).isoformat()}
+                                                                                    else 65 if scheme in ('lanshu', 'flat') else 50)).isoformat()}
                 lease = row.payload['lease_until']
                 row.updated_at = now()
 
     def stage(status, progress):
+        stop_message = None
         with app.state.Session.begin() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             row = db.get(Record, key)
-            if row.payload.get('lease_until') == lease and row.payload['progress'] < progress:
+            if row.payload.get('cancel_requested'):
+                stop_message = row.payload.get('cancel_message') or '任务已被终止'
+            elif row.payload.get('lease_until') == lease and row.payload['progress'] < progress:
                 row.payload = {**row.payload, 'status': status, 'progress': progress}
+                row.updated_at = now()
+        if stop_message:
+            raise RenderError(stop_message)
+
+    cancel_state = {'at': 0.0}
+
+    def cancel_check():
+        if monotonic() - cancel_state['at'] < 3:
+            return None
+        cancel_state['at'] = monotonic()
+        with app.state.Session() as db:
+            row = db.get(Record, key)
+            if row is None or row.payload.get('lease_until') != lease:
+                return '生成任务已被更新或终止'
+            if row.payload.get('cancel_requested'):
+                return row.payload.get('cancel_message') or '任务已被终止'
+        return None
+
+    detail_state = {'at': 0.0, 'text': ''}
+
+    def write_detail(text):
+        if not text or text == detail_state['text'] or monotonic() - detail_state['at'] < 8:
+            return
+        detail_state.update(at=monotonic(), text=text)
+        with app.state.Session.begin() as db:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            row = db.get(Record, key)
+            if row is not None and row.payload.get('lease_until') == lease:
+                row.payload = {**row.payload, 'render_detail': text}
+                row.updated_at = now()
+
+    def save_diagnosis(diag: dict):
+        if not isinstance(diag, dict):
+            return
+        with app.state.Session.begin() as db:
+            db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            row = db.get(Record, key)
+            if row is not None and row.payload.get('lease_until') == lease:
+                hist = list(row.payload.get('calibration_history') or [])
+                if hist and isinstance(hist[-1], dict):
+                    hist[-1] = {**hist[-1], 'summary': diag.get('summary') or ''}
+                row.payload = {
+                    **row.payload,
+                    'calibration_diagnosis': diag,
+                    'calibration_history': hist,
+                }
                 row.updated_at = now()
 
     def checkpoint(phase, state, task_id):
@@ -2452,22 +3922,25 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
         _ACTIVE_JOBS[key] = lease
     error = None
     cover_error = None
+    _JOB_CONTEXT.cancel_check = cancel_check
+    _JOB_CONTEXT.detail = write_detail
+    _JOB_CONTEXT.on_diagnosis = save_diagnosis
+    covers_reused_ready = False
     try:
         if not cover_only:
+            using_custom_rec = payload.get('voice') == 'custom_audio'
             orch_path = work / 'script_orchestration.json'
-            if not recovering and payload.get('_resuming') and orch_path.is_file():
+            if not recovering and not using_custom_rec and (payload.get('_resuming') or reuse_audio) and orch_path.is_file():
                 try:
                     cached_orch = json.loads(orch_path.read_text(encoding='utf-8'))
                     if isinstance(cached_orch, dict):
                         if cached_orch.get('applied') and cached_orch.get('body'):
                             payload['raw_body'] = payload['body']
                             payload['body'] = cached_orch['body']
-                        if cached_orch.get('persona'):
-                            payload['owner_persona'] = cached_orch['persona']
-                        LOG.info('Resuming pixel media job %s: reusing saved script_orchestration.json', work.name)
+                        LOG.info('Pixel media job %s: reusing saved script_orchestration.json', work.name)
                 except (OSError, ValueError):
                     pass
-            elif not recovering and llm_director_ready(app):
+            elif not recovering and not reuse_audio and not using_custom_rec and llm_director_ready(app):
                 try:
                     stage('narrating', 12)
                     orch = orchestrate_video_script(
@@ -2486,15 +3959,34 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                     if orch.get('applied') and orch.get('body'):
                         payload['raw_body'] = payload['body']
                         payload['body'] = orch['body']
-                    if orch.get('persona'):
-                        payload['owner_persona'] = orch['persona']
                 except Exception as exc:
                     LOG.warning('Video script orchestration skipped for %s (%s): %s', work.name, type(exc).__name__, str(exc)[:180])
             outro_line = build_owner_outro_line(payload.get('owner_persona'))
             if outro_line:
                 payload['outro_line'] = outro_line
-                if not recovering:
+                if not recovering and not reuse_audio and not using_custom_rec:
                     payload['body'] = append_owner_outro(payload.get('body') or '', payload.get('owner_persona'))
+            if is_calibration and framevideo and not recovering:
+                try:
+                    stage('calibrating', 18)
+                    write_detail('正在附带原视频审片诊断…')
+                    diag = analyze_video_for_calibration(
+                        app,
+                        video_path=(work / 'calibration_source.mp4') if (work / 'calibration_source.mp4').is_file() else None,
+                        scheme=payload.get('scheme', 'framevideo'),
+                        variant=payload.get('variant', 'presenter'),
+                        title=payload.get('title') or '',
+                        body=payload.get('body') or '',
+                        captions=[],
+                        previous_plan=None,
+                        feedback=payload.get('calibration_feedback') or '',
+                        history=payload.get('calibration_history') or [],
+                        focus_times=payload.get('calibration_focus_times') or [],
+                        calibration_round=int(payload.get('calibration_round') or 1),
+                    )
+                    save_diagnosis(diag)
+                except Exception as exc:
+                    LOG.warning('Framevideo calibration diagnosis skipped (%s): %s', type(exc).__name__, str(exc)[:140])
             if recovering:
                 if transition:
                     recover_transition(work, payload, stage, credentials)
@@ -2537,10 +4029,22 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
         video = work / 'video.mp4'
         if not video.is_file() or not 0 < video.stat().st_size <= MEDIA_LIMIT:
             raise RenderError('生成文件缺失或超过 100 MB')
-        if requested_covers and api_covers:
+        covers_reused_ready = bool(
+            reused_covers
+            and requested_covers
+            and all((work / OUTPUTS[kind][0]).is_file() for kind in requested_covers)
+        )
+        if covers_reused_ready:
+            pass
+        elif requested_covers and api_covers:
             stage('covering', 99)
             generic_title_ref = str(payload.get('generic_title') or payload.get('title') or '').strip()
-            title = render_options(payload['prompt']).get('cover') or payload['cover'] or generic_title_ref or payload['title']
+            title = (
+                render_options(payload['prompt']).get('cover')
+                or str(payload.get('title') or '').strip()
+                or generic_title_ref
+                or str(payload.get('cover') or '').strip()
+            )
             try:
                 _call_video_covers(
                     work,
@@ -2569,6 +4073,9 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
         LOG.warning('Pixel media task %s failed (%s)', key, type(exc).__name__)
         error = '视频生成遇到错误，请检查运行环境后重试'
     finally:
+        _JOB_CONTEXT.cancel_check = None
+        _JOB_CONTEXT.detail = None
+        _JOB_CONTEXT.on_diagnosis = None
         with _ACTIVE_STATE_LOCK:
             if _ACTIVE_JOBS.get(key) == lease:
                 _ACTIVE_JOBS.pop(key, None)
@@ -2580,6 +4087,8 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
         row = db.get(Record, key)
         if row.payload.get('lease_until') != lease:
             return True
+        if row.payload.get('cancel_requested'):
+            error = row.payload.get('cancel_message') or '任务已被终止'
         req_u_end = db.get(User, row.payload.get('requested_by'))
         end_frame_cfg, _, end_frame_source = effective_chanjing_settings(
             db, req_u_end, app.state.secrets, agent=agent,
@@ -2598,11 +4107,14 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
             error = '生成期间稿件版本、权限或配置已变化，请重新提交'
         elif row.payload.get('reference_digest') and not matching_reference(app, db, row):
             error = '个人参考音频已删除或更换，请重新提交'
+        if row.payload.get('cancel_requested'):
+            error = row.payload.get('cancel_message') or '任务已被终止'
         if error:
+            row.payload = {k: v for k, v in row.payload.items() if k not in ('render_detail', 'cancel_requested', 'cancel_message', 'cancel_by')}
             fail_job(row, work, error)
         else:
             render_meta = {}
-            for meta_name in ('lanshu-render.json', 'pixel-render.json'):
+            for meta_name in ('flat-render.json', 'markmap-render.json', 'lanshu-render.json', 'pixel-render.json'):
                 meta_file = work / meta_name
                 if meta_file.is_file():
                     try:
@@ -2612,29 +4124,63 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                             break
                     except (OSError, ValueError):
                         pass
-            keep = {filename for filename, _ in OUTPUTS.values()}
+            keep = {filename for filename, _ in OUTPUTS.values()} | set(CALIBRATION_ARTIFACTS)
             if cover_error:
                 keep.add(video_covers.CACHE_DIR)
             clean_job_files(work, keep)
             extra_meta = {}
+            if scheme in ('flat', 'pixel', 'lanshu') and not cover_only:
+                plan_file = work / ('flat_plan.json' if scheme == 'flat' else 'storyboard.json')
+                if plan_file.is_file():
+                    try:
+                        plan_data = json.loads(plan_file.read_text(encoding='utf-8'))
+                        if scheme == 'flat' and isinstance(plan_data, dict) and 'learning_stats' in plan_data:
+                            from .flat_learning import lesson_from_plan
+                            extra_meta['flat_lesson'] = lesson_from_plan(plan_data)
+                            extra_meta['learning_stats'] = plan_data['learning_stats']
+                        brief = plan_data.get('brief') if isinstance(plan_data, dict) else None
+                        keys = ('question', 'point', 'thread')
+                        if isinstance(brief, dict) and all(isinstance(brief.get(k), str) and brief[k] for k in keys):
+                            extra_meta['director_brief'] = {k: brief[k][:300] for k in keys}
+                    except (OSError, ValueError):
+                        LOG.info('Director brief unavailable for %s', work.name)
             if render_meta:
                 if render_meta.get('storyboard_source'):
                     extra_meta['director_mode'] = render_meta['storyboard_source']
                 if render_meta.get('lanshu_engine'):
                     extra_meta['render_engine'] = render_meta['lanshu_engine']
+                elif render_meta.get('pixel_engine'):
+                    extra_meta['render_engine'] = f"{render_meta['pixel_engine']}_{render_meta.get('aspect_ratio', '16:9')}"
+                    if 'jaycen_coverage' in render_meta:
+                        extra_meta['jaycen_coverage'] = render_meta['jaycen_coverage']
                 elif render_meta.get('resolution'):
-                    extra_meta['render_engine'] = f"pixkit_{render_meta.get('aspect_ratio', '9:16')}"
+                    extra_meta['render_engine'] = f"pixkit_{render_meta.get('aspect_ratio', '16:9')}"
                 if render_meta.get('beats_source'):
                     extra_meta['beats_source'] = render_meta['beats_source']
                 if render_meta.get('timing'):
                     extra_meta['word_timing'] = render_meta['timing']
+                if render_meta.get('render_node_name'):
+                    extra_meta['render_node_name'] = render_meta['render_node_name']
+                if render_meta.get('render_metrics'):
+                    extra_meta['render_metrics'] = render_meta['render_metrics']
+                if isinstance(render_meta.get('qa'), dict):
+                    extra_meta['markmap_qa'] = render_meta['qa']
             if not requested_covers:
                 row.payload = {**row.payload, **extra_meta, 'cover_only': False, 'cover_error': None, 'cover_source': 'none'}
+            elif covers_reused_ready:
+                row.payload = {
+                    **row.payload,
+                    **extra_meta,
+                    'cover_only': False,
+                    'cover_error': None,
+                    'cover_source': row.payload.get('cover_source') or 'image_api',
+                }
             elif payload['external_covers']:
                 row.payload = {**row.payload, **extra_meta, 'cover_only': False, 'cover_error': cover_error,
                                'cover_source': None if cover_error else 'image_api'}
             elif extra_meta:
                 row.payload = {**row.payload, **extra_meta}
+            row.payload = {k: v for k, v in row.payload.items() if k != 'render_detail'}
             finish(row, 'ready')
     if credits_svc is not None and active_credits_op_id:
         credits_svc.settle_by_op_id(

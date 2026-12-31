@@ -1,0 +1,16 @@
+# 运动风
+# 活力运动橙蓝调
+name: sports
+display: "运动风"
+
+palette:
+  primary: "#00A968"
+  accent: "#05875f"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f8f8f8"
+  quote_bg: "#2c2c2c"
+  highlight_bg: "rgba(209, 209, 209, 0.18)"
+  divider: "#afd9cc"

@@ -266,7 +266,9 @@ def _render_default_wechat_cover(
     synthesizing a theme-matched cover prevents errcode=40007 when users push text-only drafts.
     """
     w, h = 900, 383
-    pal = (layout_config or {}).get("custom_palette") if isinstance(layout_config, dict) else None
+    pal = None
+    if isinstance(layout_config, dict):
+        pal = layout_config.get("palette") or layout_config.get("custom_palette")
     if not isinstance(pal, dict):
         pal = {}
     primary = _parse_hex_rgb(pal.get("primary"), (26, 122, 90))
@@ -393,20 +395,27 @@ def render_wechat_html(
     *,
     preview_mode: bool = False,
 ) -> str:
-    """Convert plain/markdown draft copy + uploaded WeChat CDN image URLs + orchestration blocks into mobile HTML."""
-    from .wechat_mofang import DEFAULT_THEME_ID, render_mofang_wechat_html
+    """Render WeChat Official Account HTML strictly via standalone 42-魔方排版 (mofang_full)."""
+    from ..mofang_skill import (
+        DEFAULT_THEME_ID,
+        apply_wechat_cdn_images_to_mofang_html,
+        render_mofang_template_html,
+        sanitize_wechat_html,
+    )
 
     cfg = layout_config if isinstance(layout_config, dict) else {}
-    rendered = render_mofang_wechat_html(
+    if cfg.get("engine") == "mofang_full" and isinstance(cfg.get("html"), str) and cfg["html"].strip():
+        saved_html = sanitize_wechat_html(cfg["html"])
+        if not preview_mode:
+            saved_html = apply_wechat_cdn_images_to_mofang_html(saved_html, image_urls)
+        return saved_html
+
+    rendered = render_mofang_template_html(
         body or "",
-        image_urls=image_urls,
+        palette=cfg.get("palette") if isinstance(cfg.get("palette"), dict) else (cfg.get("custom_palette") if isinstance(cfg.get("custom_palette"), dict) else None),
         theme_id=str(cfg.get("theme_id") or DEFAULT_THEME_ID),
-        custom_primary=cfg.get("custom_primary"),
-        custom_palette=cfg.get("custom_palette") if isinstance(cfg.get("custom_palette"), dict) else None,
         skeleton=cfg.get("skeleton") if isinstance(cfg.get("skeleton"), list) else None,
-        baoyu_cjk_format=bool(cfg.get("baoyu_cjk_format", True)),
-        blocks=cfg.get("blocks") if isinstance(cfg.get("blocks"), list) else None,
-        preview_mode=preview_mode,
+        image_urls=image_urls,
     )
     return str(rendered["html"])
 

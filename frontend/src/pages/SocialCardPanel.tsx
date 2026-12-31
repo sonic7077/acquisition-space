@@ -40,7 +40,7 @@ export default function SocialCardPanel({
   const [infoRatio, setInfoRatio] = useState<"16:9" | "4:3">("16:9");
   const [pageCount, setPageCount] = useState(5);
   const [momentsSingle, setMomentsSingle] = useState(false);
-  const [coverTitle, setCoverTitle] = useState(String(draft.cover || draft.title || ""));
+  const [coverTitle, setCoverTitle] = useState(String(draft.title || draft.cover || ""));
   const [shortTitle, setShortTitle] = useState("");
   const [useExistingPhoto, setUseExistingPhoto] = useState(true);
   const [hasExistingPhoto, setHasExistingPhoto] = useState(false);

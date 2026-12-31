@@ -1,0 +1,565 @@
+{
+  "note": "镜头与笔迹导演表 v4：at 指向 分句(s/c) 内的 frac 时间点，再加 off 秒；也可直接写 {\"t\": 绝对秒} 或 {\"endMinus\": 秒}。fit=取景范围（节点 index 或 all）。笔迹类型：circle 画圈 / underline 波浪线 / highlight 荧光笔高亮 / mark 手绘符号(shape=cross|check|star) / num 手绘序号(digit) / label 手写文字 / brace 大括号归类(side=left|right, text) / arrow 箭头连线(from,to,fromSide,toSide,bow) / strike 删除线 / sticky 便签气泡(place,text,size)。时长按屏幕像素速度自动算，可用 dur 覆盖。笔迹画完不淡出，保留到片尾。",
+  "shots": [
+    {
+      "at": {
+        "t": 0
+      },
+      "fit": "all",
+      "dur": 0
+    },
+    {
+      "at": {
+        "s": 0,
+        "c": 1,
+        "frac": 0,
+        "off": -0.8
+      },
+      "fit": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "dur": 0.95
+    },
+    {
+      "at": {
+        "s": 1,
+        "c": 0,
+        "frac": 0,
+        "off": -0.25
+      },
+      "fit": "all",
+      "dur": 1.0
+    },
+    {
+      "at": {
+        "s": 2,
+        "c": 0,
+        "frac": 0,
+        "off": -0.25
+      },
+      "fit": [
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12
+      ],
+      "dur": 0.95
+    },
+    {
+      "at": {
+        "s": 3,
+        "c": 0,
+        "frac": 0,
+        "off": -0.2
+      },
+      "fit": [
+        6,
+        7,
+        10,
+        13,
+        14,
+        15
+      ],
+      "dur": 0.85
+    },
+    {
+      "at": {
+        "t": 29.2
+      },
+      "fit": [
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31
+      ],
+      "dur": 0.95
+    },
+    {
+      "at": {
+        "t": 36.4
+      },
+      "fit": [
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41
+      ],
+      "dur": 0.95
+    },
+    {
+      "at": {
+        "s": 6,
+        "c": 0,
+        "frac": 0,
+        "off": -0.2
+      },
+      "fit": [
+        32,
+        39,
+        42,
+        43,
+        44
+      ],
+      "dur": 0.95
+    },
+    {
+      "at": {
+        "s": 8,
+        "c": 0,
+        "frac": 0,
+        "off": -0.25
+      },
+      "fit": [
+        60,
+        61,
+        62,
+        63
+      ],
+      "dur": 0.85
+    },
+    {
+      "at": {
+        "endMinus": 1.6
+      },
+      "fit": "all",
+      "dur": 1.25
+    }
+  ],
+  "strokes": [
+    {
+      "kind": "circle",
+      "at": {
+        "s": 0,
+        "c": 1,
+        "frac": 0.12
+      },
+      "targets": [
+        3
+      ],
+      "seed": 11
+    },
+    {
+      "kind": "circle",
+      "at": {
+        "s": 0,
+        "c": 2,
+        "frac": 0.08
+      },
+      "targets": [
+        4
+      ],
+      "seed": 12
+    },
+    {
+      "kind": "highlight",
+      "at": {
+        "s": 1,
+        "c": 0,
+        "frac": 0.38
+      },
+      "targets": [
+        5
+      ],
+      "seed": 21
+    },
+    {
+      "kind": "brace",
+      "at": {
+        "s": 1,
+        "c": 1,
+        "frac": 0.1
+      },
+      "targets": [
+        6,
+        22,
+        32
+      ],
+      "side": "left",
+      "text": "三层",
+      "size": 26,
+      "seed": 25
+    },
+    {
+      "kind": "mark",
+      "at": {
+        "s": 2,
+        "c": 1,
+        "frac": 0.04
+      },
+      "shape": "check",
+      "targets": [
+        7
+      ],
+      "seed": 31
+    },
+    {
+      "kind": "underline",
+      "at": {
+        "s": 2,
+        "c": 1,
+        "frac": 0.48
+      },
+      "targets": [
+        9
+      ],
+      "seed": 32
+    },
+    {
+      "kind": "mark",
+      "at": {
+        "s": 2,
+        "c": 2,
+        "frac": 0.04
+      },
+      "shape": "check",
+      "targets": [
+        10
+      ],
+      "seed": 33
+    },
+    {
+      "kind": "arrow",
+      "at": {
+        "s": 2,
+        "c": 2,
+        "frac": 0.4
+      },
+      "to": 12,
+      "seed": 34,
+      "from": 11,
+      "fromSide": "right",
+      "toSide": "right",
+      "bow": 42
+    },
+    {
+      "kind": "underline",
+      "at": {
+        "s": 2,
+        "c": 2,
+        "frac": 0.8
+      },
+      "targets": [
+        12
+      ],
+      "seed": 35
+    },
+    {
+      "kind": "circle",
+      "at": {
+        "s": 3,
+        "c": 0,
+        "frac": 0.55
+      },
+      "targets": [
+        14
+      ],
+      "seed": 41
+    },
+    {
+      "kind": "brace",
+      "at": {
+        "s": 3,
+        "c": 1,
+        "frac": 0.05
+      },
+      "targets": [
+        14,
+        15
+      ],
+      "side": "right",
+      "text": "账≠时间",
+      "size": 22,
+      "seed": 43
+    },
+    {
+      "kind": "sticky",
+      "at": {
+        "s": 4,
+        "c": 0,
+        "frac": 0.55
+      },
+      "targets": [
+        22
+      ],
+      "place": "below",
+      "text": "三件事",
+      "size": 22
+    },
+    {
+      "kind": "num",
+      "at": {
+        "s": 4,
+        "c": 1,
+        "frac": 0.02
+      },
+      "targets": [
+        23
+      ],
+      "digit": "1",
+      "seed": 51
+    },
+    {
+      "kind": "num",
+      "at": {
+        "s": 4,
+        "c": 1,
+        "frac": 0.5
+      },
+      "targets": [
+        26
+      ],
+      "digit": "2",
+      "seed": 52
+    },
+    {
+      "kind": "num",
+      "at": {
+        "s": 4,
+        "c": 2,
+        "frac": 0.12
+      },
+      "targets": [
+        29
+      ],
+      "digit": "3",
+      "seed": 53
+    },
+    {
+      "kind": "label",
+      "at": {
+        "t": 37.42
+      },
+      "targets": [
+        32
+      ],
+      "text": "三种不赔",
+      "place": "below",
+      "size": 20
+    },
+    {
+      "kind": "mark",
+      "at": {
+        "s": 5,
+        "c": 1,
+        "frac": 0.04
+      },
+      "shape": "cross",
+      "targets": [
+        33
+      ],
+      "seed": 61
+    },
+    {
+      "kind": "mark",
+      "at": {
+        "s": 5,
+        "c": 1,
+        "frac": 0.255
+      },
+      "shape": "check",
+      "targets": [
+        35
+      ],
+      "seed": 62
+    },
+    {
+      "kind": "mark",
+      "at": {
+        "s": 5,
+        "c": 1,
+        "frac": 0.441
+      },
+      "shape": "cross",
+      "targets": [
+        36
+      ],
+      "seed": 63
+    },
+    {
+      "kind": "brace",
+      "at": {
+        "s": 5,
+        "c": 1,
+        "frac": 0.674
+      },
+      "targets": [
+        37,
+        38
+      ],
+      "side": "right",
+      "text": "都免责",
+      "size": 20,
+      "seed": 64
+    },
+    {
+      "kind": "mark",
+      "at": {
+        "s": 5,
+        "c": 2,
+        "frac": 0.3
+      },
+      "shape": "cross",
+      "targets": [
+        39
+      ],
+      "seed": 65
+    },
+    {
+      "kind": "underline",
+      "at": {
+        "s": 6,
+        "c": 0,
+        "frac": 0.55
+      },
+      "targets": [
+        42
+      ],
+      "seed": 71
+    },
+    {
+      "kind": "mark",
+      "at": {
+        "s": 6,
+        "c": 1,
+        "frac": 0.04
+      },
+      "shape": "star",
+      "targets": [
+        42
+      ],
+      "size": 11,
+      "seed": 72
+    },
+    {
+      "kind": "circle",
+      "at": {
+        "s": 6,
+        "c": 1,
+        "frac": 0.25
+      },
+      "targets": [
+        43
+      ],
+      "seed": 73
+    },
+    {
+      "kind": "highlight",
+      "at": {
+        "s": 6,
+        "c": 1,
+        "frac": 0.93
+      },
+      "targets": [
+        43
+      ],
+      "seed": 74
+    },
+    {
+      "kind": "arrow",
+      "at": {
+        "s": 6,
+        "c": 2,
+        "frac": 0.62
+      },
+      "from": 43,
+      "to": 44,
+      "fromSide": "left",
+      "toSide": "left",
+      "bow": -34,
+      "seed": 75
+    },
+    {
+      "kind": "circle",
+      "at": {
+        "s": 7,
+        "c": 0,
+        "frac": 0.12
+      },
+      "targets": [
+        44
+      ],
+      "seed": 81
+    },
+    {
+      "kind": "sticky",
+      "at": {
+        "s": 7,
+        "c": 0,
+        "frac": 0.76
+      },
+      "targets": [
+        44
+      ],
+      "place": "right",
+      "dy": 8,
+      "text": "缺一不可",
+      "size": 22
+    },
+    {
+      "kind": "strike",
+      "at": {
+        "s": 8,
+        "c": 0,
+        "frac": 0.28
+      },
+      "targets": [
+        62
+      ],
+      "seed": 91
+    },
+    {
+      "kind": "highlight",
+      "at": {
+        "s": 8,
+        "c": 0,
+        "frac": 0.52
+      },
+      "targets": [
+        63
+      ],
+      "seed": 92
+    },
+    {
+      "kind": "sticky",
+      "at": {
+        "s": 8,
+        "c": 0,
+        "frac": 0.68
+      },
+      "targets": [
+        63
+      ],
+      "place": "right",
+      "text": "先看条款",
+      "size": 22
+    }
+  ],
+  "subtitles": {
+    "enabled": true,
+    "size": 42,
+    "bottom": 34
+  },
+  "audio": {
+    "bgm": false,
+    "sfx": false
+  }
+}

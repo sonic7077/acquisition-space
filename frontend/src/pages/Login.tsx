@@ -5,11 +5,14 @@ import { Field, getError } from "../components/ui";
 
 export default function Login({
   onLogin,
+  notice = "",
 }: {
   onLogin: (u: Row) => void;
+  notice?: string;
 }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [dismissNotice, setDismissNotice] = useState(false);
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -37,6 +40,23 @@ export default function Login({
           <h1>获客空间</h1>
         </div>
         <h2>账号登录</h2>
+        {notice && !dismissNotice && !error && (
+          <p
+            role="status"
+            style={{
+              margin: "0 0 14px",
+              padding: "10px 12px",
+              borderRadius: 10,
+              fontSize: 13,
+              lineHeight: 1.5,
+              color: "#92400e",
+              background: "#fffbeb",
+              border: "1px solid #fde68a",
+            }}
+          >
+            {notice}
+          </p>
+        )}
         <form onSubmit={submit} data-no-draft-cache="true">
           <Field label="用户名">
             <input
@@ -46,6 +66,7 @@ export default function Login({
               required
               onChange={() => {
                 if (error) setError("");
+                if (!dismissNotice) setDismissNotice(true);
               }}
             />
           </Field>

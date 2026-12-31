@@ -1,0 +1,16 @@
+# 默认风格
+# 经典公众号默认样式
+name: default
+display: "默认风格"
+
+palette:
+  primary: "#b3593b"
+  accent: "#e3c6b9"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#555555"
+  text_dark_bg: "#ffffff"
+  card_bg: "#faf9f5"
+  quote_bg: "#2d261f"
+  highlight_bg: "rgba(202, 202, 199, 0.18)"
+  divider: "#e3c6b9"

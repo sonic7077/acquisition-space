@@ -8,13 +8,22 @@ from sqlalchemy import select
 from .db import User, Record, live_record
 
 ROLES = ('admin', 'leader', 'member')
+_DUMMY_TIMING_GUARD_CACHE: dict[int, str] = {}
+
+
+def _scrypt_n() -> int:
+    # 仅在测试夹具显式启用 ACQUISITION_TEST_FAST_SCRYPT=1 时降低 N 参数以加速单测；
+    # 生产环境始终使用标准参数 n=16384。
+    if os.environ.get('ACQUISITION_TEST_FAST_SCRYPT') == '1':
+        return 1024
+    return 16384
 
 
 def password_hash(password, *, default_admin=False):
     if (len(password) < 10 and not (default_admin and password == "admin")) or len(password) > 256:
         raise HTTPException(422, '密码长度应为10至256位')
     salt = os.urandom(16)
-    digest = hashlib.scrypt(password.encode(), salt=salt, n=16384, r=8, p=1)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=_scrypt_n(), r=8, p=1)
     return salt.hex() + ':' + digest.hex()
 
 
@@ -22,8 +31,18 @@ def password_ok(password, stored):
     if len(password) > 256:
         return False
     salt, expected = stored.split(':')
-    actual = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()
+    actual = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=_scrypt_n(), r=8, p=1).hex()
     return hmac.compare_digest(actual, expected)
+
+
+def dummy_timing_guard_hash() -> str:
+    """进程级缓存定时侧信道占位哈希，避免每次 create_app() 重复计算 scrypt。"""
+    n = _scrypt_n()
+    cached = _DUMMY_TIMING_GUARD_CACHE.get(n)
+    if cached is None:
+        cached = password_hash('Dummy-Timing-Guard-999!')
+        _DUMMY_TIMING_GUARD_CACHE[n] = cached
+    return cached
 
 
 def public_user(u):

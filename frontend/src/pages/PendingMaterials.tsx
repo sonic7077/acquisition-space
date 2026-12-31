@@ -7,6 +7,7 @@ import ImageLightbox, { type LightboxImage } from '../components/ImageLightbox';
 import { Pagination, usePagination } from '../components/Pagination';
 import { type Ctx, useRows, useRowsState } from '../context';
 import MaterialLeadsModal from './MaterialLeadsModal';
+import MaterialSourceModal from './MaterialSourceModal';
 import MaterialWriterDialog, { type WriterPreference } from './MaterialWriterDialog';
 import {
   authorMissingFollowers,
@@ -25,6 +26,7 @@ import {
   resolveDraftMaterialId,
   resolveMaterialCoverSrc,
   scrollMaterialRowIntoView,
+  shouldPreviewSourceInModal,
   sourcePlatform,
   transcriptLabel,
   transcriptSynced,
@@ -78,6 +80,7 @@ export default function PendingMaterials(
   const [genSort, setGenSort] = useState('latest_draft');
   const [expandedDraftMatIds, setExpandedDraftMatIds] = useState<Record<string, boolean>>({});
   const [zoomCover, setZoomCover] = useState<LightboxImage | null>(null);
+  const [sourcePreviewMat, setSourcePreviewMat] = useState<Row | null>(null);
   const [writing, setWriting] = useState<{ material: Row; topicLead?: Row | null; topicTitle?: string } | null>(null);
   const [leadsMaterial, setLeadsMaterial] = useState<Row | null>(null);
   const [rowActionBusy, setRowActionBusy] = useState<{ id: string; action: string; label: string } | null>(null);
@@ -94,6 +97,7 @@ export default function PendingMaterials(
   const mountedRef = useRef(true);
   const timersRef = useRef<Map<string, number>>(new Map());
   const controllersRef = useRef<Map<string, AbortController>>(new Map());
+  const pollingJobIdsRef = useRef<Map<string, string>>(new Map());
 
   useEffect(() => {
     mountedRef.current = true;
@@ -107,6 +111,7 @@ export default function PendingMaterials(
         ctrl.abort();
       }
       controllersRef.current.clear();
+      pollingJobIdsRef.current.clear();
     };
   }, []);
 
@@ -155,6 +160,7 @@ export default function PendingMaterials(
       existingCtrl.abort();
       controllersRef.current.delete(matId);
     }
+    pollingJobIdsRef.current.delete(matId);
   }
 
   function setInlineTask(matId: string, next: InlineWriterTask) {
@@ -164,6 +170,7 @@ export default function PendingMaterials(
 
   function pollInlineWriterJob(matId: string, jobId: string, startedFallbackMs: number) {
     clearInlineWatch(matId);
+    pollingJobIdsRef.current.set(matId, jobId);
     const ctrl = new AbortController();
     controllersRef.current.set(matId, ctrl);
     let pollFailures = 0;
@@ -186,6 +193,7 @@ export default function PendingMaterials(
           });
           c.notify('写手已生成新文案，可前往「审稿」或下方「已生成文案素材」查看');
           setPulse((v) => v + 1);
+          c.refresh?.();
           return;
         }
         if (latest.status === 'failed') {
@@ -232,10 +240,10 @@ export default function PendingMaterials(
     timersRef.current.set(matId, timer);
   }
 
-  async function submitInlineWriterJob(r: Row, referenceText: string) {
+  async function submitInlineWriterJob(r: Row, referenceText: string, allowEmptyForImageOcr = false) {
     const matId = String(r.id);
     const refBody = referenceText.trim() || String(r.body || '').trim();
-    if (!refBody) {
+    if (!refBody && !allowEmptyForImageOcr) {
       setInlineTasks((prev) => {
         const next = { ...prev };
         delete next[matId];
@@ -247,13 +255,13 @@ export default function PendingMaterials(
     setInlineTask(matId, {
       phase: 'submitting',
       percent: 12,
-      stage: '正在提交写手任务…',
+      stage: allowEmptyForImageOcr ? '正在提交任务（后台将自动 OCR 识别多图笔记）…' : '正在提交写手任务…',
     });
     try {
       const created = await post(`/materials/${matId}/writing`, {
         writer_id: String(initWriter.id || 'default:ip-writer-skill-builder'),
         writer_version: Number(initWriter.version || 1),
-        reference: refBody,
+        reference: allowEmptyForImageOcr ? '' : refBody,
         need_id: null,
         allow_any_lead: false,
         topic_title: '',
@@ -299,8 +307,14 @@ export default function PendingMaterials(
     }
 
     const needsTranscript = r.transcript_supported === true;
+    const isImageNote =
+      !needsTranscript &&
+      String(r.content_type || '').toLowerCase() !== 'video' &&
+      (String(r.platform || '').includes('小红书') ||
+        String(r.source || '').toLowerCase().includes('xiaohongshu') ||
+        (Array.isArray(r.images) && r.images.length > 0));
     const hasBody = Boolean(String(r.body || '').trim());
-    if (!needsTranscript && !hasBody && r.transcript_status !== 'completed') {
+    if (!needsTranscript && !hasBody && !isImageNote && r.transcript_status !== 'completed') {
       // No auto-transcript and no body text yet: open dialog so user can paste text
       setWriting({ material: r });
       return;
@@ -449,8 +463,8 @@ export default function PendingMaterials(
         return;
       }
 
-      // 3. Non-video / manual material with body text -> submit writer job directly inline
-      await submitInlineWriterJob(r, String(r.body || ''));
+      // 3. Non-video / manual material or XHS multi-image note -> submit writer job directly inline
+      await submitInlineWriterJob(r, isImageNote ? '' : String(r.body || ''), isImageNote);
     } catch (err) {
       if (!mountedRef.current || ctrl.signal.aborted) return;
       clearInlineWatch(matId);
@@ -591,6 +605,7 @@ export default function PendingMaterials(
       setManualText('');
       setManualFile(null);
       setPulse((v) => v + 1);
+      c.refresh?.();
     } catch (err) {
       setManualError(getError(err));
     } finally {
@@ -618,16 +633,92 @@ export default function PendingMaterials(
   }, [drafts]);
 
   const pendingRows = useMemo(
-    () => materials.filter((r) => r.status === 'pending_rewrite'),
-    [materials],
+    () =>
+      materials.filter(
+        (r) =>
+          r.status === 'pending_rewrite'
+          && (draftsByMaterial.get(r.id)?.length || 0) === 0
+          && !Number(r.draft_count || 0),
+      ),
+    [materials, draftsByMaterial],
   );
   const generatedRows = useMemo(
     () =>
       materials.filter(
-        (r) => r.status !== 'excluded' && (r.status === 'adopted' || (draftsByMaterial.get(r.id)?.length || 0) > 0),
+        (r) =>
+          r.status !== 'excluded'
+          && (
+            r.status === 'adopted'
+            || (draftsByMaterial.get(r.id)?.length || 0) > 0
+            || Number(r.draft_count || 0) > 0
+          ),
       ),
     [materials, draftsByMaterial],
   );
+
+  // Hydrate active & recently failed writer jobs on mount/refresh so navigating away and back keeps progress bars live.
+  useEffect(() => {
+    if (!c.can('materials')) return;
+    let cancelled = false;
+    const ctrl = new AbortController();
+    api<{ jobs_by_material?: Record<string, { active_job?: Row | null; recent_job?: Row | null }> }>(
+      '/materials/writing/active-jobs',
+      { cache: 'no-store', signal: ctrl.signal },
+    )
+      .then((res) => {
+        if (cancelled || !mountedRef.current) return;
+        const map = res?.jobs_by_material || {};
+        for (const [matId, entry] of Object.entries(map)) {
+          const active = entry?.active_job;
+          if (active && active.id) {
+            const jobId = String(active.id);
+            const startedMs = active.started_at
+              ? Date.parse(String(active.started_at))
+              : (active.created_at ? Date.parse(String(active.created_at)) : Date.now());
+            const safeStart = Number.isFinite(startedMs) ? startedMs : Date.now();
+            const disp = estimateJobProgress(active, safeStart);
+            setInlineTask(matId, {
+              phase: 'writing',
+              percent: disp.percent,
+              stage: disp.stage,
+              jobId,
+              startedAt: safeStart,
+            });
+            if (pollingJobIdsRef.current.get(matId) !== jobId) {
+              pollInlineWriterJob(matId, jobId, safeStart);
+            }
+            continue;
+          }
+          const recent = entry?.recent_job;
+          if (recent && recent.status === 'failed' && !pollingJobIdsRef.current.has(matId)) {
+            const jobId = String(recent.id || '');
+            setInlineTasks((prev) => {
+              const cur = prev[matId];
+              if (cur && ['starting', 'transcribing', 'submitting', 'writing'].includes(cur.phase)) {
+                return prev;
+              }
+              return {
+                ...prev,
+                [matId]: {
+                  phase: 'failed',
+                  percent: Math.max(0, Math.min(100, Math.round(Number(recent.progress ?? 0)))),
+                  stage: '写手生成失败',
+                  jobId,
+                  error: String(recent.error || '写手生成失败，请重试'),
+                },
+              };
+            });
+          }
+        }
+      })
+      .catch(() => {
+        // Non-blocking hydration
+      });
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+    };
+  }, [version]);
 
   const transcriptPending = (r: Row) =>
     ['queued', 'running'].includes(r.transcript_status) || r.transcript_feishu_status === 'pending';
@@ -902,10 +993,16 @@ export default function PendingMaterials(
                 )}
               </small>
               <div className="button-row">
-                {r.source?.startsWith('https://') && (
-                  <a href={r.source} target="_blank" rel="noreferrer">
+                {shouldPreviewSourceInModal(r) ? (
+                  <button type="button" className="text-button" onClick={() => setSourcePreviewMat(r)}>
                     看原内容 <ExternalLink size={12} />
-                  </a>
+                  </button>
+                ) : (
+                  r.source?.startsWith('https://') && (
+                    <a href={r.source} target="_blank" rel="noreferrer">
+                      看原内容 <ExternalLink size={12} />
+                    </a>
+                  )
                 )}
                 <Badge value={r.status} />
                 {section === 'pending' && matDrafts.length > 0 && (
@@ -1158,24 +1255,6 @@ export default function PendingMaterials(
                     {isRowBusy && rowActionBusy?.action === 'restore' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '移回选题库'}
                   </button>
                 )}
-                {section === 'generated' && !r.read_only && r.status !== 'pending_rewrite' && (
-                  <button
-                    type="button"
-                    className="text-button"
-                    disabled={Boolean(rowActionBusy) || inlineRunning}
-                    onClick={() =>
-                      void runRowAction(
-                        r.id,
-                        'requeue',
-                        '正在将素材移回「待处理素材」，请稍等…',
-                        () => patch(`/records/materials/${r.id}`, { status: 'pending_rewrite' }),
-                        '已移回「待处理素材」',
-                      )
-                    }
-                  >
-                    {isRowBusy && rowActionBusy?.action === 'requeue' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '移回待处理'}
-                  </button>
-                )}
                 {r.read_only && <small>共享 · 只读</small>}
                 {transcript && !inlineRunning && !serverTranscriptRunning && (
                   <small
@@ -1240,7 +1319,7 @@ export default function PendingMaterials(
             <button type="button" onClick={() => c.go('materials')}>
               返回选题库挑选素材
             </button>
-            <button type="button" className="icon-button" aria-label="刷新待处理素材" onClick={() => setPulse((v) => v + 1)}>
+            <button type="button" className="icon-button" aria-label="刷新待处理素材" onClick={() => { setPulse((v) => v + 1); c.refresh?.(); }}>
               <RefreshCw size={16} />
             </button>
           </div>
@@ -1414,6 +1493,7 @@ export default function PendingMaterials(
           onClose={() => {
             setWriting(null);
             setPulse((v) => v + 1);
+            c.refresh?.();
           }}
         />
       )}
@@ -1547,6 +1627,13 @@ export default function PendingMaterials(
         </Modal>
       )}
 
+      {sourcePreviewMat && (
+        <MaterialSourceModal
+          material={sourcePreviewMat}
+          onClose={() => setSourcePreviewMat(null)}
+          notify={c.notify}
+        />
+      )}
       <ImageLightbox image={zoomCover} onClose={() => setZoomCover(null)} />
     </>
   );

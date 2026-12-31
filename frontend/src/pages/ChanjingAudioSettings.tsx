@@ -3,6 +3,7 @@ import { Loader2, Mic, RefreshCw, ShieldCheck } from "lucide-react";
 import { api, post, type Row } from "../api";
 import { Field, getError } from "../components/ui";
 import type { Ctx } from "../context";
+import ChanjingAudioPlayer from "../components/ChanjingAudioPlayer";
 
 type ChanjingVoiceItem = {
   id: string;
@@ -511,7 +512,7 @@ export default function ChanjingAudioSettings({
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         {v.preview_url && (
-                          <audio controls preload="none" src={v.preview_url} style={{ height: 30, maxWidth: 220 }} />
+                          <ChanjingAudioPlayer url={v.preview_url} voiceId={v.id} voiceSource={v.source} compact lazy style={{ height: 30, maxWidth: 220 }} />
                         )}
                         <button
                           type="button"
@@ -567,7 +568,7 @@ export default function ChanjingAudioSettings({
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         {v.preview_url && (
-                          <audio controls preload="none" src={v.preview_url} style={{ height: 30, maxWidth: 220 }} />
+                          <ChanjingAudioPlayer url={v.preview_url} voiceId={v.id} voiceSource={v.source} compact lazy style={{ height: 30, maxWidth: 220 }} />
                         )}
                         <button
                           type="button"
@@ -623,7 +624,7 @@ export default function ChanjingAudioSettings({
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         {v.preview_url && (
-                          <audio controls preload="none" src={v.preview_url} style={{ height: 30, maxWidth: 220 }} />
+                          <ChanjingAudioPlayer url={v.preview_url} voiceId={v.id} voiceSource={v.source} compact lazy style={{ height: 30, maxWidth: 220 }} />
                         )}
                         <button
                           type="button"

@@ -313,7 +313,7 @@ def score_material(p, author, rules, at=None):
         reasons.append('起量')
     status = p.get('status')
     unavailable = bool(p.get('unavailable'))
-    available = not unavailable and status not in ('excluded', 'adopted') and not p.get('adopted')
+    available = not unavailable and status not in ('excluded', 'adopted', 'pending_rewrite') and not p.get('adopted')
     excluded = '博主已停用' if a.get('enabled') is False else '本人账号' if a.get('is_own') else '素材已排除' if status == 'excluded' else '作品不可用' if unavailable else '超过保鲜期' if freshness == 'stale' else '发布时间待核实' if freshness != 'fresh' else ''
     recommended = bool(reasons and not excluded)
     reference = .45*math.log2(1+(mult or 0)) + .35*min((ratio or 0)*100, 15)/3 + .2*int(rising)

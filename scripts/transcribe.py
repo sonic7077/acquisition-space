@@ -67,6 +67,7 @@ def transcribe_words(
     model: str = 'small',
     prompt: str = '',
     language: str = 'zh',
+    beam_size: int = 5,
 ) -> list[list]:
     from faster_whisper import WhisperModel
 
@@ -81,6 +82,7 @@ def transcribe_words(
             segs, _ = whisper.transcribe(
                 audio,
                 language=language,
+                beam_size=max(1, int(beam_size)),
                 word_timestamps=True,
                 initial_prompt=prompt or None,
             )
@@ -102,8 +104,9 @@ def main() -> None:
     ap.add_argument('outdir')
     ap.add_argument('--model', default='small')
     ap.add_argument('--prompt', default='', help='Domain terms to improve recognition accuracy')
+    ap.add_argument('--beam-size', type=int, default=5, help='Whisper decoding beam size (1 = fast alignment)')
     args = ap.parse_args()
-    words = transcribe_words(args.audio, args.outdir, model=args.model, prompt=args.prompt)
+    words = transcribe_words(args.audio, args.outdir, model=args.model, prompt=args.prompt, beam_size=args.beam_size)
     duration = words[-1][1] if words else 0.0
     print(f'Aligned {len(words)} words ({duration:.1f}s) -> {args.outdir}', flush=True)
 

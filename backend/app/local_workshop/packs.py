@@ -115,16 +115,38 @@ STANDARD_PACK_SPECS: dict[str, dict[str, Any]] = {
         "estimated_mb": 20,
         "tools": ["fonts.cjk"],
     },
-    "pack-web-render": {
-        "pack_id": "pack-web-render",
-        "name": "统一网页动效渲染包（阶段二）",
-        "description": "统一无头渲染驱动配置（跨平台 noarch，优先复用本机 Chrome/Edge >= 120；缺失时自动按需拉取便携浏览器内核）。",
+    "pack-fonts-web": {
+        "pack_id": "pack-fonts-web",
+        "name": "网页动效与矢量视频共享字体包（Web Fonts）",
+        "description": "统一打包 Noto Sans SC / Noto Serif SC / 得意黑及蓝书 10 套风格与导图手写 woff2 字体，客户端一次安装后供平涂矢量、思维导图、蓝书三引擎零流量共享。",
         "default_version": "1.0.0",
         "arch_scoped": False,
         "buildable": True,
         "optional_only": False,
+        "estimated_mb": 45,
+        "tools": ["fonts.web", "render.timeline_video"],
+    },
+    "pack-audio-assets": {
+        "pack_id": "pack-audio-assets",
+        "name": "端侧视频共享音效与 BGM 素材包（Audio Assets）",
+        "description": "跨平台 noarch 共享音频素材包，内置平涂矢量公共 BGM（relax_science.m4a）及纯 Python 标准库拟真音效合成器，一次下载供厚客户端本机混音复用，免云端 FFmpeg 算力。",
+        "default_version": "1.0.0",
+        "arch_scoped": False,
+        "buildable": True,
+        "optional_only": False,
+        "estimated_mb": 4,
+        "tools": ["audio.sfx_mix", "render.timeline_video"],
+    },
+    "pack-web-render": {
+        "pack_id": "pack-web-render",
+        "name": "统一网页动效渲染包（阶段二）",
+        "description": "统一无头渲染驱动配置与 Markmap 浏览器端时间轴脚本（跨平台 noarch，优先复用本机 Chrome/Edge >= 120；缺失时自动按需拉取便携浏览器内核）。",
+        "default_version": "1.2.0",
+        "arch_scoped": False,
+        "buildable": True,
+        "optional_only": False,
         "estimated_mb": 1,
-        "tools": ["render.html_snapshot", "render.html_frames", "render.timeline_video"],
+        "tools": ["render.html_snapshot", "render.html_frames", "render.timeline_video", "markmap.client_measure"],
     },
     "pack-browser-shell": {
         "pack_id": "pack-browser-shell",
@@ -136,17 +158,17 @@ STANDARD_PACK_SPECS: dict[str, dict[str, Any]] = {
         "optional_only": False,
         "browser_fallback_only": True,
         "estimated_mb": 110,
-        "tools": ["render.html_snapshot", "render.html_frames"],
+        "tools": ["render.html_snapshot", "render.html_frames", "render.timeline_video"],
     },
     "pack-asr-local": {
         "pack_id": "pack-asr-local",
-        "name": "本地语音转写包（可选增强）",
-        "description": "whisper.cpp 静态二进制 + 量化模型（阶段二可选增强；未安装时自动降级保留纯净 16kHz 音轨，不阻塞任务执行）。",
+        "name": "本地语音转写与高精度逐字对齐包（可选增强）",
+        "description": "whisper.cpp 静态二进制 + 量化语音模型（支持蓝书信息图端侧高精度逐字时间轴对齐与本地音视频转写；未安装时自动无缝降级为句级字宽插值，不阻塞执行）。",
         "default_version": "1.0.0",
         "arch_scoped": True,
-        "buildable": False,
+        "buildable": True,
         "optional_only": True,
-        "estimated_mb": 120,
+        "estimated_mb": 145,
         "tools": ["asr.transcribe", "asr.word_align"],
     },
 }
@@ -596,6 +618,104 @@ def _add_file_to_tar(tar: tarfile.TarFile, src: Path, arcname: str, *, executabl
         tar.addfile(info, fh)
 
 
+def _test_pack_cache_dir() -> Path | None:
+    raw = str(os.environ.get("ACQUISITION_TEST_PACK_CACHE_DIR") or "").strip()
+    if not raw:
+        return None
+    return Path(raw)
+
+
+def _link_or_copy_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink(missing_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _source_file_sig(path: Path | None) -> list[Any] | None:
+    if path is None:
+        return None
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+        return [str(resolved), st.st_size, st.st_mtime_ns]
+    except OSError:
+        return [str(path)]
+
+
+def _materialize_tar_gz(
+    *,
+    cache_identity: dict[str, Any] | None,
+    target_archive: Path,
+    write_tar: Callable[[tarfile.TarFile], None],
+) -> tuple[str, int]:
+    """构建标准 .tar.gz 插件包；若启用测试共享只读缓存且命中源指纹，则硬链接复用。"""
+    cache_dir = _test_pack_cache_dir() if cache_identity is not None else None
+    if cache_dir is None:
+        target_archive.parent.mkdir(parents=True, exist_ok=True)
+        tmp_archive = target_archive.with_suffix(".tar.gz.tmp")
+        with tarfile.open(tmp_archive, "w:gz") as tar:
+            write_tar(tar)
+        tmp_archive.replace(target_archive)
+        return _sha256_file(target_archive), target_archive.stat().st_size
+
+    key = hashlib.sha256(
+        json.dumps(cache_identity, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:24]
+    archives_dir = cache_dir / "archives"
+    locks_dir = cache_dir / "locks"
+    archives_dir.mkdir(parents=True, exist_ok=True)
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    cached_archive = archives_dir / f"{key}.tar.gz"
+    cached_meta = archives_dir / f"{key}.json"
+    lock_path = locks_dir / f"{key}.lock"
+
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+
+    with lock_path.open("a+") as lock_fh:
+        if fcntl is not None:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            if cached_archive.is_file() and cached_meta.is_file():
+                try:
+                    meta = json.loads(cached_meta.read_text(encoding="utf-8"))
+                    digest = str(meta.get("sha256") or "")
+                    size_bytes = int(meta.get("size_bytes") or 0)
+                    if digest and size_bytes > 0 and cached_archive.stat().st_size == size_bytes:
+                        _link_or_copy_file(cached_archive, target_archive)
+                        return digest, size_bytes
+                except (OSError, ValueError):
+                    pass
+
+            tmp_cached = archives_dir / f"{key}.{os.getpid()}.tmp.tar.gz"
+            with tarfile.open(tmp_cached, "w:gz", compresslevel=1) as tar:
+                write_tar(tar)
+            digest = _sha256_file(tmp_cached)
+            size_bytes = tmp_cached.stat().st_size
+            try:
+                os.chmod(tmp_cached, 0o444)
+            except OSError:
+                pass
+            tmp_cached.replace(cached_archive)
+            tmp_meta = archives_dir / f"{key}.{os.getpid()}.tmp.json"
+            tmp_meta.write_text(
+                json.dumps({"sha256": digest, "size_bytes": size_bytes}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            tmp_meta.replace(cached_meta)
+            _link_or_copy_file(cached_archive, target_archive)
+            return digest, size_bytes
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
 def _build_media_core_for_platform(
     data_dir: Path,
     catalog: dict[str, Any],
@@ -676,15 +796,28 @@ def _build_media_core_for_platform(
             "conflicts": [],
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
-        tmp_archive = media_archive.with_suffix(".tar.gz.tmp")
-        with tarfile.open(tmp_archive, "w:gz") as tar:
+        cache_identity = None
+        if plat == host_plat and wheel_fetcher is None and temp_dir is None:
+            cache_identity = {
+                "pack_id": "pack-media-core",
+                "version": media_ver,
+                "platform": plat,
+                "entries": entries,
+                "ffmpeg": _source_file_sig(ffmpeg_bin),
+                "ffprobe": _source_file_sig(ffprobe_bin),
+            }
+
+        def _write_media_tar(tar: tarfile.TarFile) -> None:
             _add_json_to_tar(tar, "manifest.json", manifest)
             _add_file_to_tar(tar, ffmpeg_bin, f"bin/ffmpeg{ext}", executable=True)
             if ffprobe_bin:
                 _add_file_to_tar(tar, ffprobe_bin, f"bin/ffprobe{ext}", executable=True)
-        tmp_archive.replace(media_archive)
-        digest = _sha256_file(media_archive)
-        size_bytes = media_archive.stat().st_size
+
+        digest, size_bytes = _materialize_tar_gz(
+            cache_identity=cache_identity,
+            target_archive=media_archive,
+            write_tar=_write_media_tar,
+        )
         art = {
             "version": media_ver,
             "platform": plat,
@@ -742,14 +875,23 @@ def _build_fonts_cjk(
         "conflicts": [],
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    tmp_archive = fonts_archive.with_suffix(".tar.gz.tmp")
-    with tarfile.open(tmp_archive, "w:gz") as tar:
+    cache_identity = {
+        "pack_id": "pack-fonts-cjk",
+        "version": fonts_ver,
+        "platform": "noarch",
+        "fonts": [[alias, _source_file_sig(fpath)] for alias, fpath in font_files],
+    }
+
+    def _write_fonts_tar(tar: tarfile.TarFile) -> None:
         _add_json_to_tar(tar, "manifest.json", manifest)
         for alias, fpath in font_files:
             _add_file_to_tar(tar, fpath, f"fonts/{alias}", executable=False)
-    tmp_archive.replace(fonts_archive)
-    digest = _sha256_file(fonts_archive)
-    size_bytes = fonts_archive.stat().st_size
+
+    digest, size_bytes = _materialize_tar_gz(
+        cache_identity=cache_identity,
+        target_archive=fonts_archive,
+        write_tar=_write_fonts_tar,
+    )
     art = {
         "version": fonts_ver,
         "platform": "noarch",
@@ -771,6 +913,382 @@ def _build_fonts_cjk(
     }
 
 
+def _find_lanshu_font_node_modules(data_dir: Path) -> Path | None:
+    """Locate managed node_modules containing @fontsource-variable / @fontsource / @chinese-fonts packs."""
+    candidates: list[Path] = [
+        Path(data_dir).resolve() / "video-runtime" / "lanshu" / "node_modules",
+    ]
+    env_rt = str(os.getenv("ACQUISITION_VIDEO_RUNTIME_DIR") or "").strip()
+    if env_rt:
+        candidates.append(Path(env_rt).expanduser().resolve() / "lanshu" / "node_modules")
+    env_ls = str(os.getenv("ACQUISITION_LANSHU_RUNTIME") or "").strip()
+    if env_ls:
+        candidates.append(Path(env_ls).expanduser().resolve() / "node_modules")
+    candidates.append(Path.home() / ".local" / "share" / "acquisition-space" / "lanshu-runtime" / "node_modules")
+    for cand in candidates:
+        if (cand / "@fontsource-variable" / "noto-sans-sc" / "files").is_dir():
+            return cand
+    return None
+
+
+def _build_fonts_web(
+    data_dir: Path,
+    catalog: dict[str, Any],
+    *,
+    force: bool = False,
+) -> tuple[str, dict[str, Any] | str]:
+    """Build cross-platform noarch `pack-fonts-web` archive shared by flat / markmap / lanshu client renders."""
+    root = packs_root(data_dir)
+    pack = catalog["packs"]["pack-fonts-web"]
+    ver = pack["latest_version"]
+    rel = f"pack-fonts-web/{ver}/pack-fonts-web-{ver}-noarch.tar.gz"
+    archive = root / rel
+    existing_art = (pack.get("artifacts") or {}).get("noarch")
+    if not force and existing_art and (archive.is_file() or existing_art.get("cos_object_key")):
+        return "skipped", f"pack-fonts-web@{ver} (noarch)"
+
+    nm = _find_lanshu_font_node_modules(data_dir)
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    tmp_archive = archive.with_suffix(".tar.gz.tmp")
+
+    packed_keys: list[str] = []
+    file_count = 0
+    source_mode = "lanshu_node_modules"
+
+    def _add_bytes(tar: tarfile.TarFile, arcname: str, data: bytes) -> None:
+        info = tarfile.TarInfo(name=arcname)
+        info.size = len(data)
+        info.mode = 0o644
+        tar.addfile(info, io.BytesIO(data))
+
+    if nm is not None:
+        from scripts.lanshu_runtime import FONT_PACKS, SMILEY_PACK
+
+        with tarfile.open(tmp_archive, "w:gz") as tar:
+            for key, pkg_rel in FONT_PACKS.items():
+                src_dir = nm / pkg_rel
+                files_dir = src_dir / "files"
+                index_css = src_dir / "index.css"
+                if not files_dir.is_dir() or not index_css.is_file():
+                    continue
+                css_text = index_css.read_text(encoding="utf-8", errors="ignore")
+                if key == "instrument" and (src_dir / "400-italic.css").is_file():
+                    css_text += "\n" + (src_dir / "400-italic.css").read_text(encoding="utf-8", errors="ignore")
+                # Keep both original family name and Variable-stripped alias for flat/markmap/lanshu parity
+                aliased = css_text.replace(" Variable'", "'").replace(' Variable"', '"')
+                combined_css = css_text if aliased == css_text else (css_text + "\n" + aliased)
+                combined_css = re.sub(r'''url\((["']?)(?:\./)?files/''', rf"url(\1/__fonts__/{key}/files/", combined_css)
+                _add_bytes(tar, f"fonts/{key}/index.css", combined_css.encode("utf-8"))
+                file_count += 1
+                for fpath in sorted(files_dir.iterdir()):
+                    if fpath.is_file() and fpath.suffix.lower() in (".woff2", ".woff", ".ttf", ".otf"):
+                        _add_file_to_tar(tar, fpath, f"fonts/{key}/files/{fpath.name}", executable=False)
+                        file_count += 1
+                packed_keys.append(key)
+
+            smiley_dir = nm / SMILEY_PACK
+            smiley_css_path = smiley_dir / "result.css"
+            if smiley_dir.is_dir() and smiley_css_path.is_file():
+                s_css = smiley_css_path.read_text(encoding="utf-8", errors="ignore")
+                s_css = s_css.replace("Smiley Sans Oblique", "Smiley Sans").replace('local("Smiley Sans"),', "")
+                s_css = re.sub(r'''url\((["']?)(?:\./)?''', r"url(\1/__fonts__/smiley/", s_css)
+                _add_bytes(tar, "fonts/smiley/index.css", s_css.encode("utf-8"))
+                file_count += 1
+                for fpath in sorted(smiley_dir.iterdir()):
+                    if fpath.is_file() and fpath.suffix.lower() in (".woff2", ".woff", ".ttf", ".otf"):
+                        _add_file_to_tar(tar, fpath, f"fonts/smiley/{fpath.name}", executable=False)
+                        file_count += 1
+                packed_keys.append("smiley")
+
+            if not packed_keys:
+                source_mode = "fallback_empty"
+            else:
+                font_catalog = {"source_mode": source_mode, "keys": packed_keys, "file_count": file_count}
+                manifest = {
+                    "pack_id": "pack-fonts-web",
+                    "version": ver,
+                    "platform": "noarch",
+                    "entries": {"catalog": "fonts/catalog.json"},
+                    "font_keys": packed_keys,
+                    "requires": [],
+                    "conflicts": [],
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+                _add_json_to_tar(tar, "fonts/catalog.json", font_catalog)
+                _add_json_to_tar(tar, "manifest.json", manifest)
+
+    if not packed_keys:
+        # Lightweight fallback using host/managed CJK font so tests & bare dev hosts still build a valid pack
+        cjk_fonts = _find_host_cjk_fonts(data_dir)
+        if not cjk_fonts:
+            tmp_archive.unlink(missing_ok=True)
+            return "warning", "当前服务器未检测到 Web 字体包或可用中文字体，暂无法自动生成 pack-fonts-web"
+        source_mode = "host_cjk_fallback"
+        alias, primary_path = cjk_fonts[0]
+        ext = primary_path.suffix.lower()
+        fmt = "opentype" if ext == ".otf" else ("woff2" if ext == ".woff2" else "truetype")
+        css_sans = (
+            f'@font-face {{ font-family: "Noto Sans SC Variable"; font-style: normal; font-weight: 100 900; '
+            f'font-display: block; src: url("/__fonts__/sans/files/{alias}") format("{fmt}"); }}\n'
+            f'@font-face {{ font-family: "Noto Sans SC"; font-style: normal; font-weight: 100 900; '
+            f'font-display: block; src: url("/__fonts__/sans/files/{alias}") format("{fmt}"); }}\n'
+        )
+        css_serif = (
+            f'@font-face {{ font-family: "Noto Serif SC"; font-style: normal; font-weight: 100 900; '
+            f'font-display: block; src: url("/__fonts__/sans/files/{alias}") format("{fmt}"); }}\n'
+        )
+        packed_keys = ["sans", "serif"]
+        with tarfile.open(tmp_archive, "w:gz") as tar:
+            _add_file_to_tar(tar, primary_path, f"fonts/sans/files/{alias}", executable=False)
+            _add_bytes(tar, "fonts/sans/index.css", css_sans.encode("utf-8"))
+            _add_bytes(tar, "fonts/serif/index.css", css_serif.encode("utf-8"))
+            file_count = 3
+            font_catalog = {"source_mode": source_mode, "keys": packed_keys, "file_count": file_count}
+            manifest = {
+                "pack_id": "pack-fonts-web",
+                "version": ver,
+                "platform": "noarch",
+                "entries": {"catalog": "fonts/catalog.json"},
+                "font_keys": packed_keys,
+                "requires": [],
+                "conflicts": [],
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            _add_json_to_tar(tar, "fonts/catalog.json", font_catalog)
+            _add_json_to_tar(tar, "manifest.json", manifest)
+
+    tmp_archive.replace(archive)
+    digest = _sha256_file(archive)
+    size_bytes = archive.stat().st_size
+    art = {
+        "version": ver,
+        "platform": "noarch",
+        "filename": archive.name,
+        "relative_path": rel,
+        "sha256": digest,
+        "size_bytes": size_bytes,
+        "download_path": f"/internal/agents/plugin-packs/pack-fonts-web/{ver}/noarch",
+        "font_keys": packed_keys,
+        "source_mode": source_mode,
+        "file_count": file_count,
+    }
+    pack.setdefault("artifacts", {})["noarch"] = art
+    pack["ready"] = True
+    return "built", {
+        "pack_id": "pack-fonts-web",
+        "version": ver,
+        "platform": "noarch",
+        "size_bytes": size_bytes,
+        "sha256": digest,
+        "font_keys": packed_keys,
+    }
+
+
+def build_markmap_timeline_browser_js() -> str | None:
+    """Wrap upstream `scripts/markmap_upstream/scripts/build_timeline.mjs` into a pure-browser V8 function."""
+    repo_root = Path(__file__).resolve().parents[3]
+    src = repo_root / "scripts" / "markmap_upstream" / "scripts" / "build_timeline.mjs"
+    if not src.is_file():
+        return None
+    raw = src.read_text(encoding="utf-8")
+    start_marker = "const W = 1920, H = 1080, FPS = 30;"
+    end_marker = "fs.writeFileSync(path.join(rootDir, 'video', 'timeline.json')"
+    s_idx = raw.find(start_marker)
+    e_idx = raw.find(end_marker)
+    if s_idx < 0 or e_idx < 0 or e_idx <= s_idx:
+        return None
+    body = raw[s_idx:e_idx].strip()
+    return (
+        "// Auto-wrapped from scripts/markmap_upstream/scripts/build_timeline.mjs for zero-Node client Chrome CDP\n"
+        "window.__buildMarkmapTimeline = function(layout, timing, sb) {\n"
+        + body
+        + "\n  return timeline;\n};\n"
+    )
+
+
+def _build_audio_assets(
+    data_dir: Path,
+    catalog: dict[str, Any],
+    *,
+    force: bool = False,
+) -> tuple[str, dict[str, Any] | str]:
+    """Build cross-platform `pack-audio-assets` (noarch): shared BGM + pure-Python flat SFX renderer."""
+    root = packs_root(data_dir)
+    audio_pack = catalog["packs"]["pack-audio-assets"]
+    audio_ver = audio_pack["latest_version"]
+    audio_rel = f"pack-audio-assets/{audio_ver}/pack-audio-assets-{audio_ver}-noarch.tar.gz"
+    audio_archive = root / audio_rel
+    existing_art = (audio_pack.get("artifacts") or {}).get("noarch")
+    if not force and existing_art and (audio_archive.is_file() or existing_art.get("cos_object_key")):
+        return "skipped", f"pack-audio-assets@{audio_ver} (noarch)"
+
+    repo_root = Path(__file__).resolve().parents[3]
+    bgm_file = repo_root / "scripts" / "flat_upstream" / "bgm" / "relax_science.m4a"
+    sfx_dir = repo_root / "scripts" / "flat_upstream" / "sfx"
+    sfx_renderer = sfx_dir / "render_sfx.py"
+    entries: dict[str, str] = {}
+    asset_files: list[tuple[Path, str]] = []
+    if bgm_file.is_file():
+        entries["flat_bgm"] = "bgm/relax_science.m4a"
+        asset_files.append((bgm_file, "bgm/relax_science.m4a"))
+    if sfx_renderer.is_file():
+        entries["flat_sfx_renderer"] = "sfx/render_sfx.py"
+        asset_files.append((sfx_renderer, "sfx/render_sfx.py"))
+        synth_dir = sfx_dir / "synth"
+        if synth_dir.is_dir():
+            for py_f in sorted(synth_dir.glob("*.py")):
+                asset_files.append((py_f, f"sfx/synth/{py_f.name}"))
+    if not asset_files:
+        return "warning", "未找到平涂矢量共享 BGM 或音效合成脚本，跳过 pack-audio-assets 构建"
+
+    audio_archive.parent.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "pack_id": "pack-audio-assets",
+        "version": audio_ver,
+        "platform": "noarch",
+        "entries": entries,
+        "requires": [],
+        "conflicts": [],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    cache_identity = {
+        "pack_id": "pack-audio-assets",
+        "version": audio_ver,
+        "platform": "noarch",
+        "files": [(rel, _sha256_file(src)) for src, rel in asset_files],
+    }
+
+    def _write_audio_tar(tar: tarfile.TarFile) -> None:
+        _add_json_to_tar(tar, "manifest.json", manifest)
+        for src_p, arc_rel in asset_files:
+            tar.add(str(src_p), arcname=arc_rel)
+
+    digest, size_bytes = _materialize_tar_gz(
+        cache_identity=cache_identity,
+        target_archive=audio_archive,
+        write_tar=_write_audio_tar,
+    )
+    art = {
+        "version": audio_ver,
+        "platform": "noarch",
+        "filename": audio_archive.name,
+        "relative_path": audio_rel,
+        "sha256": digest,
+        "size_bytes": size_bytes,
+        "download_path": f"/internal/agents/plugin-packs/pack-audio-assets/{audio_ver}/noarch",
+    }
+    audio_pack.setdefault("artifacts", {})["noarch"] = art
+    audio_pack["ready"] = True
+    return "built", {
+        "pack_id": "pack-audio-assets",
+        "version": audio_ver,
+        "platform": "noarch",
+        "size_bytes": size_bytes,
+        "sha256": digest,
+    }
+
+
+def _build_asr_local_for_platform(
+    data_dir: Path,
+    catalog: dict[str, Any],
+    plat_key: str,
+    *,
+    force: bool = False,
+) -> tuple[str, dict[str, Any] | str]:
+    """Package host/cached whisper.cpp CLI + GGML quantized model into `pack-asr-local` when available."""
+    root = packs_root(data_dir)
+    asr_pack = catalog["packs"]["pack-asr-local"]
+    asr_ver = asr_pack["latest_version"]
+    asr_rel = f"pack-asr-local/{asr_ver}/pack-asr-local-{asr_ver}-{plat_key}.tar.gz"
+    asr_archive = root / asr_rel
+    existing_art = (asr_pack.get("artifacts") or {}).get(plat_key)
+    if not force and existing_art and (asr_archive.is_file() or existing_art.get("cos_object_key")):
+        return "skipped", f"pack-asr-local@{asr_ver} ({plat_key})"
+
+    if plat_key != current_host_platform_key():
+        return "warning", f"pack-asr-local 暂仅从同平台宿主机打包 ({plat_key})"
+
+    cli_cand: Path | None = None
+    for name in ("whisper-cli", "whisper-cpp", "whisper"):
+        found = shutil.which(name)
+        if found and Path(found).is_file():
+            cli_cand = Path(found).resolve()
+            break
+    if cli_cand is None:
+        return "warning", "宿主机未安装 whisper-cli（whisper.cpp），跳过 pack-asr-local 构建（未安装时端侧自动降级句级插值）"
+
+    model_cand: Path | None = None
+    search_dirs = [
+        Path(data_dir) / "asr-models",
+        Path.home() / ".cache" / "whisper.cpp",
+        Path.home() / ".cache" / "whisper",
+        Path("/opt/homebrew/share/whisper-cpp"),
+        Path("/usr/local/share/whisper-cpp"),
+    ]
+    for sdir in search_dirs:
+        if not sdir.is_dir():
+            continue
+        for pat in ("ggml-small*.bin", "ggml-base*.bin", "ggml-medium*.bin", "ggml-tiny*.bin"):
+            hits = sorted(sdir.glob(pat))
+            if hits:
+                model_cand = hits[0]
+                break
+        if model_cand is not None:
+            break
+    if model_cand is None or not model_cand.is_file():
+        return "warning", "未找到本地 GGML 量化语音模型（ggml-small/base.bin），跳过 pack-asr-local 构建"
+
+    asr_archive.parent.mkdir(parents=True, exist_ok=True)
+    bin_ext = ".exe" if plat_key.startswith("windows") else ""
+    cli_arc = f"bin/whisper-cli{bin_ext}"
+    model_arc = f"models/{model_cand.name}"
+    manifest = {
+        "pack_id": "pack-asr-local",
+        "version": asr_ver,
+        "platform": plat_key,
+        "entries": {"whisper_cli": cli_arc, "model": model_arc},
+        "requires": [],
+        "conflicts": [],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    cache_identity = {
+        "pack_id": "pack-asr-local",
+        "version": asr_ver,
+        "platform": plat_key,
+        "cli_sha": _sha256_file(cli_cand),
+        "model_sha": _sha256_file(model_cand),
+    }
+
+    def _write_asr_tar(tar: tarfile.TarFile) -> None:
+        _add_json_to_tar(tar, "manifest.json", manifest)
+        tar.add(str(cli_cand), arcname=cli_arc)
+        tar.add(str(model_cand), arcname=model_arc)
+
+    digest, size_bytes = _materialize_tar_gz(
+        cache_identity=cache_identity,
+        target_archive=asr_archive,
+        write_tar=_write_asr_tar,
+    )
+    art = {
+        "version": asr_ver,
+        "platform": plat_key,
+        "filename": asr_archive.name,
+        "relative_path": asr_rel,
+        "sha256": digest,
+        "size_bytes": size_bytes,
+        "download_path": f"/internal/agents/plugin-packs/pack-asr-local/{asr_ver}/{plat_key}",
+    }
+    asr_pack.setdefault("artifacts", {})[plat_key] = art
+    asr_pack["ready"] = True
+    return "built", {
+        "pack_id": "pack-asr-local",
+        "version": asr_ver,
+        "platform": plat_key,
+        "size_bytes": size_bytes,
+        "sha256": digest,
+    }
+
+
 def _build_web_render(
     data_dir: Path,
     catalog: dict[str, Any],
@@ -787,13 +1305,22 @@ def _build_web_render(
         return "skipped", f"pack-web-render@{web_ver} (noarch)"
 
     web_archive.parent.mkdir(parents=True, exist_ok=True)
+    repo_root = Path(__file__).resolve().parents[3]
+    mm_tl_js = build_markmap_timeline_browser_js()
+    mm_player_core = repo_root / "scripts" / "markmap_upstream" / "scripts" / "player_core.js"
+    entries: dict[str, str] = {"driver_spec": "driver.json"}
+    if mm_tl_js:
+        entries["markmap_build_timeline_js"] = "markmap/build_timeline_browser.js"
+    if mm_player_core.is_file():
+        entries["markmap_player_core_js"] = "markmap/player_core.js"
+
     manifest = {
         "pack_id": "pack-web-render",
         "version": web_ver,
         "platform": "noarch",
         "min_browser_major": 120,
         "driver": "headless_chrome_cdp",
-        "entries": {"driver_spec": "driver.json"},
+        "entries": entries,
         "requires": ["pack-fonts-cjk"],
         "conflicts": [],
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -811,13 +1338,32 @@ def _build_web_render(
             "--virtual-time-budget=2500",
         ],
     }
-    tmp_archive = web_archive.with_suffix(".tar.gz.tmp")
-    with tarfile.open(tmp_archive, "w:gz") as tar:
+    cache_identity = {
+        "pack_id": "pack-web-render",
+        "version": web_ver,
+        "platform": "noarch",
+        "driver_cfg": driver_cfg,
+        "mm_tl_sha": hashlib.sha256(mm_tl_js.encode("utf-8")).hexdigest() if mm_tl_js else "",
+        "mm_core_sha": _sha256_file(mm_player_core) if mm_player_core.is_file() else "",
+    }
+
+    def _write_web_tar(tar: tarfile.TarFile) -> None:
         _add_json_to_tar(tar, "manifest.json", manifest)
         _add_json_to_tar(tar, "driver.json", driver_cfg)
-    tmp_archive.replace(web_archive)
-    digest = _sha256_file(web_archive)
-    size_bytes = web_archive.stat().st_size
+        if mm_tl_js:
+            raw_tl = mm_tl_js.encode("utf-8")
+            ti = tarfile.TarInfo(name="markmap/build_timeline_browser.js")
+            ti.size = len(raw_tl)
+            ti.mtime = 0
+            tar.addfile(ti, io.BytesIO(raw_tl))
+        if mm_player_core.is_file():
+            tar.add(str(mm_player_core), arcname="markmap/player_core.js")
+
+    digest, size_bytes = _materialize_tar_gz(
+        cache_identity=cache_identity,
+        target_archive=web_archive,
+        write_tar=_write_web_tar,
+    )
     art = {
         "version": web_ver,
         "platform": "noarch",
@@ -1078,8 +1624,14 @@ def ensure_pack_artifact(
             )
         elif pack_id == "pack-fonts-cjk":
             status, _ = _build_fonts_cjk(data_dir, catalog, force=False)
+        elif pack_id == "pack-fonts-web":
+            status, _ = _build_fonts_web(data_dir, catalog, force=False)
+        elif pack_id == "pack-audio-assets":
+            status, _ = _build_audio_assets(data_dir, catalog, force=False)
         elif pack_id == "pack-web-render":
             status, _ = _build_web_render(data_dir, catalog, force=False)
+        elif pack_id == "pack-asr-local":
+            status, _ = _build_asr_local_for_platform(data_dir, catalog, eff_plat, force=False)
         else:
             status = "warning"
 
@@ -1148,6 +1700,24 @@ def bootstrap_host_packs(
     elif st_f == "warning" and isinstance(info_f, str):
         warnings.append(info_f)
 
+    # 2b. pack-fonts-web (noarch, shared by flat/markmap/lanshu client rendering)
+    st_fw, info_fw = _build_fonts_web(data_dir, catalog, force=force)
+    if st_fw == "built" and isinstance(info_fw, dict):
+        built.append(info_fw)
+    elif st_fw == "skipped" and isinstance(info_fw, str):
+        skipped.append(info_fw)
+    elif st_fw == "warning" and isinstance(info_fw, str):
+        warnings.append(info_fw)
+
+    # 2c. pack-audio-assets (noarch, shared BGM + pure-Python SFX renderer for client-side mixing)
+    st_aa, info_aa = _build_audio_assets(data_dir, catalog, force=force)
+    if st_aa == "built" and isinstance(info_aa, dict):
+        built.append(info_aa)
+    elif st_aa == "skipped" and isinstance(info_aa, str):
+        skipped.append(info_aa)
+    elif st_aa == "warning" and isinstance(info_aa, str):
+        warnings.append(info_aa)
+
     # 3. pack-web-render (noarch)
     st_w, info_w = _build_web_render(data_dir, catalog, force=force)
     if st_w == "built" and isinstance(info_w, dict):
@@ -1156,6 +1726,13 @@ def bootstrap_host_packs(
         skipped.append(info_w)
     elif st_w == "warning" and isinstance(info_w, str):
         warnings.append(info_w)
+
+    # 3b. Optional pack-asr-local (whisper.cpp + GGML model on host if present; non-blocking)
+    st_asr, info_asr = _build_asr_local_for_platform(data_dir, catalog, host_plat, force=force)
+    if st_asr == "built" and isinstance(info_asr, dict):
+        built.append(info_asr)
+    elif st_asr == "skipped" and isinstance(info_asr, str):
+        skipped.append(info_asr)
 
     # 4. Optional pre-warm of portable chrome-headless-shell fallback (also built on-demand when bare node runs HTML skill)
     if include_browser_shell:

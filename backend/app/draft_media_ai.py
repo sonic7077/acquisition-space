@@ -70,6 +70,8 @@ class AiCoverGenerateInput(BaseModel):
     ratios: list[CoverRatioLiteral] = Field(default=['portrait', 'landscape'], min_length=1, max_length=4)
     cover_title: str = Field(default='', max_length=120)
     media_type: Literal['video', 'wechat', 'tietu', 'moments'] | None = None
+    scheme: str = Field(default='', max_length=40)
+    variant: str = Field(default='', max_length=50)
 
 
 class AiCoverAttachInput(BaseModel):
@@ -862,7 +864,7 @@ def register(app, get_db, current, audit):
             raise HTTPException(422, '请至少选择生成公众号封面或 1 张正文配图')
         cfg = _image_cfg(db)
         if not _image_gen_ready(cfg):
-            raise HTTPException(409, '请管理员先在「系统设置 → 封面生图」启用并配置生图服务')
+            raise HTTPException(409, '请管理员先在「系统设置 → AI模型 → 封面生图」启用并配置生图服务')
         existing = _latest_wechat_job(db, draft_id, data.version)
         if existing and existing.payload.get('status') in ('queued', 'running'):
             return {'job': _job_view(existing)}
@@ -937,22 +939,27 @@ def register(app, get_db, current, audit):
         media_type = _resolve_cover_media_type(draft.payload or {}, data.media_type)
         cfg = _image_cfg(db)
         if not _image_gen_ready(cfg):
-            raise HTTPException(409, '请管理员先在「系统设置 → 封面生图」启用并配置生图服务')
+            raise HTTPException(409, '请管理员先在「系统设置 → AI模型 → 封面生图」启用并配置生图服务')
         existing = _latest_cover_job(db, draft_id, data.version)
         if existing and existing.payload.get('status') in ('queued', 'running'):
             return {'job': _cover_job_view(existing)}
         generic_title = _resolve_generic_draft_title(db, draft)
         cover_title = (
             data.cover_title.strip()
-            or str(draft.payload.get('cover') or '').strip()
+            or str(draft.payload.get('title') or '').strip()
             or generic_title
-            or str(draft.payload.get('title') or '精彩内容')
+            or str(draft.payload.get('cover') or '').strip()
+            or '精彩内容'
         )
-        video_scheme, video_variant = (
-            _latest_video_scheme_for_draft(db, draft_id, data.version)
-            if media_type == 'video'
-            else ('', '')
-        )
+        if media_type == 'video':
+            req_scheme = (data.scheme or '').strip().lower()
+            req_variant = (data.variant or '').strip().lower()
+            if req_scheme or req_variant:
+                video_scheme, video_variant = req_scheme, req_variant
+            else:
+                video_scheme, video_variant = _latest_video_scheme_for_draft(db, draft_id, data.version)
+        else:
+            video_scheme, video_variant = '', ''
         body = str(draft.payload.get('body') or '')
         if not body.strip():
             raise HTTPException(422, '当前稿件正文为空，无法根据文案生成封面')
@@ -993,7 +1000,7 @@ def register(app, get_db, current, audit):
             payload={**cov_payload, 'media_type': media_type},
         )
         db.add(job)
-        default_cov_title = str(draft.payload.get('cover') or '').strip() or generic_title or str(draft.payload.get('title') or '').strip()
+        default_cov_title = str(draft.payload.get('title') or '').strip() or generic_title or str(draft.payload.get('cover') or '').strip()
         if (data.cover_title.strip() and data.cover_title.strip() != default_cov_title) or existing is not None:
             from .customer_corrections import record_customer_correction
             cov_changes = []
@@ -1307,7 +1314,7 @@ def register(app, get_db, current, audit):
     def social_card_status(draft_id: str, version: int, user=Depends(current), db=Depends(get_db)):
         draft = _require_draft(db, user, draft_id, version=version)
         job = _latest_social_card_job(db, draft_id, version)
-        base_title = str(draft.payload.get('cover') or draft.payload.get('title') or '').strip()
+        base_title = str(draft.payload.get('title') or draft.payload.get('cover') or '').strip()
         return {
             'job': _social_card_job_view(job),
             'default_cover_title': base_title,
@@ -1329,7 +1336,7 @@ def register(app, get_db, current, audit):
 
         palette = data.palette if data.palette in social_cards.PALETTES else 'bone_vermilion'
         title = str(draft.payload.get('title') or '精选内容')
-        cover_title = data.cover_title.strip() or str(draft.payload.get('cover') or title)
+        cover_title = data.cover_title.strip() or str(title or draft.payload.get('cover') or '').strip()
         short_title = data.short_title.strip() or social_cards.shorten_title_for_square(cover_title)
 
         cover_photo: bytes | None = None
@@ -1373,7 +1380,7 @@ def register(app, get_db, current, audit):
             },
         )
         db.add(job)
-        default_card_cov = str(draft.payload.get('cover') or title).strip()
+        default_card_cov = str(title or draft.payload.get('cover') or '').strip()
         if (data.cover_title.strip() and data.cover_title.strip() != default_card_cov) or existing is not None:
             from .customer_corrections import record_customer_correction
             sc_changes = []
