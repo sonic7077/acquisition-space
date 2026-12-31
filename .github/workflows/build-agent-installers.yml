@@ -49,13 +49,16 @@ jobs:
           OUT_DIR="$PWD/artifacts/${{ matrix.os_key }}" bash executor/packaging/build_macos.sh
       - name: Upload ${{ matrix.os_key }} installer to Tencent COS
         continue-on-error: true
-        timeout-minutes: 8
+        timeout-minutes: 10
         env:
           COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
           COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
           COS_BUCKET: ${{ secrets.COS_BUCKET }}
           COS_REGION: ${{ secrets.COS_REGION }}
           COS_ENDPOINT: ${{ secrets.COS_ENDPOINT }}
+          AGENT_COS_BUCKET: ${{ secrets.AGENT_COS_BUCKET }}
+          AGENT_COS_REGION: ${{ secrets.AGENT_COS_REGION }}
+          AGENT_COS_ENDPOINT: ${{ secrets.AGENT_COS_ENDPOINT }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
@@ -72,11 +75,12 @@ jobs:
             --single-file "artifacts/${{ matrix.os_key }}/${{ matrix.filename }}" \
             --object-key "${COS_PREFIX}/${{ matrix.filename }}" \
             --part-size-mb 2 \
-            --part-workers 4 \
+            --part-workers 3 \
             --max-attempts 12 \
-            --connect-timeout 8 \
-            --part-max-time 15 \
-            --speed-time 6
+            --connect-timeout 12 \
+            --part-max-time 35 \
+            --speed-limit 4096 \
+            --speed-time 20
       - uses: actions/upload-artifact@v4
         with:
           name: installer-${{ matrix.os_key }}
@@ -105,7 +109,7 @@ jobs:
           .\executor\packaging\build_windows.ps1
       - name: Upload windows_x64 installer to Tencent COS
         continue-on-error: true
-        timeout-minutes: 8
+        timeout-minutes: 10
         shell: pwsh
         env:
           COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
@@ -113,6 +117,9 @@ jobs:
           COS_BUCKET: ${{ secrets.COS_BUCKET }}
           COS_REGION: ${{ secrets.COS_REGION }}
           COS_ENDPOINT: ${{ secrets.COS_ENDPOINT }}
+          AGENT_COS_BUCKET: ${{ secrets.AGENT_COS_BUCKET }}
+          AGENT_COS_REGION: ${{ secrets.AGENT_COS_REGION }}
+          AGENT_COS_ENDPOINT: ${{ secrets.AGENT_COS_ENDPOINT }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
@@ -129,11 +136,12 @@ jobs:
             --single-file "artifacts\windows_x64\AcquisitionAgent-Windows-x64-Setup.exe" `
             --object-key "$CosPrefix/AcquisitionAgent-Windows-x64-Setup.exe" `
             --part-size-mb 2 `
-            --part-workers 4 `
+            --part-workers 3 `
             --max-attempts 12 `
-            --connect-timeout 8 `
-            --part-max-time 15 `
-            --speed-time 6
+            --connect-timeout 12 `
+            --part-max-time 35 `
+            --speed-limit 4096 `
+            --speed-time 20
       - uses: actions/upload-artifact@v4
         with:
           name: installer-windows_x64
@@ -157,6 +165,8 @@ jobs:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           COS_BUCKET: ${{ secrets.COS_BUCKET }}
           COS_REGION: ${{ secrets.COS_REGION }}
+          AGENT_COS_BUCKET: ${{ secrets.AGENT_COS_BUCKET }}
+          AGENT_COS_REGION: ${{ secrets.AGENT_COS_REGION }}
         run: |
           mkdir -p bundle
           python3 - <<'PY'
@@ -196,8 +206,8 @@ jobs:
           input_tag = (os.environ.get("INPUT_RELEASE_TAG") or "").strip()
           is_test = (input_tag == "agent-installers-test") or (not input_tag and ref_name == "test")
           cos_prefix = "workshop-test-agent-installers" if is_test else "workshop-agent-installers"
-          cos_bucket = (os.environ.get("COS_BUCKET") or "").strip() or "huokekongjian-lite-1303033034"
-          cos_region = (os.environ.get("COS_REGION") or "").strip() or "ap-beijing"
+          cos_bucket = (os.environ.get("AGENT_COS_BUCKET") or os.environ.get("COS_BUCKET") or "").strip() or "huokekongjian-lite-1303033034"
+          cos_region = (os.environ.get("AGENT_COS_REGION") or os.environ.get("COS_REGION") or "").strip() or "ap-beijing"
 
           merged = {
               "version": "3.1.0",
@@ -241,13 +251,16 @@ jobs:
           retention-days: 90
           path: bundle/*
       - name: Upload installers and manifest to Tencent COS
-        timeout-minutes: 12
+        timeout-minutes: 15
         env:
           COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
           COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
           COS_BUCKET: ${{ secrets.COS_BUCKET }}
           COS_REGION: ${{ secrets.COS_REGION }}
           COS_ENDPOINT: ${{ secrets.COS_ENDPOINT }}
+          AGENT_COS_BUCKET: ${{ secrets.AGENT_COS_BUCKET }}
+          AGENT_COS_REGION: ${{ secrets.AGENT_COS_REGION }}
+          AGENT_COS_ENDPOINT: ${{ secrets.AGENT_COS_ENDPOINT }}
         run: |
           if [ -z "${COS_SECRET_ID}" ] || [ -z "${COS_SECRET_KEY}" ]; then
             echo "::warning::COS_SECRET_ID / COS_SECRET_KEY not configured; skipping Tencent COS upload."
@@ -257,13 +270,14 @@ jobs:
             --bundle-dir bundle \
             --manifest bundle/manifest.json \
             --verify-existing-binaries \
-            --file-workers 3 \
-            --part-workers 4 \
+            --file-workers 2 \
+            --part-workers 2 \
             --part-size-mb 2 \
             --max-attempts 12 \
-            --connect-timeout 8 \
-            --part-max-time 15 \
-            --speed-time 6 \
+            --connect-timeout 12 \
+            --part-max-time 35 \
+            --speed-limit 4096 \
+            --speed-time 20 \
             --cleanup-stale-uploads-hours 1
       - name: Publish installers to rolling GitHub Release
         continue-on-error: true

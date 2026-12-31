@@ -181,36 +181,65 @@ class MinimalCosClient:
         return data if isinstance(data, dict) else None
 
 
-def resolve_cos_client(cos_env_file: Path | None) -> MinimalCosClient:
+def resolve_cos_client(
+    cos_env_file: Path | None,
+    *,
+    bucket_override: str = "",
+    region_override: str = "",
+    endpoint_override: str = "",
+) -> MinimalCosClient:
     env_map: dict[str, str] = dict(os.environ)
     if cos_env_file and cos_env_file.is_file():
         env_map.update(parse_env_or_systemd_file(cos_env_file))
+    dedicated_bucket = (
+        bucket_override
+        or env_map.get("AGENT_COS_BUCKET")
+        or env_map.get("ACQ_AGENT_COS_BUCKET")
+        or ""
+    ).strip()
     bucket = (
-        env_map.get("WORKSHOP_OSS_BUCKET")
+        dedicated_bucket
+        or env_map.get("WORKSHOP_OSS_BUCKET")
         or env_map.get("ACQ_COS_BUCKET")
         or env_map.get("COS_BUCKET")
         or DEFAULT_BUCKET
     ).strip()
     region = (
-        env_map.get("WORKSHOP_OSS_REGION")
+        region_override
+        or env_map.get("AGENT_COS_REGION")
+        or env_map.get("ACQ_AGENT_COS_REGION")
+        or env_map.get("WORKSHOP_OSS_REGION")
         or env_map.get("ACQ_COS_REGION")
         or env_map.get("COS_REGION")
         or DEFAULT_REGION
     ).strip()
     endpoint = (
-        env_map.get("WORKSHOP_OSS_ENDPOINT")
-        or env_map.get("ACQ_COS_ENDPOINT")
-        or env_map.get("COS_ENDPOINT")
-        or ""
+        endpoint_override
+        or env_map.get("AGENT_COS_ENDPOINT")
+        or env_map.get("ACQ_AGENT_COS_ENDPOINT")
+        or (
+            ""
+            if dedicated_bucket
+            else (
+                env_map.get("WORKSHOP_OSS_ENDPOINT")
+                or env_map.get("ACQ_COS_ENDPOINT")
+                or env_map.get("COS_ENDPOINT")
+                or ""
+            )
+        )
     ).strip()
     secret_id = (
-        env_map.get("WORKSHOP_OSS_ACCESS_KEY")
+        env_map.get("AGENT_COS_SECRET_ID")
+        or env_map.get("ACQ_AGENT_COS_SECRET_ID")
+        or env_map.get("WORKSHOP_OSS_ACCESS_KEY")
         or env_map.get("ACQ_COS_SECRET_ID")
         or env_map.get("COS_SECRET_ID")
         or ""
     ).strip()
     secret_key = (
-        env_map.get("WORKSHOP_OSS_SECRET_KEY")
+        env_map.get("AGENT_COS_SECRET_KEY")
+        or env_map.get("ACQ_AGENT_COS_SECRET_KEY")
+        or env_map.get("WORKSHOP_OSS_SECRET_KEY")
         or env_map.get("ACQ_COS_SECRET_KEY")
         or env_map.get("COS_SECRET_KEY")
         or ""
@@ -452,6 +481,8 @@ def write_server_cos_manifests(
         "updated_at": now_iso,
         "source_hash": str(manifest.get("source_hash") or ""),
         "source_commit": str(manifest.get("source_commit") or ""),
+        "cos_bucket": str(manifest.get("cos_bucket") or ""),
+        "cos_region": str(manifest.get("cos_region") or ""),
         "cos_prefix": str(manifest.get("cos_prefix") or ""),
         "installers": cos_items,
     }
@@ -614,6 +645,9 @@ def run_agent_sync(
     workflow_file: str = DEFAULT_WORKFLOW_FILE,
     release_tag: str = "",
     cos_env_file: Path | None = None,
+    cos_bucket: str = "",
+    cos_region: str = "",
+    cos_endpoint: str = "",
     github_token_file: Path | None = None,
     admin_auth_file: Path | None = None,
     server_url: str = "http://127.0.0.1:8787",
@@ -629,7 +663,20 @@ def run_agent_sync(
     source_hash = compute_source_hash(repo_dir, commit)
     log(f"Resolved commit={commit[:12]} branch={branch} source_hash={source_hash} cos_prefix={cos_prefix}")
 
-    cos = resolve_cos_client(cos_env_file)
+    cos = (
+        resolve_cos_client(
+            cos_env_file,
+            bucket_override=cos_bucket,
+            region_override=cos_region,
+            endpoint_override=cos_endpoint,
+        )
+        if (cos_bucket or cos_region or cos_endpoint)
+        else resolve_cos_client(cos_env_file)
+    )
+    resolved_bucket = str(getattr(cos, "bucket", "") or cos_bucket or "")
+    resolved_region = str(getattr(cos, "region", "") or cos_region or "")
+    if resolved_bucket:
+        log(f"Target Agent COS bucket={resolved_bucket} region={resolved_region or DEFAULT_REGION}")
     manifest = None if force_build else verify_cos_manifest(cos, cos_prefix=cos_prefix, expected_source_hash=source_hash)
     actions_run_id = None
     if manifest is not None:
@@ -659,6 +706,8 @@ def run_agent_sync(
                 f"仍未找到匹配的 source_hash={source_hash} 或三端安装包对象；请检查 GitHub Secrets (COS_SECRET_ID/COS_SECRET_KEY)。"
             )
 
+    if resolved_bucket and not manifest.get("cos_bucket"):
+        manifest = {**manifest, "cos_bucket": resolved_bucket, "cos_region": resolved_region or DEFAULT_REGION}
     write_res = write_server_cos_manifests(data_dir, manifest, owner=owner, prune_local_binaries=True)
     log(
         f"Updated server COS manifests ({', '.join(write_res['platforms'])}), "
@@ -693,6 +742,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--branch", default="test")
     parser.add_argument("--repo-dir", required=True)
     parser.add_argument("--cos-prefix", default="workshop-test-agent-installers")
+    parser.add_argument("--cos-bucket", default="", help="Optional dedicated COS bucket for Agent installers (overrides COS_BUCKET in cos-env-file).")
+    parser.add_argument("--cos-region", default="", help="Optional dedicated COS region for Agent installers.")
+    parser.add_argument("--cos-endpoint", default="", help="Optional dedicated COS endpoint for Agent installers.")
     parser.add_argument("--data-dir", default="/data/acquisition-space")
     parser.add_argument("--gh-repo", default=DEFAULT_GH_REPO)
     parser.add_argument("--workflow-file", default=DEFAULT_WORKFLOW_FILE)
@@ -753,6 +805,9 @@ def main(argv: list[str] | None = None) -> int:
             workflow_file=args.workflow_file.strip(),
             release_tag=args.release_tag.strip(),
             cos_env_file=Path(args.cos_env_file) if args.cos_env_file else None,
+            cos_bucket=args.cos_bucket.strip(),
+            cos_region=args.cos_region.strip(),
+            cos_endpoint=args.cos_endpoint.strip(),
             github_token_file=Path(args.github_token_file) if args.github_token_file else None,
             admin_auth_file=Path(args.admin_auth_file) if args.admin_auth_file else None,
             server_url=args.server_url.strip(),

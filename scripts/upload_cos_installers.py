@@ -40,13 +40,13 @@ DEFAULT_REGION = "ap-beijing"
 DEFAULT_PREFIX = "workshop-agent-installers"
 DEFAULT_PART_SIZE_BYTES = 2 * 1024 * 1024  # 2 MiB (COS minimum non-final part is 1 MiB)
 DEFAULT_MAX_ATTEMPTS = 12
-DEFAULT_CONNECT_TIMEOUT = 8
-DEFAULT_PART_MAX_TIME = 15
-DEFAULT_SIMPLE_MAX_TIME = 25
-DEFAULT_SPEED_LIMIT = 32768
-DEFAULT_SPEED_TIME = 6
-DEFAULT_PART_WORKERS = 4
-DEFAULT_FILE_WORKERS = 3
+DEFAULT_CONNECT_TIMEOUT = 12
+DEFAULT_PART_MAX_TIME = 35
+DEFAULT_SIMPLE_MAX_TIME = 45
+DEFAULT_SPEED_LIMIT = 4096
+DEFAULT_SPEED_TIME = 20
+DEFAULT_PART_WORKERS = 3
+DEFAULT_FILE_WORKERS = 2
 
 
 def _resolve_curl_binary() -> str:
@@ -263,8 +263,8 @@ class CosMultipartUploader:
         self.connect_timeout = max(1, int(connect_timeout))
         self.part_max_time = max(5, int(part_max_time))
         self.simple_max_time = max(5, int(simple_max_time))
-        self.speed_limit = max(1, int(speed_limit))
-        self.speed_time = max(1, int(speed_time))
+        self.speed_limit = max(0, int(speed_limit))
+        self.speed_time = max(0, int(speed_time))
         self.part_workers = max(1, int(part_workers))
         self.backoff_base = max(0.0, float(backoff_base))
         self.backoff_cap = max(self.backoff_base, float(backoff_cap))
@@ -353,7 +353,7 @@ class CosMultipartUploader:
             "--max-time",
             str(max_time),
         ]
-        if use_speed_guard:
+        if use_speed_guard and self.speed_limit > 0 and self.speed_time > 0:
             cmd.extend(["--speed-limit", str(self.speed_limit), "--speed-time", str(self.speed_time)])
         if head_only:
             cmd.append("-I")
@@ -964,16 +964,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    secret_id = (os.environ.get("COS_SECRET_ID") or "").strip()
-    secret_key = (os.environ.get("COS_SECRET_KEY") or "").strip()
+    secret_id = (os.environ.get("AGENT_COS_SECRET_ID") or os.environ.get("COS_SECRET_ID") or "").strip()
+    secret_key = (os.environ.get("AGENT_COS_SECRET_KEY") or os.environ.get("COS_SECRET_KEY") or "").strip()
     if not secret_id or not secret_key:
         print("::warning::COS_SECRET_ID / COS_SECRET_KEY not configured; skipping Tencent COS upload.", flush=True)
         return 0
 
     part_size = max(1024 * 1024, int(args.part_size_mb * 1024 * 1024))
-    bucket = (os.environ.get("COS_BUCKET") or "").strip()
-    region = (os.environ.get("COS_REGION") or "").strip()
-    endpoint = (os.environ.get("COS_ENDPOINT") or "").strip()
+    bucket = (os.environ.get("AGENT_COS_BUCKET") or os.environ.get("COS_BUCKET") or "").strip()
+    region = (os.environ.get("AGENT_COS_REGION") or os.environ.get("COS_REGION") or "").strip()
+    endpoint = (os.environ.get("AGENT_COS_ENDPOINT") or os.environ.get("COS_ENDPOINT") or "").strip()
 
     if args.single_file:
         if not args.object_key:

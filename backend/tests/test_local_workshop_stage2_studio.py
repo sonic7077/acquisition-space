@@ -118,7 +118,79 @@ def test_studio_blocks_dangerous_shell_skill_upload(tmp_path: Path):
         assert ref.status_code == 422
 
 
-def test_stage2_all_13_legacy_skills_copy_audit_refactor_verify_tag_publish(tmp_path: Path):
+def test_stage2_all_13_legacy_skills_copy_audit_refactor_verify_tag_publish(tmp_path: Path, monkeypatch):
+    import json
+    import math
+    import struct
+    import wave
+
+    from backend.app import minimax_voice, pixel_media, video_director
+    from backend.app.integrations import minimax_tts
+    from scripts import lanshu_runtime
+
+    def _synth(work: Path, spec: dict, *_args):
+        with wave.open(str(work / "narration.wav"), "wb") as wf:
+            wf.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            wf.writeframes(b"".join(struct.pack("<h", int(1000 * math.sin(i / 8))) for i in range(64000)))
+        lines = [ln.strip() for ln in str(spec.get("body") or "").splitlines() if ln.strip()] or [
+            str(spec.get("title") or "内容拆解")
+        ]
+        step = 4.0 / len(lines)
+        caps = [[round(i * step, 2), round((i + 1) * step, 2), ln] for i, ln in enumerate(lines)]
+        (work / "captions.json").write_text(json.dumps(caps, ensure_ascii=False), encoding="utf-8")
+
+    def _direct(*_, user_payload, **kwargs):
+        data = json.loads(user_payload)
+        raw_caps = data.get("captions") or [
+            {"start": 0.0, "end": 4.0, "text": data.get("body") or data.get("title") or "要点"}
+        ]
+        beats = []
+        for c in raw_caps:
+            if isinstance(c, dict):
+                start, end, text = float(c["start"]), float(c["end"]), str(c["text"])
+            else:
+                start, end, text = float(c[0]), float(c[1]), str(c[2])
+            beats.append(
+                {
+                    "start": start,
+                    "end": end,
+                    "text": text,
+                    "headline": text[:18],
+                    "layout": "hero",
+                }
+            )
+        return json.dumps(
+            {
+                "brief": {"question": data.get("title") or "核心问题", "point": "保障搭配", "thread": "重疾与医疗"},
+                "beats": beats,
+            },
+            ensure_ascii=False,
+        )
+
+    for mod in (pixel_media, video_director):
+        monkeypatch.setattr(mod, "llm_director_ready", lambda app: True)
+    monkeypatch.setattr(minimax_voice, "resolve_job_minimax_config", lambda *_: {})
+    monkeypatch.setattr(minimax_tts, "minimax_ready", lambda *_: True)
+    monkeypatch.setattr(pixel_media, "generate_minimax_narration", _synth)
+    monkeypatch.setattr(video_director, "_call_director_llm", _direct)
+
+    if lanshu_runtime.runtime_settings() is None:
+        fake_rt = tmp_path / "_lanshu_runtime"
+        gsap_file = fake_rt / "node_modules" / "gsap" / "dist" / "gsap.min.js"
+        gsap_file.parent.mkdir(parents=True, exist_ok=True)
+        gsap_file.write_text(
+            "window.gsap={timeline(){let cur=0,dur=0;const cbs=[];const tl={"
+            "to(_t,v){if(v&&typeof v.duration==='number')dur=Math.max(dur,v.duration);"
+            "if(v&&typeof v.onUpdate==='function')cbs.push(v.onUpdate);return tl;},"
+            "duration(){return dur;},"
+            "time(t){if(!arguments.length)return cur;cur=Number(t)||0;for(const f of cbs)f();return tl;},"
+            "pause(){return tl;}};return tl;}};\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(pixel_media, "lanshu_runtime_ready", lambda: True)
+        monkeypatch.setattr(lanshu_runtime, "runtime_settings", lambda: (fake_rt, ["node"], Path("chromium")))
+
+    monkeypatch.setenv("ACQUISITION_AUTO_DEMOS", "0")
     app = create_app(tmp_path / "data")
     admin_id, _ = _seed_platform_cases(app)
 

@@ -25,7 +25,7 @@ import urllib.request
 from urllib.parse import urlparse
 import zipfile
 
-from .demo_storage import get_workshop_cos_client, workshop_cos_prefix
+from .demo_storage import get_agent_installer_cos_client, get_workshop_cos_client, workshop_cos_prefix
 from ..operations.agent_installer import CURRENT_AGENT_VERSION, GUI_INSTALLER_SPECS, find_local_gui_installer
 
 LOG = logging.getLogger("acquisition.local_workshop.packs")
@@ -1832,6 +1832,54 @@ def _find_workshop_agent_installer_file(data_dir: Path, os_key: str) -> Path | N
     return None
 
 
+def _read_saved_agent_cos_bucket_and_region(data_dir: Path) -> tuple[str, str]:
+    root = Path(data_dir).resolve() / "agent-installers"
+    for fname in ("workshop_cos_manifest.json", "manifest.json"):
+        p = root / fname
+        if not p.is_file():
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(doc, dict):
+            b = str(doc.get("cos_bucket") or "").strip()
+            r = str(doc.get("cos_region") or "").strip()
+            if b:
+                return b, r
+    return "", ""
+
+
+def _resolve_agent_installer_cos_client(
+    data_dir: Path,
+    *,
+    bucket_override: str = "",
+    region_override: str = "",
+) -> Any:
+    base_cos = get_workshop_cos_client(data_dir)
+    saved_bucket, saved_region = _read_saved_agent_cos_bucket_and_region(data_dir)
+    target_bucket = (
+        str(bucket_override or "").strip()
+        or saved_bucket
+        or str(os.getenv("AGENT_COS_BUCKET") or os.getenv("ACQ_AGENT_COS_BUCKET") or "").strip()
+    )
+    target_region = (
+        str(region_override or "").strip()
+        or saved_region
+        or str(os.getenv("AGENT_COS_REGION") or os.getenv("ACQ_AGENT_COS_REGION") or "").strip()
+    )
+    base_bucket = str(getattr(base_cos, "bucket", "") or "").strip()
+    if target_bucket and (base_cos is None or (base_bucket and target_bucket != base_bucket)):
+        dedicated = get_agent_installer_cos_client(
+            data_dir,
+            bucket_override=target_bucket,
+            region_override=target_region,
+        )
+        if dedicated is not None:
+            return dedicated
+    return base_cos
+
+
 def resolve_cos_agent_installer_redirect(
     data_dir: Path,
     os_key: str,
@@ -1839,7 +1887,7 @@ def resolve_cos_agent_installer_redirect(
     local_file: Path | None = None,
 ) -> str | None:
     """Return COS presigned GET URL for an agent GUI installer when COS is active and matches the latest local file."""
-    cos = get_workshop_cos_client(data_dir)
+    cos = _resolve_agent_installer_cos_client(data_dir)
     spec = GUI_INSTALLER_SPECS.get(os_key)
     if cos is None or not spec:
         return None
@@ -1901,7 +1949,7 @@ def sync_agent_installers_manifest_from_cos(
     verify_objects: bool = True,
 ) -> dict[str, Any]:
     """Pull only the tiny manifest.json from COS and HEAD-verify installers without downloading binaries to server disk."""
-    cos = get_workshop_cos_client(data_dir)
+    cos = _resolve_agent_installer_cos_client(data_dir)
     if cos is None:
         return {"ok": False, "cos_enabled": False, "error": "COS 未配置，无法从 COS 同步安装包清单"}
 
@@ -1988,6 +2036,8 @@ def sync_agent_installers_manifest_from_cos(
         "updated_at": now_iso,
         "source_hash": remote_hash,
         "source_commit": str(manifest.get("source_commit") or ""),
+        "cos_bucket": str(manifest.get("cos_bucket") or getattr(cos, "bucket", "") or ""),
+        "cos_region": str(manifest.get("cos_region") or getattr(cos, "region", "") or ""),
         "cos_prefix": prefix,
         "installers": cos_items,
     }
@@ -2011,7 +2061,7 @@ def sync_agent_installers_manifest_from_cos(
 
 def sync_agent_installers_to_cos(data_dir: Path, *, force: bool = False) -> dict[str, Any]:
     """Sync fused Agent installers to COS (`workshop-agent-installers/`) for both new and legacy download routes."""
-    cos = get_workshop_cos_client(data_dir)
+    cos = _resolve_agent_installer_cos_client(data_dir)
     meta_path = _agent_installer_cos_meta_path(data_dir)
     saved: dict[str, Any] = {}
     if meta_path.is_file():
@@ -2098,6 +2148,7 @@ def sync_agent_installers_to_cos(data_dir: Path, *, force: bool = False) -> dict
 def get_workshop_downloads_catalog(data_dir: Path) -> dict[str, Any]:
     """Return Agent installer & Plugin pack download catalog with COS direct URLs."""
     cos = get_workshop_cos_client(data_dir)
+    inst_cos = _resolve_agent_installer_cos_client(data_dir)
     meta_path = _agent_installer_cos_meta_path(data_dir)
     saved_inst: dict[str, Any] = {}
     if meta_path.is_file():
@@ -2112,25 +2163,26 @@ def get_workshop_downloads_catalog(data_dir: Path) -> dict[str, Any]:
         meta = dict(saved_inst.get(os_key) or {})
         local_file = _find_workshop_agent_installer_file(data_dir, os_key)
         cos_key = str(meta.get("cos_object_key") or "")
-        if cos is not None and not cos_key:
+        if inst_cos is not None and not cos_key:
             probe_key = f"{_cos_installer_prefix()}/{fname}"
-            head = cos.head_object(probe_key)
+            head = inst_cos.head_object(probe_key)
             if head:
                 cos_key = probe_key
                 meta["size_bytes"] = head.get("size_bytes")
-        available = bool((cos is not None and cos_key) or local_file is not None)
-        storage_mode = "oss" if (cos is not None and cos_key) else ("local_server" if local_file is not None else "unavailable")
+        available = bool((inst_cos is not None and cos_key) or local_file is not None)
+        storage_mode = "oss" if (inst_cos is not None and cos_key) else ("local_server" if local_file is not None else "unavailable")
         installers[os_key] = {
             "os_key": os_key,
             "filename": fname,
             "version": str(meta.get("version") or CURRENT_AGENT_VERSION),
             "available": available,
             "storage_mode": storage_mode,
+            "cos_bucket": str(getattr(inst_cos, "bucket", "") or "") if storage_mode == "oss" else "",
             "cos_object_key": cos_key if storage_mode == "oss" else "",
             "size_bytes": meta.get("size_bytes") or (local_file.stat().st_size if local_file else None),
             "sha256": meta.get("sha256") or "",
             "download_url": f"/api/admin/local-workshop/downloads/agent?os={os_key}" if available else "",
-            "direct_cos_url": cos.presign_get_url(cos_key, expires_in=3600, attachment_filename=fname) if (cos is not None and cos_key) else "",
+            "direct_cos_url": inst_cos.presign_get_url(cos_key, expires_in=3600, attachment_filename=fname) if (inst_cos is not None and cos_key) else "",
         }
 
     pack_cat = load_pack_catalog(data_dir)

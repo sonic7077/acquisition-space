@@ -762,6 +762,7 @@ def test_cos_concurrent_multipart_uploads_race_free_sorted_merge_and_manifest_la
     import hashlib
     import threading
     import time as _real_time
+    real_sleep = _real_time.sleep
     from urllib.parse import parse_qs, urlparse
     import xml.etree.ElementTree as ET
 
@@ -839,7 +840,7 @@ def test_cos_concurrent_multipart_uploads_race_free_sorted_merge_and_manifest_la
                     part_attempts[(key, pnum)] = attempt
                 try:
                     # Delay earlier parts slightly so higher part numbers finish first (forces out-of-order completion).
-                    _real_time.sleep(0.04 if pnum <= 2 else 0.01)
+                    real_sleep(0.04 if pnum <= 2 else 0.01)
                     if pnum == 3 and attempt <= 2:
                         self.send_response(503)
                         self.end_headers()
@@ -1138,11 +1139,133 @@ def test_build_agent_installers_workflow_yaml_valid_and_configured_for_parallel_
     assert set(jobs.keys()) >= {"build-macos", "build-windows", "merge-manifest"}
     assert "--single-file" in raw
     assert "--verify-existing-binaries" in raw
-    assert "--part-workers 4" in raw
-    assert "--connect-timeout 8" in raw
-    assert "--part-max-time 15" in raw
-    assert "--speed-time 6" in raw
+    assert "--part-workers 3" in raw
+    assert "--file-workers 2" in raw
+    assert "--part-workers 2" in raw
+    assert "--connect-timeout 12" in raw
+    assert "--part-max-time 35" in raw
+    assert "--speed-limit 4096" in raw
+    assert "--speed-time 20" in raw
     assert "--max-attempts 12" in raw
     assert "COS_ENDPOINT" in raw
+    assert "AGENT_COS_BUCKET" in raw
+    assert "AGENT_COS_ENDPOINT" in raw
+
+
+def test_agent_installer_dedicated_cos_bucket_redirects_to_standard_regional_endpoint_without_affecting_browser_bucket(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("COS_BUCKET", "huokekongjian-lite-1303033034")
+    monkeypatch.setenv("COS_REGION", "ap-beijing")
+    monkeypatch.setenv("COS_SECRET_ID", "AKID_DEMO")
+    monkeypatch.setenv("COS_SECRET_KEY", "SK_DEMO")
+    monkeypatch.delenv("WORKSHOP_OSS_BUCKET", raising=False)
+    monkeypatch.delenv("AGENT_COS_BUCKET", raising=False)
+
+    inst_dir = tmp_path / "agent-installers"
+    inst_dir.mkdir(parents=True)
+    (inst_dir / "workshop_cos_manifest.json").write_text(
+        json.dumps({
+            "updated_at": "2026-12-31T14:00:00+00:00",
+            "source_hash": "abcd1234ef567890",
+            "cos_bucket": "huoke-workshop-1303033034",
+            "cos_region": "ap-beijing",
+            "cos_prefix": "workshop-agent-installers",
+            "installers": {
+                "macos_arm64": {
+                    "os_key": "macos_arm64",
+                    "filename": "AcquisitionAgent-macOS-arm64.pkg",
+                    "version": "3.9.0",
+                    "size_bytes": 16362811,
+                    "sha256": "a" * 64,
+                    "cos_object_key": "workshop-agent-installers/AcquisitionAgent-macOS-arm64.pkg",
+                    "storage_mode": "oss",
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    # Default workshop/browser upload COS client stays on huokekongjian-lite untouched.
+    base_cos = packs.get_workshop_cos_client(tmp_path)
+    assert base_cos is not None
+    assert base_cos.bucket == "huokekongjian-lite-1303033034"
+
+    # Agent installer 302 redirect uses the dedicated bucket's standard regional download endpoint (no accelerate fee).
+    redir = packs.resolve_cos_agent_installer_redirect(tmp_path, "macos_arm64", local_file=None)
+    assert redir is not None
+    assert redir.startswith("https://huoke-workshop-1303033034.cos.ap-beijing.myqcloud.com/workshop-agent-installers/AcquisitionAgent-macOS-arm64.pkg?")
+    assert ".cos.accelerate." not in redir
+
+    cat = packs.get_workshop_downloads_catalog(tmp_path)
+    arm_meta = cat["installers"]["macos_arm64"]
+    assert arm_meta["cos_bucket"] == "huoke-workshop-1303033034"
+    assert arm_meta["direct_cos_url"].startswith("https://huoke-workshop-1303033034.cos.ap-beijing.myqcloud.com/")
+
+
+def test_jenkins_agent_sync_dedicated_cos_bucket_override_and_manifest_persistence(tmp_path: Path) -> None:
+    env_file = tmp_path / "cos.env"
+    env_file.write_text(
+        "COS_SECRET_ID=AKID_PROD\nCOS_SECRET_KEY=SK_PROD\n"
+        "COS_BUCKET=huokekongjian-lite-1303033034\nCOS_REGION=ap-beijing\n"
+        "COS_ENDPOINT=https://huokekongjian-lite-1303033034.cos.ap-beijing.myqcloud.com\n",
+        encoding="utf-8",
+    )
+    cos = jenkins_agent_sync.resolve_cos_client(env_file, bucket_override="huoke-workshop-1303033034")
+    assert cos.bucket == "huoke-workshop-1303033034"
+    assert cos.host == "huoke-workshop-1303033034.cos.ap-beijing.myqcloud.com"
+
+    jenkins_agent_sync.write_server_cos_manifests(
+        tmp_path / "data",
+        {
+            "version": "3.9.0",
+            "source_hash": "1234567890abcdef",
+            "source_commit": "f" * 40,
+            "cos_bucket": "huoke-workshop-1303033034",
+            "cos_region": "ap-beijing",
+            "cos_prefix": "workshop-agent-installers",
+            "installers": {
+                "macos_arm64": {
+                    "filename": "AcquisitionAgent-macOS-arm64.pkg",
+                    "size_bytes": 123,
+                    "sha256": "1" * 64,
+                    "cos_object_key": "workshop-agent-installers/AcquisitionAgent-macOS-arm64.pkg",
+                }
+            },
+        },
+        owner="",
+    )
+    saved_meta = json.loads((tmp_path / "data" / "agent-installers" / "workshop_cos_manifest.json").read_text(encoding="utf-8"))
+    assert saved_meta["cos_bucket"] == "huoke-workshop-1303033034"
+    assert saved_meta["cos_region"] == "ap-beijing"
+
+
+def test_cos_uploader_disables_speed_guard_when_zero(tmp_path: Path) -> None:
+    captured_cmds: list[list[str]] = []
+
+    class _FakeCompleted:
+        returncode = 0
+        stdout = "200 102400"
+        stderr = ""
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> _FakeCompleted:
+        captured_cmds.append(cmd)
+        return _FakeCompleted()
+
+    uploader = upload_cos_installers.CosMultipartUploader(
+        bucket="demo-bucket",
+        region="ap-beijing",
+        secret_id="AKID",
+        secret_key="SK",
+        speed_limit=0,
+        speed_time=0,
+    )
+    with patch.object(upload_cos_installers.subprocess, "run", side_effect=_fake_run):
+        uploader._run_curl(method="PUT", url="https://example.invalid/obj", use_speed_guard=True, tmp_dir=tmp_path)
+
+    assert captured_cmds
+    assert "--speed-limit" not in captured_cmds[0]
+    assert "--speed-time" not in captured_cmds[0]
 
 

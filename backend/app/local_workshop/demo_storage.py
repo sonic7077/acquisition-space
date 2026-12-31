@@ -1259,6 +1259,87 @@ def get_workshop_cos_client(
     return None
 
 
+def get_agent_installer_cos_client(
+    data_dir: Path | None = None,
+    *,
+    bucket_override: str = "",
+    region_override: str = "",
+    signing_secret: str | None = None,
+) -> S3CompatibleOssDemoStorage | PlatformOssDemoStorageAdapter | None:
+    """Return COS client dedicated to Agent installers, supporting a separate bucket from browser uploads.
+
+    Uses standard regional COS endpoint (`https://{bucket}.cos.{region}.myqcloud.com`) for downloads so
+    end-user 302 redirects never incur Global Accelerate download charges.
+    """
+    mode = str(os.getenv("WORKSHOP_DEMO_STORAGE") or "").strip().lower()
+    if mode == "local_server":
+        return None
+    sec = signing_secret or str(
+        os.getenv("WORKSHOP_DEMO_SIGN_SECRET")
+        or (hashlib.sha256(str(Path(data_dir).resolve()).encode()).hexdigest() if data_dir else "")
+    )
+    cfg = _resolve_cos_env()
+    target_bucket = (
+        str(bucket_override or "").strip()
+        or str(os.getenv("AGENT_COS_BUCKET") or os.getenv("ACQ_AGENT_COS_BUCKET") or "").strip()
+    )
+    target_region = (
+        str(region_override or "").strip()
+        or str(os.getenv("AGENT_COS_REGION") or os.getenv("ACQ_AGENT_COS_REGION") or "").strip()
+    )
+    if not target_bucket:
+        return get_workshop_cos_client(data_dir, signing_secret=signing_secret)
+
+    base_bucket = str((cfg or {}).get("bucket") or "").strip()
+    base_region = str((cfg or {}).get("region") or "").strip()
+    if cfg and target_bucket == base_bucket and (not target_region or target_region == base_region):
+        return S3CompatibleOssDemoStorage(signing_secret=sec, **cfg)
+
+    ak = str(
+        os.getenv("AGENT_COS_SECRET_ID")
+        or os.getenv("ACQ_AGENT_COS_SECRET_ID")
+        or (cfg or {}).get("access_key")
+        or ""
+    ).strip()
+    sk = str(
+        os.getenv("AGENT_COS_SECRET_KEY")
+        or os.getenv("ACQ_AGENT_COS_SECRET_KEY")
+        or (cfg or {}).get("secret_key")
+        or ""
+    ).strip()
+    if (not ak or not sk) and _PLATFORM_STORAGE_MANAGER is not None:
+        try:
+            active_oss = _PLATFORM_STORAGE_MANAGER.active_client()
+            if active_oss is not None:
+                p_cfg = active_oss.config
+                ak = ak or str(getattr(p_cfg, "access_key_id", "") or "").strip()
+                sk = sk or str(getattr(p_cfg, "access_key_secret", "") or "").strip()
+                base_region = base_region or str(getattr(p_cfg, "resolved_region", "") or "").strip()
+        except Exception as exc:
+            LOG.warning("Fallback to platform SettingsPage OSS credentials failed: %s", exc)
+
+    if not (ak and sk):
+        return get_workshop_cos_client(data_dir, signing_secret=signing_secret)
+
+    resolved_region = target_region or base_region or "ap-beijing"
+    download_endpoint = str(
+        os.getenv("AGENT_COS_DOWNLOAD_ENDPOINT") or os.getenv("ACQ_AGENT_COS_DOWNLOAD_ENDPOINT") or ""
+    ).strip() or f"https://{target_bucket}.cos.{resolved_region}.myqcloud.com"
+    namespace = resolve_workshop_cos_namespace()
+    return S3CompatibleOssDemoStorage(
+        signing_secret=sec,
+        endpoint=download_endpoint,
+        bucket=target_bucket,
+        region=resolved_region,
+        access_key=ak,
+        secret_key=sk,
+        prefix=workshop_cos_prefix("agent-installers", namespace=namespace),
+        namespace=namespace,
+        cdn_domain="",
+        browser_direct_upload=False,
+    )
+
+
 def get_demo_storage(
     data_dir: Path, *, signing_secret: str | None = None
 ) -> LocalDiskDemoStorage | S3CompatibleOssDemoStorage | PlatformOssDemoStorageAdapter:
