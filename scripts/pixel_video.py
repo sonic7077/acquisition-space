@@ -1706,7 +1706,7 @@ def render(manifest_path: Path, skill_dir: Path):
     palette = {'warm': 2, 'cool': 1}.get(options.get('tone'), {'arcade': 0, 'console': 1, 'quest': 2}.get(variant, 0))
     captions = read_caption_rows(directory / 'captions.json', duration)
     story = prepare_storyboard(directory, spec, pixel_v5=landscape)
-    if landscape:
+    if landscape and not spec.get('strict_ai_director'):
         story = preflight_pixel_storyboard(
             story, captions, duration, variant=variant, title=title, body=body, prompt=spec.get('prompt', ''),
         )

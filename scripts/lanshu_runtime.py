@@ -553,6 +553,8 @@ def prepare_project(manifest, root):
                                 ("ACQUISITION_PERSONA", persona)):
             stream.write(f"window.{var_name} = {json.dumps(value, allow_nan=False)};\n")
     custom_beats = work / "custom_beats.js"
+    if spec.get("quality") == "refined" and not custom_beats.is_file():
+        raise RuntimeError("蓝书精修缺少专属动效脚本")
     if custom_beats.is_file():
         shutil.copyfile(custom_beats, project / "beats.js")
         beats_source = "ai_custom_beats"
@@ -947,18 +949,6 @@ def render_lanshu(manifest):
     try:
         has_custom = (manifest.parent / "custom_beats.js").is_file()
         ok, check_reason = _run_hf_check_detailed(cli, project, env, allow_advisory_visual=not has_custom, style=style)
-        if not ok and has_custom:
-            # Auto-fallback from LLM-authored custom_beats.js to upgraded rich performed_beats.js
-            shutil.copyfile(SOURCES / "performed_beats.js", project / "beats.js")
-            meta_path = manifest.parent / "lanshu-render.json"
-            if meta_path.is_file():
-                try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                    meta["beats_source"] = "performed_beats_fallback"
-                    meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-                except (OSError, ValueError):
-                    pass
-            ok, check_reason = _run_hf_check_detailed(cli, project, env, allow_advisory_visual=True, style=style)
         if not ok:
             detail = f"（{check_reason}）" if check_reason else ""
             raise RuntimeError(f"蓝书工程未通过 HyperFrames 检查{detail}")

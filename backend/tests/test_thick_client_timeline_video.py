@@ -345,7 +345,37 @@ def test_cdp_render_timeline_video_demo_tier_smoke_if_browser_available(tmp_path
     assert res["metrics"]["fps"] == 12
 
 
-def test_normal_workshop_page_flow_flat_demo_and_zero_ai_final(tmp_path: Path):
+@pytest.fixture
+def workshop_providers(monkeypatch):
+    """Controlled provider responses, real storyboard validation, packaging and browser render."""
+    from backend.app import pixel_media, minimax_voice, video_director
+    from backend.app.integrations import minimax_tts
+    import math
+    import struct
+
+    def synth(work, spec, *_args):
+        with wave.open(str(work / "narration.wav"), "wb") as wf:
+            wf.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            wf.writeframes(b"".join(struct.pack("<h", int(1000 * math.sin(i / 8))) for i in range(64000)))
+        (work / "captions.json").write_text(json.dumps([[0, 4, spec["body"]]]))
+
+    def direct(*_, user_payload, **kwargs):
+        body = json.loads(user_payload)["body"]
+        return json.dumps({"acts": [{"from": 0, "to": 4, "stage": "process_map", "props": {
+            "mode": "steps", "title": "要点", "items": [
+                {"label": k, "anchor": k} for k in ("第一", "第二", "第三")
+            ],
+        }}]}) if "第三" in body else None
+
+    for mod in (pixel_media, video_director):
+        monkeypatch.setattr(mod, "llm_director_ready", lambda app: True)
+    monkeypatch.setattr(minimax_voice, "resolve_job_minimax_config", lambda *_: {})
+    monkeypatch.setattr(minimax_tts, "minimax_ready", lambda *_: True)
+    monkeypatch.setattr(pixel_media, "generate_minimax_narration", synth)
+    monkeypatch.setattr(video_director, "_call_director_llm", direct)
+
+
+def test_normal_workshop_page_flow_flat_demo_and_zero_ai_final(tmp_path: Path, workshop_providers):
     """End-to-end normal Local Workshop page flow: POST /api/admin/local-workshop/jobs (demo) -> VcatAgentRunner -> render-final (0-AI)."""
     from executor import vcat_agent
     from backend.app.db import ExecutorNode, User, now
@@ -448,9 +478,16 @@ def test_normal_workshop_page_flow_flat_demo_and_zero_ai_final(tmp_path: Path):
         assert (f_params["width"], f_params["height"], f_params["fps"]) == (1920, 1080, 30)
         assert "max_duration_sec" not in f_params
         assert len(final_job["master_media_refs"]) == 2
+        bundle_path = app.state.data_dir / "pixel-media" / demo_job["job_id"] / demo_job["master_media_refs"][0]["filename"]
+        bundle_path.write_bytes(b"changed")
+        invalid = client.post(
+            f"/api/admin/local-workshop/jobs/{demo_job['job_id']}/render-final",
+            json={"platform_preset": "channels_landscape_1080p", "node_id": node_id},
+        )
+        assert invalid.status_code == 409
 
 
-def test_skill_studio_refactor_and_unified_media_tree_flow(tmp_path: Path):
+def test_skill_studio_refactor_and_unified_media_tree_flow(tmp_path: Path, workshop_providers):
     """End-to-end real user flow: Skill Studio import/refactor/publish -> Assets Unified Media Studio (Demo -> 0-AI Final)."""
     from executor import vcat_agent
     from backend.app.db import ExecutorNode, Record, User, now
@@ -586,6 +623,13 @@ def test_skill_studio_refactor_and_unified_media_tree_flow(tmp_path: Path):
         assert exp_item["render_spec"]["width"] == 1920
         assert exp_item["render_spec"]["height"] == 1080
         assert exp_item["render_spec"]["fps"] == 30
+        for archive in (app.state.data_dir / "pixel-media").glob("*/timeline-bundle.tar.gz"):
+            archive.unlink()
+        invalid = client.post(
+            f"/api/media-studio/nodes/{node_data['node_id']}/export-finals",
+            json={"preset_ids": ["channels_landscape_1080p"], "force": True},
+        )
+        assert invalid.status_code == 409 and "小样" in invalid.text
 
 
 def test_video_multi_timestamp_comments_parsing_and_refine():

@@ -1872,6 +1872,7 @@ def enrich_storyboard(
     duration: float | None = None,
     prompt: str = '',
     pixel_v5: bool = False,
+    preserve_direction: bool = False,
 ) -> dict:
     """Normalize LLM-directed storyboard into exact validated structure matching real audio duration."""
     captions_max = max((float(row[1]) for row in captions), default=3.0) if captions else 3.0
@@ -1925,7 +1926,7 @@ def enrich_storyboard(
             item['cue_at'] = item['start']
         else:
             item['cue_at'] = round(max(item['start'], min(max(item['start'], item['end'] - 0.01), float(cue_at))), 3)
-    if not pixel_v5:
+    if not pixel_v5 and not preserve_direction:
         enriched = _unify_paragraph_and_step_groups(enriched, title, body, rows=captions)
     enriched = _sync_steps_to_captions(enriched, captions)
 
@@ -1957,7 +1958,8 @@ def enrich_storyboard(
         'chapters': chapters,
         'recap_points': recap_points,
     }
-    return apply_director_directives(storyboard, prompt, title=title) if prompt else storyboard
+    # Style preferences were already provided to the director. Never rotate layouts after validation.
+    return apply_director_directives(storyboard, prompt, title=title) if prompt and not preserve_direction else storyboard
 
 
 def srt_time(seconds):
@@ -1965,6 +1967,36 @@ def srt_time(seconds):
     minutes, seconds = divmod(seconds, 60)
     hours, minutes = divmod(minutes, 60)
     return f'{hours:02}:{minutes:02}:{seconds:02},{millis:03}'
+
+
+def validate_directed_timing(rows, duration, *, flat=False, max_span=16.0):
+    """Reject partial model output before any normalization could stretch it to fill the audio."""
+    start, end = ('from', 'to') if flat else ('start', 'end')
+    if not isinstance(rows, list) or not rows:
+        raise ValueError('AI 分镜为空')
+    prev = 0.0
+    for idx, row in enumerate(rows, 1):
+        if not isinstance(row, dict) or not all(
+            type(row.get(k)) in (int, float) and math.isfinite(row[k]) for k in (start, end)
+        ):
+            raise ValueError(f'第 {idx} 镜缺少有效起止时间')
+        a, b = row[start], row[end]
+        if (abs(a - prev) > 0.65 or a < 0 or b <= max(a, prev) or b - a > max_span
+                or (idx > 1 and a <= rows[idx - 2][start])):
+            raise ValueError(f'第 {idx} 镜时间不连续、重叠或过长（{a:g}–{b:g} 秒）')
+        if not flat and (not isinstance(row.get('layout'), str) or row.get('layout') not in VALID_LAYOUTS or
+                         not all(isinstance(row.get(k), str) and row[k].strip() for k in ('headline', 'text'))):
+            raise ValueError(f'第 {idx} 镜缺少有效画面、标题或原句')
+        prev = b
+    if abs(prev - duration) > 0.65:
+        raise ValueError(f'分镜仅覆盖到 {prev:g} 秒，音频时长 {duration:g} 秒，请重新编排')
+
+
+def require_directed_storyboard(plan, duration, quality='ai'):
+    source = 'ai_refined_storyboard' if quality == 'refined' else 'ai_storyboard'
+    if not isinstance(plan, dict) or plan.get('source') != source:
+        raise ValueError('缺少当前质量对应的 AI 分镜，已停止生成')
+    validate_directed_timing(plan.get('beats'), duration)
 
 
 def prepare_storyboard(directory: Path, payload: dict, *, pixel_v5: bool = False):
@@ -1982,6 +2014,13 @@ def prepare_storyboard(directory: Path, payload: dict, *, pixel_v5: bool = False
     prompt = str(payload.get('prompt') or '')
     existing_path = directory / 'storyboard.json'
     storyboard = None
+    if payload.get('strict_ai_director'):
+        if not existing_path.is_file():
+            raise ValueError('缺少 AI 分镜文件')
+        storyboard = json.loads(existing_path.read_text(encoding='utf-8'))
+        require_directed_storyboard(storyboard, duration, payload.get('quality'))
+        write_subtitles(directory, duration, rows)
+        return storyboard
     if existing_path.is_file():
         try:
             existing = json.loads(existing_path.read_text(encoding='utf-8'))

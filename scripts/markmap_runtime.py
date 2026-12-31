@@ -2658,6 +2658,7 @@ def prepare_markmap_stage(
     body: str,
     captions: list,
     use_whisper: bool | None = None,
+    allow_rule_fallback: bool = True,
 ) -> tuple[dict, dict, str]:
     """Run timing (with Whisper alignment) + @markmap/cli + measure.mjs so AI Director can author storyboard.json."""
     settings = runtime_settings()
@@ -2699,6 +2700,8 @@ def prepare_markmap_stage(
         outline_md = sanitize_outline_md(outline_file.read_text(encoding="utf-8"), fallback_title=title or "")
         outline_source = "ai_markmap_outline"
     else:
+        if not allow_rule_fallback:
+            raise RuntimeError("缺少有效思维导图大纲")
         outline_md = build_default_outline(title or "", body or "", captions)
         outline_source = "rule_markmap_outline"
     (proj / "outline.md").write_text(outline_md, encoding="utf-8")
@@ -2722,7 +2725,7 @@ def prepare_markmap_stage(
 
     meas_res = subprocess.run([*node_cli, "measure.mjs"], cwd=tools_dir, env=env, capture_output=True, text=True, timeout=90)
     if meas_res.returncode != 0 or not (video_dir / "layout.json").is_file():
-        if outline_source == "ai_markmap_outline":
+        if allow_rule_fallback and outline_source == "ai_markmap_outline":
             outline_md = build_default_outline(title or "", body or "", captions)
             outline_source = "rule_markmap_outline_fallback"
             (proj / "outline.md").write_text(outline_md, encoding="utf-8")
@@ -2737,6 +2740,14 @@ def prepare_markmap_stage(
         encoding="utf-8",
     )
     return layout, timing, outline_source
+
+
+def valid_preview_report(qa):
+    return (isinstance(qa, dict) and qa.get("pre_render_qa_done") is True
+            and type(qa.get("timeline_warnings")) is int and qa["timeline_warnings"] == 0
+            and isinstance(qa.get("preview_frames"), list) and bool(qa["preview_frames"])
+            and (qa.get("vlm_qa_used") is False or
+                 (qa.get("vlm_qa_used") is True and qa.get("vlm_qa_passed") is True)))
 
 
 def render_markmap(manifest_path: Path, *, progress_cb=None) -> dict:
@@ -2795,7 +2806,7 @@ def render_markmap(manifest_path: Path, *, progress_cb=None) -> dict:
                 stage_meta = json.loads((video_dir / "stage_meta.json").read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 stage_meta = {}
-        outline_source = str(stage_meta.get("outline_source") or "ai_markmap_outline")
+        outline_source = str(stage_meta.get("outline_source") or "unknown")
     else:
         _emit(10)
         layout, timing, outline_source = prepare_markmap_stage(
@@ -2803,6 +2814,7 @@ def render_markmap(manifest_path: Path, *, progress_cb=None) -> dict:
             title=spec.get("title") or "",
             body=spec.get("body") or "",
             captions=captions,
+            allow_rule_fallback=not spec.get("strict_ai_director"),
         )
         _emit(22)
 
@@ -2838,6 +2850,12 @@ def render_markmap(manifest_path: Path, *, progress_cb=None) -> dict:
         except (OSError, ValueError):
             pre_qa_report = {}
 
+    if not allow_rule_fallback:
+        if not ai_plan or outline_source != "ai_markmap_outline":
+            raise RuntimeError("思维导图缺少有效 AI 分镜或大纲")
+        if not valid_preview_report(pre_qa_report):
+            raise RuntimeError("思维导图预览或视觉审片未通过")
+
     # Reuse already QA-verified timeline + player from pixel_media pre-render VLM QA stage if intact!
     reused_player = (
         reused_stage
@@ -2846,6 +2864,8 @@ def render_markmap(manifest_path: Path, *, progress_cb=None) -> dict:
         and (video_dir / "player.html").is_file()
         and (video_dir / "storyboard.json").is_file()
     )
+    if not allow_rule_fallback and not reused_player:
+        raise RuntimeError("导图审片后的工程文件缺失，请重新编排")
     if reused_player:
         storyboard = json.loads((video_dir / "storyboard.json").read_text(encoding="utf-8"))
         timeline = json.loads((video_dir / "timeline.json").read_text(encoding="utf-8"))

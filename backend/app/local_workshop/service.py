@@ -835,6 +835,7 @@ def create_hybrid_workshop_job(
         if not (eff_text or "").strip():
             raise HTTPException(422, "请先输入口播文案或正文作为矢量/信息图视频生成入参")
         from .render_profiles import DEMO_PROFILE_SPEC
+        from ..pixel_media import RenderError
         from .timeline_bundler import build_timeline_dispatch_payload, prepare_workshop_timeline_inputs
 
         ck = str(skill.get("compiler_kind") or "")
@@ -869,19 +870,8 @@ def create_hybrid_workshop_job(
                 audio_source_path=audio_src_path,
                 node_info=node_info,
             )
-        except RuntimeError as tl_exc:
-            if tl_scheme == "lanshu" and "GSAP" in str(tl_exc):
-                from .studio import compile_lanshu_html_video_plan
-
-                plan = compile_lanshu_html_video_plan(
-                    job_id=job_id,
-                    skill_id=skill_id,
-                    title=eff_title,
-                    source_text=eff_text,
-                    options={**(merged_options or {}), "render_tier": eff_render_tier},
-                )
-            else:
-                raise
+        except (RenderError, RuntimeError, ValueError) as tl_exc:
+            raise HTTPException(422, str(tl_exc)[:240]) from None
         if bundle_info is not None:
             max_demo_dur: float | None = None
             if eff_render_tier == "demo" and (merged_options or {}).get("max_duration_sec"):
@@ -1034,6 +1024,7 @@ def create_hybrid_workshop_job(
         "render_tier": str((plan.get("render_spec") or {}).get("render_tier") or eff_render_tier),
         "render_spec": plan.get("render_spec") or {},
         "master_plan": plan,
+        "directed_timeline": str(plan.get("skill_id") or "").startswith("workshop-timeline-video-"),
         "master_media_refs": media_refs,
         "primary_modality": infer_plan_primary_modality(plan),
         "zero_ai_retarget": False,
@@ -1431,6 +1422,20 @@ def render_final_from_job(
     if not isinstance(master_plan, dict) or not master_plan.get("steps"):
         raise HTTPException(409, "该历史任务缺少可复用的母版执行计划，请重新生成一次后再导出正片")
 
+    if any(step.get("op") == "render.timeline_video" for step in master_plan["steps"]):
+        from .timeline_bundler import _sha256_file
+        if src.get("directed_timeline") is not True or src.get("status") != "succeeded":
+            raise HTTPException(409, "缺少已通过的导演小样，请先重新生成并确认预览")
+        refs = src.get("master_media_refs") or []
+        source_work = Path(app.state.data_dir) / "pixel-media" / (src.get("parent_demo_job_id") or job_id)
+        try:
+            intact = len(refs) == 2 and all(
+                _sha256_file(source_work / Path(ref["filename"]).name) == ref["sha256"] for ref in refs
+            )
+        except (OSError, KeyError, TypeError):
+            intact = False
+        if not intact:
+            raise HTTPException(409, "小样工程或配音已丢失或变化，请重新生成小样")
     eff_node_id = str(node_id or src.get("node_id") or "").strip()
     node = db.get(ExecutorNode, eff_node_id) if eff_node_id else None
     if not node or node.status == "revoked":
@@ -1555,6 +1560,7 @@ def render_final_from_job(
         "render_tier": "final",
         "render_spec": final_spec,
         "master_plan": retargeted_plan,
+        "directed_timeline": src.get("directed_timeline") is True,
         "master_media_refs": media_refs,
         "primary_modality": modality,
         "zero_ai_retarget": True,

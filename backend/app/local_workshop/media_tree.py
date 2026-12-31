@@ -628,16 +628,21 @@ def _prepare_media_tree_timeline_plan(
 
     bundle_info: dict[str, Any] | None = None
     bundle_job_id = job_id
+    if tier == "final" and not isinstance(existing_timeline_bundle, dict):
+        raise HTTPException(409, "未找到小样工程，请先生成并确认小样")
     if isinstance(existing_timeline_bundle, dict) and not rebuild_storyboard:
+        if existing_timeline_bundle.get("directed") is not True or existing_timeline_bundle.get("engine") != scheme:
+            raise HTTPException(409, "旧版小样无法确认分镜来源，请先按当前文案重新生成小样")
         b_arch = Path(str(existing_timeline_bundle.get("bundle_archive") or ""))
         b_aud = Path(str(existing_timeline_bundle.get("audio_file") or ""))
-        if b_arch.is_file() and b_aud.is_file():
-            bundle_info = {
-                **existing_timeline_bundle,
-                "bundle_archive": b_arch,
-                "audio_file": b_aud,
-            }
-            bundle_job_id = str(existing_timeline_bundle.get("bundle_job_id") or job_id)
+        if not b_arch.is_file() or not b_aud.is_file():
+            raise HTTPException(409, "小样动画工程或配音已丢失，请重新生成小样")
+        bundle_info = {
+            **existing_timeline_bundle,
+            "bundle_archive": b_arch,
+            "audio_file": b_aud,
+        }
+        bundle_job_id = str(existing_timeline_bundle.get("bundle_job_id") or job_id)
 
     if bundle_info is None:
         tl_work = Path(app.state.data_dir) / "pixel-media" / job_id
@@ -698,7 +703,13 @@ def _prepare_media_tree_timeline_plan(
     step_params["fps"] = int(render_spec.get("fps") or (12 if tier == "demo" else 30))
     plan["render_spec"] = copy.deepcopy(render_spec)
 
+    digests = {ref["filename"]: ref["sha256"] for ref in dispatch["media_refs"]}
+    if isinstance(existing_timeline_bundle, dict) and not rebuild_storyboard:
+        if digests != existing_timeline_bundle.get("digests"):
+            raise HTTPException(409, "小样动画工程或配音已变化，请重新预览后导出")
     saved_bundle = {
+        "directed": True,
+        "digests": digests,
         "engine": str(bundle_info["engine"]),
         "entry_html": str(bundle_info.get("entry_html") or "index.html"),
         "bundle_archive": str(bundle_info["bundle_archive"]),
@@ -2274,6 +2285,8 @@ def register_media_tree_routes(app, get_db, current, audit):
             )
             export_media_refs: list[dict[str, Any]] = []
             if tl_scheme:
+                if p.get("demo_status") != "succeeded":
+                    raise HTTPException(409, "请等待视频小样生成成功后再导出正片")
                 node_info_hint = serialize_workshop_node(best_agent) if best_agent is not None else {}
                 plan, export_media_refs, _ = _prepare_media_tree_timeline_plan(
                     app,

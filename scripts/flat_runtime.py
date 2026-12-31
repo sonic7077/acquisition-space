@@ -24,6 +24,7 @@ if __package__:
     )
     from .markmap_runtime import runtime_settings as markmap_runtime_settings
     from .video_schemes import render_options
+    from .video_story import validate_directed_timing
 else:
     from lanshu_runtime import (
         find_tool,
@@ -32,6 +33,7 @@ else:
     )
     from markmap_runtime import runtime_settings as markmap_runtime_settings
     from video_schemes import render_options
+    from video_story import validate_directed_timing
 
 LOG = logging.getLogger(__name__)
 
@@ -244,7 +246,7 @@ def group_caption_sentences(captions: list[list], duration: float, *, max_blocks
                 "idx": len(blocks) + 1,
                 "from": round(cur_from, 2),
                 "to": round(cur_to, 2),
-                "text": " ".join(cur_texts)[:72],
+                "text": " ".join(cur_texts),
             })
             cur_from, cur_to, cur_texts = s, e, [txt]
         else:
@@ -255,7 +257,7 @@ def group_caption_sentences(captions: list[list], duration: float, *, max_blocks
         "idx": len(blocks) + 1,
         "from": round(cur_from, 2),
         "to": round(cur_to, 2),
-        "text": " ".join(cur_texts)[:72],
+        "text": " ".join(cur_texts),
     })
     # If still more than max_blocks, merge adjacent shortest pairs while preserving full timeline coverage
     while len(blocks) > max_blocks:
@@ -264,7 +266,7 @@ def group_caption_sentences(captions: list[list], duration: float, *, max_blocks
             "idx": 0,
             "from": blocks[best_i]["from"],
             "to": blocks[best_i + 1]["to"],
-            "text": (blocks[best_i]["text"] + " " + blocks[best_i + 1]["text"])[:90],
+            "text": blocks[best_i]["text"] + " " + blocks[best_i + 1]["text"],
         }
         blocks[best_i : best_i + 2] = [merged]
     for i, b in enumerate(blocks, 1):
@@ -594,6 +596,13 @@ def _expand_act_to_shots(
             "rot": -3 if act_idx % 2 == 0 else 3,
         })
 
+    if stage in ("process_map", "object_scene"):
+        # Keep every node in frame and let the spoken anchors drive the motion.
+        shot = {"from": t_from, "to": t_to, "sceneAt": t_from, "stage": stage,
+                "props": props, "cam": {"cx": 960, "cy": 540, "k": 1.0},
+                "trans": "cut", "tab": f"镜 {shot_no + 1:02d}", "pot": clean_pot, "overlays": []}
+        return [shot], [{"t": t_from + item["at"], "action": "click"} for item in props["items"]], shot_no + 1
+
     if g_span >= 4.4:
         mid = round(t_from + g_span * 0.52, 3)
         shot_no += 1
@@ -740,6 +749,106 @@ def build_default_flat_plan(
     }
 
 
+_DIRECTED_FIELDS = {
+    "service_window": "sign screen_top screen_big screen_sub screen_wait banner doc_text stamp guide",
+    "night_desk": "calc_num paper_title paper_expr paper_result",
+    "notice_board": "board_title ok_title ok_sub no_title no_sub",
+    "lecture_hall": "banner screen_title opt1 opt2 note podium_label",
+    "money_table": "table_title",
+    "process_map": "title mode",
+    "object_scene": "title",
+}
+
+
+_VECTOR_PATH = re.compile(r"M(?:\s*\d{1,3}[\s,]+\d{1,3}\s*)(?:(?:[ML]\s*\d{1,3}[\s,]+\d{1,3}|Q\s*\d{1,3}(?:[\s,]+\d{1,3}){3}|Z)\s*)+")
+
+
+def _check_objects(props):
+    items = props.get("items")
+    if not isinstance(items, list) or not 2 <= len(items) <= 4:
+        raise ValueError("实物动画需要2至4个有原文依据的物件")
+    for item in items:
+        if (not isinstance(item, dict) or item.get("motion") not in ("rise", "slide", "swing", "pulse")
+                or not all(isinstance(item.get(k), str) and item[k].strip() for k in ("label", "anchor"))
+                or len(item["label"]) > 10):
+            raise ValueError("实物动画缺少短标签、原文锚点或受支持的动作")
+        layers = item.get("layers")
+        if not isinstance(layers, list) or not 2 <= len(layers) <= 12:
+            raise ValueError("每个物件需2至12层几何图形")
+        for layer in layers:
+            if (not isinstance(layer, list) or len(layer) != 2
+                    or layer[0] not in ("ink", "teal", "gold", "coral", "white", "sky")
+                    or not isinstance(layer[1], str) or len(layer[1]) > 350
+                    or not _VECTOR_PATH.fullmatch(layer[1])
+                    or any(int(n) > 100 for n in re.findall(r"\d+", layer[1]))):
+                raise ValueError("实物图形只允许指定色名以及0至100整数坐标的绝对路径 M、L、Q、Z，每对坐标前都要写命令")
+
+
+def _check_scene(stage, props):
+    if not isinstance(stage, str) or stage not in _DIRECTED_FIELDS or not isinstance(props, dict):
+        raise ValueError("平涂分镜缺少有效舞台或道具")
+    for key in _DIRECTED_FIELDS[stage].split():
+        if not isinstance(props.get(key), str) or not props[key].strip():
+            raise ValueError(f"平涂场景 {stage} 缺少 {key}")
+    if stage == "object_scene":
+        _check_objects(props)
+    if stage == "notice_board":
+        chips = props.get("chips")
+        if not isinstance(chips, list) or len(chips) != 3 or not all(isinstance(x, str) and x.strip() for x in chips) or len(set(chips)) != 3:
+            raise ValueError("正误对比需要三个不同的提示词")
+    if stage == "money_table":
+        piles = props.get("piles")
+        if not isinstance(piles, list) or len(piles) != 3 or not all(
+            isinstance(x, dict) and isinstance(x.get("label"), str) and x["label"].strip()
+            and isinstance(x.get("amount"), str) and x["amount"].strip() and type(x.get("count")) is int
+            and 1 <= x["count"] <= 5 for x in piles
+        ) or len({x["label"] for x in piles}) != 3:
+            raise ValueError("金额分配缺少三组有效数据")
+    if stage == "process_map":
+        mode, items = props["mode"], props.get("items")
+        if (mode not in ("timeline", "cause", "steps", "compare") or not isinstance(items, list)
+                or not 2 <= len(items) <= (2 if mode == "compare" else 4)
+                or not all(isinstance(x, dict) and isinstance(x.get("label"), str)
+                           and 0 < len(x["label"].strip()) <= 10 and isinstance(x.get("anchor"), str) and x["anchor"].strip() for x in items)):
+            raise ValueError("动态关系图需要有效的模式、短标签和原文锚点")
+
+
+def _sync_process(props, captions, start, end):
+    # Anchor by original characters. For a single long subtitle, interpolate inside its own interval.
+    chars, times = [], []
+    for a, b, line in captions:
+        line = re.sub(r"\s+", "", line)
+        for i, ch in enumerate(line):
+            t = a + (b - a) * i / len(line)
+            if start <= t < end:
+                chars.append(ch)
+                times.append(t)
+    speech = "".join(chars)
+    items, cursor = [], 0
+    for item in props["items"]:
+        anchor = re.sub(r"\s+", "", str(item["anchor"]))
+        pos = speech.find(anchor, cursor)
+        if not anchor or pos < 0:
+            raise ValueError("动态关系图的锚点与当前字幕或口播顺序不符")
+        cursor = pos + len(anchor)
+        items.append({**item, "at": round(times[pos] - start, 3)})
+    return {**props, "items": items}
+
+
+def require_flat_plan(plan, duration):
+    if not isinstance(plan, dict) or plan.get("source") != "ai_flat_storyboard":
+        raise ValueError("平涂缺少有效 AI 分镜，已停止生成")
+    validate_directed_timing(plan.get("shots"), duration, flat=True)
+    for shot in plan["shots"]:
+        _check_scene(shot.get("stage"), shot.get("props"))
+        if shot["stage"] in ("process_map", "object_scene") and not all(
+            isinstance(item.get("at"), (int, float)) and 0 <= item["at"] < shot["to"] - shot["from"]
+            for item in shot["props"]["items"]
+        ):
+            raise ValueError("动态关系图缺少有效时间锚点")
+    return plan
+
+
 def sanitize_flat_plan(
     raw: dict | None,
     *,
@@ -748,18 +857,25 @@ def sanitize_flat_plan(
     captions: list[list],
     duration: float,
     owner_persona: dict | None = None,
+    strict: bool = False,
 ) -> dict:
-    """Validate and normalize an AI-directed flat plan (new compact `acts[]` or legacy `shots[]`) across [0, duration]."""
-    fallback = build_default_flat_plan(title, body, captions, duration, owner_persona=owner_persona)
-    if not isinstance(raw, dict):
-        return fallback
+    """Compile AI acts once. A production renderer must consume the exact directed plan."""
     dur = max(2.0, float(duration))
-    norm_caps = fallback["subtitles"]
+    if strict:
+        validate_directed_timing((raw or {}).get("acts"), dur, flat=True)
+        norm_caps = [[float(a), float(b), str(line)] for a, b, line, *_ in captions if b > a and str(line).strip()]
+        if not norm_caps:
+            raise ValueError("平涂分镜缺少口播时间轴")
+    else:
+        fallback = build_default_flat_plan(title, body, captions, duration, owner_persona=owner_persona)
+        if not isinstance(raw, dict):
+            return fallback
+        norm_caps = fallback["subtitles"]
 
     # Path A: New semantic Act-based AI director output (`acts[]`)
-    if isinstance(raw.get("acts"), list) and len(raw["acts"]) >= 2:
+    if isinstance(raw.get("acts"), list) and len(raw["acts"]) >= (1 if strict else 2):
         raw_acts = [a for a in raw["acts"] if isinstance(a, dict)]
-        if len(raw_acts) < 2:
+        if not strict and len(raw_acts) < 2:
             return fallback
         shots: list[dict] = []
         actions: list[dict] = []
@@ -772,7 +888,9 @@ def sanitize_flat_plan(
 
         for i, act in enumerate(raw_acts):
             t_from = prev_end
-            if i == n - 1:
+            if strict and i != n - 1:
+                t_to = round(act["to"], 3)
+            elif i == n - 1:
                 t_to = round(dur, 3)
             else:
                 raw_to = act.get("to")
@@ -780,6 +898,8 @@ def sanitize_flat_plan(
                 ideal_to = max(t_from + 2.4, min(dur - 2.0, ideal_to))
                 t_to = _snap_split_time(ideal_to, norm_caps, t_from + 2.4, dur - 2.0)
             if t_to <= t_from + 0.4:
+                if strict:
+                    raise ValueError("平涂分镜过短")
                 continue
             prev_end = t_to
 
@@ -788,21 +908,43 @@ def sanitize_flat_plan(
             act_text = " ".join(c[2] for c in content_caps) or body or title
 
             stage = str(act.get("stage") or "").strip()
-            if stage not in VALID_STAGES or stage == prev_stage:
+            if strict:
+                if not act_caps:
+                    raise ValueError(f"第 {i + 1} 幕没有对应的口播字幕")
+                _check_scene(stage, act.get("props"))
+                if stage == "money_table":
+                    amounts = [x["amount"].strip() for x in act["props"]["piles"]]
+                    spoken = set(_extract_numeric_tokens(act_text))
+                    spoken.update(re.findall(r"\d+(?:\.\d+)?(?:万|千|百|亿)?元", act_text))
+                    if len(set(amounts)) != 3 or not all(amount in spoken for amount in amounts):
+                        raise ValueError(f"第 {i + 1} 幕需要三个不同的原文金额，请保留单位或改用其他场景")
+            elif stage not in VALID_STAGES:
                 stage = _choose_stage_for_text(act_text, i, used_counts=used_counts, prev_stage=prev_stage)
             prev_stage = stage
             used_counts[stage] = used_counts.get(stage, 0) + 1
             if stage == "night_desk":
                 desk_step_no += 1
 
-            fb_props = _stage_props_from_text(stage, title, act_text, i, act_caps=content_caps, desk_step_no=desk_step_no)
-            props = _repair_stage_props(stage, act.get("props") if isinstance(act.get("props"), dict) else {}, fb_props)
+            if strict:
+                props = act["props"]
+                if stage in ("process_map", "object_scene"):
+                    props = _sync_process(props, act_caps, t_from, t_to)
+            else:
+                fb_props = _stage_props_from_text(stage, title, act_text, i, act_caps=content_caps, desk_step_no=desk_step_no)
+                props = _repair_stage_props(stage, act.get("props") if isinstance(act.get("props"), dict) else {}, fb_props)
             pot = _clean_text(act.get("pot") or _extract_key_token(act_text, title, limit=6), 7)
             if _OUTRO_NOISE_RE.search(pot):
                 pot = _extract_key_token(act_text, title, limit=6)
             punch = _clean_text(act.get("punch") or "", 6)
             callout_txt = _clean_text(act.get("callout") or pot, 6)
 
+            if strict:
+                # No staging notes in on-screen stamps or callouts.
+                pot = str(act.get("pot") or "").strip()
+                if len(pot) > 7 or pot not in act_text:
+                    pot = ""
+                punch = punch if punch in act_text else ""
+                callout_txt = callout_txt if callout_txt in act_text else pot
             act_shots, act_actions, shot_no = _expand_act_to_shots(
                 act_idx=i,
                 t_from=t_from,
@@ -818,6 +960,8 @@ def sanitize_flat_plan(
             actions.extend(act_actions)
 
         if not shots:
+            if strict:
+                raise ValueError("未生成可渲染的平涂镜头")
             return fallback
         shots[-1]["to"] = round(dur, 3)
         return {
@@ -1269,7 +1413,7 @@ def render_flat(manifest_path: Path) -> dict:
             raw_plan = json.loads(plan_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             raw_plan = None
-    plan = sanitize_flat_plan(raw_plan, title=title, body=body, captions=captions, duration=duration, owner_persona=owner_persona)
+    plan = require_flat_plan(raw_plan, duration) if spec.get("strict_ai_director") else sanitize_flat_plan(raw_plan, title=title, body=body, captions=captions, duration=duration, owner_persona=owner_persona)
 
     # Stage self-contained browser project
     stage = work / "_flat_stage"

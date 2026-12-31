@@ -958,15 +958,20 @@ def preflight_pixel_storyboard(
                 ch_i = ci
         b["chapter_idx"] = max(1, min(5, ch_i))
 
-        # Choose stage_skin with zero consecutive repeat and strong diversity (forbid night_street outside quest!)
+        # Honour explicit continuity only for a new action in a compatible stage.
         raw_skin = str(b.get("stage_skin") or "").strip().lower()
         allowed_skins = set(skin_pool)
         prefs = pref_map.get(ly, skin_pool)
-        chosen = raw_skin if (raw_skin in allowed_skins and raw_skin != prev_skin) else ""
+        continuity = (idx > 0 and b.get("continue_scene") is True and b.get("action")
+                      and b["action"] != split_beats[idx - 1].get("action"))
+        chosen = raw_skin if raw_skin in allowed_skins and (raw_skin != prev_skin or continuity) else ""
         if not chosen:
             # Prefer a layout-matching skin that is unused or least-recently used and != prev_skin
             cands = [s for s in prefs if s != prev_skin] + [s for s in skin_pool if s != prev_skin and s not in prefs]
-            # Prioritize skins not yet used to guarantee >= 4-6 distinct skins across the video
+            # Favour visual relevance over an arbitrary unused background.
+            relevant = [s for s in cands if s in prefs and s in allowed_skins]
+            if relevant:
+                cands = relevant
             unseen = [s for s in cands if s not in used_skins]
             if unseen and idx not in (0, total_n - 1):
                 chosen = unseen[0]
