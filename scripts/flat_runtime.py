@@ -824,6 +824,35 @@ def check_motion_track(track):
     return track
 
 
+def check_component(item):
+    layers = item.get("layers")
+    if not isinstance(layers, list) or not 2 <= len(layers) <= 12:
+        raise ValueError("每个物件需2至12层几何图形")
+    for n, layer in enumerate(layers):
+        try:
+            layers[n] = normalize_layer(layer)
+        except ValueError as exc:
+            raise ValueError(f"实物图形第{n+1}层：{exc}") from None
+    parts = item.get("parts", [])
+    if not isinstance(parts, list) or len(parts) > 4 or ("parts" in item and "track" in item):
+        raise ValueError("最多4个活动部件，parts与track互斥")
+    used = set()
+    for part in parts:
+        if not isinstance(part, dict) or set(part) != {"layers", "pivot", "track"}:
+            raise ValueError("部件需要layers、pivot和track")
+        ids, pivot = part["layers"], part["pivot"]
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= len(layers)
+                or any(type(j) is not int or not 1 <= j <= len(layers) for j in ids)
+                or len(set(ids)) != len(ids) or used.intersection(ids)):
+            raise ValueError("活动图层从1开始，不可重复或越界")
+        used.update(ids)
+        if (not isinstance(pivot, list) or len(pivot) != 2
+                or any(type(v) is not int or not 0 <= v <= 100 for v in pivot)):
+            raise ValueError("旋转中心需要0到100的整数坐标")
+        check_motion_track(part["track"])
+    return {k:item[k] for k in ("layers","parts") if k in item}
+
+
 def _check_objects(props):
     items = props.get("items")
     if not isinstance(items, list) or not 2 <= len(items) <= 4:
@@ -833,16 +862,32 @@ def _check_objects(props):
                 or not all(isinstance(item.get(k), str) and item[k].strip() for k in ("label", "anchor"))
                 or len(item["label"]) > 10):
             raise ValueError("实物动画缺少短标签、原文锚点或受支持的动作")
-        layers = item.get("layers")
-        if not isinstance(layers, list) or not 2 <= len(layers) <= 12:
-            raise ValueError("每个物件需2至12层几何图形")
+        try:
+            check_component(item)
+        except ValueError as exc:
+            raise ValueError(f"第{index}物件：{exc}") from None
         if "track" in item:
             check_motion_track(item["track"])
-        for n, layer in enumerate(layers):
-            try:
-                layers[n] = normalize_layer(layer)
-            except ValueError as exc:
-                raise ValueError(f"实物图形第{index}个物件第{n+1}层：{exc}") from None
+        if "position" in item:
+            pos = item["position"]
+            if (not isinstance(pos, list) or len(pos) != 3 or any(type(v) is not int for v in pos)
+                    or not 240 <= pos[0] <= 1680 or not 440 <= pos[1] <= 640 or not 160 <= pos[2] <= 340):
+                raise ValueError("物件位置为[中心x 240–1680,中心y 440–640,大小160–340]整数")
+        if "link_to" in item:
+            target = item["link_to"]
+            if type(target) is not int or not 1 <= target <= len(items) or target == index:
+                raise ValueError("连线必须指向本幕另一物件，序号从1开始")
+    for i, item in enumerate(items):
+        for j, other in enumerate(items[:i]):
+            if "position" not in item and "position" not in other:
+                continue
+            def box(o, n):
+                stride = 1660 / len(items)
+                return o.get("position", [130+stride*(n+.5),535,min(438,stride-78)])
+            x,y,size = box(item,i)
+            u,v,width = box(other,j)
+            if abs(x-u) < (size+width)/2+24:
+                raise ValueError("物件水平间距不足，请分开主体和标签")
 
 
 def _check_scene(stage, props):
@@ -896,6 +941,8 @@ def _sync_process(props, captions, start, end):
             check_motion_track(item["track"])
             if item["track"][-1][0] > round((end - times[pos]) * 1000):
                 raise ValueError("局部动作超出本幕剩余时间，请缩短动作")
+        if any(part["track"][-1][0] > round((end-times[pos])*1000) for part in item.get("parts", [])):
+            raise ValueError("部件动作超出本幕剩余时间")
         items.append({**item, "at": round(times[pos] - start, 3)})
     return {**props, "items": items}
 
@@ -911,6 +958,11 @@ def require_flat_plan(plan, duration):
             for item in shot["props"]["items"]
         ):
             raise ValueError("动态关系图缺少有效时间锚点")
+        if shot["stage"] == "object_scene":
+            for item in shot["props"]["items"]:
+                for move in [item.get("track")] + [p["track"] for p in item.get("parts", [])]:
+                    if move and move[-1][0] > round((shot["to"]-shot["from"]-item["at"])*1000):
+                        raise ValueError("缓存动作超出本幕剩余时间")
     return plan
 
 

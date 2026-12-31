@@ -13,17 +13,22 @@ def tags_for(rules):
 def lesson_from_plan(plan):
     from scripts.flat_runtime import require_flat_plan
     require_flat_plan(plan, plan['duration'])
-    stages, tracks = [], []
+    stages, tracks, components = [], [], []
     for shot in plan['shots']:
         stage = shot['stage']
         if stage in STAGES and len(stages) < 12:
             stages.append(stage)
         if stage == 'object_scene':
             for item in shot['props']['items']:
+                if item.get('parts') and len(components) < 3:
+                    from scripts.flat_runtime import check_component
+                    component = check_component(item)
+                    if component not in components and sum(len(d) for _,d in component['layers']) <= 1200:
+                        components.append(component)
                 if 'track' in item and item['track'] not in tracks and len(tracks) < 6:
                     tracks.append(item['track'])
     return {'schema': 1, 'tags': tags_for(plan.get('direction_rules', [])),
-            'stages': stages, 'tracks': tracks}
+            'stages': stages, 'tracks': tracks, 'components':components}
 
 
 def recall(db, requester, draft_id, rules):
@@ -54,7 +59,16 @@ def recall(db, requester, draft_id, rules):
         stages = [s for s in lesson['stages'][:12] if s in STAGES]
         if not stages:
             continue
-        examples.append({'tags': overlap, 'stages': stages, 'tracks': tracks})
+        from scripts.flat_runtime import check_component
+        from copy import deepcopy
+        components = []
+        for entry in (lesson.get('components') or [])[:3]:
+            try:
+                if isinstance(entry, dict):
+                    components.append(check_component(deepcopy(entry)))
+            except (ValueError, TypeError):
+                continue
+        examples.append({'tags': overlap, 'stages': stages, 'tracks': tracks, 'components':components})
         used.add(data['draft_id'])
         if len(examples) == 3:
             break
