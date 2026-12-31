@@ -763,6 +763,19 @@ _DIRECTED_FIELDS = {
 _VECTOR_PATH = re.compile(r"M(?:\s*\d{1,3}[\s,]+\d{1,3}\s*)(?:(?:[ML]\s*\d{1,3}[\s,]+\d{1,3}|Q\s*\d{1,3}(?:[\s,]+\d{1,3}){3}|Z)\s*)+")
 
 
+def check_motion_track(track):
+    """A reusable part animation: milliseconds, local X/Y and rotation. No executable input."""
+    if (not isinstance(track, list) or not 2 <= len(track) <= 6
+            or any(not isinstance(k, list) or len(k) != 4 or any(type(v) is not int for v in k)
+                   or not (0 <= k[0] <= 4000 and abs(k[1]) <= 15 and abs(k[2]) <= 15 and abs(k[3]) <= 35)
+                   for k in track)
+            or track[0] != [0, 0, 0, 0]
+            or any(b[0] - a[0] < 100 for a, b in zip(track, track[1:]))
+            or not any(any(k[1:]) for k in track)):
+        raise ValueError("局部动作需要2至6帧，从[0,0,0,0]开始，间隔至少100毫秒，位移不超过15，旋转不超过35度")
+    return track
+
+
 def _check_objects(props):
     items = props.get("items")
     if not isinstance(items, list) or not 2 <= len(items) <= 4:
@@ -775,6 +788,8 @@ def _check_objects(props):
         layers = item.get("layers")
         if not isinstance(layers, list) or not 2 <= len(layers) <= 12:
             raise ValueError("每个物件需2至12层几何图形")
+        if "track" in item:
+            check_motion_track(item["track"])
         for layer in layers:
             if (not isinstance(layer, list) or len(layer) != 2
                     or layer[0] not in ("ink", "teal", "gold", "coral", "white", "sky")
@@ -819,7 +834,7 @@ def _sync_process(props, captions, start, end):
     for a, b, line in captions:
         line = re.sub(r"\s+", "", line)
         for i, ch in enumerate(line):
-            t = a + (b - a) * i / len(line)
+            t = round(a + (b - a) * i / len(line), 3)
             if start <= t < end:
                 chars.append(ch)
                 times.append(t)
@@ -829,8 +844,12 @@ def _sync_process(props, captions, start, end):
         anchor = re.sub(r"\s+", "", str(item["anchor"]))
         pos = speech.find(anchor, cursor)
         if not anchor or pos < 0:
-            raise ValueError("动态关系图的锚点与当前字幕或口播顺序不符")
+            raise ValueError(f"动态关系图的锚点与当前字幕或口播顺序不符：{start:g}至{end:g}秒，第{len(items)+1}项。请从该时段上一个锚点之后逐字摘取，不跨幕。")
         cursor = pos + len(anchor)
+        if "track" in item:
+            check_motion_track(item["track"])
+            if item["track"][-1][0] > round((end - times[pos]) * 1000):
+                raise ValueError("局部动作超出本幕剩余时间，请缩短动作")
         items.append({**item, "at": round(times[pos] - start, 3)})
     return {**props, "items": items}
 

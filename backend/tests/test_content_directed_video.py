@@ -227,3 +227,101 @@ def test_render_error_does_not_report_previous_jobs_or_raw_log(tmp_path):
         media.run_command([sys.executable, "-c", "raise ValueError('video duration differs from narration internal-details')"],
                           tmp_path, 10, "渲染失败")
     assert "internal-details" not in str(warning.value)
+
+
+def test_adaptive_rules_are_script_and_revision_specific():
+    previous = {"previous_plan": {"shots": [{"stage": "process_map"}] * 3},
+                "feedback": "上次文字太多，像PPT"}
+    rules = director._flat_direction_rules("新店开张当天地铁通车，比较前后客流", [], previous)
+    assert any("因果" in x for x in rules)
+    assert any("上版过半" in x for x in rules)
+    assert any("对照" in x for x in rules)
+    other = director._flat_direction_rules("", [[0, 2, "小林拿起账单，扣除免赔额"]], None)
+    assert len(other) == 2 and any("动作" in x for x in other) and any("计算条件" in x for x in other)
+    assert not director._flat_direction_rules("晴空万里", [], None)
+
+
+def test_director_keeps_first_character_at_precise_boundary(monkeypatch):
+    caps = [[0, 3.1278, "新店开张，"], [3.1278, 6, "地铁通车。"]]
+    monkeypatch.setattr(director, "llm_director_ready", lambda _: True)
+    def respond(*_, user_payload, **kw):
+        req = json.loads(user_payload)
+        cut = req["timeline"][1]["from"]
+        assert cut == 3.128
+        return json.dumps({"acts": [
+            {"from": a, "to": b, "stage": "process_map", "props": {
+                "title": "观察", "mode": "steps", "items": [{"label": w, "anchor": w} for w in words]}}
+            for a, b, words in [(0, cut, ["新店", "开张"]), (cut, 6, ["地铁", "通车"])]
+        ]})
+    monkeypatch.setattr(director, "_call_director_llm", respond)
+    plan = director.direct_flat_storyboard(object(), title="观察", body="", captions=caps, duration=6)
+    assert plan["shots"][1]["props"]["items"][0]["at"] == 0
+
+
+def test_director_large_response_is_not_empty():
+    import httpx
+    from backend.app.worker import model_body, ModelResponseError
+    def response(text, finish='stop'):
+        return httpx.Response(200, json={'choices':[{'message':{'content':text}, 'finish_reason':finish}]})
+    raw = json.dumps({'acts': [{'geometry': 'x'*22000}]})
+    with pytest.raises(ModelResponseError):
+        model_body(response(raw))
+    assert director._director_text(response(raw), 'astra') == raw
+    for text, reason, expected in [(None,'stop','空正文'), (raw,'length','截断'), ('x'*200001,'stop','20万')]:
+        with pytest.raises(ValueError, match=expected):
+            director._director_text(response(text, reason),'astra')
+
+
+def test_motion_is_scoped_reusable_and_reversible(monkeypatch):
+    from backend.app.db import database, Record
+    from backend.app.flat_learning import lesson_from_plan, recall
+    from scripts.flat_runtime import check_motion_track
+    track = [[0,0,0,0],[900,3,2,9],[1400,0,0,0]]
+    for bad in [[], [[0,0,0,0],[100,0,0,80]], [[0,0,0,0],[100,"js",0,0]], track[::-1]]:
+        with pytest.raises(ValueError):
+            check_motion_track(bad)
+    engine, Session = database(':memory:')
+    app = SimpleNamespace(state=SimpleNamespace(Session=Session))
+    monkeypatch.setattr(director,'llm_director_ready',lambda _:True)
+    def respond(*_,user_payload,**kwargs):
+        req = json.loads(user_payload)
+        item = dict(label='木屋',anchor='木屋',motion='rise',layers=[
+            ['teal','M10 45 L90 45 L90 95 L10 95 Z'],['gold','M0 45 L50 0 L100 45 Z']])
+        move = {'track_id':'m0'} if req['motion_library'] else {'track':track}
+        return json.dumps({'acts':[{'from':0,'to':6,'stage':'object_scene','props':{
+            'title':'木屋','items':[{**item,**move},{**item,'anchor':'屋顶'}]}}]})
+    monkeypatch.setattr(director,'_call_director_llm',respond)
+    def plan(draft):
+        return director.direct_flat_storyboard(app,title='木屋',body='打开木屋',captions=[[0,3,'木屋'],[3,6,'屋顶']],
+                                               duration=6,requester='a',draft_id=draft)
+    first = plan('one')
+    lesson = lesson_from_plan(first)
+    assert '木屋' not in str(lesson)
+    with Session() as db:
+        row = Record(kind=media.KIND,payload=dict(requested_by='a',draft_id='one',status='ready',
+                                                  scheme='flat',flat_lesson=lesson))
+        db.add(row)
+        db.commit()
+        rules = first['direction_rules']
+        assert not recall(db,'a','two',rules)
+        row.payload = {**row.payload,'status':'attached'}
+        db.commit()
+        assert not recall(db,'b','two',rules)
+        assert not recall(db,'a','one',rules)
+        assert not recall(db,'a','two',['对照：保持一致'])
+        assert plan('two')['learning_stats'] == {'references':1,'reused':1}
+        row.payload = {**row.payload,'learning_disabled':True}
+        db.commit()
+        assert not recall(db,'a','two',rules)
+    engine.dispose()
+
+
+def test_truncated_plan_corrects_only_once(monkeypatch):
+    attempts = []
+    def reply(*args, **kwargs):
+        attempts.append(kwargs['max_tokens'])
+        raise director.TruncatedPlan("截断")
+    monkeypatch.setattr(director, "_call_director_llm", reply)
+    with pytest.raises(director.TruncatedPlan):
+        director._request_validated_plan(None, validate=dict, system_prompt="test", max_tokens=12000)
+    assert attempts == [12000, 16000]

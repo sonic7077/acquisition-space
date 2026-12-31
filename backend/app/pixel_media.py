@@ -629,6 +629,10 @@ def job_view(row, *, db=None, viewer=None, app=None):
     }
     if payload.get('status') not in RUNNING:
         view.pop('render_detail', None)
+    if viewer is not None and payload.get('requested_by') == viewer.id and payload.get('flat_lesson'):
+        view['learning'] = {**payload.get('learning_stats', {}),
+                            'tracks': len(payload['flat_lesson']['tracks']),
+                            'disabled': bool(payload.get('learning_disabled'))}
     if viewer is not None:
         view['can_cancel'] = can_cancel_job(viewer, row)
     if app is not None and payload.get('status') in ('ready', 'attached'):
@@ -1858,6 +1862,18 @@ def register(app, get_db, current, audit):
             ip_id=draft.ip_id,
         )
         audit(db, user, f'提交第 {next_round} 轮视频校准', draft.id)
+        db.commit()
+        return job_view(row, db=db, viewer=user, app=app)
+
+    @app.post('/api/assets/pixel/{key}/learning')
+    def set_learning(key: str, enabled: bool, user=Depends(current), db=Depends(get_db)):
+        row, draft = require_job(key, db, user, write=True)
+        if row.payload.get('requested_by') != user.id:
+            raise HTTPException(403, '只可管理本人的学习记录')
+        if not row.payload.get('flat_lesson') or row.payload.get('status') not in ('ready', 'attached'):
+            raise HTTPException(409, '该版本无可用学习记录')
+        row.payload = {**row.payload, 'learning_disabled': not enabled}
+        audit(db, user, '恢复视频学习' if enabled else '撤销视频学习', draft.id)
         db.commit()
         return job_view(row, db=db, viewer=user, app=app)
 
@@ -3254,7 +3270,7 @@ def direct_video_inputs(app, work, payload, stage):
                         LOG.info('Discarding invalid flat plan for %s', work.name)
                 if not cached_plan:
                     flat_plan = direct_flat_storyboard(
-                        app,
+                        app, requester=payload.get('requested_by'), draft_id=payload.get('draft_id'),
                         title=payload.get('title') or '',
                         body=payload.get('body') or '',
                         captions=captions,
@@ -3730,7 +3746,7 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                     owner_persona['org'] = str(row.payload['markmap_badge_org'])[:28]
                 if row.payload.get('markmap_badge_license'):
                     owner_persona['license_no'] = str(row.payload['markmap_badge_license'])[:36]
-            payload = {'title': draft.payload['title'], 'generic_title': generic_title,
+            payload = {'title': draft.payload['title'], 'generic_title': generic_title, 'draft_id': draft.id,
                        'body': draft.payload['body'],
                        'cover': draft.payload.get('cover') or '',
                        'publish_copy': draft.payload.get('publish_copy') or '',
@@ -4112,6 +4128,10 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                 if plan_file.is_file():
                     try:
                         plan_data = json.loads(plan_file.read_text(encoding='utf-8'))
+                        if scheme == 'flat' and isinstance(plan_data, dict) and 'learning_stats' in plan_data:
+                            from .flat_learning import lesson_from_plan
+                            extra_meta['flat_lesson'] = lesson_from_plan(plan_data)
+                            extra_meta['learning_stats'] = plan_data['learning_stats']
                         brief = plan_data.get('brief') if isinstance(plan_data, dict) else None
                         keys = ('question', 'point', 'thread')
                         if isinstance(brief, dict) and all(isinstance(brief.get(k), str) and brief[k] for k in keys):

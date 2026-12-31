@@ -744,7 +744,7 @@ function makeObjectScene({ title, items }) {
   const stride = 1660 / items.length, size = Math.min(438, stride - 78);
   node.append(roundRect(0, 0, 1920, 1080, 0, '#fcf5e6'),
     T(title, 960, 232, fitSize(title, 1500, 75), palette.ink));
-  const objects = items.map(({ label, at, motion, layers }, i) => {
+  const objects = items.map(({ label, at, motion, layers, track }, i) => {
     const x = 130 + stride * (i + 0.5);
     const frame = group({ transform: 'translate(' + x + ' 535)' });
     const sprite = group();
@@ -757,11 +757,20 @@ function makeObjectScene({ title, items }) {
     const caption = T(label, 0, 306, fitSize(label, stride - 32, 50), palette.ink);
     frame.append(S('ellipse', { cx: 0, cy: size / 2 + 14, rx: size * .42, ry: 13, fill: '#e1d8c7' }), sprite, caption);
     node.append(frame);
-    return { frame, sprite, caption, motion, at };
+    return { frame, sprite, caption, motion, at, track, part: glyph.lastElementChild };
   });
   return { node, update(t, local) {
-    objects.forEach(({ frame, sprite, caption, motion, at }, i) => {
+    objects.forEach(({ frame, sprite, caption, motion, at, track, part }, i) => {
       const age = local - at, reveal = easeOutCubic(clamp(age / .52));
+      if (track) {
+        const ms = Math.max(0, age * 1000);
+        let k = 1;
+        while (k < track.length - 1 && track[k][0] < ms) k++;
+        const a = track[k-1], b = track[k];
+        const u = clamp((ms - a[0]) / (b[0] - a[0]));
+        const tween = j => a[j] + (b[j] - a[j]) * u * u * (3 - 2*u);
+        part.setAttribute('transform', 'translate(' + tween(1) + ' ' + tween(2) + ') rotate(' + tween(3) + ' 50 50)');
+      }
       const active = !objects[i + 1] || local < objects[i + 1].at;
       const wave = active ? Math.sin(age * 4) : 0;
       const dx = motion === 'slide' ? (reveal - 1) * 128 : 0;

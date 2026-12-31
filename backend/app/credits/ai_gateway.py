@@ -195,6 +195,9 @@ def _assemble_sse_response(
         delta = c0.get('delta') if isinstance(c0.get('delta'), dict) else {}
         if isinstance(delta.get('content'), str) and delta['content']:
             content_parts.append(delta['content'])
+        elif isinstance(delta.get('content'), list):
+            content_parts.extend(part['text'] for part in delta['content'] if isinstance(part, dict)
+                                 and part.get('type') in ('text', 'output_text') and isinstance(part.get('text'), str))
         if isinstance(delta.get('reasoning_content'), str) and delta['reasoning_content']:
             reasoning_parts.append(delta['reasoning_content'])
         if isinstance(delta.get('tool_calls'), list):
