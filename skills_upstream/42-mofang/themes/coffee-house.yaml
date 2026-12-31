@@ -1,0 +1,16 @@
+# 咖啡屋
+# 温暖咖啡棕调
+name: coffee-house
+display: "咖啡屋"
+
+palette:
+  primary: "#5d4037"
+  accent: "#6d4c41"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#7b6963"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f5efe6"
+  quote_bg: "#4a302a"
+  highlight_bg: "rgba(209, 199, 195, 0.18)"
+  divider: "#c9bbb1"

@@ -1,0 +1,16 @@
+# 简约·高级灰
+# 中性克制灰调
+name: minimal-gray
+display: "简约·高级灰"
+
+palette:
+  primary: "#8e44ad"
+  accent: "#8e44ad"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#4e5969"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f9fafb"
+  quote_bg: "#2c2c2c"
+  highlight_bg: "rgba(78, 89"", 105, 0.18)"
+  divider: "#c6cacf"

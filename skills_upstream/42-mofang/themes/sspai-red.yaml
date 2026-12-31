@@ -1,0 +1,16 @@
+# 少数派红
+# sspai 标志性红色
+name: sspai-red
+display: "少数派红"
+
+palette:
+  primary: "#d71a1b"
+  accent: "#d71a1b"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f6fbfa"
+  quote_bg: "#2d2d2d"
+  highlight_bg: "rgba(226, 210, 210"", 0.18)"
+  divider: "#f2b6b6"

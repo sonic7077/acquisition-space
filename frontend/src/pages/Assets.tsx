@@ -6,9 +6,7 @@ import {
   ChevronRight,
   FolderOpen,
   HardDrive,
-  LayoutTemplate,
   Search,
-  Sparkles,
   Upload,
 } from "lucide-react";
 import {
@@ -32,7 +30,8 @@ import { PERSONAL_SETTINGS_TAB_KEY } from "./PersonalSettingsPage";
 import { materialJumpTarget } from "./materialHelpers";
 import AiCoverPanel from "./AiCoverPanel";
 import SocialCardPanel from "./SocialCardPanel";
-import WechatLayoutPanel from "./WechatLayoutPanel";
+import MofangWechatPanel from "./MofangWechatPanel";
+import BaoyuTietuPanel from "./BaoyuTietuPanel";
 import {
   formatCategoryShortName,
   formatGenerateButtonLabel,
@@ -125,7 +124,6 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [retryingJobId, setRetryingJobId] = useState("");
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const [studioTab, setStudioTab] = useState<StudioTab>("primary");
-  const [wechatCoverStyle, setWechatCoverStyle] = useState<"card" | "ai">("card");
   const [myNode, setMyNode] = useState<Row | null>(null);
   const [pasteType, setPasteType] = useState<"video" | "cover" | "cover2" | "image">("video");
   const [pastePaths, setPastePaths] = useState("");
@@ -391,8 +389,6 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
     );
   }, [assets, selectedDraft]);
 
-  const selectedDraftImageSig = [...selectedDraftImages, ...selectedDraftCovers].map((a) => a.id).join(",");
-
   function openPreview(draftId: string, trigger: HTMLButtonElement) {
     previewTrigger.current = trigger;
     setPreview(draftId);
@@ -428,7 +424,6 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
     setPastePaths("");
     const d = uploadOptions.find((item) => item.id === draftId);
     setStudioTab("primary");
-    setWechatCoverStyle("card");
     setPasteType(d?.publish_derivative && d?.skill === "tietu-writer" ? "image" : "video");
     setTarget(draftId);
     setPreview("");
@@ -706,15 +701,13 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
     }
     if (isWechatDerivative) {
       return [
-        { id: "primary", label: "公众号智能排版" },
-        { id: "cover", label: "封面与信息卡生成" },
+        { id: "primary", label: "42-魔方排版（完全体）" },
         { id: "upload", label: "本地上传封面 / 配图" },
       ];
     }
     if (isTietuDraft) {
       return [
-        { id: "primary", label: "一键排版图文组图" },
-        { id: "cover", label: "AI 视觉首图生成" },
+        { id: "primary", label: "宝玉图文工坊（完全体）" },
         { id: "upload", label: "本地上传图文配图" },
       ];
     }
@@ -1169,7 +1162,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
 
       {selectedDraft && media && (
         <Modal
-          className="modal-wide media-studio-modal"
+          className={`modal-wide media-studio-modal${isWechatDerivative || isTietuDraft ? " is-workbench-wide" : ""}`}
           title={`${formatGenerateButtonLabel(selectedDraft.skill)} · ${selectedDraft.title || "未命名稿件"}`}
           onClose={closeUpload}
         >
@@ -1265,20 +1258,27 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                     }}
                   />
                 ) : isWechatDerivative ? (
-                  <WechatLayoutPanel
+                  <MofangWechatPanel
                     key={`mf-${selectedDraft.id}:${selectedDraft.version}`}
                     draft={selectedDraft}
-                    imageSig={selectedDraftImageSig}
                     run={c.run}
                     onSaved={() => markLayoutSaved(selectedDraft.id, selectedDraft.version)}
-                    onOpenMediaTab={() => setStudioTab("cover")}
+                  />
+                ) : isTietuDraft ? (
+                  <BaoyuTietuPanel
+                    key={`by-${selectedDraft.id}:${selectedDraft.version}`}
+                    draft={selectedDraft}
+                    run={c.run}
+                    onAttached={() => {
+                      void c.run(async () => {});
+                    }}
                   />
                 ) : (
                   <SocialCardPanel
                     key={`sc-${selectedDraft.id}:${selectedDraft.version}`}
                     draft={selectedDraft}
                     run={c.run}
-                    variant={isMomentsDraft ? "moments" : "tietu"}
+                    variant="moments"
                     onAttached={() => {
                       void c.run(async () => {});
                     }}
@@ -1287,62 +1287,18 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               </div>
             )}
 
-            {/* Tab 2: Dedicated Cover / Info Card Generation (non-video formats only) */}
-            {studioTab === "cover" && !allowsVideoGeneration && (
+            {/* Tab 2: Dedicated Cover Generation (Moments only; WeChat & Tietu use dedicated full-body skills) */}
+            {studioTab === "cover" && isMomentsDraft && (
               <div className="media-studio-pane" style={{ display: "grid", gap: 10 }}>
-                {isWechatDerivative ? (
-                  <>
-                    <div className="wx-media-modes" role="group" aria-label="公众号封面生成方案">
-                      <button
-                        type="button"
-                        className={wechatCoverStyle === "card" ? "is-active" : ""}
-                        onClick={() => setWechatCoverStyle("card")}
-                      >
-                        <LayoutTemplate size={14} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-                        零成本文字双封面 + 信息卡
-                      </button>
-                      <button
-                        type="button"
-                        className={wechatCoverStyle === "ai" ? "is-active" : ""}
-                        onClick={() => setWechatCoverStyle("ai")}
-                      >
-                        <Sparkles size={14} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-                        AI 视觉生图封面
-                      </button>
-                    </div>
-                    {wechatCoverStyle === "card" ? (
-                      <SocialCardPanel
-                        key={`sc-wx-${selectedDraft.id}:${selectedDraft.version}`}
-                        draft={selectedDraft}
-                        run={c.run}
-                        variant="wechat"
-                        onAttached={() => {
-                          void c.run(async () => {});
-                        }}
-                      />
-                    ) : (
-                      <AiCoverPanel
-                        key={`aicover-wx-${selectedDraft.id}:${selectedDraft.version}`}
-                        draft={selectedDraft}
-                        mediaType="wechat"
-                        run={c.run}
-                        onAttached={() => {
-                          void c.run(async () => {});
-                        }}
-                      />
-                    )}
-                  </>
-                ) : (
-                  <AiCoverPanel
-                    key={`aicover-${selectedDraft.id}:${selectedDraft.version}`}
-                    draft={selectedDraft}
-                    mediaType={isMomentsDraft ? "moments" : isTietuDraft ? "tietu" : "video"}
-                    run={c.run}
-                    onAttached={() => {
-                      void c.run(async () => {});
-                    }}
-                  />
-                )}
+                <AiCoverPanel
+                  key={`aicover-${selectedDraft.id}:${selectedDraft.version}`}
+                  draft={selectedDraft}
+                  mediaType="moments"
+                  run={c.run}
+                  onAttached={() => {
+                    void c.run(async () => {});
+                  }}
+                />
               </div>
             )}
 

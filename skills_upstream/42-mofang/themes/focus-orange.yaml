@@ -1,0 +1,16 @@
+# 聚焦·暖阳橙
+# 橙色聚焦阅读
+name: focus-orange
+display: "聚焦·暖阳橙"
+
+palette:
+  primary: "#F89A3A"
+  accent: "#7e4e1e"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#fffaf5"
+  quote_bg: "#2c2c2c"
+  highlight_bg: "rgba(209, 209, 209, 0.18)"
+  divider: "#e3cfba"

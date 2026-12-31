@@ -1,0 +1,16 @@
+# 包豪斯三原色
+# 现代主义设计风
+name: bauhaus-primary
+display: "包豪斯三原色"
+
+palette:
+  primary: "#004d9f"
+  accent: "#004d9f"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f6fbfa"
+  quote_bg: "#1a1a1a"
+  highlight_bg: "rgba(26, 26, 26, 0.18)"
+  divider: "#adc6e0"

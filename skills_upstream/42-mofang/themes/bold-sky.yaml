@@ -1,0 +1,16 @@
+# 醒目·天空蓝
+# 视觉冲击天蓝
+name: bold-sky
+display: "醒目·天空蓝"
+
+palette:
+  primary: "#3A7FD5"
+  accent: "#3777c8"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f5f9fd"
+  quote_bg: "#2c2c2c"
+  highlight_bg: "rgba(209, 209, 209, 0.18)"
+  divider: "#bfd3ed"

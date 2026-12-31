@@ -1,0 +1,16 @@
+# 醒目·高级灰
+# 视觉冲击灰调
+name: bold-gray
+display: "醒目·高级灰"
+
+palette:
+  primary: "#8e44ad"
+  accent: "#8e44ad"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f6f7f8"
+  quote_bg: "#2c2c2c"
+  highlight_bg: "rgba(209, 209, 209, 0.18)"
+  divider: "#c6cacf"

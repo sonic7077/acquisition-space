@@ -1,0 +1,16 @@
+# 微信原生
+# 最贴近微信默认渲染
+name: wechat-native
+display: "微信原生"
+
+palette:
+  primary: "#067647"
+  accent: "#058844"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f6fbfa"
+  quote_bg: "#163325"
+  highlight_bg: "rgba(203, 218, 207, 0.18)"
+  divider: "#afd9c3"

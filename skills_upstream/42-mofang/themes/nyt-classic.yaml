@@ -1,0 +1,16 @@
+# 纽约时报经典
+# 严肃媒体排版风
+name: nyt-classic
+display: "纽约时报经典"
+
+palette:
+  primary: "#326891"
+  accent: "#326891"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#757372"
+  text_dark_bg: "#ffffff"
+  card_bg: "#fdfaf6"
+  quote_bg: "#111111"
+  highlight_bg: "rgba(213, 207, 197, 0.18)"
+  divider: "#bccbd6"

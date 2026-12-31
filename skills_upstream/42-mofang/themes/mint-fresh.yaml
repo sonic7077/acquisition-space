@@ -1,0 +1,16 @@
+# 薄荷清新
+# 清新薄荷绿调
+name: mint-fresh
+display: "薄荷清新"
+
+palette:
+  primary: "#1a7a5a"
+  accent: "#1d5e49"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#63766f"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f0faf5"
+  quote_bg: "#2d4a3e"
+  highlight_bg: "rgba(187, 214, 201, 0.18)"
+  divider: "#acd1c3"

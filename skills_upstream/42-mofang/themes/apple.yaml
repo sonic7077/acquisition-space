@@ -1,0 +1,16 @@
+# 苹果风格
+# Apple 产品页极简风
+name: apple
+display: "苹果风格"
+
+palette:
+  primary: "#0072ef"
+  accent: "#0072ef"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#fafafa"
+  quote_bg: "#333333"
+  highlight_bg: "rgba(0, 122, 255, 0.18)"
+  divider: "#add2fa"

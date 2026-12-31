@@ -1,0 +1,16 @@
+# 聚焦·古铜金
+# 金色聚焦阅读
+name: focus-gold
+display: "聚焦·古铜金"
+
+palette:
+  primary: "#C8A062"
+  accent: "#6b5534"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#fcfaf7"
+  quote_bg: "#2c2c2c"
+  highlight_bg: "rgba(209, 209, 209, 0.18)"
+  divider: "#dbd2c4"

@@ -1,0 +1,16 @@
+# 字节跳动风格
+# 科技公司内部文档风
+name: bytedance
+display: "字节跳动风格"
+
+palette:
+  primary: "#1571f1"
+  accent: "#1571f1"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#717782"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f2f3f5"
+  quote_bg: "#1d2129"
+  highlight_bg: "rgba(22, 119, 255, 0.18)"
+  divider: "#b4d2fb"

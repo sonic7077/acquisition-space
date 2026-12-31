@@ -1,0 +1,16 @@
+# 醒目·翡翠绿
+# 视觉冲击绿调
+name: bold-green
+display: "醒目·翡翠绿"
+
+palette:
+  primary: "#2BAE85"
+  accent: "#218666"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#f4fbf9"
+  quote_bg: "#2c2c2c"
+  highlight_bg: "rgba(209, 209, 209, 0.18)"
+  divider: "#b8d8ce"

@@ -1,0 +1,16 @@
+# 赛博朋克
+# 霓虹科技风
+name: cyber
+display: "赛博朋克"
+
+palette:
+  primary: "#8659ed"
+  accent: "#8659ed"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#fef8fb"
+  quote_bg: "#333333"
+  highlight_bg: "rgba(139, 92, 246, 0.18)"
+  divider: "#d8caf9"

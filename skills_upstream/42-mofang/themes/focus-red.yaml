@@ -1,0 +1,16 @@
+# 聚焦·中国红
+# 红色聚焦阅读
+name: focus-red
+display: "聚焦·中国红"
+
+palette:
+  primary: "#F25C54"
+  accent: "#983a35"
+  bg_main: "#ffffff"
+  bg_outer: "#ffffff"
+  text_main: "#767676"
+  text_dark_bg: "#ffffff"
+  card_bg: "#fef7f6"
+  quote_bg: "#2c2c2c"
+  highlight_bg: "rgba(""209, 209, 209, 0.18)"
+  divider: "#eec6c4"
