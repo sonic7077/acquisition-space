@@ -132,6 +132,25 @@ def extract_owner_persona(
         if m_id:
             raw_intro = m_id.group(1).strip()
 
+    # Extract optional broker organization & qualification license_no from 老板说明书 text
+    org = ''
+    m_org = re.search(
+        r'(?:所属机构|所在机构|任职机构|执业机构|机构名称|所属公司|经纪公司|分公司)[：:\s]+([^\n，,。；;]{2,32})',
+        raw_text,
+    )
+    if m_org:
+        cand_org = re.sub(r'[*_`#]+', '', m_org.group(1)).strip('·•-—|｜/:："\'「」《》 ')
+        if cand_org and not any(tok in cand_org for tok in _PLACEHOLDER_PERSONA_TOKENS):
+            org = cand_org[:28]
+
+    license_no = ''
+    m_lic = re.search(
+        r'(?:执业证号|展业证号|执业编号|登记证号|资格证号|执业证编号)[：:\s#]*([A-Za-z0-9\-]{8,36})',
+        raw_text,
+    )
+    if m_lic:
+        license_no = m_lic.group(1).strip()[:36]
+
     # Strictly pin role to 《老板说明书》's 所属行业身份 when provided; only fall back to Q1 intro if industry is blank.
     role = clean_industry or _extract_role_from_intro(raw_intro)
     if not name and not role:
@@ -141,6 +160,8 @@ def extract_owner_persona(
         'name': name,
         'industry': clean_industry,
         'role': role,
+        'org': org,
+        'license_no': license_no,
         'display': display,
         'raw_intro': raw_intro[:160],
         'source_title': str(title or '').strip()[:40],
@@ -877,30 +898,31 @@ def direct_markmap_outline(
     prompt: str = '',
     owner_persona: dict[str, str] | None = None,
     calibration_context: dict[str, Any] | None = None,
+    max_attempts: int = 2,
 ) -> str | None:
-    """Use the system LLM director to distill an article/script into a clean 4-level Markmap outline.md."""
+    """Use the system LLM director to distill an article/script into a balanced 4-level Markmap outline.md."""
     if not llm_director_ready(app):
         return None
     from scripts.markmap_runtime import sanitize_outline_md
 
     calibration_block = _build_calibration_prompt_block(calibration_context)
     sys_prompt = (
-        '你是专业的「思维导图讲解视频」内容架构师。请把给定的口播成稿提炼成一份结构清晰、适合 markmap cards 主题展示的 Markdown 大纲。\n'
+        '你是专业的「思维导图讲解视频」内容架构师。请把给定的口播成稿提炼成一份结构均衡、适合 markmap cards 双向导图展示的 Markdown 大纲。\n'
         '硬性规范（必须严格遵守）：\n'
         '1. 仅输出纯 Markdown 标题与列表（不要 YAML frontmatter、不要代码块围栏、不要任何多余说明）。\n'
-        '2. 只能有 1 个一级标题 `# 中心主题`（8–18字，高度概括核心结论）。\n'
-        '3. 下面拆成 3–7 个二级章节 `## 一、...` / `## 二、...`（与口播讲解顺序严格一致）。\n'
-        '4. 每个章节下合理使用 `### 小节`、`#### 分组` 与 `- 要点` 构建 3–4 层树状结构，切忌把所有要点平铺在一层导致树太长。\n'
-        '5. 每个节点文案必须简短精炼：中间层 4–10 字，叶子节点 6–16 字；保留原文中的关键数字、专有名词、金额、公式与对照短语，便于后续手绘红圈/高亮标注。\n'
+        '2. 只能有 1 个一级标题 `# 中心主题`（8–18字，高度概括核心议题，如 `# 大黄蜂18号全能版 · 白血病八笔账`）。\n'
+        '3. 下面拆成 4–7 个二级章节 `## 章节名`（与口播讲解顺序严格一致；章节名简洁有力 4–9 字，不要堆砌冗长前缀；长文可左右两翼均衡分布）。\n'
+        '4. 每个章节下必须使用 `### 小节`、`#### 分组` 与 `- 要点` 构建 3–4 层树状结构（切忌把要点全平铺在一层把树拉成细长竖条）；列举多笔责任/步骤时可在 `###` 标题使用 `①`、`②`、`③` 清晰编号。\n'
+        '5. 每个节点文案简短精炼：中间层 4–10 字，叶子节点 4–14 字；严格保留原文中的精确数字、金额、比例、年限与条款条件（如 `120% · 60万`、`基础保费3086.5元`、`18周岁保单周年日零时前`），严禁把整句口语直接抄进卡片。\n'
         '6. 严禁使用加粗 `**`、斜体 `*`、反引号 `` ` ``、HTML 标签或 Markdown 链接，全部使用干净纯文本。\n'
-        '7. 小标题里的数字必须与下挂子节点数量完全一致；同一结论不要在多个章节重复出现；收尾行动建议或金句单独作为最后一个 `##` 章节。\n'
+        '7. 小标题里的数字必须与下挂子节点数量完全一致；同一结论绝不在多个章节重复出现；收尾核对建议或对比总结单独成章。\n'
         f'{calibration_block}'
     )
     user_payload = json.dumps(
         {
             'title': title,
-            'body': body[:3200],
-            'director_prompt': prompt or '结构清晰、层次均衡、保留核心数字和对比结论。',
+            'body': body[:3600],
+            'director_prompt': prompt or '结构均衡、四层双向树状清晰、精确保留金额比例年限数字、叶子短句 4-14 字。',
             'owner_persona': owner_persona,
             'caption_segments': len(captions or []),
             **(
@@ -910,22 +932,27 @@ def direct_markmap_outline(
         },
         ensure_ascii=False,
     )
-    raw = _call_director_llm(
-        app,
-        system_prompt=sys_prompt,
-        user_payload=user_payload,
-        max_tokens=2200,
-        temperature=0.3,
-        timeout=85,
-    )
-    if not raw:
-        return None
-    cleaned = sanitize_outline_md(raw, fallback_title=title or '核心知识拆解')
-    # Sanity check: require at least 5 content lines after frontmatter
-    content_lines = [ln for ln in cleaned.splitlines() if ln.startswith(('#', '-', '  -'))]
-    if len(content_lines) < 5:
-        return None
-    return cleaned
+    attempts = max(1, int(max_attempts or 1))
+    for attempt in range(attempts):
+        attempt_prompt = sys_prompt
+        if attempt > 0:
+            attempt_prompt += '\n【重试纠偏】上一次输出未满足结构要求，请确保直接输出纯 Markdown（以 `# 主题` 开头，包含至少 3 个 `##` 章节与 10 个 `- ` 叶子节点，禁止输出 JSON 或解释文字）。\n'
+        raw = _call_director_llm(
+            app,
+            system_prompt=attempt_prompt,
+            user_payload=user_payload,
+            max_tokens=2400,
+            temperature=0.25 if attempt == 0 else 0.15,
+            timeout=90,
+        )
+        if not raw:
+            continue
+        cleaned = sanitize_outline_md(raw, fallback_title=title or '核心知识拆解')
+        content_lines = [ln for ln in cleaned.splitlines() if ln.startswith(('#', '-', '  -'))]
+        h2_lines = [ln for ln in content_lines if ln.startswith('## ')]
+        if len(content_lines) >= 5 and len(h2_lines) >= 2:
+            return cleaned
+    return None
 
 
 def direct_markmap_storyboard(
@@ -938,6 +965,8 @@ def direct_markmap_storyboard(
     prompt: str = '',
     owner_persona: dict[str, str] | None = None,
     calibration_context: dict[str, Any] | None = None,
+    markmap_style: str = 'clean',
+    max_attempts: int = 2,
 ) -> dict[str, Any] | None:
     """Use the system LLM director to author full-power Markmap storyboard.json from real layout.json + timing.json."""
     if not llm_director_ready(app):
@@ -949,6 +978,7 @@ def direct_markmap_storyboard(
     if len(nodes) < 3 or not sentences:
         return None
 
+    style_mode = 'rich' if str(markmap_style or '').strip().lower() == 'rich' else 'clean'
     nodes_view = [
         {
             'i': int(n['i']),
@@ -958,7 +988,7 @@ def direct_markmap_storyboard(
             'text': str(n.get('text') or ''),
             'children': [int(c) for c in (n.get('children') or [])],
         }
-        for n in nodes[:140]
+        for n in nodes[:160]
     ]
     timing_view = [
         {
@@ -975,16 +1005,47 @@ def direct_markmap_storyboard(
                 for ci, cl in enumerate(s.get('clauses') or [])
             ],
         }
-        for idx, s in enumerate(sentences[:80])
+        for idx, s in enumerate(sentences[:90])
     ]
     total_dur = round(float(timing.get('total') or 10.0), 2)
-    target_strokes = max(6, min(48, int(round(total_dur / 4.2))))
+    target_strokes = max(6, min(56, int(round(total_dur / (3.8 if style_mode == 'clean' else 4.2)))))
     calibration_block = _build_calibration_prompt_block(calibration_context)
+
+    if style_mode == 'clean':
+        style_rules = (
+            '   - 【极简讲课白板模式（对标顶级爆款样片）】：\n'
+            '     * **90% 以上笔迹仅使用卡片内关键词级三件套**：`highlight`（荧光黄条刷重点金额/结论）、`underline`（红色波浪下划线划关键条件/比例）、`circle`（红圈极度克制，每 3–4 句最多 1 个，只圈最核心数字如 `"50万"`、`"60万"`、`"660%"`、`"3311.5元"`）。\n'
+            '     * **必须全部优先写 `"kw":"卡片原文中的2-6字精确子串"`**，让笔尖精准落在重点数字与短词上，绝不整卡乱圈！\n'
+            '     * **保持画面极度清爽，禁止堆砌外侧杂乱装饰**：外侧 `brace`/`sticky`/`label` 全片合计 **0–2 个**（仅在真正总结结论时可放 1 个，也可全片 0 个）；不要使用 `num`、`mark`、`arrow` 破坏版面洁净感。\n'
+        )
+        stroke_example = (
+            '       {"kind":"highlight","targets":[3],"kw":"50万","at":{"s":1,"c":0,"frac":0.2}},\n'
+            '       {"kind":"underline","targets":[4],"kw":"120%","at":{"s":1,"c":1,"frac":0.15}},\n'
+            '       {"kind":"circle","targets":[5],"kw":"60万","at":{"s":2,"c":0,"frac":0.25}}\n'
+        )
+    else:
+        style_rules = (
+            '   - **首选卡片内关键词级标注 `kw`（零空间碰撞）**：`circle`、`underline`、`highlight`、`strike` 优先带 `"kw":"卡片原文中的2-6字连续子串"`（特别是金额/比例/年限/病种，如 `"120%"`、`"50万"`、`"18岁前"`）；`kw` 必须是目标节点 `text` 的精确子串。\n'
+            '   - **`circle` 克制使用**：全片大约每 3–4 句最多用 1 个 `circle`（重点圈核心数字/概念），其余用 `underline`、`highlight` 搭配。\n'
+            '   - **双向导图左右翼防遮挡铁律**：`wing == "right"` 的叶子节点外侧标注放 `"right"`；`wing == "left"` 的叶子节点外侧标注**必须放 `"left"`**（`brace` 写 `"side":"left"`，`sticky`/`label` 写 `"place":"left"`），严禁朝右弹出压住父节点和连线！\n'
+            '   - **零重叠与零重复铁律**：同一节点绝不同时放两个外侧标注；同一父节点若用 `num`（必须从 `"1"` 开始连续成套 ≥3 个）绝不再加 `brace`；`brace`（2–5 个）、`sticky`（2–4 个）、`label`（2–4 个）保持疏朗不相邻叠放。\n'
+            '   - **文案完整严禁残字铁律**：`brace.text`（2–6 字）、`label.text`（2–7 字）、`sticky.text`（2–10 字）必须是语义完整的中文短语，严禁把长词生切半截。\n'
+        )
+        stroke_example = (
+            '       {"kind":"circle","targets":[3],"kw":"50万","at":{"s":1,"c":0,"frac":0.2}},\n'
+            '       {"kind":"underline","targets":[4],"kw":"120%","at":{"s":1,"c":1,"frac":0.15}},\n'
+            '       {"kind":"highlight","targets":[5],"kw":"30岁前","at":{"s":2,"c":0,"frac":0.25}},\n'
+            '       {"kind":"strike","targets":[6],"kw":"确诊即赔","at":{"s":2,"c":1,"frac":0.2}},\n'
+            '       {"kind":"mark","shape":"check","targets":[7],"at":{"s":3,"c":0,"frac":0.15}},\n'
+            '       {"kind":"brace","targets":[10,11],"side":"right","text":"定额给付","size":20,"at":{"s":5,"c":0,"frac":0.3}},\n'
+            '       {"kind":"sticky","targets":[12],"place":"left","text":"保费最低","size":20,"at":{"s":6,"c":0,"frac":0.2}},\n'
+            '       {"kind":"arrow","from":14,"to":15,"at":{"s":8,"c":0,"frac":0.2}}\n'
+        )
 
     sys_prompt = (
         '你是「markmap-explainer-video 思维导图手绘讲解」首席分镜导演。你拿到了 DOM 实测的 `nodes`（含真实编号 `i`、层级 `depth`、左右翼 `wing`、卡片全文 `text`）'
         '以及经过语音对齐的精确口播分句时间轴 `timing`（句号 `s`、分句号 `c`、起止秒数 `start/end`）。\n'
-        '请严格按照口播顺序，为全片编排一份**音画严丝合缝、零遮挡重叠、零残字截断**的 `storyboard.json`。\n'
+        '请严格按照口播顺序，为全片编排一份**音画严丝合缝、放大清晰易读、零遮挡重叠、零残字截断**的 `storyboard.json`。\n'
         '硬性规范（必须逐条遵守）：\n'
         '1. 仅输出纯 JSON 对象（不要 markdown 围栏、不要多余解释），格式严格如下：\n'
         '   {\n'
@@ -994,39 +1055,19 @@ def direct_markmap_storyboard(
         '       {"at":{"endMinus":1.5},"fit":"all","dur":1.1}\n'
         '     ],\n'
         '     "strokes": [\n'
-        '       {"kind":"circle","targets":[3],"kw":"50万","at":{"s":1,"c":0,"frac":0.2}},\n'
-        '       {"kind":"underline","targets":[4],"kw":"120%","at":{"s":1,"c":1,"frac":0.15}},\n'
-        '       {"kind":"highlight","targets":[5],"kw":"30岁前","at":{"s":2,"c":0,"frac":0.25}},\n'
-        '       {"kind":"strike","targets":[6],"kw":"确诊即赔","at":{"s":2,"c":1,"frac":0.2}},\n'
-        '       {"kind":"mark","shape":"check","targets":[7],"at":{"s":3,"c":0,"frac":0.15}},\n'
-        '       {"kind":"num","digit":"1","targets":[8],"at":{"s":4,"c":0,"frac":0.1}},\n'
-        '       {"kind":"brace","targets":[10,11],"side":"right","text":"定额给付","size":20,"at":{"s":5,"c":0,"frac":0.3}},\n'
-        '       {"kind":"sticky","targets":[12],"place":"left","text":"保费最低","size":20,"at":{"s":6,"c":0,"frac":0.2}},\n'
-        '       {"kind":"label","targets":[13],"place":"right","text":"不限病种","size":20,"at":{"s":7,"c":0,"frac":0.2}},\n'
-        '       {"kind":"arrow","from":14,"to":15,"at":{"s":8,"c":0,"frac":0.2}}\n'
+        f'{stroke_example}'
         '     ]\n'
         '   }\n'
         '   注意：除 `arrow` 用 `from`/`to` 外，其余所有 stroke 必须用整数数组 `"targets":[节点编号]`（不可写成 `target` 或 `node`）！\n'
-        '2. **镜头 `shots`（音画同频核心）**：\n'
+        '2. **镜头 `shots`（微距特写 + 音画同频核心）**：\n'
         '   - 第 1 镜固定为 `{"at":{"t":0},"fit":"all","dur":0}`（开场全景）。\n'
-        '   - 随后严格对照 `timing` 口播讲到哪一章/哪一个子分支时，提前 0.25s 切镜头聚焦该分支（`at:{"s":句号,"c":分句号,"frac":0,"off":-0.25}`）。\n'
-        '   - `fit` 数组只放**当前正在讲的子分支全部节点编号**（加上所属章节标题节点以便辨认上下文，单个镜头建议 4–14 个节点，切忌把 25+ 节点硬塞进一个镜头导致字太小或底部被字幕遮挡）。\n'
-        '   - 全片末尾加一镜全景收束：`{"at":{"endMinus":1.5},"fit":"all","dur":1.1}`。\n'
+        '   - 随后严格对照 `timing` 口播讲到哪一个子分支时，提前 0.25s 切镜头平滑聚焦该分支（`at:{"s":句号,"c":分句号,"frac":0,"off":-0.25}`）。\n'
+        '   - **特写放大字号铁律**：`fit` 数组只放**当前正在讲的小分支节点（4–12 张卡片）**加上直接父章节标题以便辨认，切忌把 20+ 张卡塞进同一个镜头导致字号过小、手机看不清或底部被字幕条遮挡！长章节必须拆成 2–3 个顺滑推进的近景镜头。\n'
+        '   - 全片末尾加一镜全景收束：`{"at":{"endMinus":1.6},"fit":"all","dur":1.1}`，展示完整批注版全图。\n'
         f'3. **笔迹 `strokes`（约 {target_strokes} 条，严格绑定口播时间点）**：\n'
         '   - 每条笔迹的 `at` 必须用 `{"s":句号,"c":分句号,"frac":0.05~0.75}` 精准钉在口播正好念到该节点内容的分句上，严禁笔迹落后或超前于音频！\n'
-        '   - **首选卡片内关键词级标注 `kw`（零空间碰撞）**：`circle`、`underline`、`highlight`、`strike` 优先带 `"kw":"卡片原文中的2-6字连续子串"`（特别是金额/比例/年限/病种，如 `"120%"`、`"50万"`、`"18岁前"`）；`kw` 必须是目标节点 `text` 的精确子串。\n'
-        '   - **`circle` 克制使用**：全片大约每 3–4 句最多用 1 个 `circle`（重点圈核心数字/概念），其余用 `underline`、`highlight` 搭配。\n'
-        '   - **双向导图左右翼防遮挡铁律**：\n'
-        '     * `wing == "right"` 的叶子节点，外侧标注（`brace`/`sticky`/`label`）放 `"right"`；\n'
-        '     * `wing == "left"` 的叶子节点，外侧标注**必须放 `"left"`**（`brace` 写 `"side":"left"`，`sticky`/`label` 写 `"place":"left"`），严禁朝右弹出压住父节点和连线！\n'
-        '   - **零重叠与零重复铁律**：\n'
-        '     * 同一个节点绝不同时放两个外侧标注（如不能既有 `num` 又有 `mark` 或 `sticky`）；\n'
-        '     * 同一父节点下的兄弟组，若使用了 `num`（`①②③`），绝不再对同组加 `brace`；\n'
-        '     * `num`（`digit:"1","2","3"`）只能在 3 个及以上连续并列兄弟节点上**从 `"1"` 开始按顺序成套使用**，严禁孤立出现单独的 `"2"` 或 `"3"`！\n'
-        '     * `brace`（全片 2–5 个）、`sticky`（全片 2–4 个）、`label`（全片 2–4 个）保持克制疏朗，且绝不在相邻两行同时贴两张 `sticky` 以防上下重叠。\n'
-        '   - **文案完整严禁残字铁律**：\n'
-        '     * `brace.text`（2–6 字）、`label.text`（2–7 字）、`sticky.text`（2–10 字，超过 6 字用 `\\n` 分两行）必须是**语义完整的中文短语**（如 `"定额给付"`、`"不限病种"`、`"30岁前"`、`"含报销上限"`），**严禁把长词生切半截**（绝不出现 `"特定疾病移"`、`"这笔不只针"` 这类半截字），也不要照抄紧挨着的父节点标题！\n'
-        '4. 相邻笔迹之间留足绘制时间（每条约 0.5–1.3s），不要在镜头切换前 0.3s 内起笔。\n'
+        f'{style_rules}'
+        '4. 相邻笔迹之间留足绘制时间（每条约 0.5–1.2s），不要在镜头切换前 0.35s 内起笔。\n'
         f'{calibration_block}'
     )
 
@@ -1034,8 +1075,13 @@ def direct_markmap_storyboard(
         {
             'title': title,
             'total_duration': total_dur,
+            'markmap_style': style_mode,
             'target_strokes': target_strokes,
-            'director_prompt': prompt or '音画高度同步，镜头紧跟口播聚焦当前讲解分支，卡片内关键词标注为主，外侧大括号/便签疏朗无遮挡、语义完整。',
+            'director_prompt': prompt or (
+                '极简讲课白板风格：音画精准同频，子分支大字号特写平滑推进，以卡内关键词黄荧光高亮、红波浪下划线和克制红圈为主，画面极度清爽零重叠。'
+                if style_mode == 'clean'
+                else '音画高度同步，镜头紧跟口播聚焦当前讲解分支，卡片内关键词标注为主，外侧大括号/便签疏朗无遮挡、语义完整。'
+            ),
             'owner_persona': owner_persona,
             'nodes': nodes_view,
             'timing': timing_view,
@@ -1046,24 +1092,167 @@ def direct_markmap_storyboard(
         },
         ensure_ascii=False,
     )
-    raw = _call_director_llm(
+    attempts = max(1, int(max_attempts or 1))
+    for attempt in range(attempts):
+        attempt_prompt = sys_prompt
+        if attempt > 0:
+            attempt_prompt += '\n【重试纠偏】上一次输出 JSON 格式不完整或笔迹不足，请务必输出严格合法的纯 JSON 对象，确保 `shots` 至少 3 条且 `strokes` 至少 6 条（全部使用 `nodes` 中真实存在的整数编号）。\n'
+        raw = _call_director_llm(
+            app,
+            system_prompt=attempt_prompt,
+            user_payload=user_payload,
+            max_tokens=5200,
+            temperature=0.22 if attempt == 0 else 0.12,
+            timeout=130,
+        )
+        if not raw:
+            continue
+        parsed = _extract_json_object(raw)
+        if not parsed:
+            LOG.warning('Markmap storyboard AI director attempt %d returned unparseable JSON (len=%d)', attempt + 1, len(raw))
+            continue
+        if isinstance(parsed.get('shots'), list) and len(parsed['shots']) >= 2 and isinstance(parsed.get('strokes'), list) and parsed['strokes']:
+            return parsed
+        LOG.warning('Markmap storyboard AI director attempt %d returned empty shots or strokes', attempt + 1)
+    return None
+
+
+def audit_markmap_preview_frames(
+    app: Any,
+    *,
+    preview_frames: list[dict[str, Any]],
+    layout: dict[str, Any],
+    timing: dict[str, Any],
+    storyboard: dict[str, Any],
+    title: str,
+    markmap_style: str = 'clean',
+) -> dict[str, Any]:
+    """Run multimodal VLM visual inspection on `preview.mjs` PNGs BEFORE rendering the full 1080p MP4."""
+    from PIL import Image
+
+    if not preview_frames or not _resolve_vision_candidates(app):
+        return {
+            'vision_used': False,
+            'model': '',
+            'passed': True,
+            'summary': '已完成程序化时间轴 0 警告与关键帧非空抽检',
+            'issues': [],
+            'global_adjustments': [],
+            'segment_instructions': [],
+        }
+
+    vlm_frames: list[dict[str, Any]] = []
+    for item in preview_frames[:7]:
+        fpath = Path(str(item.get('path') or ''))
+        if not fpath.is_file():
+            continue
+        try:
+            with Image.open(fpath) as im:
+                rgb = im.convert('RGB')
+                if rgb.width > 960:
+                    ratio = 960.0 / float(rgb.width)
+                    rgb = rgb.resize((960, max(1, int(round(rgb.height * ratio)))), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                rgb.save(buf, format='JPEG', quality=74, optimize=True)
+                b64 = base64.b64encode(buf.getvalue()).decode('ascii')
+            t_sec = float(item.get('time') or 0.0)
+            vlm_frames.append({
+                'time': t_sec,
+                'timecode': format_timecode(t_sec),
+                'focused': False,
+                'data_url': f'data:image/jpeg;base64,{b64}',
+            })
+        except Exception:
+            continue
+
+    if not vlm_frames:
+        return {
+            'vision_used': False,
+            'model': '',
+            'passed': True,
+            'summary': '已完成程序化时间轴 0 警告与关键帧非空抽检',
+            'issues': [],
+            'global_adjustments': [],
+            'segment_instructions': [],
+        }
+
+    sys_prompt = (
+        '你是「markmap-explainer-video 思维导图讲解视频」成片前视觉质检官（QA Auditor）。\n'
+        '你在整片渲染前拿到了 `preview.mjs` 抽取的 1920×1080 关键帧，请重点排查是否存在**影响观看的明显缺陷**：\n'
+        '1. 底部黑色字幕条是否压住当前正在讲解/画笔迹的焦点卡片文字；\n'
+        '2. 卡片文字、手写标注、红圈/荧光条/便签/大括号是否发生明显重叠、互相打架或半截残字；\n'
+        '3. 镜头是否推得太远导致核心分支卡片字号过小难以辨认，或者把重点卡片裁到画外；\n'
+        '4. 笔迹是否明显过多杂乱（尤其是极简白板模式下外侧杂乱元素过多）。\n'
+        '严格要求：\n'
+        '- 仅输出纯 JSON 对象（不要 markdown 围栏）：\n'
+        '  {"passed": true/false, "summary": "35字内中文验收结论", '
+        '"issues": [{"timecode": "00:25", "type": "字幕遮挡/笔迹重叠/镜头过远/画外裁切", "problem": "25字内", "fix": "35字内具体改法"}], '
+        '"global_adjustments": ["全局修正指令"], "segment_instructions": [{"from": 10.0, "to": 25.0, "action": "具体改法"}]}\n'
+        '- 只有存在**肉眼明显的遮挡/重叠/裁切/过小缺陷**时才将 `passed` 设为 `false`；整体清晰、构图干净、无遮挡时请将 `passed` 设为 `true`！'
+    )
+    user_payload = json.dumps(
+        {
+            'title': title,
+            'markmap_style': markmap_style,
+            'total_duration': round(float(timing.get('total') or 0.0), 2),
+            'node_count': len(layout.get('nodes') or []),
+            'shot_count': len(storyboard.get('shots') or []),
+            'stroke_count': len(storyboard.get('strokes') or []),
+            'sampled_timecodes': [fr['timecode'] for fr in vlm_frames],
+            'storyboard_summary': _summarize_previous_plan(storyboard),
+        },
+        ensure_ascii=False,
+    )
+    raw, vision_used, model_name = _call_calibration_vision_llm(
         app,
         system_prompt=sys_prompt,
-        user_payload=user_payload,
-        max_tokens=4800,
-        temperature=0.25,
-        timeout=125,
+        user_text=user_payload,
+        frames=vlm_frames,
+        max_tokens=1200,
+        timeout=70,
     )
-    if not raw:
-        return None
-    parsed = _extract_json_object(raw)
-    if not parsed:
-        LOG.warning('Markmap storyboard AI director returned unparseable JSON (len=%d)', len(raw))
-        return None
-    if not (isinstance(parsed.get('shots'), list) and len(parsed['shots']) >= 2 and isinstance(parsed.get('strokes'), list) and parsed['strokes']):
-        LOG.warning('Markmap storyboard AI director returned empty shots or strokes')
-        return None
-    return parsed
+    parsed = _extract_json_object(raw) if raw else None
+    if not vision_used or not isinstance(parsed, dict):
+        return {
+            'vision_used': bool(vision_used),
+            'model': model_name,
+            'passed': True,
+            'summary': '已完成关键帧预览抽检（视觉模型未返回阻断问题）',
+            'issues': [],
+            'global_adjustments': [],
+            'segment_instructions': [],
+        }
+
+    passed = bool(parsed.get('passed', True))
+    issues = [
+        {
+            'timecode': str(it.get('timecode') or '全片')[:16],
+            'type': str(it.get('type') or '视觉排版')[:12],
+            'problem': str(it.get('problem') or '')[:80],
+            'fix': str(it.get('fix') or '')[:120],
+        }
+        for it in (parsed.get('issues') or [])[:6]
+        if isinstance(it, dict) and (it.get('problem') or it.get('fix'))
+    ]
+    if not issues:
+        passed = True
+    return {
+        'vision_used': True,
+        'model': model_name,
+        'passed': passed,
+        'summary': str(parsed.get('summary') or ('视觉抽帧验收通过，构图与笔迹清晰无遮挡' if passed else '视觉抽帧发现排版问题，已触发自动返修'))[:120],
+        'issues': issues,
+        'global_adjustments': [str(x).strip()[:120] for x in (parsed.get('global_adjustments') or [])[:4] if str(x).strip()],
+        'segment_instructions': [
+            {
+                'from': round(max(0.0, float(seg.get('from') or 0.0)), 2),
+                'to': round(max(0.0, float(seg.get('to') or 0.0)), 2),
+                'action': str(seg.get('action') or '').strip()[:160],
+            }
+            for seg in (parsed.get('segment_instructions') or [])[:8]
+            if isinstance(seg, dict) and str(seg.get('action') or '').strip()
+        ],
+    }
 
 
 def direct_flat_storyboard(

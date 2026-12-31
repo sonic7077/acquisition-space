@@ -555,6 +555,7 @@ def create_app(data_dir=None):
             'video_runtime': {
                 'lanshu_engine': vr['lanshu_engine'],
                 'markmap_ready': vr['markmap_ready'],
+                'markmap_env': vr.get('markmap_env'),
                 'flat_ready': vr['flat_ready'],
                 'jaycen_ready': vr['jaycen_ready'],
                 'word_align': vr['word_align'],

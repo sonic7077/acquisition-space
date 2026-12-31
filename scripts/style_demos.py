@@ -44,6 +44,7 @@ LOG = logging.getLogger(__name__)
 
 DEMO_VERSION = 'v4-full-20261220'
 PIXEL_DEMO_VERSION = 'v8-jaycen-v5-full-20261231'
+MARKMAP_DEMO_VERSION = 'v5-markmap-full-20261231'
 FLAT_DEMO_VERSION = 'v2-flat-20261230'
 DEMO_DURATION = 6.6
 
@@ -51,6 +52,8 @@ DEMO_DURATION = 6.6
 def demo_version_for(scheme: str) -> str:
     if scheme == 'pixel':
         return PIXEL_DEMO_VERSION
+    if scheme == 'markmap':
+        return MARKMAP_DEMO_VERSION
     if scheme == 'flat':
         return FLAT_DEMO_VERSION
     return DEMO_VERSION

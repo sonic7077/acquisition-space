@@ -528,10 +528,13 @@ for (const st of strokes) {
   st.shotIndex = k;
   if (st.extraBox && shots[k]._fit !== 'all') shots[k]._extra.push(st.extraBox);
 }
-// 把标注（标签/便签/大括号/箭头）并入取景框后重算镜头 pose
+// 把标注（标签/便签/大括号/箭头）并入取景框后重算镜头 pose；中段与片尾全景同步包入已画出的外侧标注，防止右翼便签出画裁切
 shots = shots.map((sh, i) => {
   const s = sb.shots[i];
-  const pose = shotPose(s, sh._fit === 'all' ? [] : sh._extra);
+  const extras = sh._fit === 'all'
+    ? (i > 0 ? strokes.filter(st => st.extraBox && st.t0 <= sh.t + 0.25).map(st => st.extraBox) : [])
+    : sh._extra;
+  const pose = shotPose(s, extras);
   return { ...sh, ...pose };
 });
 

@@ -290,11 +290,13 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preproces
         SOURCES,
         _build_local_font_css,
         build_default_outline,
+        build_markmap_timeline_with_zero_warnings,
         build_storyboard_from_layout,
         captions_to_timing,
         runtime_ready,
         runtime_settings,
         sanitize_outline_md,
+        write_srt_from_timing,
     )
     from scripts.video_schemes import render_options
 
@@ -321,7 +323,7 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preproces
         for d in (video_dir, dist_dir, audio_dir):
             d.mkdir(parents=True, exist_ok=True)
         try:
-            timing = captions_to_timing(captions, narration_wav, video_dir, audio_dir)
+            timing = captions_to_timing(captions, narration_wav, video_dir, audio_dir, work_dir=work)
             outline_file = work / "markmap_outline.md"
             if outline_file.is_file() and outline_file.read_text(encoding="utf-8").strip():
                 outline_md = sanitize_outline_md(outline_file.read_text(encoding="utf-8"), fallback_title=spec.get("title") or "")
@@ -342,6 +344,11 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preproces
                     mm_res = subprocess.run(markmap_cmd, cwd=proj, env=env, capture_output=True, text=True, timeout=90)
                 if mm_res.returncode != 0 or not (dist_dir / "mindmap.html").is_file():
                     raise RuntimeError(f"Markmap HTML 生成失败：{(mm_res.stderr or mm_res.stdout).strip()[-300:]}")
+            # Persist interactive mindmap.html & outline.md into work dir for user deliverables!
+            shutil.copy2(dist_dir / "mindmap.html", work / "mindmap.html")
+            (work / "markmap_outline.md").write_text(outline_md, encoding="utf-8")
+            if not (work / "narration.srt").is_file():
+                write_srt_from_timing(timing, work / "narration.srt")
 
             ai_plan = None
             ai_plan_path = work / "markmap_storyboard_plan.json"
@@ -371,6 +378,8 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preproces
                     "timing": timing,
                     "ai_plan": ai_plan,
                     "owner_persona": spec.get("owner_persona") if isinstance(spec.get("owner_persona"), dict) else None,
+                    "markmap_style": str(spec.get("markmap_style") or "clean"),
+                    "markmap_badge_enabled": bool(spec.get("markmap_badge_enabled", False)),
                     "large_captions": bool(options.get("large_captions", False)),
                     "prompt": str(spec.get("prompt") or ""),
                     "outline_source": outline_source,
@@ -441,7 +450,7 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preproces
             nm_link.unlink()
         os.symlink(rt_root / "node_modules", nm_link)
 
-        timing = captions_to_timing(captions, narration_wav, video_dir, audio_dir)
+        timing = captions_to_timing(captions, narration_wav, video_dir, audio_dir, work_dir=work)
         # Cloud measure.mjs uses local font files for exact glyph bounding box measurement
         cloud_font_css = _build_local_font_css()
         if cloud_font_css:
@@ -491,20 +500,31 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preproces
                     ai_plan = parsed
             except (OSError, ValueError):
                 ai_plan = None
+        mm_style = str(spec.get("markmap_style") or "clean")
+        mm_badge_enabled = spec.get("markmap_badge_enabled")
         storyboard = build_storyboard_from_layout(
             layout,
             timing,
             ai_plan=ai_plan,
             owner_persona=spec.get("owner_persona"),
             prompt=spec.get("prompt") or "",
+            markmap_style=mm_style,
+            badge_enabled=(bool(mm_badge_enabled) if mm_badge_enabled is not None else None),
         )
-        (video_dir / "storyboard.json").write_text(json.dumps(storyboard, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        tl_res = subprocess.run([*node_cli, "build_timeline.mjs"], cwd=tools_dir, env=env, capture_output=True, text=True, timeout=60)
-        if tl_res.returncode != 0 or not (video_dir / "timeline.json").is_file():
-            raise RuntimeError(f"Markmap 时间轴生成失败：{(tl_res.stderr or tl_res.stdout).strip()[-300:]}")
-        timeline = json.loads((video_dir / "timeline.json").read_text(encoding="utf-8"))
+        storyboard, timeline, _warn_cnt, _ = build_markmap_timeline_with_zero_warnings(
+            storyboard, video_dir, tools_dir, node_cli, env,
+        )
         video_duration = float(timeline["meta"]["videoDuration"])
+        # Persist deliverables before cleanup
+        if (dist_dir / "mindmap.html").is_file():
+            shutil.copy2(dist_dir / "mindmap.html", work / "mindmap.html")
+        (work / "markmap_outline.md").write_text(outline_md, encoding="utf-8")
+        try:
+            ov_res = subprocess.run([*node_cli, "shot_overview.mjs"], cwd=tools_dir, env=env, capture_output=True, text=True, timeout=60)
+            if ov_res.returncode == 0 and (dist_dir / "导图全览.png").is_file():
+                shutil.copy2(dist_dir / "导图全览.png", work / "mindmap-overview.png")
+        except Exception:
+            pass
 
         # Rewrite fonts.css to point at client's `/__fonts__/` HTTP mount before building self-contained player.html
         client_font_css = _font_import_css(["sans", "long-cang", "xiaowei"])

@@ -1,4 +1,4 @@
-import { Clock, Film, Loader2, Paperclip, RefreshCw, SlidersHorizontal, Volume2, X } from "lucide-react";
+import { CheckCircle2, Clock, Download, ExternalLink, FileText, Film, Loader2, Paperclip, RefreshCw, SlidersHorizontal, Sparkles, Volume2, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { api, post, type Row } from "../api";
 import AdaptiveSelect from "../components/AdaptiveSelect";
@@ -11,11 +11,12 @@ import type { Ctx } from "../context";
 const ANIMATION_SCHEME_IDS = new Set(["pixel", "lanshu", "markmap", "flat"]);
 
 type Gender = "male" | "female";
-type AudioProvider = "" | "minimax" | "chanjing";
-type Voice = Gender | "minimax" | "chanjing" | "chanjing_male" | "chanjing_female";
-const ALL_VOICES: ReadonlySet<string> = new Set(["male", "female", "minimax", "chanjing", "chanjing_male", "chanjing_female"]);
+type AudioProvider = "" | "minimax" | "chanjing" | "custom_audio";
+type Voice = Gender | "minimax" | "chanjing" | "chanjing_male" | "chanjing_female" | "custom_audio";
+const ALL_VOICES: ReadonlySet<string> = new Set(["male", "female", "minimax", "chanjing", "chanjing_male", "chanjing_female", "custom_audio"]);
 function providerForVoice(v: Voice | ""): AudioProvider {
   if (!v) return "";
+  if (v === "custom_audio") return "custom_audio";
   return v === "chanjing" || v === "chanjing_male" || v === "chanjing_female" ? "chanjing" : "minimax";
 }
 type CloneSource = "saved" | "upload";
@@ -123,6 +124,30 @@ type PixelJob = {
   can_calibrate?: boolean;
   can_reuse_audio?: boolean;
   can_reuse_covers?: boolean;
+  markmap_style?: "clean" | "rich";
+  markmap_badge_enabled?: boolean;
+  markmap_badge_org?: string;
+  markmap_badge_license?: string;
+  use_draft_script?: boolean;
+  custom_audio_name?: string;
+  custom_srt_name?: string;
+  markmap_qa?: {
+    timeline_warnings?: number;
+    preview_frame_count?: number;
+    timing_source?: string;
+    alignment_match_ratio?: number | null;
+    alignment_warning?: string;
+    vlm_qa_used?: boolean;
+    vlm_qa_passed?: boolean;
+    vlm_qa_summary?: string;
+    auto_repaired?: boolean;
+  };
+  markmap_deliverables?: {
+    mindmap_html?: boolean;
+    mindmap_overview?: boolean;
+    markmap_outline?: boolean;
+    narration_srt?: boolean;
+  };
 };
 type Variant = { id: string; name: string; description: string; available?: boolean; demo_url?: string; aspect?: string };
 type Scheme = {
@@ -140,6 +165,20 @@ type RuntimeSetup = {
   error?: string | null;
   lanshu_engine?: "hyperframes" | "builtin" | "none";
   markmap_ready?: boolean;
+  markmap_env?: {
+    ready?: boolean;
+    browser_channel?: string;
+    sans_font?: string;
+    handwriting_font?: string;
+    all_tools_ready?: boolean;
+  };
+  custom_audio_available?: boolean;
+  owner_persona?: {
+    name?: string;
+    role?: string;
+    org?: string;
+    license_no?: string;
+  } | null;
   flat_ready?: boolean;
   jaycen_ready?: boolean;
   word_align?: boolean;
@@ -160,6 +199,20 @@ type PixelConfig = {
   using_system_media?: boolean;
   lanshu_engine?: "hyperframes" | "builtin" | "none";
   markmap_ready?: boolean;
+  markmap_env?: {
+    ready?: boolean;
+    browser_channel?: string;
+    sans_font?: string;
+    handwriting_font?: string;
+    all_tools_ready?: boolean;
+  };
+  custom_audio_available?: boolean;
+  owner_persona?: {
+    name?: string;
+    role?: string;
+    org?: string;
+    license_no?: string;
+  } | null;
   flat_ready?: boolean;
   jaycen_ready?: boolean;
   llm_director_ready?: boolean;
@@ -357,6 +410,24 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [avatars, setAvatars] = useState<PublicAvatar[]>();
   const [avatarError, setAvatarError] = useState(false);
   const [audio, setAudio] = useState<File>();
+  const [customAudioFile, setCustomAudioFile] = useState<File>();
+  const [customAudioPreviewUrl, setCustomAudioPreviewUrl] = useState("");
+  const [customSrtFile, setCustomSrtFile] = useState<File>();
+  const [useDraftScript, setUseDraftScript] = useState(true);
+  const [markmapStyle, setMarkmapStyle] = useState<"clean" | "rich">("clean");
+  const [markmapBadgeEnabled, setMarkmapBadgeEnabled] = useState(false);
+  const [markmapBadgeOrg, setMarkmapBadgeOrg] = useState("");
+  const [markmapBadgeLicense, setMarkmapBadgeLicense] = useState("");
+  const [customOutlineMd, setCustomOutlineMd] = useState("");
+  const [outlinePreviewOpen, setOutlinePreviewOpen] = useState(false);
+  const [outlinePreviewBusy, setOutlinePreviewBusy] = useState(false);
+  const [outlinePreviewError, setOutlinePreviewError] = useState("");
+  const [outlinePreviewMeta, setOutlinePreviewMeta] = useState<{
+    source?: string;
+    node_count?: number;
+    chapter_count?: number;
+    two_sided?: boolean;
+  } | null>(null);
   const [reference, setReference] = useState("");
   const [authorized, setAuthorized] = useState(false);
   const [coverRatios, setCoverRatios] = useState<Cover[]>(allCovers);
@@ -413,7 +484,8 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const standardVoice = selectedVoice === "male" || selectedVoice === "female";
   const usingMinimax = selectedVoice === "minimax";
   const usingChanjingAudio = selectedVoice === "chanjing" || selectedVoice === "chanjing_male" || selectedVoice === "chanjing_female";
-  const voiceChosen = Boolean(audioProvider && selectedVoice);
+  const usingCustomAudio = audioProvider === "custom_audio" && !isFramevideo;
+  const voiceChosen = Boolean(audioProvider && (usingCustomAudio ? Boolean(customAudioFile) : selectedVoice));
   const fixedGenderVoice: Gender | null =
     selectedVoice === "male" || selectedVoice === "chanjing_male"
       ? "male"
@@ -457,7 +529,8 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     && !isFramevideo
     && Boolean(config?.chanjing_audio_voice_id && config?.chanjing_audio_voice_source === 1);
   const canGenerateWithVoice = voiceChosen && (
-    (audioProvider === "minimax" && standardVoice && minimaxAvailable)
+    (usingCustomAudio && Boolean(customAudioFile))
+    || (audioProvider === "minimax" && standardVoice && minimaxAvailable)
     || (audioProvider === "chanjing" && usingChanjingAudio && chanjingAudioAvailable && !chanjingMainSiteBlocked)
     || (audioProvider === "minimax" && usingMinimax && Boolean(config?.minimax_available && (usingSavedVoice ? config?.minimax_voice_configured : Boolean(audio) && authorized)))
   );
@@ -505,6 +578,11 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       setVoice(jobVoice);
       setChanjingAuditionError("");
       setPrompt(result.job?.prompt ?? "");
+      setMarkmapStyle(result.job?.markmap_style === "rich" ? "rich" : "clean");
+      setMarkmapBadgeEnabled(Boolean(result.job?.markmap_badge_enabled));
+      setMarkmapBadgeOrg(result.job?.markmap_badge_org ?? settings.owner_persona?.org ?? "");
+      setMarkmapBadgeLicense(result.job?.markmap_badge_license ?? settings.owner_persona?.license_no ?? "");
+      setUseDraftScript(result.job?.use_draft_script !== false);
       setCloneSource(
         result.job?.voice === "minimax"
           ? (result.job.saved_voice && settings.minimax_voice_configured ? "saved" : "upload")
@@ -613,6 +691,48 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     setUploadAudioUrl(url);
     return () => URL.revokeObjectURL(url);
   }, [audio]);
+
+  useEffect(() => {
+    if (!customAudioFile) {
+      setCustomAudioPreviewUrl("");
+      return;
+    }
+    const url = URL.createObjectURL(customAudioFile);
+    setCustomAudioPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [customAudioFile]);
+
+  async function previewMarkmapOutline() {
+    if (outlinePreviewBusy) return;
+    setOutlinePreviewBusy(true);
+    setOutlinePreviewError("");
+    setOutlinePreviewOpen(true);
+    try {
+      const res = (await post("/assets/pixel/markmap-outline-preview", {
+        draft_id: draftId,
+        version,
+        prompt: prompt.trim(),
+        markmap_style: markmapStyle,
+      })) as {
+        outline_md: string;
+        source?: string;
+        node_count?: number;
+        chapter_count?: number;
+        two_sided?: boolean;
+      };
+      setCustomOutlineMd(res.outline_md || "");
+      setOutlinePreviewMeta({
+        source: res.source,
+        node_count: res.node_count,
+        chapter_count: res.chapter_count,
+        two_sided: res.two_sided,
+      });
+    } catch (failure) {
+      setOutlinePreviewError(getError(failure));
+    } finally {
+      setOutlinePreviewBusy(false);
+    }
+  }
 
   async function auditionSavedCloneVoice() {
     if (!activeSavedVoiceId || cloneAuditionBusy) return;
@@ -728,7 +848,19 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     payload.append("cover_ratios", coverRatios.length ? coverRatios.join(",") : "none");
     if (prompt.trim()) payload.append("prompt", prompt.trim());
     if (job) payload.append("replace_job_id", job.id);
-    payload.append("voice", selectedVoice);
+    payload.append("voice", usingCustomAudio ? "custom_audio" : selectedVoice);
+    if (scheme.id === "markmap") {
+      payload.append("markmap_style", markmapStyle);
+      payload.append("markmap_badge_enabled", markmapBadgeEnabled ? "true" : "false");
+      if (markmapBadgeOrg.trim()) payload.append("markmap_badge_org", markmapBadgeOrg.trim());
+      if (markmapBadgeLicense.trim()) payload.append("markmap_badge_license", markmapBadgeLicense.trim());
+      if (customOutlineMd.trim()) payload.append("custom_outline_md", customOutlineMd.trim());
+    }
+    if (usingCustomAudio && customAudioFile) {
+      payload.append("custom_audio", customAudioFile);
+      if (customSrtFile) payload.append("custom_srt", customSrtFile);
+      payload.append("use_draft_script", useDraftScript ? "true" : "false");
+    }
     if (usingSavedVoice) {
       payload.append("use_saved_reference", "true");
       if (selectedVoiceRecordId) payload.append("voice_record_id", selectedVoiceRecordId);
@@ -745,6 +877,8 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       setEditing(false);
       setPrompt("");
       setAudio(undefined);
+      setCustomAudioFile(undefined);
+      setCustomSrtFile(undefined);
       setReference("");
       setAuthorized(false);
       setSelectedCovers(coverRatios);
@@ -1098,8 +1232,12 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                   next.variants.find((item) => item.available !== false) ?? next.variants[0];
                 setSchemeId(next.id);
                 setVariantId(nextVariant.id);
-                if (next.id === "framevideo" && nextVariant.id === "agent") {
-                  setDigitalPerson("public");
+                if (next.id === "framevideo") {
+                  if (nextVariant.id === "agent") setDigitalPerson("public");
+                  if (audioProvider === "custom_audio") {
+                    setAudioProvider("");
+                    setVoice("");
+                  }
                 }
               }
             }}
@@ -1179,6 +1317,117 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       </p>
       {!isFramevideo && (
         <>
+          {scheme.id === "markmap" && (
+            <fieldset
+              className="field"
+              disabled={busy}
+              style={{
+                padding: "10px 12px",
+                borderRadius: 10,
+                border: "1px solid #dbeafe",
+                background: "#f8fbff",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <legend style={{ fontWeight: 600, color: "#1e3a8a" }}>思维导图导演与交付设置</legend>
+              <div className="media-mode-options">
+                <label>
+                  <input
+                    type="radio"
+                    name="markmap-style"
+                    checked={markmapStyle === "clean"}
+                    onChange={() => setMarkmapStyle("clean")}
+                  />
+                  极简讲课白板（推荐 · 卡内黄荧光/红波浪/克制红圈，对标高赞样片）
+                </label>
+                <label>
+                  <input
+                    type="radio"
+                    name="markmap-style"
+                    checked={markmapStyle === "rich"}
+                    onChange={() => setMarkmapStyle("rich")}
+                  />
+                  丰富手绘批注（10 种混搭 · 含便签、大括号、箭头与序号）
+                </label>
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <label className="check-row" style={{ margin: 0 }}>
+                  <input
+                    type="checkbox"
+                    checked={markmapBadgeEnabled}
+                    onChange={(event) => setMarkmapBadgeEnabled(event.target.checked)}
+                  />
+                  左下角常驻经纪人资质名片（姓名头衔 / 所属机构 / 执业证号）
+                </label>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  style={{ fontSize: 12, padding: "4px 10px", display: "inline-flex", alignItems: "center", gap: 4 }}
+                  disabled={busy || outlinePreviewBusy}
+                  onClick={() => void previewMarkmapOutline()}
+                >
+                  {outlinePreviewBusy ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
+                  {outlinePreviewBusy ? "正在提炼导图大纲…" : customOutlineMd ? "重新提炼大纲" : "生成前预览 / 微调导图大纲"}
+                </button>
+              </div>
+              {markmapBadgeEnabled && (
+                <div className="pixel-form-row" style={{ marginTop: 2 }}>
+                  <Field label="所属机构（选填，留空仅展示姓名与头衔）">
+                    <input
+                      type="text"
+                      maxLength={28}
+                      value={markmapBadgeOrg}
+                      placeholder="例：明亚保险经纪有限公司湖南分公司"
+                      onChange={(e) => setMarkmapBadgeOrg(e.target.value)}
+                    />
+                  </Field>
+                  <Field label="执业证号（选填）">
+                    <input
+                      type="text"
+                      maxLength={36}
+                      value={markmapBadgeLicense}
+                      placeholder="例：2605004301118006..."
+                      onChange={(e) => setMarkmapBadgeLicense(e.target.value)}
+                    />
+                  </Field>
+                </div>
+              )}
+              {outlinePreviewOpen && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 2 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 12 }}>
+                    <span className="muted">
+                      {outlinePreviewMeta
+                        ? `已提炼 ${outlinePreviewMeta.chapter_count ?? 0} 章 / ${outlinePreviewMeta.node_count ?? 0} 节点${outlinePreviewMeta.two_sided ? " · 双向排版" : ""}（可直接修改后提交渲染）`
+                        : "可直接编辑下方 Markdown 大纲，提交时将优先按此结构生成思维导图与视频"}
+                    </span>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      {customOutlineMd && (
+                        <button type="button" className="text-button" onClick={() => { setCustomOutlineMd(""); setOutlinePreviewMeta(null); }}>
+                          清空改回自动提炼
+                        </button>
+                      )}
+                      <button type="button" className="text-button" onClick={() => setOutlinePreviewOpen(false)}>
+                        收起
+                      </button>
+                    </div>
+                  </div>
+                  {outlinePreviewError && <p role="alert" className="error-text" style={{ margin: 0, fontSize: 12 }}>{outlinePreviewError}</p>}
+                  <textarea
+                    rows={8}
+                    value={customOutlineMd}
+                    placeholder="# 中心主题&#10;## 章节一&#10;### 核心要点&#10;- 精炼结论（4-14字）"
+                    style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12, lineHeight: 1.5 }}
+                    onChange={(e) => setCustomOutlineMd(e.target.value)}
+                  />
+                </div>
+              )}
+              <p className="muted pixel-scheme-note" style={{ margin: 0 }}>
+                成片前自动执行时间轴 0 警告校验与关键帧视觉审片（严禁 AI 静默降级），完成后同步交付 MP4 成片、离线交互导图 HTML、高清全览大图 PNG 与 SRT 字幕。
+              </p>
+            </fieldset>
+          )}
           {scheme.id === "lanshu" && (
             <fieldset className="field" disabled={busy}>
               <legend>导演编排模式</legend>
@@ -1346,13 +1595,75 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
               />
               禅境音频{!chanjingAudioAvailable ? "（未开通）" : ""}
             </label>
+            {!isFramevideo && (
+              <label>
+                <input
+                  type="radio"
+                  name="audio-provider"
+                  value="custom_audio"
+                  checked={audioProvider === "custom_audio"}
+                  onChange={() => {
+                    setAudioProvider("custom_audio");
+                    setVoice("custom_audio");
+                    setAudio(undefined);
+                    setAuthorized(false);
+                    clearVoiceRelatedErrors();
+                  }}
+                />
+                自录配音（MP3 + 可选 SRT）
+              </label>
+            )}
           </div>
           {!audioProvider && (
             <p className="muted" style={{ margin: "6px 0 0", fontSize: 12 }}>
-              请先选择使用 <strong>MiniMax 音频</strong> 或 <strong>禅境音频</strong>，再选择具体视频配音。
+              请先选择使用 <strong>MiniMax 音频</strong>、<strong>禅境音频</strong>{!isFramevideo ? <> 或 <strong>自录配音（MP3/SRT）</strong></> : null}，再配置具体配音。
             </p>
           )}
         </fieldset>
+
+        {audioProvider === "custom_audio" && !isFramevideo && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="pixel-form-row">
+              <Field label="上传真人配音（MP3 / WAV / M4A，必填）">
+                <input
+                  type="file"
+                  accept=".mp3,.wav,.m4a,.aac,.flac"
+                  disabled={busy}
+                  onChange={(event) => {
+                    clearVoiceRelatedErrors();
+                    setCustomAudioFile(event.target.files?.[0]);
+                  }}
+                />
+              </Field>
+              <Field label="上传配套字幕（.srt，可选）">
+                <input
+                  type="file"
+                  accept=".srt"
+                  disabled={busy}
+                  onChange={(event) => {
+                    clearVoiceRelatedErrors();
+                    setCustomSrtFile(event.target.files?.[0]);
+                  }}
+                />
+              </Field>
+            </div>
+            {customAudioPreviewUrl && (
+              <div className="pixel-voice-sample">
+                <span className="muted">试听已选真人配音 · {customAudioFile?.name}</span>
+                <audio key={customAudioPreviewUrl} controls preload="metadata" src={customAudioPreviewUrl} />
+              </div>
+            )}
+            <label className="check-row" style={{ margin: 0 }}>
+              <input
+                type="checkbox"
+                checked={useDraftScript}
+                disabled={busy}
+                onChange={(event) => setUseDraftScript(event.target.checked)}
+              />
+              优先以当前审批稿件作为基准文案传入（已传 SRT 时保留原时间码并按稿件校准错字与导图数字；未传 SRT 时直接由 Whisper 对齐稿件自动生成精准字幕）
+            </label>
+          </div>
+        )}
 
         {audioProvider === "minimax" && (
           <Field label="选择 MiniMax 视频音频">
@@ -1458,7 +1769,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           {activeErrorText}
         </p>
       )}
-      {!activeErrorText && audioProvider && config.audio_warnings?.[audioProvider] && (
+      {!activeErrorText && (audioProvider === "minimax" || audioProvider === "chanjing") && config.audio_warnings?.[audioProvider] && (
         <div
           role="status"
           data-testid="voice-preflight-warning"
@@ -1807,6 +2118,121 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           }
         }}
       />
+      {previewReady && activePreview?.scheme === "markmap" && (activePreview.markmap_deliverables || activePreview.markmap_qa) && (
+        <div
+          style={{
+            marginTop: 10,
+            padding: "10px 12px",
+            borderRadius: 10,
+            border: "1px solid #dbeafe",
+            background: "#f8fbff",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+            fontSize: 12.5,
+          }}
+        >
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+            <strong style={{ color: "#1e3a8a", display: "inline-flex", alignItems: "center", gap: 4 }}>
+              <CheckCircle2 size={14} color="#16a34a" /> 思维导图交付成果与质检
+            </strong>
+            <span className="pill" style={{ fontSize: 11.5, background: "rgba(22,163,74,0.12)", color: "#15803d" }}>
+              时间轴 {activePreview.markmap_qa?.timeline_warnings ?? 0} 警告
+            </span>
+            {(activePreview.markmap_qa?.preview_frame_count ?? 0) > 0 && (
+              <span className="pill" style={{ fontSize: 11.5, background: "rgba(37,99,235,0.1)", color: "#1d4ed8" }}>
+                已抽帧质检 {activePreview.markmap_qa!.preview_frame_count} 帧
+                {activePreview.markmap_qa?.vlm_qa_used
+                  ? (activePreview.markmap_qa.auto_repaired ? " · 视觉审片已自动返修" : " · 视觉审片通过")
+                  : ""}
+              </span>
+            )}
+            {activePreview.markmap_qa?.timing_source && (
+              <span className="pill" style={{ fontSize: 11.5, background: "rgba(15,23,42,0.06)", color: "#334155" }}>
+                {activePreview.markmap_qa.timing_source === "custom_srt_draft_refined"
+                  ? "真人 SRT + 稿件校准"
+                  : activePreview.markmap_qa.timing_source === "custom_srt"
+                    ? "真人 SRT 时间轴"
+                    : activePreview.markmap_qa.timing_source === "custom_audio_whisper_draft_aligned"
+                      ? "自录音频 + Whisper 稿件对齐"
+                      : activePreview.markmap_qa.timing_source === "offline_word_alignment"
+                        ? `Whisper 词级对齐${typeof activePreview.markmap_qa.alignment_match_ratio === "number" ? `（${Math.round(activePreview.markmap_qa.alignment_match_ratio * 100)}%）` : ""}`
+                        : "分段估算时间轴"}
+              </span>
+            )}
+          </div>
+          {activePreview.markmap_qa?.vlm_qa_summary && (
+            <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+              审片结论：{activePreview.markmap_qa.vlm_qa_summary}
+            </p>
+          )}
+          {activePreview.markmap_qa?.alignment_warning && (
+            <p style={{ margin: 0, fontSize: 12, color: "#b45309" }}>
+              对齐提示：{activePreview.markmap_qa.alignment_warning}
+            </p>
+          )}
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            {activePreview.markmap_deliverables?.mindmap_html && (
+              <>
+                <a
+                  href={`/api/assets/pixel/${activePreview.id}/mindmap_html`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="secondary-button"
+                  style={{ fontSize: 12, padding: "4px 10px", textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+                >
+                  <ExternalLink size={13} /> 在线查看交互导图
+                </a>
+                <a
+                  href={`/api/assets/pixel/${activePreview.id}/mindmap_html?download=1`}
+                  className="secondary-button"
+                  style={{ fontSize: 12, padding: "4px 10px", textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+                >
+                  <Download size={13} /> 下载导图 HTML
+                </a>
+              </>
+            )}
+            {activePreview.markmap_deliverables?.mindmap_overview && (
+              <>
+                <a
+                  href={`/api/assets/pixel/${activePreview.id}/mindmap_overview`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="secondary-button"
+                  style={{ fontSize: 12, padding: "4px 10px", textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+                >
+                  <ExternalLink size={13} /> 查看全览大图
+                </a>
+                <a
+                  href={`/api/assets/pixel/${activePreview.id}/mindmap_overview?download=1`}
+                  className="secondary-button"
+                  style={{ fontSize: 12, padding: "4px 10px", textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+                >
+                  <Download size={13} /> 下载导图 PNG
+                </a>
+              </>
+            )}
+            {activePreview.markmap_deliverables?.narration_srt && (
+              <a
+                href={`/api/assets/pixel/${activePreview.id}/narration_srt?download=1`}
+                className="secondary-button"
+                style={{ fontSize: 12, padding: "4px 10px", textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+              >
+                <FileText size={13} /> 下载字幕 SRT
+              </a>
+            )}
+            {activePreview.markmap_deliverables?.markmap_outline && (
+              <a
+                href={`/api/assets/pixel/${activePreview.id}/markmap_outline?download=1`}
+                className="secondary-button"
+                style={{ fontSize: 12, padding: "4px 10px", textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+              >
+                <FileText size={13} /> 下载大纲 MD
+              </a>
+            )}
+          </div>
+        </div>
+      )}
       {previewReady && activePreview?.calibration_diagnosis?.summary && (
         <div className="video-calibration-diagnosis">
           <div className="video-calibration-diagnosis-head">

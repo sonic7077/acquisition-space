@@ -12,7 +12,7 @@
   const shotList = TL.shots;
   const strokeList = TL.strokes;
   const NS = 'http://www.w3.org/2000/svg';
-  const HF = '"Hannotate SC","HanziPen SC","Kaiti SC","STKaiti","KaiTi","SimKai","Long Cang","ZCOOL XiaoWei","Noto Sans SC Variable","Noto Sans CJK SC","Microsoft YaHei",cursive';
+  const HF = '"Hannotate SC","HanziPen SC","Kaiti SC","STKaiti","KaiTi","SimKai","LXGW WenKai","Long Cang","ZCOOL XiaoWei","Noto Sans SC Variable","Noto Sans CJK SC","Microsoft YaHei",cursive';
 
   const waitFor = (fn, timeout = 15000) => new Promise((res, rej) => {
     const t0 = performance.now();

@@ -100,21 +100,30 @@ def _find_markmap_bin(root: Path) -> Path | None:
 
 
 def _resolve_browser(metadata_browser: str | None = None) -> Path | None:
+    """Resolve browser executable, preferring official Google Chrome over Chromium headless shell."""
     candidates: list[Path] = []
+    # Prefer official Google Chrome first for parity with SKILL.md (macOS & Linux chrome-stable)
+    for fixed in (
+        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        Path("/usr/bin/google-chrome-stable"),
+        Path("/usr/bin/google-chrome"),
+    ):
+        candidates.append(fixed)
+    for name in ("google-chrome-stable", "google-chrome"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
     if metadata_browser:
         candidates.append(Path(metadata_browser))
     hf_settings = lanshu_runtime_settings()
     if hf_settings and hf_settings[2]:
         candidates.append(Path(hf_settings[2]))
     for fixed in (
-        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-        Path("/usr/bin/google-chrome"),
-        Path("/usr/bin/google-chrome-stable"),
         Path("/usr/bin/chromium"),
         Path("/usr/bin/chromium-browser"),
     ):
         candidates.append(fixed)
-    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+    for name in ("chromium", "chromium-browser"):
         found = shutil.which(name)
         if found:
             candidates.append(Path(found))
@@ -126,6 +135,46 @@ def _resolve_browser(metadata_browser: str | None = None) -> Path | None:
         if executable(resolved):
             return resolved
     return None
+
+
+def markmap_environment_diagnostics() -> dict:
+    """Inspect Markmap browser channel, fonts, CLI, and upstream script readiness for /api/health & UI."""
+    settings = runtime_settings()
+    browser = settings[2] if settings else _resolve_browser()
+    browser_str = str(browser) if browser else ""
+    b_low = browser_str.lower()
+    if "google chrome" in b_low or "google-chrome" in b_low:
+        channel = "chrome"
+    elif browser_str:
+        channel = "chromium"
+    else:
+        channel = "missing"
+    font_css = _build_local_font_css()
+    is_mac = os.uname().sysname == "Darwin"
+    has_lxgw = "LXGW WenKai" in font_css
+    has_long_cang = "Long Cang" in font_css or "@fontsource/long-cang" in font_css or "long-cang" in font_css
+    handwriting_font = (
+        "Hannotate SC"
+        if is_mac
+        else ("LXGW WenKai" if has_lxgw else ("Long Cang" if has_long_cang else "Noto Sans CJK SC"))
+    )
+    sans_font = "PingFang SC" if is_mac else ("Noto Sans CJK SC" if font_css else "system-sans")
+    tools_ok = {
+        name: (SOURCES / "scripts" / name).is_file()
+        for name in ("srt_to_timing.py", "measure.mjs", "build_timeline.mjs", "build_player.mjs", "preview.mjs", "shot_overview.mjs", "render_pipe.mjs", "make_mix.py")
+    }
+    return {
+        "ready": settings is not None,
+        "markmap_cli": MARKMAP_CLI_VERSION,
+        "playwright": PLAYWRIGHT_VERSION,
+        "browser_channel": channel,
+        "browser_path": browser_str,
+        "sans_font": sans_font,
+        "handwriting_font": handwriting_font,
+        "font_css_ready": bool(font_css) or is_mac,
+        "tools": tools_ok,
+        "all_tools_ready": all(tools_ok.values()),
+    }
 
 
 def runtime_settings():
@@ -171,14 +220,24 @@ def _build_local_font_css() -> str:
     if base:
         search_roots.append(base / "lanshu" / "node_modules")
         if (base / "fonts").is_dir():
+            sans_added = False
+            hw_added = False
             for font_file in sorted((base / "fonts").glob("*.otf")) + sorted((base / "fonts").glob("*.ttf")):
                 uri = font_file.resolve().as_uri()
                 fmt = "opentype" if font_file.suffix.lower() == ".otf" else "truetype"
-                blocks.append(
-                    f'@font-face {{ font-family: "Noto Sans CJK SC"; font-style: normal; font-weight: 400 700; '
-                    f'src: url("{uri}") format("{fmt}"); }}'
-                )
-                break
+                fname_low = font_file.name.lower()
+                if not hw_added and any(tok in fname_low for tok in ("wenkai", "lxgw", "kaiti", "longcang", "hand")):
+                    blocks.append(
+                        f'@font-face {{ font-family: "LXGW WenKai"; font-style: normal; font-weight: 400 700; '
+                        f'src: url("{uri}") format("{fmt}"); }}'
+                    )
+                    hw_added = True
+                elif not sans_added:
+                    blocks.append(
+                        f'@font-face {{ font-family: "Noto Sans CJK SC"; font-style: normal; font-weight: 400 700; '
+                        f'src: url("{uri}") format("{fmt}"); }}'
+                    )
+                    sans_added = True
 
     def _inline_fontsource_css(pkg_rel: str) -> str:
         for nm in search_roots:
@@ -433,14 +492,17 @@ def _offline_whisper_words(
     return None
 
 
-def align_cues_with_whisper_words(
+def align_cues_with_whisper_words_detailed(
     cues: list[dict],
     whisper_words: list[list],
     audio_dur: float,
-) -> tuple[list[dict], bool]:
-    """Force-align ground-truth script cues to real spoken Whisper word timestamps via exact-char anchor interpolation."""
+) -> tuple[list[dict], bool, float]:
+    """Force-align ground-truth script cues to real spoken Whisper word timestamps.
+
+    Returns `(aligned_cues, ok, match_ratio)` where `match_ratio` is in [0.0, 1.0].
+    """
     if not cues or not whisper_words or audio_dur <= 0.3:
-        return cues, False
+        return cues, False, 0.0
 
     def _norm_chars(text: str) -> list[str]:
         return [ch.lower() for ch in str(text or "") if ch.isalnum()]
@@ -468,7 +530,7 @@ def align_cues_with_whisper_words(
             heard_ends.append(ce)
 
     if len(heard_chars) < 6:
-        return cues, False
+        return cues, False, 0.0
 
     script_chars: list[str] = []
     cue_spans: list[tuple[int, int]] = []
@@ -480,7 +542,7 @@ def align_cues_with_whisper_words(
 
     n_script = len(script_chars)
     if n_script < 6:
-        return cues, False
+        return cues, False, 0.0
 
     matcher = SequenceMatcher(None, script_chars, heard_chars, autojunk=False)
     anchors_s: list[int] = []
@@ -498,9 +560,9 @@ def align_cues_with_whisper_words(
             anchors_te.append(heard_ends[hi])
             matched += 1
 
-    ratio = matched / max(1, n_script)
+    ratio = round(matched / max(1, n_script), 3)
     if matched < min(10, n_script // 2) or ratio < 0.32:
-        return cues, False
+        return cues, False, ratio
 
     # Interpolate start/end timestamps for every script character monotonically
     char_start = [0.0] * n_script
@@ -552,7 +614,364 @@ def align_cues_with_whisper_words(
             ed = max(ed, min(audio_dur, last_t))
         aligned.append({"start": round(st, 3), "end": round(ed, 3), "text": cue["text"]})
         prev_end = ed
-    return aligned, True
+    return aligned, True, ratio
+
+
+def align_cues_with_whisper_words(
+    cues: list[dict],
+    whisper_words: list[list],
+    audio_dur: float,
+) -> tuple[list[dict], bool]:
+    """Force-align ground-truth script cues to real spoken Whisper word timestamps via exact-char anchor interpolation."""
+    aligned, ok, _ratio = align_cues_with_whisper_words_detailed(cues, whisper_words, audio_dur)
+    return aligned, ok
+
+
+def _split_long_clause_text(text: str, max_chars: int = 18) -> list[str]:
+    """Split a long spoken clause into crisp single-line Markmap subtitle chunks (<= max_chars)."""
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not clean or len(clean) <= max_chars:
+        return [clean] if clean else []
+    # First split at natural sentence / inner punctuation
+    parts = [p.strip() for p in re.split(r"(?<=[，,；;。！？!?：:])", clean) if p.strip()]
+    out: list[str] = []
+    for part in parts:
+        if len(part) <= max_chars:
+            # Merge tiny trailing fragments (< 4 chars) into previous chunk if it stays <= max_chars
+            if out and len(part) <= 4 and len(out[-1]) + len(part) <= max_chars:
+                out[-1] += part
+            else:
+                out.append(part)
+            continue
+        # Further split at enumeration comma `、` or space if still > max_chars
+        sub_parts = [sp.strip() for sp in re.split(r"(?<=[、\s])", part) if sp.strip()]
+        buf = ""
+        for sp in sub_parts:
+            if not buf:
+                buf = sp
+            elif len(buf) + len(sp) <= max_chars:
+                buf += sp
+            else:
+                out.append(buf.strip())
+                buf = sp
+        if buf:
+            # Final hard balanced split only if a single unbroken run still exceeds max_chars
+            rem = buf.strip()
+            while len(rem) > max_chars:
+                mid = max(6, min(max_chars, (len(rem) + 1) // 2))
+                # Never cut inside an ASCII number/unit token like '3086.5元' or '120%'
+                while mid < len(rem) and mid > 5 and re.match(r"[0-9A-Za-z.%万亿元岁年天倍]", rem[mid]):
+                    mid -= 1
+                if mid <= 4:
+                    mid = max_chars
+                out.append(rem[:mid].strip())
+                rem = rem[mid:].strip()
+            if rem:
+                out.append(rem)
+    return [c for c in out if c]
+
+
+def draft_text_to_clauses(body: str, max_chars: int = 18) -> list[str]:
+    """Turn an approved draft script body into ordered crisp single-line subtitle clauses (<= max_chars)."""
+    raw = str(body or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return []
+    clauses: list[str] = []
+    for para in re.split(r"\n+", raw):
+        line = _strip_inline_markdown(para)
+        if not line:
+            continue
+        for sent in re.split(r"(?<=[。！？!?])", line):
+            s = sent.strip()
+            if not s:
+                continue
+            clauses.extend(_split_long_clause_text(s, max_chars=max_chars))
+    return clauses
+
+
+def _format_srt_ts(seconds: float) -> str:
+    ms = max(0, int(round(float(seconds) * 1000)))
+    h = ms // 3600000
+    ms %= 3600000
+    m = ms // 60000
+    ms %= 60000
+    s = ms // 1000
+    ms %= 1000
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def write_srt_from_timing(timing: dict, out_path: Path) -> Path:
+    """Export standard UTF-8 SRT file from timing.json clauses."""
+    blocks: list[str] = []
+    idx = 1
+    for sent in timing.get("sentences") or []:
+        for cl in sent.get("clauses") or []:
+            txt = str(cl.get("text") or "").strip()
+            if not txt:
+                continue
+            st = float(cl.get("start") or 0.0)
+            ed = max(st + 0.08, float(cl.get("end") or (st + 0.5)))
+            blocks.append(f"{idx}\n{_format_srt_ts(st)} --> {_format_srt_ts(ed)}\n{txt}\n")
+            idx += 1
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(blocks), encoding="utf-8")
+    return out_path
+
+
+def _split_cues_single_line(cues: list[dict], max_chars: int = 18) -> list[dict]:
+    """Split overly long cues proportionally into single-line <= max_chars chunks."""
+    refined: list[dict] = []
+    for cue in cues:
+        txt = str(cue.get("text") or "").strip()
+        if not txt:
+            continue
+        parts = _split_long_clause_text(txt, max_chars=max_chars)
+        if len(parts) <= 1:
+            refined.append({
+                "start": round(float(cue["start"]), 3),
+                "end": round(max(float(cue["start"]) + 0.08, float(cue["end"])), 3),
+                "text": parts[0] if parts else txt,
+            })
+            continue
+        total_chars = sum(len(p) for p in parts) or 1
+        st0 = float(cue["start"])
+        ed0 = max(st0 + 0.2, float(cue["end"]))
+        span = ed0 - st0
+        cur_t = st0
+        for idx, part in enumerate(parts):
+            dur_p = span * (len(part) / total_chars)
+            nxt_t = ed0 if idx == len(parts) - 1 else round(cur_t + dur_p, 3)
+            refined.append({
+                "start": round(cur_t, 3),
+                "end": max(round(cur_t + 0.08, 3), nxt_t),
+                "text": part,
+            })
+            cur_t = nxt_t
+    return refined
+
+
+def refine_srt_cues_with_draft(
+    cues: list[dict],
+    draft_body: str,
+    *,
+    max_chars: int = 18,
+) -> tuple[list[dict], bool]:
+    """Use the approved draft copy as ground-truth text reference while keeping 100% exact SRT timestamps.
+
+    If the draft clauses match the SRT text well (similarity >= 0.45), projects clean draft wording/numbers
+    onto exact SRT time ranges so ASR typos in the SRT are corrected without shifting voice timing.
+    """
+    if not cues:
+        return cues, False
+    draft_clauses = draft_text_to_clauses(draft_body, max_chars=max_chars)
+    if not draft_clauses:
+        return _split_cues_single_line(cues, max_chars=max_chars), False
+
+    srt_joined = "".join(re.findall(r"[\w\u4e00-\u9fff]+", "".join(c["text"] for c in cues)))
+    draft_joined = "".join(re.findall(r"[\w\u4e00-\u9fff]+", "".join(draft_clauses)))
+    if not srt_joined or not draft_joined:
+        return _split_cues_single_line(cues, max_chars=max_chars), False
+
+    # Build character-level timestamp curve from the exact SRT cues
+    srt_chars: list[str] = []
+    srt_ts: list[float] = []
+    srt_te: list[float] = []
+    for c in cues:
+        chs = [ch.lower() for ch in str(c.get("text") or "") if ch.isalnum()]
+        if not chs:
+            continue
+        st = float(c["start"])
+        ed = max(st + 0.06, float(c["end"]))
+        span = ed - st
+        for i_c, ch in enumerate(chs):
+            srt_chars.append(ch)
+            srt_ts.append(st + span * (i_c / len(chs)))
+            srt_te.append(st + span * ((i_c + 1) / len(chs)))
+
+    if len(srt_chars) < 6:
+        return _split_cues_single_line(cues, max_chars=max_chars), False
+
+    # Convert SRT cues into pseudo whisper_words so align_cues_with_whisper_words_detailed projects draft clauses cleanly
+    audio_dur = max(float(c["end"]) for c in cues)
+    pseudo_words = [[srt_ts[i], srt_te[i], srt_chars[i]] for i in range(len(srt_chars))]
+    draft_cue_objs = [{"start": 0.0, "end": audio_dur, "text": txt} for txt in draft_clauses]
+    aligned, ok, ratio = align_cues_with_whisper_words_detailed(draft_cue_objs, pseudo_words, audio_dur)
+    if ok and ratio >= 0.45:
+        return aligned, True
+    return _split_cues_single_line(cues, max_chars=max_chars), False
+
+
+def ingest_custom_audio_and_srt(
+    audio_path: Path,
+    *,
+    srt_path: Path | None,
+    draft_body: str,
+    use_draft_script: bool,
+    work_dir: Path,
+    use_whisper: bool | None = None,
+) -> tuple[Path, list[list], dict]:
+    """Ingest user-recorded MP3/WAV/M4A (+ optional SRT) with approved draft copy prioritized as ground-truth.
+
+    - With SRT: executes official `scripts/markmap_upstream/scripts/srt_to_timing.py`, then optionally refines
+      wording & <=18-char single-line split using `draft_body` while preserving exact SRT timestamps.
+    - Without SRT: converts uploaded audio to 48k mono `narration.wav`, splits `draft_body` into <=18-char
+      clauses, and runs offline Whisper forced alignment against the uploaded recording.
+    """
+    work_dir = Path(work_dir).resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    audio_path = Path(audio_path).resolve()
+    if not audio_path.is_file():
+        raise RuntimeError("上传的真人配音文件不存在")
+    ffmpeg = find_tool("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("缺少 FFmpeg，无法处理上传的真人配音")
+
+    out_wav = work_dir / "narration.wav"
+    meta: dict = {
+        "custom_audio": True,
+        "has_custom_srt": bool(srt_path and Path(srt_path).is_file()),
+        "use_draft_script": bool(use_draft_script),
+        "draft_refined": False,
+        "alignment_match_ratio": None,
+        "timing_source": "custom_audio",
+    }
+
+    if srt_path and Path(srt_path).is_file():
+        srt_path = Path(srt_path).resolve()
+        # Run official upstream srt_to_timing.py inside an isolated staging directory
+        with TemporaryDirectory(prefix="markmap-srt-", dir=str(work_dir)) as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            tmp_tools = tmp_root / "tools"
+            tmp_tools.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SOURCES / "scripts" / "srt_to_timing.py", tmp_tools / "srt_to_timing.py")
+            res = subprocess.run(
+                [sys.executable, str(tmp_tools / "srt_to_timing.py"), str(srt_path), str(audio_path), "--voice", "真人配音"],
+                cwd=tmp_tools,
+                env=safe_environment(),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"SRT 与配音解析失败：{(res.stderr or res.stdout).strip()[-400:]}")
+            demo_wav = tmp_root / "assets" / "audio" / "demo_tts.wav"
+            timing_json = tmp_root / "video" / "timing.json"
+            if not demo_wav.is_file() or not timing_json.is_file():
+                raise RuntimeError("srt_to_timing.py 未生成有效的音频或时间轴文件")
+            shutil.copy2(demo_wav, out_wav)
+            raw_timing = json.loads(timing_json.read_text(encoding="utf-8"))
+
+        raw_cues: list[dict] = []
+        for sent in raw_timing.get("sentences") or []:
+            for cl in sent.get("clauses") or []:
+                txt = str(cl.get("text") or "").strip()
+                if txt:
+                    raw_cues.append({
+                        "start": float(cl.get("start") or 0.0),
+                        "end": float(cl.get("end") or 0.1),
+                        "text": txt,
+                    })
+        if not raw_cues:
+            raise RuntimeError("上传的 SRT 中未解析到有效字幕条目")
+
+        if use_draft_script and draft_body.strip():
+            final_cues, refined = refine_srt_cues_with_draft(raw_cues, draft_body, max_chars=18)
+            meta["draft_refined"] = refined
+            meta["timing_source"] = "custom_srt_draft_refined" if refined else "custom_srt"
+        else:
+            final_cues = _split_cues_single_line(raw_cues, max_chars=18)
+            meta["timing_source"] = "custom_srt"
+        meta["alignment_match_ratio"] = 1.0
+    else:
+        # MP3/WAV only — convert to 48k mono WAV and align approved draft clauses via offline Whisper!
+        conv = subprocess.run(
+            [
+                ffmpeg, "-y", "-loglevel", "error", "-i", str(audio_path),
+                "-vn", "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le", str(out_wav),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if conv.returncode != 0 or not out_wav.is_file():
+            raise RuntimeError(f"上传音频转码失败：{(conv.stderr or conv.stdout).strip()[-400:]}")
+        with wave.open(str(out_wav), "rb") as wf:
+            audio_dur = wf.getnframes() / float(wf.getframerate() or 48000)
+        if audio_dur <= 0.4:
+            raise RuntimeError("上传的配音音频过短或无效，请确认音频包含清晰人声")
+
+        draft_clauses = draft_text_to_clauses(draft_body, max_chars=18) if use_draft_script else []
+        should_align = (
+            use_whisper
+            if use_whisper is not None
+            else (not os.environ.get("PYTEST_CURRENT_TEST"))
+        )
+        whisper_words = (
+            _offline_whisper_words(
+                out_wav,
+                audio_dur,
+                work_dir=work_dir,
+                initial_prompt="".join(draft_clauses[:8])[:200],
+            )
+            if should_align
+            else None
+        )
+        if draft_clauses:
+            total_chars = sum(len(c) for c in draft_clauses) or 1
+            cur_t = 0.0
+            base_cues: list[dict] = []
+            for idx, txt in enumerate(draft_clauses):
+                span = audio_dur * (len(txt) / total_chars)
+                nxt = audio_dur if idx == len(draft_clauses) - 1 else round(cur_t + span, 3)
+                base_cues.append({"start": round(cur_t, 3), "end": max(round(cur_t + 0.08, 3), nxt), "text": txt})
+                cur_t = nxt
+            if whisper_words:
+                aligned, ok, ratio = align_cues_with_whisper_words_detailed(base_cues, whisper_words, audio_dur)
+                meta["alignment_match_ratio"] = ratio
+                if ok:
+                    final_cues = aligned
+                    meta["draft_refined"] = True
+                    meta["timing_source"] = "custom_audio_whisper_draft_aligned"
+                else:
+                    final_cues = base_cues
+                    meta["timing_source"] = "custom_audio_draft_proportional"
+                    meta["alignment_warning"] = f"自录音频与当前稿件文本匹配度偏低（{int(ratio * 100)}%），已按稿件比例分配字幕；若录音改动较大建议一并上传 SRT"
+            else:
+                final_cues = base_cues
+                meta["timing_source"] = "custom_audio_draft_proportional"
+        elif whisper_words:
+            # Pure ad-lib audio with no draft text & no SRT -> group whisper words into <=18 char clauses
+            grouped: list[dict] = []
+            buf_txt, buf_st, buf_ed = "", 0.0, 0.0
+            for item in whisper_words:
+                if not isinstance(item, (list, tuple)) or len(item) < 3:
+                    continue
+                ws, we, wt = float(item[0]), float(item[1]), str(item[2] or "").strip()
+                if not wt:
+                    continue
+                if not buf_txt:
+                    buf_txt, buf_st, buf_ed = wt, ws, we
+                elif (len(buf_txt) + len(wt) <= 16) and (ws - buf_ed < 0.45) and buf_txt[-1] not in "。！？!?":
+                    buf_txt += wt
+                    buf_ed = we
+                else:
+                    grouped.append({"start": round(buf_st, 3), "end": round(max(buf_st + 0.1, buf_ed), 3), "text": buf_txt})
+                    buf_txt, buf_st, buf_ed = wt, ws, we
+            if buf_txt:
+                grouped.append({"start": round(buf_st, 3), "end": round(max(buf_st + 0.1, buf_ed), 3), "text": buf_txt})
+            final_cues = _split_cues_single_line(grouped, max_chars=18)
+            meta["timing_source"] = "custom_audio_whisper_asr"
+            meta["alignment_match_ratio"] = 1.0
+        else:
+            raise RuntimeError("未上传 SRT 且本机 Whisper 暂不可用，请同时上传配套 .srt 字幕文件或勾选使用当前稿件")
+
+    captions = [[round(c["start"], 3), round(c["end"], 3), c["text"]] for c in final_cues]
+    (work_dir / "captions.json").write_text(json.dumps(captions, ensure_ascii=False, indent=1), encoding="utf-8")
+    # Build SRT file immediately for user download / archive
+    srt_timing = {"sentences": [{"clauses": final_cues}]}
+    write_srt_from_timing(srt_timing, work_dir / "narration.srt")
+    (work_dir / "custom_audio_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out_wav, captions, meta
 
 
 def captions_to_timing(
@@ -621,46 +1040,60 @@ def captions_to_timing(
     if not cues:
         cues = [{"start": 0.0, "end": round(max(1.0, audio_dur), 3), "text": "核心知识点拆解"}]
 
-    # Split overly long cues (> 24 chars) proportionally at inner commas so subtitle bars stay crisp
-    refined_cues: list[dict] = []
-    for cue in cues:
-        txt = cue["text"]
-        if len(txt) <= 24:
-            refined_cues.append(cue)
-            continue
-        parts = [p.strip() for p in re.split(r"(?<=[，,；;。！？!?])", txt) if p.strip()]
-        if len(parts) <= 1:
-            refined_cues.append(cue)
-            continue
-        total_chars = sum(len(p) for p in parts) or 1
-        span = max(0.2, cue["end"] - cue["start"])
-        cur_t = cue["start"]
-        for idx, part in enumerate(parts):
-            dur_p = span * (len(part) / total_chars)
-            nxt_t = cue["end"] if idx == len(parts) - 1 else round(cur_t + dur_p, 3)
-            refined_cues.append({"start": round(cur_t, 3), "end": max(round(cur_t + 0.08, 3), nxt_t), "text": part})
-            cur_t = nxt_t
+    # Split overly long cues (> 18 chars) proportionally so Markmap bottom subtitles stay crisp single-line
+    refined_cues = _split_cues_single_line(cues, max_chars=18)
+
+    # Check whether captions already came from an authoritative user-uploaded SRT (never overwrite exact SRT timing!)
+    eff_work = work_dir or video_dir.parent.parent
+    custom_meta: dict = {}
+    custom_meta_path = eff_work / "custom_audio_meta.json"
+    if custom_meta_path.is_file():
+        try:
+            parsed_cm = json.loads(custom_meta_path.read_text(encoding="utf-8"))
+            if isinstance(parsed_cm, dict):
+                custom_meta = parsed_cm
+        except (OSError, ValueError):
+            custom_meta = {}
+    custom_tsrc = str(custom_meta.get("timing_source") or "")
+    authoritative_srt = custom_tsrc.startswith("custom_srt") or custom_tsrc == "custom_audio_whisper_draft_aligned"
 
     # Run offline Whisper forced alignment so subtitles, shots, and strokes lock tightly to true voice timing!
     should_align = (
-        use_whisper
-        if use_whisper is not None
-        else (audio_dur >= 1.2 and not os.environ.get("PYTEST_CURRENT_TEST"))
+        False
+        if authoritative_srt
+        else (
+            use_whisper
+            if use_whisper is not None
+            else (audio_dur >= 1.2 and not os.environ.get("PYTEST_CURRENT_TEST"))
+        )
     )
-    timing_source = "measured_narration_segments"
+    timing_source = custom_tsrc if authoritative_srt else "measured_narration_segments"
+    alignment_match_ratio: float | None = (
+        float(custom_meta["alignment_match_ratio"])
+        if authoritative_srt and custom_meta.get("alignment_match_ratio") is not None
+        else None
+    )
+    alignment_warning: str = str(custom_meta.get("alignment_warning") or "")
     if should_align:
         prompt_hint = "".join(c["text"] for c in refined_cues[:8])[:200]
         whisper_words = _offline_whisper_words(
             out_wav,
             audio_dur,
-            work_dir=work_dir or video_dir.parent.parent,
+            work_dir=eff_work,
             initial_prompt=prompt_hint,
         )
         if whisper_words:
-            aligned_cues, ok = align_cues_with_whisper_words(refined_cues, whisper_words, audio_dur)
+            aligned_cues, ok, ratio = align_cues_with_whisper_words_detailed(refined_cues, whisper_words, audio_dur)
+            alignment_match_ratio = ratio
             if ok:
                 refined_cues = aligned_cues
                 timing_source = "offline_word_alignment"
+                if ratio < 0.50:
+                    alignment_warning = f"语音词级匹配率偏低（{int(ratio * 100)}%），请预览确认字幕与口播节奏"
+            else:
+                alignment_warning = f"离线 Whisper 对齐匹配率不足（{int(ratio * 100)}%），已退回分段估算时间轴"
+        else:
+            alignment_warning = "未检测到本机 Whisper 模型，已退回分段估算时间轴"
 
     sentences: list[list[dict]] = []
     cur_sent: list[dict] = []
@@ -696,16 +1129,23 @@ def captions_to_timing(
         })
 
     total = round(max(audio_dur, t_out[-1]["end"] if t_out else 1.0), 3)
-    script_data = {"voice": "统一配音", "audio": "../assets/audio/demo_tts.wav", "sentences": s_out}
+    script_data = {"voice": "真人配音" if authoritative_srt else "统一配音", "audio": "../assets/audio/demo_tts.wav", "sentences": s_out}
     timing_data = {
         "sr": 48000,
         "total": total,
         "audio": "assets/audio/demo_tts.wav",
         "timing_source": timing_source,
+        "alignment_match_ratio": alignment_match_ratio,
+        "alignment_warning": alignment_warning,
         "sentences": t_out,
     }
     (video_dir / "script.json").write_text(json.dumps(script_data, ensure_ascii=False, indent=1), encoding="utf-8")
     (video_dir / "timing.json").write_text(json.dumps(timing_data, ensure_ascii=False, indent=1), encoding="utf-8")
+    if work_dir is not None:
+        try:
+            write_srt_from_timing(timing_data, Path(work_dir) / "narration.srt")
+        except OSError:
+            pass
     return timing_data
 
 
@@ -960,6 +1400,8 @@ def _sanitize_and_solve_storyboard(
     *,
     owner_persona: dict | None = None,
     prompt: str = "",
+    markmap_style: str = "rich",
+    badge_enabled: bool | None = None,
 ) -> dict:
     """Validate every node index, `kw`, wing direction, 2D spatial collisions, contiguous `num`, and zero-drift timing."""
     nodes = layout.get("nodes") or []
@@ -1314,6 +1756,36 @@ def _sanitize_and_solve_storyboard(
             for st in spatially_solved
         ]
 
+    # 2d. Clean Whiteboard style enforcement (benchmark parity: 100% card-internal highlight/underline/circle/strike)
+    if str(markmap_style or "").strip().lower() == "clean":
+        max_circles = max(2, int(round(total / 14.0)))
+        circles_kept = 0
+        clean_strokes: list[dict] = []
+        for idx_c, st in enumerate(spatially_solved):
+            kind = st["kind"]
+            if kind in OUTER_KINDS or kind == "arrow":
+                pref = "highlight" if (idx_c % 2 == 0) else "underline"
+                if kind == "arrow":
+                    nid = int(st.get("to") or st.get("from") or 0)
+                    st = {**st, "targets": [nid]}
+                clean_strokes.append(_downgrade_to_internal_stroke(st, nodes, prefer=pref))
+            elif kind == "circle":
+                if circles_kept < max_circles:
+                    circles_kept += 1
+                    clean_strokes.append(st)
+                else:
+                    clean_strokes.append(_downgrade_to_internal_stroke(st, nodes, prefer="underline"))
+            else:
+                # Guarantee card-internal strokes prefer keyword-level kw when a crisp keyword exists
+                if kind in ("highlight", "underline") and not st.get("kw") and st.get("targets"):
+                    nid = int(st["targets"][0])
+                    ntxt = str(nodes[nid].get("text") or "") if 0 <= nid < n_nodes else ""
+                    kw_auto = _pick_kw(ntxt)
+                    if kw_auto and kw_auto in ntxt:
+                        st = {**st, "kw": kw_auto}
+                clean_strokes.append(st)
+        spatially_solved = clean_strokes
+
     # 3. Anti-drift temporal collision & cross-shot solver (guarantee 0 WARN AND < 0.85s max drift!)
     spatially_solved.sort(key=lambda x: x["_t0"])
     final_strokes: list[dict] = []
@@ -1352,18 +1824,21 @@ def _sanitize_and_solve_storyboard(
         st.pop("_t0", None)
         final_strokes.append(st)
 
-    # 4. Badge: strictly from owner_persona (never hardcoded third-party name/license!)
+    # 4. Badge: strictly from owner_persona (supports full 3-line broker card & explicit on/off toggle)
     badge: dict | bool = False
-    if isinstance(owner_persona, dict):
+    should_show_badge = (badge_enabled is not False)
+    if should_show_badge and isinstance(owner_persona, dict):
         p_name = str(owner_persona.get("name") or "").strip()
         p_role = str(owner_persona.get("industry") or owner_persona.get("role") or "").strip()
-        if p_name:
+        p_org = str(owner_persona.get("org") or "").strip()
+        p_lic = str(owner_persona.get("license_no") or "").strip()
+        if p_name or p_lic:
             badge = {
                 "enabled": True,
                 "name": p_name[:12],
                 "role": p_role[:16],
-                "org": "",
-                "license_no": "",
+                "org": p_org[:28],
+                "license_no": p_lic[:36],
                 "pos": "bottom-left",
                 "left": 40,
                 "bottom": 34,
@@ -1570,15 +2045,28 @@ def build_storyboard_from_layout(
     ai_plan: dict | None = None,
     owner_persona: dict | None = None,
     prompt: str = "",
+    markmap_style: str = "rich",
+    badge_enabled: bool | None = None,
+    allow_rule_fallback: bool = True,
 ) -> dict:
-    """Build a speech-synced, 10-primitive hand-drawn storyboard aligned directly to timing.json."""
+    """Build a speech-synced, collision-free Markmap storyboard aligned directly to timing.json."""
     nodes = layout.get("nodes") or []
     total = float(timing.get("total") or 6.0)
     if ai_plan and isinstance(ai_plan.get("shots"), list) and ai_plan["shots"]:
-        solved_ai = _sanitize_and_solve_storyboard(ai_plan, layout, timing, owner_persona=owner_persona, prompt=prompt)
+        solved_ai = _sanitize_and_solve_storyboard(
+            ai_plan,
+            layout,
+            timing,
+            owner_persona=owner_persona,
+            prompt=prompt,
+            markmap_style=markmap_style,
+            badge_enabled=badge_enabled,
+        )
         min_expected = 2 if total >= 6.0 and len(nodes) >= 4 else 0
         if len(solved_ai.get("strokes") or []) >= min_expected:
             return solved_ai
+    if not allow_rule_fallback:
+        raise RuntimeError("思维导图 AI 导演分镜校验未通过，且当前已禁止静默降级为规则模式，请重试或检查模型配置")
 
     chapters = [n["i"] for n in nodes if n.get("depth") == 1]
     if not chapters and len(nodes) > 1:
@@ -1587,7 +2075,15 @@ def build_storyboard_from_layout(
     shots: list[dict] = [{"at": {"t": 0.0}, "fit": "all", "dur": 0.0}]
     strokes: list[dict] = []
     if not chapters:
-        return _sanitize_and_solve_storyboard({"shots": shots, "strokes": strokes}, layout, timing, owner_persona=owner_persona, prompt=prompt)
+        return _sanitize_and_solve_storyboard(
+            {"shots": shots, "strokes": strokes},
+            layout,
+            timing,
+            owner_persona=owner_persona,
+            prompt=prompt,
+            markmap_style=markmap_style,
+            badge_enabled=badge_enabled,
+        )
 
     clauses = _flatten_timing_clauses(timing)
     # Determine natural intro/outro panorama windows grounded in actual spoken sentences
@@ -1935,7 +2431,224 @@ def build_storyboard_from_layout(
         timing,
         owner_persona=owner_persona,
         prompt=prompt,
+        markmap_style=markmap_style,
+        badge_enabled=badge_enabled,
     )
+
+
+def parse_timeline_warnings(stdout: str) -> tuple[int, list[str]]:
+    """Parse `build_timeline.mjs` output for exact `warnings` count and `[WARN ...]` lines."""
+    warn_lines = [ln.strip() for ln in str(stdout or "").splitlines() if "[WARN" in ln]
+    m = re.search(r"\bwarnings\s+(\d+)\b", str(stdout or ""))
+    count = int(m.group(1)) if m else len(warn_lines)
+    return max(count, len(warn_lines)), warn_lines
+
+
+def _repair_storyboard_for_zero_warnings(storyboard: dict, timeline: dict) -> dict:
+    """Tighten any stroke durations that caused `[WARN 重叠]` or `[WARN 跨镜头]` in build_timeline.mjs."""
+    tl_shots = timeline.get("shots") or []
+    tl_strokes = timeline.get("strokes") or []
+    sb_strokes = list(storyboard.get("strokes") or [])
+    if len(tl_strokes) != len(sb_strokes):
+        # Fallback: mildly shrink all durations by 12%
+        out = dict(storyboard)
+        out["strokes"] = [
+            {**st, "dur": round(max(0.28, float(st.get("dur") or 0.7) * 0.85), 2)}
+            for st in sb_strokes
+        ]
+        return out
+
+    kept: list[dict] = []
+    prev_t1 = 0.0
+    for idx, (sb_st, tl_st) in enumerate(zip(sb_strokes, tl_strokes)):
+        t0 = float(tl_st.get("t0") or 0.0)
+        t1 = float(tl_st.get("t1") or (t0 + 0.5))
+        if t0 < prev_t1 + 0.04:
+            t0 = round(prev_t1 + 0.04, 3)
+        shot_idx = 0
+        for si, sh in enumerate(tl_shots):
+            if float(sh.get("t0") or 0.0) <= t0 + 1e-4:
+                shot_idx = si
+        next_shot_t = float(tl_shots[shot_idx + 1]["t0"]) if shot_idx + 1 < len(tl_shots) else 1e9
+        max_dur = min(t1 - float(tl_st.get("t0") or 0.0), next_shot_t - t0 - 0.08)
+        if max_dur < 0.28:
+            continue
+        fixed = dict(sb_st)
+        fixed["at"] = {"t": round(t0, 3)}
+        fixed["dur"] = round(max(0.28, min(float(fixed.get("dur") or max_dur), max_dur)), 2)
+        prev_t1 = t0 + fixed["dur"]
+        kept.append(fixed)
+    return {**storyboard, "strokes": kept}
+
+
+def build_markmap_timeline_with_zero_warnings(
+    storyboard: dict,
+    video_dir: Path,
+    tools_dir: Path,
+    node_cli: list[str],
+    env: dict,
+    *,
+    max_attempts: int = 3,
+) -> tuple[dict, dict, int, list[str]]:
+    """Run `build_timeline.mjs` and strictly enforce `warnings == 0` (auto-tightening up to 2 passes)."""
+    cur_sb = storyboard
+    last_warn = 0
+    last_lines: list[str] = []
+    timeline: dict = {}
+    for attempt in range(max_attempts):
+        (video_dir / "storyboard.json").write_text(json.dumps(cur_sb, ensure_ascii=False, indent=2), encoding="utf-8")
+        tl_res = subprocess.run([*node_cli, "build_timeline.mjs"], cwd=tools_dir, env=env, capture_output=True, text=True, timeout=60)
+        if tl_res.returncode != 0 or not (video_dir / "timeline.json").is_file():
+            raise RuntimeError(f"Markmap 时间轴生成失败：{(tl_res.stderr or tl_res.stdout).strip()[-400:]}")
+        timeline = json.loads((video_dir / "timeline.json").read_text(encoding="utf-8"))
+        last_warn, last_lines = parse_timeline_warnings((tl_res.stdout or "") + "\n" + (tl_res.stderr or ""))
+        if last_warn == 0:
+            return cur_sb, timeline, 0, []
+        if attempt + 1 < max_attempts:
+            cur_sb = _repair_storyboard_for_zero_warnings(cur_sb, timeline)
+    raise RuntimeError(f"Markmap 时间轴校验存在 {last_warn} 条警告未清零：{' ; '.join(last_lines[:4])}")
+
+
+def select_preview_timestamps(timeline: dict, *, max_frames: int = 7) -> list[float]:
+    """Pick representative keyframe timestamps (opening panorama, mid-chapter strokes, closing panorama)."""
+    dur = float((timeline.get("meta") or {}).get("videoDuration") or 6.0)
+    shots = timeline.get("shots") or []
+    strokes = timeline.get("strokes") or []
+    pts: list[float] = [round(min(0.45, max(0.1, dur * 0.05)), 2)]
+    # Pick mid-to-late moments inside content shots right after strokes finish drawing
+    inner_shots = shots[1:-1] if len(shots) >= 3 else shots[1:]
+    if inner_shots:
+        slots = max(1, max_frames - 2)
+        step = max(1.0, len(inner_shots) / float(slots))
+        for k in range(min(slots, len(inner_shots))):
+            sh_i = min(len(inner_shots) - 1, int(round(k * step)))
+            sh = inner_shots[sh_i]
+            t0 = float(sh.get("t0") or 0.0)
+            nxt = float(shots[shots.index(sh) + 1].get("t0") or dur) if shots.index(sh) + 1 < len(shots) else dur
+            # Prefer a moment right after the last stroke inside this shot settles
+            shot_strokes = [s for s in strokes if t0 <= float(s.get("t0") or 0.0) < nxt]
+            if shot_strokes:
+                pick = min(nxt - 0.15, float(shot_strokes[-1].get("t1") or (t0 + 0.8)) + 0.08)
+            else:
+                pick = t0 + (nxt - t0) * 0.65
+            pick = round(max(0.2, min(dur - 0.3, pick)), 2)
+            if all(abs(pick - p) >= 0.4 for p in pts):
+                pts.append(pick)
+    # Closing annotated panorama
+    end_t = round(max(0.3, dur - 0.45), 2)
+    if all(abs(end_t - p) >= 0.3 for p in pts):
+        pts.append(end_t)
+    return sorted(pts)[:max_frames]
+
+
+def capture_markmap_preview_frames(
+    proj: Path,
+    tools_dir: Path,
+    node_cli: list[str],
+    env: dict,
+    timeline: dict,
+    *,
+    max_frames: int = 7,
+) -> list[dict]:
+    """Run official `preview.mjs` on representative timestamps and verify each PNG is valid and non-blank."""
+    from PIL import Image
+    import numpy as np
+
+    qa_dir = proj / "video" / "qa"
+    shutil.rmtree(qa_dir, ignore_errors=True)
+    qa_dir.mkdir(parents=True, exist_ok=True)
+    times = select_preview_timestamps(timeline, max_frames=max_frames)
+    if not times:
+        return []
+    cmd = [*node_cli, "preview.mjs", *[f"{t:.2f}" for t in times]]
+    res = subprocess.run(cmd, cwd=tools_dir, env=env, capture_output=True, text=True, timeout=120)
+    if res.returncode != 0:
+        raise RuntimeError(f"Markmap 关键帧抽检（preview.mjs）失败：{(res.stderr or res.stdout).strip()[-400:]}")
+    frames: list[dict] = []
+    for t in times:
+        fn = qa_dir / f"t_{t:05.2f}.png"
+        if not fn.is_file():
+            # Also scan matching filename in case JS padding differs slightly
+            matches = sorted(qa_dir.glob(f"t_*{t:.2f}*.png"))
+            fn = matches[0] if matches else fn
+        if not fn.is_file():
+            continue
+        with Image.open(fn) as im:
+            w, h = im.size
+            arr = np.asarray(im.convert("L"), dtype=np.float32)
+            mean_luma = round(float(arr.mean()), 1)
+            std_luma = round(float(arr.std()), 1)
+        if mean_luma < 8.0 or std_luma < 1.5:
+            raise RuntimeError(f"Markmap 关键帧抽检异常（t={t:.2f}s 画面黑屏或空白：luma={mean_luma}, std={std_luma}）")
+        frames.append({
+            "time": t,
+            "path": str(fn),
+            "width": w,
+            "height": h,
+            "mean_luma": mean_luma,
+            "std_luma": std_luma,
+        })
+    if not frames:
+        raise RuntimeError("Markmap 关键帧抽检未生成任何预览帧")
+    return frames
+
+
+def build_markmap_player_and_preview(
+    work: Path,
+    layout: dict,
+    timing: dict,
+    *,
+    ai_plan: dict | None = None,
+    owner_persona: dict | None = None,
+    prompt: str = "",
+    markmap_style: str = "clean",
+    badge_enabled: bool | None = None,
+    allow_rule_fallback: bool = True,
+    max_preview_frames: int = 7,
+) -> tuple[dict, dict, list[dict]]:
+    """Solve storyboard -> enforce `warnings == 0` timeline -> build player.html -> extract `preview.mjs` QA frames."""
+    settings = runtime_settings()
+    if not settings:
+        raise RuntimeError("思维导图视频运行环境未就绪")
+    _rt_root, node_cli, browser_path, _markmap_bin = settings
+    ffmpeg_path = find_tool("ffmpeg")
+    ffprobe_path = find_tool("ffprobe")
+    if not ffmpeg_path or not ffprobe_path:
+        raise RuntimeError("缺少 FFmpeg 或 FFprobe 运行环境")
+
+    work = Path(work).resolve()
+    proj = work / "markmap-project"
+    tools_dir = proj / "tools"
+    video_dir = proj / "video"
+    env = {
+        **safe_environment(),
+        "MARKMAP_BROWSER_PATH": str(browser_path),
+        "MARKMAP_FFMPEG_PATH": str(ffmpeg_path),
+        "MARKMAP_FFPROBE_PATH": str(ffprobe_path),
+    }
+
+    storyboard = build_storyboard_from_layout(
+        layout,
+        timing,
+        ai_plan=ai_plan,
+        owner_persona=owner_persona,
+        prompt=prompt,
+        markmap_style=markmap_style,
+        badge_enabled=badge_enabled,
+        allow_rule_fallback=allow_rule_fallback,
+    )
+    storyboard, timeline, warn_cnt, _ = build_markmap_timeline_with_zero_warnings(
+        storyboard, video_dir, tools_dir, node_cli, env,
+    )
+    assert warn_cnt == 0
+    (work / "markmap_storyboard_plan.json").write_text(json.dumps(storyboard, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    bp_res = subprocess.run([*node_cli, "build_player.mjs"], cwd=tools_dir, env=env, capture_output=True, text=True, timeout=60)
+    if bp_res.returncode != 0 or not (video_dir / "player.html").is_file():
+        raise RuntimeError(f"Markmap 播放器构建失败：{(bp_res.stderr or bp_res.stdout).strip()[-400:]}")
+
+    frames = capture_markmap_preview_frames(proj, tools_dir, node_cli, env, timeline, max_frames=max_preview_frames)
+    return storyboard, timeline, frames
 
 
 def prepare_markmap_stage(
@@ -2095,6 +2808,14 @@ def render_markmap(manifest_path: Path, *, progress_cb=None) -> dict:
 
     _emit(28)
     # 6. Author storyboard.json (AI storyboard plan validated & 2D-collision-solved against real layout/timing)
+    markmap_style = str(spec.get("markmap_style") or "clean").strip().lower()
+    if markmap_style not in ("clean", "rich"):
+        markmap_style = "clean"
+    badge_enabled = spec.get("markmap_badge_enabled")
+    if badge_enabled is not None:
+        badge_enabled = bool(badge_enabled)
+    allow_rule_fallback = not bool(spec.get("strict_ai_director"))
+
     ai_plan = None
     storyboard_source = outline_source
     ai_plan_path = work / "markmap_storyboard_plan.json"
@@ -2106,28 +2827,47 @@ def render_markmap(manifest_path: Path, *, progress_cb=None) -> dict:
                 storyboard_source = "ai_markmap_storyboard"
         except (OSError, ValueError):
             ai_plan = None
-    storyboard = build_storyboard_from_layout(
-        layout,
-        timing,
-        ai_plan=ai_plan,
-        owner_persona=spec.get("owner_persona"),
-        prompt=spec.get("prompt") or "",
-    )
-    (video_dir / "storyboard.json").write_text(json.dumps(storyboard, ensure_ascii=False, indent=2), encoding="utf-8")
-    # Persist final solved storyboard in work dir so future Video Calibration rounds inspect the EXACT rendered plan
-    (work / "markmap_storyboard_plan.json").write_text(json.dumps(storyboard, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # 7. Build timeline.json -> player.html -> mix.wav
-    tl_res = subprocess.run([*node_cli, "build_timeline.mjs"], cwd=tools_dir, env=env, capture_output=True, text=True, timeout=60)
-    if tl_res.returncode != 0 or not (video_dir / "timeline.json").is_file():
-        raise RuntimeError(f"Markmap 时间轴生成失败：{(tl_res.stderr or tl_res.stdout).strip()[-400:]}")
-    timeline = json.loads((video_dir / "timeline.json").read_text(encoding="utf-8"))
+    pre_qa_report: dict = {}
+    pre_qa_path = work / "markmap_qa_report.json"
+    if pre_qa_path.is_file():
+        try:
+            parsed_qa = json.loads(pre_qa_path.read_text(encoding="utf-8"))
+            if isinstance(parsed_qa, dict):
+                pre_qa_report = parsed_qa
+        except (OSError, ValueError):
+            pre_qa_report = {}
+
+    # Reuse already QA-verified timeline + player from pixel_media pre-render VLM QA stage if intact!
+    reused_player = (
+        reused_stage
+        and bool(pre_qa_report.get("pre_render_qa_done"))
+        and (video_dir / "timeline.json").is_file()
+        and (video_dir / "player.html").is_file()
+        and (video_dir / "storyboard.json").is_file()
+    )
+    if reused_player:
+        storyboard = json.loads((video_dir / "storyboard.json").read_text(encoding="utf-8"))
+        timeline = json.loads((video_dir / "timeline.json").read_text(encoding="utf-8"))
+        timeline_warnings = int(pre_qa_report.get("timeline_warnings") or 0)
+        preview_frames = list(pre_qa_report.get("preview_frames") or [])
+    else:
+        storyboard, timeline, preview_frames = build_markmap_player_and_preview(
+            work,
+            layout,
+            timing,
+            ai_plan=ai_plan,
+            owner_persona=spec.get("owner_persona"),
+            prompt=spec.get("prompt") or "",
+            markmap_style=markmap_style,
+            badge_enabled=badge_enabled,
+            allow_rule_fallback=allow_rule_fallback,
+            max_preview_frames=6,
+        )
+        timeline_warnings = 0
+
     video_duration = float(timeline["meta"]["videoDuration"])
     total_frames = max(1, int(round(video_duration * FPS)))
-
-    bp_res = subprocess.run([*node_cli, "build_player.mjs"], cwd=tools_dir, env=env, capture_output=True, text=True, timeout=60)
-    if bp_res.returncode != 0 or not (video_dir / "player.html").is_file():
-        raise RuntimeError(f"Markmap 播放器构建失败：{(bp_res.stderr or bp_res.stdout).strip()[-400:]}")
 
     mix_res = subprocess.run([sys.executable, "make_mix.py"], cwd=tools_dir, env=env, capture_output=True, text=True, timeout=120)
     if mix_res.returncode != 0 or not (audio_dir / "mix.wav").is_file():
@@ -2230,10 +2970,54 @@ def render_markmap(manifest_path: Path, *, progress_cb=None) -> dict:
             raise RuntimeError(f"Markmap 分块合成失败：{mux_res.stderr.strip()[-400:]}")
 
     _emit(94)
-    # Clean temporary project folder (keep output video.mp4 and render metadata)
+    # 9. Export official deliverables BEFORE cleaning temporary project folder:
+    #    - mindmap.html (offline interactive mindmap)
+    #    - mindmap-overview.png (high-res 2x Retina 导图全览.png via shot_overview.mjs)
+    #    - markmap_outline.md + narration.srt
+    has_mindmap_html = False
+    if (dist_dir / "mindmap.html").is_file():
+        try:
+            shutil.copy2(dist_dir / "mindmap.html", work / "mindmap.html")
+            has_mindmap_html = True
+        except OSError:
+            pass
+    if (proj / "outline.md").is_file():
+        try:
+            shutil.copy2(proj / "outline.md", work / "markmap_outline.md")
+        except OSError:
+            pass
+    if not (work / "narration.srt").is_file():
+        try:
+            write_srt_from_timing(timing, work / "narration.srt")
+        except OSError:
+            pass
+
+    has_overview_png = False
+    try:
+        ov_res = subprocess.run([*node_cli, "shot_overview.mjs"], cwd=tools_dir, env=env, capture_output=True, text=True, timeout=60)
+        ov_src = dist_dir / "导图全览.png"
+        if ov_res.returncode == 0 and ov_src.is_file():
+            shutil.copy2(ov_src, work / "mindmap-overview.png")
+            has_overview_png = True
+    except Exception:
+        has_overview_png = False
+
+    qa_summary = {
+        "timeline_warnings": timeline_warnings,
+        "preview_frame_count": len(preview_frames),
+        "timing_source": timing.get("timing_source") or "measured_narration_segments",
+        "alignment_match_ratio": timing.get("alignment_match_ratio"),
+        "alignment_warning": timing.get("alignment_warning") or "",
+        "vlm_qa_used": bool(pre_qa_report.get("vlm_qa_used")),
+        "vlm_qa_passed": pre_qa_report.get("vlm_qa_passed"),
+        "vlm_qa_summary": pre_qa_report.get("vlm_qa_summary") or "",
+        "auto_repaired": bool(pre_qa_report.get("auto_repaired")),
+    }
     meta = {
         "lanshu_engine": "markmap",
         "markmap_cli": MARKMAP_CLI_VERSION,
+        "markmap_style": markmap_style,
+        "badge_enabled": bool(storyboard.get("badge")),
         "storyboard_source": storyboard_source,
         "outline_source": outline_source,
         "timing": timing.get("timing_source") or "measured_narration_segments",
@@ -2244,6 +3028,10 @@ def render_markmap(manifest_path: Path, *, progress_cb=None) -> dict:
         "shots": len(timeline.get("shots") or []),
         "strokes": len(timeline.get("strokes") or []),
         "duration": round(video_duration, 3),
+        "has_mindmap_html": has_mindmap_html,
+        "has_overview_png": has_overview_png,
+        "has_narration_srt": (work / "narration.srt").is_file(),
+        "qa": qa_summary,
     }
     (work / "markmap-render.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     shutil.rmtree(proj, ignore_errors=True)

@@ -367,3 +367,244 @@ def test_wing_aware_2d_collision_solver_and_zero_truncation_and_no_orphan_nums()
                 assert not _rects_overlap(box, ob, pad=3.0), f'outer stroke {s} overlaps another outer stroke {ob}'
             outer_boxes.append(box)
 
+
+def test_markmap_clean_whiteboard_style_3line_badge_and_strict_no_downgrade():
+    import pytest
+    from backend.app.video_director import extract_owner_persona
+    from scripts.markmap_runtime import (
+        _sanitize_and_solve_storyboard,
+        build_storyboard_from_layout,
+        parse_timeline_warnings,
+    )
+
+    # 1. extract_owner_persona parses org & license_no cleanly from 老板说明书
+    manual_text = (
+        "# 张伟\n"
+        "所属行业：家庭保障规划师\n"
+        "所属机构：明亚保险经纪有限公司湖南分公司\n"
+        "执业证号：26050043011180062023004176\n"
+    )
+    persona = extract_owner_persona("张伟", manual_text)
+    assert persona is not None
+    assert persona["name"] == "张伟"
+    assert persona["org"] == "明亚保险经纪有限公司湖南分公司"
+    assert persona["license_no"] == "26050043011180062023004176"
+
+    layout = {
+        "bounds": {"x": 0, "y": 0, "w": 1100, "h": 400},
+        "nodes": [
+            {"i": 0, "text": "大黄蜂18号八笔账", "depth": 0, "parent": -1, "children": [1]},
+            {"i": 1, "text": "确诊相关的四笔", "depth": 1, "parent": 0, "children": [2, 3, 4, 5]},
+            {"i": 2, "text": "首次重疾100%·50万", "depth": 2, "parent": 1, "children": []},
+            {"i": 3, "text": "少儿特疾120%·60万", "depth": 2, "parent": 1, "children": []},
+            {"i": 4, "text": "重疾增长金最高54万", "depth": 2, "parent": 1, "children": []},
+            {"i": 5, "text": "疾病关爱金50%·25万", "depth": 2, "parent": 1, "children": []},
+        ],
+    }
+    timing = {
+        "sr": 48000,
+        "total": 24.0,
+        "sentences": [
+            {
+                "i": 0,
+                "text": "第一笔首次重疾50万，第二笔少儿特疾60万。",
+                "start": 0.0,
+                "end": 12.0,
+                "clauses": [
+                    {"text": "第一笔首次重疾50万，", "start": 0.0, "end": 6.0, "dur": 6.0},
+                    {"text": "第二笔少儿特疾60万。", "start": 6.0, "end": 12.0, "dur": 6.0},
+                ],
+            },
+            {
+                "i": 1,
+                "text": "第三笔增长金54万，第四笔关爱金25万。",
+                "start": 12.0,
+                "end": 24.0,
+                "clauses": [
+                    {"text": "第三笔增长金54万，", "start": 12.0, "end": 18.0, "dur": 6.0},
+                    {"text": "第四笔关爱金25万。", "start": 18.0, "end": 24.0, "dur": 6.0},
+                ],
+            },
+        ],
+    }
+
+    # 2. Clean whiteboard style suppresses heavy outer clutter & honors badge_enabled=False / True
+    noisy_sb = {
+        "shots": [{"at": {"t": 0.0}, "fit": "all", "dur": 0.0}, {"at": {"t": 1.0}, "fit": [1, 2, 3, 4, 5], "dur": 0.8}],
+        "strokes": [
+            {"kind": "sticky", "targets": [2], "text": "重点一", "place": "right", "at": {"t": 2.0}},
+            {"kind": "label", "targets": [3], "text": "重点二", "place": "right", "at": {"t": 5.0}},
+            {"kind": "sticky", "targets": [4], "text": "重点三", "place": "right", "at": {"t": 8.0}},
+            {"kind": "mark", "shape": "star", "targets": [5], "at": {"t": 11.0}},
+            {"kind": "arrow", "from": 2, "to": 3, "at": {"t": 14.0}},
+        ],
+    }
+    clean_off = _sanitize_and_solve_storyboard(
+        noisy_sb, layout, timing, owner_persona=persona, markmap_style="clean", badge_enabled=False,
+    )
+    assert clean_off["badge"] is False
+    outer_cnt = sum(1 for s in clean_off["strokes"] if s["kind"] in ("sticky", "label", "brace", "mark", "num", "arrow"))
+    assert outer_cnt == 0, f"Clean whiteboard style must stay 100% card-internal: {clean_off['strokes']}"
+
+    clean_on = _sanitize_and_solve_storyboard(
+        noisy_sb, layout, timing, owner_persona=persona, markmap_style="clean", badge_enabled=True,
+    )
+    assert isinstance(clean_on["badge"], dict)
+    assert clean_on["badge"]["org"] == "明亚保险经纪有限公司湖南分公司"
+    assert clean_on["badge"]["license_no"] == "26050043011180062023004176"
+
+    # 3. Strict anti-downgrade raises RuntimeError when ai_plan missing and allow_rule_fallback=False
+    with pytest.raises(RuntimeError, match="禁止静默降级"):
+        build_storyboard_from_layout(layout, timing, ai_plan=None, allow_rule_fallback=False)
+
+    # 4. Timeline warning parser accurately catches WARN counts
+    cnt, lines = parse_timeline_warnings("[WARN 重叠] #2 与 #3 重叠\nvideoDuration 12.5 shots 4 strokes 10 warnings 1\n")
+    assert cnt == 1 and len(lines) == 1
+    cnt0, lines0 = parse_timeline_warnings("videoDuration 12.5 shots 4 strokes 10 warnings 0\n")
+    assert cnt0 == 0 and lines0 == []
+
+
+def test_draft_first_custom_audio_and_srt_ingestion_and_single_line_clauses(tmp_path):
+    import wave
+    from scripts.markmap_runtime import draft_text_to_clauses, ingest_custom_audio_and_srt
+
+    # 1. Crisp single-line <=18 char clause splitting without breaking numbers
+    body = "爸妈过了60岁，每人每年2000元买百万医疗险够不够？保终身，分30年交，总保费3311.5元。"
+    clauses = draft_text_to_clauses(body, max_chars=18)
+    assert len(clauses) >= 4
+    assert all(len(c) <= 18 for c in clauses), clauses
+    assert any("3311.5元" in c for c in clauses), clauses
+
+    # 2. Synthesize a 4s mono WAV + SRT with ASR typo ("大皇峰18号") & verify draft copy fixes wording while preserving SRT timestamps!
+    wav_in = tmp_path / "voice.wav"
+    with wave.open(str(wav_in), "wb") as wf:
+        wf.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wf.writeframes(b"\x00\x05" * (16000 * 4))
+
+    srt_in = tmp_path / "voice.srt"
+    srt_in.write_text(
+        "1\n00:00:00,200 --> 00:00:02,000\n今天拆解大皇峰18号全能版，\n\n"
+        "2\n00:00:02,100 --> 00:00:03,800\n保终身30年交保额50万。\n",
+        encoding="utf-8",
+    )
+    draft_body = "今天拆解大黄蜂18号全能版，保终身30年交保额50万。"
+    work_srt = tmp_path / "work_srt"
+    out_wav, caps, meta = ingest_custom_audio_and_srt(
+        wav_in, srt_path=srt_in, draft_body=draft_body, use_draft_script=True, work_dir=work_srt,
+    )
+    assert out_wav.is_file()
+    assert meta["timing_source"] == "custom_srt_draft_refined"
+    assert meta["draft_refined"] is True
+    joined_caps = "".join(c[2] for c in caps)
+    assert "大黄蜂18号全能版" in joined_caps
+    assert "大皇峰" not in joined_caps
+    assert caps[0][0] <= 0.4 and caps[-1][1] >= 3.4
+    assert (work_srt / "narration.srt").is_file()
+
+    # 3. MP3/WAV ONLY (no SRT) with approved draft copy passed as parameter -> builds proportional/aligned clauses cleanly!
+    work_only = tmp_path / "work_only"
+    out_wav2, caps2, meta2 = ingest_custom_audio_and_srt(
+        wav_in, srt_path=None, draft_body=draft_body, use_draft_script=True, work_dir=work_only, use_whisper=False,
+    )
+    assert out_wav2.is_file()
+    assert meta2["timing_source"] == "custom_audio_draft_proportional"
+    assert len(caps2) >= 2
+    assert (work_only / "narration.srt").is_file()
+
+
+def test_markmap_custom_audio_outline_preview_and_deliverables_api(env, monkeypatch):
+    app, client, ip, _ = env
+    monkeypatch.setattr(pixel_media, "render_ready", lambda: True)
+    monkeypatch.setattr(pixel_media, "lanshu_engine_mode", lambda: "hyperframes")
+    monkeypatch.setattr(pixel_media, "markmap_runtime_ready", lambda: True)
+    monkeypatch.setattr(pixel_media, "pixel_word_align_ready", lambda: True)
+    assert client.put("/api/settings", json={
+        "pixel_media": {"enabled": True},
+        "minimax_tts": UNIFIED_AUDIO_SETTINGS,
+    }).is_success
+
+    draft = short_draft(client, ip)
+    # 1. Pre-render outline preview endpoint works
+    prev = client.post("/api/assets/pixel/markmap-outline-preview", json={
+        "draft_id": draft["id"],
+        "version": draft["version"],
+        "prompt": "结构紧凑",
+    })
+    assert prev.status_code == 200, prev.text
+    prev_data = prev.json()
+    assert "theme: cards" in prev_data["outline_md"]
+    assert prev_data["node_count"] >= 3
+
+    # 2. Enqueue Markmap with custom_audio (MP3 + SRT) + draft-first + clean whiteboard + 3-line badge + custom outline
+    import io, wave
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wf.writeframes(b"\x00\x05" * 16000)
+    srt_bytes = "1\n00:00:00,000 --> 00:00:01,000\n先确认保障责任。\n".encode("utf-8")
+
+    queued = client.post(
+        "/api/assets/pixel",
+        data={
+            "draft_id": draft["id"],
+            "version": str(draft["version"]),
+            "voice": "custom_audio",
+            "scheme": "markmap",
+            "variant": "mindmap",
+            "use_draft_script": "true",
+            "markmap_style": "clean",
+            "markmap_badge_enabled": "true",
+            "markmap_badge_org": "明亚保险经纪",
+            "markmap_badge_license": "2605004301118006",
+            "custom_outline_md": prev_data["outline_md"],
+        },
+        files={
+            "custom_audio": ("recording.wav", buf.getvalue(), "audio/wav"),
+            "custom_srt": ("recording.srt", srt_bytes, "text/plain"),
+        },
+    )
+    assert queued.status_code == 202, queued.text
+    job = queued.json()
+    assert job["voice"] == "custom_audio"
+    assert job["markmap_style"] == "clean"
+    assert job["markmap_badge_enabled"] is True
+    assert job["markmap_badge_org"] == "明亚保险经纪"
+    assert job["markmap_badge_license"] == "2605004301118006"
+    assert job["custom_audio_name"] == "recording.wav"
+    assert job["custom_srt_name"] == "recording.srt"
+
+    # 3. Simulate completion with deliverables and verify download endpoints + job_view metadata
+    def fake_generate(work, payload, stage, **_kwargs):
+        assert payload["voice"] == "custom_audio"
+        assert payload["use_draft_script"] is True
+        assert payload["markmap_style"] == "clean"
+        assert payload["owner_persona"]["org"] == "明亚保险经纪"
+        assert payload["owner_persona"]["license_no"] == "2605004301118006"
+        (work / "video.mp4").write_bytes(b"mp4-data")
+        (work / "cover-portrait.png").write_bytes(b"\x89PNG\r\n\x1a\np")
+        (work / "cover-landscape.png").write_bytes(b"\x89PNG\r\n\x1a\nl")
+        (work / "mindmap.html").write_text("<html><body>markmap</body></html>", encoding="utf-8")
+        (work / "mindmap-overview.png").write_bytes(b"\x89PNG\r\n\x1a\nov")
+        (work / "narration.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\n测试\n", encoding="utf-8")
+        (work / "markmap-render.json").write_text(json.dumps({
+            "lanshu_engine": "markmap",
+            "storyboard_source": "ai_markmap_storyboard",
+            "timing": "custom_srt_draft_refined",
+            "qa": {"timeline_warnings": 0, "preview_frame_count": 5, "vlm_qa_used": True, "vlm_qa_passed": True},
+        }), encoding="utf-8")
+
+    monkeypatch.setattr(pixel_media, "generate", fake_generate)
+    assert pixel_media.run_once(app)
+
+    res_job = client.get("/api/assets/pixel", params={"draft_id": draft["id"], "version": draft["version"]}).json()["job"]
+    assert res_job["status"] == "ready"
+    assert res_job["markmap_deliverables"]["mindmap_html"] is True
+    assert res_job["markmap_deliverables"]["mindmap_overview"] is True
+    assert res_job["markmap_deliverables"]["narration_srt"] is True
+    assert res_job["markmap_qa"]["timeline_warnings"] == 0
+
+    assert client.get(f"/api/assets/pixel/{job['id']}/mindmap_html").status_code == 200
+    assert client.get(f"/api/assets/pixel/{job['id']}/mindmap_overview").status_code == 200
+    assert client.get(f"/api/assets/pixel/{job['id']}/narration_srt?download=1").status_code == 200
+    assert client.get(f"/api/assets/pixel/{job['id']}/markmap_outline?download=1").status_code == 200
+

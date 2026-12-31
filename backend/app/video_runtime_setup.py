@@ -410,6 +410,7 @@ def runtime_status(data_dir: Path, *, include_logs: bool = False) -> dict:
         progress = 0
         error = None
 
+    from scripts.markmap_runtime import markmap_environment_diagnostics
     result = {
         "state": state,
         "stage": stage,
@@ -417,6 +418,7 @@ def runtime_status(data_dir: Path, *, include_logs: bool = False) -> dict:
         "error": error,
         "lanshu_engine": lanshu_engine,
         "markmap_ready": markmap_ready,
+        "markmap_env": markmap_environment_diagnostics(),
         "flat_ready": flat_ready,
         "jaycen_ready": jaycen_ready,
         "word_align": word_align,
@@ -872,12 +874,24 @@ def _missing_shared_libs(browser_path: Path) -> list[str]:
 
 def _find_existing_browser(base: Path, env: dict[str, str]) -> Path | None:
     candidates: list[Path] = []
-    # 1. Previously downloaded managed browser
+    # 1. System official Google Chrome first (highest rendering/font fidelity per SKILL.md)
+    for fixed in (
+        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        Path("/usr/bin/google-chrome-stable"),
+        Path("/usr/bin/google-chrome"),
+    ):
+        if fixed.is_file():
+            candidates.append(fixed)
+    for sys_name in ("google-chrome-stable", "google-chrome"):
+        found = shutil.which(sys_name)
+        if found:
+            candidates.append(Path(found))
+    # 2. Previously downloaded managed browser
     browser_dir = base / "browser"
     if browser_dir.is_dir():
         for name in ("chrome-headless-shell", "chrome", "chromium"):
             candidates.extend(sorted(browser_dir.rglob(name)))
-    # 2. HyperFrames / Playwright caches
+    # 3. HyperFrames / Playwright caches
     for cache_root in (
         Path.home() / ".cache" / "hyperframes",
         Path.home() / ".cache" / "ms-playwright",
@@ -885,17 +899,14 @@ def _find_existing_browser(base: Path, env: dict[str, str]) -> Path | None:
         if cache_root.is_dir():
             for name in ("chrome-headless-shell", "chrome", "headless_shell"):
                 candidates.extend(sorted(cache_root.rglob(name)))
-    # 3. System Chrome / Chromium binaries
-    for sys_name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
+    # 4. Fallback system Chromium binaries
+    for sys_name in ("chromium", "chromium-browser"):
         found = shutil.which(sys_name)
         if found:
             candidates.append(Path(found))
     for fixed in (
-        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
         Path("/usr/bin/chromium"),
         Path("/usr/bin/chromium-browser"),
-        Path("/usr/bin/google-chrome"),
-        Path("/usr/bin/google-chrome-stable"),
     ):
         if fixed.is_file():
             candidates.append(fixed)
