@@ -64,6 +64,7 @@ type PixelJob = {
   aspect_ratio?: "16:9" | "9:16";
   quality?: "ai" | "refined";
   director_mode?: string;
+  learning?: { references: number; reused: number; tracks: number; disabled: boolean };
   director_brief?: { question: string; point: string; thread: string };
   render_engine?: string;
   beats_source?: string;
@@ -2106,6 +2107,22 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             : preview.beats_source === "performed_beats_fallback" ? " · 曾回退标准动效" : ""}
           {preview.render_engine ? " · " + preview.render_engine : ""}
         </p>
+      )}
+      {preview.learning && previewReady && (
+        <div className="muted" style={{ marginBottom: 10, fontSize: 13 }}>
+          本次参考 {preview.learning.references} 个已采用版本，复用 {preview.learning.reused} 次动作，保存 {preview.learning.tracks} 条局部动画轨迹。
+          {preview.learning.disabled ? "此版已退出学习。" : preview.status === "attached" ? "本人其他稿件可参考此版。" : "关联后仅供本人其他稿件参考。"}
+          <button type="button" disabled={busy} onClick={async () => {
+            setBusy(true);
+            try {
+              const result = await post(`/assets/pixel/${preview.id}/learning?enabled=${!!preview.learning?.disabled}`, {}) as PixelJob;
+              setJob(old => old?.id === result.id ? { ...old, ...result } : old);
+              setVersions(old => old.map(v => v.id === result.id ? { ...v, ...result } : v));
+            } catch (failure) {
+              setError(getError(failure));
+            } finally { setBusy(false); }
+          }}>{preview.learning.disabled ? "恢复此版学习" : "排除此版学习"}</button>
+        </div>
       )}
       {preview.director_brief && (
         <details key={preview.id} style={{ marginBottom: 10, fontSize: 13, lineHeight: 1.65 }}>

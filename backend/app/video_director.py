@@ -430,6 +430,41 @@ _DIRECTOR_RETRY_DELAYS = (1.0, 2.5, 4.0)
 _DIRECTOR_CONNECT_TIMEOUTS = (15.0, 15.0, 25.0, 30.0)
 
 
+class DirectorResponseError(ValueError):
+    pass
+
+
+class TruncatedPlan(DirectorResponseError):
+    pass
+
+
+def _director_text(response, model):
+    """Storyboard geometry routinely exceeds the writing module's 20k character ceiling."""
+    if len(response.content) > 2_000_000:
+        raise DirectorResponseError('分镜响应超过容量限制，请分段生成')
+    try:
+        choice = response.json()['choices'][0]
+        content = choice['message'].get('content')
+    except (KeyError, IndexError, AttributeError, TypeError, ValueError):
+        raise DirectorResponseError('导演接口响应格式不符，缺少消息结构') from None
+    reason = choice.get('finish_reason')
+    if isinstance(content, list):
+        content = ''.join(x['text'] for x in content if isinstance(x, dict)
+                          and x.get('type') in ('text', 'output_text') and isinstance(x.get('text'), str))
+    size = len(content) if isinstance(content, str) else 0
+    LOG.info('Video director model=%s chars=%d finish=%s', model, size,
+             reason if reason in ('length','stop','tool_calls','content_filter') else 'other')
+    if reason == 'length':
+        raise TruncatedPlan('分镜达到输出长度上限，内容被截断，请精简画面或拆分长稿')
+    if reason == 'content_filter':
+        raise DirectorResponseError('模型服务过滤了本次分镜，请检查稿件')
+    if size > 200_000:
+        raise DirectorResponseError('分镜超过20万字符，请拆分长稿')
+    if not size or not content.strip():
+        raise DirectorResponseError('导演接口返回空正文或非文本内容，未取得分镜')
+    return content
+
+
 def _call_director_llm(
     app: Any,
     *,
@@ -450,7 +485,6 @@ def _call_director_llm(
     from .credits import post_chat_completions
     from .deai_pipeline import is_reasoning_model_name
     from .net_proxy import system_proxy_url
-    from .worker import model_body
 
     base_url = str(cfg['base_url']).strip()
     api_key = app.state.secrets.decrypt(cfg['api_key_encrypted'])
@@ -506,7 +540,12 @@ def _call_director_llm(
                     time.sleep(delay + random.uniform(0.2, 1.0))
                 continue
             resp.raise_for_status()
-            return model_body(resp, structured=False, model_name=model_name)
+            return _director_text(resp, model_name)
+        except DirectorResponseError:
+            raise
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            raise DirectorResponseError(f'导演服务请求失败（状态码 {code}）') from None
         except (
             httpx.ConnectTimeout,
             httpx.ConnectError,
@@ -526,10 +565,10 @@ def _call_director_llm(
                     time.sleep(delay + random.uniform(0.2, 1.0))
                 continue
             LOG.warning('Video director LLM call failed after %d attempts (%s): %s', max_attempts, type(exc).__name__, str(exc)[:200])
-            return None
+            raise DirectorResponseError('导演服务连接异常，重试后仍未完成') from None
         except Exception as exc:
-            LOG.warning('Video director LLM call failed (%s): %s', type(exc).__name__, str(exc)[:200])
-            return None
+            LOG.warning('Video director LLM call failed (%s)', type(exc).__name__)
+            raise DirectorResponseError('导演请求异常，未取得可解析的分镜') from None
     return None
 
 
@@ -574,7 +613,14 @@ def _request_validated_plan(app, *, validate, system_prompt, **request):
     """Only malformed model content gets a correction. Transport retries belong to the HTTP client."""
     instruction = system_prompt
     for attempt in range(2):
-        raw = _call_director_llm(app, system_prompt=instruction, **request)
+        try:
+            raw = _call_director_llm(app, system_prompt=instruction, **request)
+        except TruncatedPlan:
+            if attempt:
+                raise
+            instruction = system_prompt + '\n上次输出被截断。保留完整时间轴、动作与事实，压缩重复描述，使用紧凑 JSON，省略可选空字段。'
+            request['max_tokens'] = min(16000, int(request.get('max_tokens', 3200) * 1.35))
+            continue
         if not raw:
             raise ValueError('导演模型未返回分镜，请检查模型连接或额度')
         try:
@@ -1328,9 +1374,34 @@ def audit_markmap_preview_frames(
     }
 
 
+def _flat_direction_rules(body, captions, calibration):
+    """Derive constraints per script, never persist a user's examples as shared instructions."""
+    text = str(body or '') + '。' + ''.join(str(c[2]) for c in captions if len(c) >= 3)
+    rules = []
+    if re.search(r'同时|同期|同一天|当天|归因|分不清|不一定|未必', text):
+        rules.append('并发与因果：把同时变化的对象放在同一空间中分别揭示，不能用因果箭头把未证实的关系画成结论。')
+    if re.search(r'前后|相比|对比|比较|两条|两种|甲.{0,25}乙', text):
+        rules.append('对照：保持参照物位置和比例一致，只改变要比较的属性。未给出数值时不用定量柱高或虚构刻度。')
+    if re.search(r'免赔|赔款|赔付|扣除|差额|每月|年费', text):
+        rules.append('计算条件：沿用同一笔账单或同一实物，分开呈现费用、门槛和结果，先呈现条件再揭晓，不能补写原文没有的金额。')
+    if re.search(r'走进|走出|拿起|递给|交给|接过|放下|打开|倒入|搬到|移开', text):
+        rules.append('连续动作：让同一人物与物件在动作前后保持识别特征，分别绘制变化前后的姿态和相对位置。')
+    context = calibration or {}
+    previous = context.get('previous_plan')
+    shots = previous.get('shots') if isinstance(previous, dict) else None
+    history = [h for h in (context.get('history') or []) if isinstance(h, dict)]
+    feedback = ' '.join(str(h.get('feedback') or '') for h in [*history[-3:], context])
+    if re.search(r'模板感|太像模板|不要.*(?:卡片|流程图)|文字太多|像PPT', feedback, re.I):
+        rules.append('同稿反馈：用场景变化替换文字卡片，保留原稿事实和原有视觉标识。')
+        if isinstance(shots, list) and shots and sum(isinstance(s, dict) and s.get('stage') == 'process_map' for s in shots) > len(shots)/2:
+            rules.append('上版过半镜头为关系图。本轮先提取可绘制的实体，用实物演示其中的关系，不要重复上版布局。')
+    return rules
+
+
 def direct_flat_storyboard(
     app: Any,
     *,
+    requester=None, draft_id=None,
     title: str,
     body: str,
     captions: list[list],
@@ -1342,26 +1413,45 @@ def direct_flat_storyboard(
     """Use the system LLM director to plan a semantic Act-based Flat Vector (stagekit-texture) storyboard."""
     if not llm_director_ready(app):
         return None
-    from scripts.flat_runtime import group_caption_sentences, sanitize_flat_plan
+    from scripts.flat_runtime import sanitize_flat_plan
 
     dur = max(2.0, float(duration))
     target_acts = max(3, int(round(dur / 8.5)))
     if dur <= 12.0:
         target_acts = max(1, min(3, int(round(dur / 4.0))))
-    timeline_blocks = group_caption_sentences(captions, dur, max_blocks=max(36, target_acts * 4))
+    timeline_blocks = [
+        {'idx': i, 'from': round(float(c[0]), 3), 'to': round(float(c[1]), 3), 'text': str(c[2]).strip()}
+        for i, c in enumerate(captions, 1) if len(c) >= 3 and float(c[1]) > float(c[0]) and str(c[2]).strip()
+    ]
+    rules = _flat_direction_rules(body, captions, calibration_context)
+    examples = []
+    if requester and draft_id:
+        from .flat_learning import recall
+        with app.state.Session() as db:
+            examples = recall(db, requester, draft_id, rules)
+    library = {f'm{n}': track for n, track in enumerate(
+        [t for e in examples for t in e['tracks']][:8])}
     calibration_block = _build_calibration_prompt_block(calibration_context)
 
     sys_prompt = (
         '你是「平涂矢量信息动画（stagekit-texture 质感档）」总导演。请严格遵循“画面拍实景、文字落实物、一幕讲透一件事、绝不出现残句与省略号”的铁律，'
         f'按口播时间轴把全片编排为约 {target_acts} 幕（acts）语义分镜（完整覆盖 0 到 total_duration 秒）。\n'
         '按本段的主体、动作、物件与逻辑选择场景，允许同场景连贯推进。不能为了轮换场景改写事实、套用别的行业或添加虚构数字。'
+        '通读全文后，在 brief.thread 里为本稿设计具体的视觉规则：哪个主体保持不变、什么动作改变了什么、如何让观众看到转折。'
+        '结合 direction_rules 中与本段相关的建议，当前明确校准要求优先。每幕落实到形状与动作，不要复述制作指令。'
+        '幕间切点使用 timeline 的精确字幕起点。每个 anchor 按先后从本幕单条字幕逐字截取，建议2至5字，不跨句、不重叠、不改写。'
         '可用舞台及 props（所有字段必填，使用完整短语）：\n'
         'object_scene：有具体事物、现象、位置或动作时，优先直接绘制原文中的实物及其变化，不要只摆文字。'
         'props={title,items:[{label,anchor,motion,layers}]}，2–4个物件按口播顺序出场，label最多10字，anchor是本幕连续原话。'
         'motion选rise升起、slide滑入、swing摆动、pulse强调。每件物品在独立100×100画布内绘制，layers自底向上叠放2–12层，'
         '每层为数组[色名,路径字符串]，色名仅ink/teal/gold/coral/white/sky，路径仅大写M x y、L x y、Q x y x y、Z，'
         '坐标全为0到100的整数，每次都写命令，禁止代码、外链、标签。用主体轮廓、细节、色块让物品可辨认。'
-        'process_map：时间演变、因果、步骤、并列比较优先用此动态画面，props={title,mode:"timeline"|"cause"|"steps"|"compare",items:[{label,anchor}]}，'
+        'learned_sequences 是本人已采用的同类镜头组合，只参考表达方法，按本稿重新设计，不照搬顺序。'
+        '需要物件局部动作时，将可动部件画在最后一层，先从 motion_library 选合适轨迹并在该物件设置 track_id。'
+        '没有合适轨迹则自行创作物件字段 track，格式为2至6个整数关键帧[相对锚点毫秒,横移,纵移,旋转度]组成的数组。'
+        '首帧[0,0,0,0]，间隔至少100毫秒，总长不超过4000毫秒且须在本幕内结束，位移各±15，绕中心旋转±35度。'
+        '仅动最后一层，保持其在画布内。track和track_id二选一，静物可不填。'
+        'process_map：仅在实物难以讲清抽象关系时用于时间演变、因果、步骤或并列比较，props={title,mode:"timeline"|"cause"|"steps"|"compare",items:[{label,anchor}]}，'
         '2–4 项，label 是不超过 10 个字的要点，anchor 必须按顺序逐字摘自本幕原话，用于同步揭示，比较用两项。\n'
         'service_window：交流或核验，props={sign,screen_top,screen_big,screen_sub,screen_wait,banner,doc_text,stamp,guide}。\n'
         'money_table：只有真实三档金额才用，props={table_title,piles:[{label,amount,count}]}，三项不同，amount 为含单位的原文金额字符串，count 为1到5。\n'
@@ -1379,6 +1469,9 @@ def direct_flat_storyboard(
             'target_acts': target_acts,
             'body': body,
             'timeline': timeline_blocks,
+            'direction_rules': rules,
+            'learned_sequences': [{'tags': e['tags'], 'stages': e['stages']} for e in examples],
+            'motion_library': library,
             'director_prompt': prompt or '根据当前文案自主搭配场景和动作，随着叙述推进展示每个信息点。',
             'owner_persona': owner_persona,
             **(
@@ -1391,14 +1484,32 @@ def direct_flat_storyboard(
     def compile_plan(parsed):
         from scripts.flat_runtime import require_flat_plan
         brief = _content_brief(parsed, dur)
+        reused = 0
+        if not isinstance(parsed.get('acts'), list):
+            raise ValueError('分镜缺少 acts 数组')
+        for act in parsed['acts']:
+            if not isinstance(act, dict) or act.get('stage') != 'object_scene':
+                continue
+            props = act.get('props')
+            if not isinstance(props, dict) or not isinstance(props.get('items'), list):
+                raise ValueError('物件缺少 items 数组')
+            for item in props['items']:
+                if isinstance(item, dict) and 'track_id' in item:
+                    key = item.pop('track_id')
+                    if not isinstance(key, str) or key not in library or 'track' in item:
+                        raise ValueError('请选择已有动作编号或自创轨迹，不可同时指定')
+                    item['track'] = library[key]
+                    reused += 1
         plan = sanitize_flat_plan(parsed, title=title, body=body, captions=captions, duration=dur,
                                   owner_persona=owner_persona, strict=True)
         plan['brief'] = brief
+        plan['direction_rules'] = rules
+        plan['learning_stats'] = {'references': len(examples), 'reused': reused}
         return require_flat_plan(plan, dur)
 
     return _request_validated_plan(
         app, validate=compile_plan, system_prompt=_CONTENT_DIRECTION + _BRIEF_SCHEMA + sys_prompt, user_payload=user_payload,
-        max_tokens=max(4800, min(16000, target_acts * 680)), temperature=0.25, timeout=150,
+        max_tokens=max(6000, min(16000, target_acts * 1100)), temperature=0.25, timeout=150,
     )
 
 
