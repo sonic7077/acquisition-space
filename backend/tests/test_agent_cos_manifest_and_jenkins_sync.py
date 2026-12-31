@@ -305,3 +305,110 @@ def test_main_prints_error_to_stdout_on_failure(capsys: pytest.CaptureFixture[st
         with pytest.raises(RuntimeError, match="boom-cos-timeout"):
             jenkins_agent_sync.main(["--commit", "e" * 40, "--repo-dir", "/tmp"])
     assert "ERROR: boom-cos-timeout" in capsys.readouterr().out
+
+
+def test_trigger_online_node_upgrades_sends_secure_cookie_on_loopback_http(tmp_path: Path) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    seen: dict[str, object] = {"logout": False, "upgraded_ids": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, code: int, payload: dict, extra_headers: dict[str, str] | None = None) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _has_session_cookie(self) -> bool:
+            return "session=loopback-secure-token" in (self.headers.get("Cookie") or "")
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+            if self.path == "/api/auth/login":
+                if body.get("username") == "admin" and body.get("password") == "secret":
+                    self._send_json(
+                        200,
+                        {"ok": True},
+                        extra_headers={
+                            "Set-Cookie": "session=loopback-secure-token; HttpOnly; Max-Age=43200; Path=/; SameSite=strict; Secure",
+                        },
+                    )
+                else:
+                    self._send_json(401, {"detail": "bad creds"})
+                return
+            if not self._has_session_cookie():
+                self._send_json(401, {"detail": "请先登录"})
+                return
+            if self.path == "/api/ops/nodes/n1/upgrade":
+                seen["upgraded_ids"].append("n1")  # type: ignore[union-attr]
+                self._send_json(200, {"mode": "internal_self_upgrade", "target_version": "3.9.0", "message": "ok"})
+                return
+            if self.path == "/api/auth/logout":
+                seen["logout"] = True
+                self._send_json(200, {"ok": True})
+                return
+            self._send_json(404, {"detail": "not found"})
+
+        def do_GET(self) -> None:
+            if not self._has_session_cookie():
+                self._send_json(401, {"detail": "请先登录"})
+                return
+            if self.path == "/api/ops/nodes":
+                self._send_json(
+                    200,
+                    {
+                        "nodes": [
+                            {
+                                "id": "n1",
+                                "name": "online-outdated",
+                                "effective_status": "online",
+                                "supports_self_upgrade": True,
+                                "upgrade_available": True,
+                                "agent_version": "3.8.0",
+                            },
+                            {
+                                "id": "n2",
+                                "name": "online-latest",
+                                "effective_status": "online",
+                                "supports_self_upgrade": True,
+                                "upgrade_available": False,
+                                "agent_version": "3.9.0",
+                            },
+                        ]
+                    },
+                )
+                return
+            self._send_json(404, {"detail": "not found"})
+
+    auth_file = tmp_path / "admin-auth.env"
+    auth_file.write_text("ADMIN_USERNAME=admin\nADMIN_PASSWORD=secret\n", encoding="utf-8")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        res = jenkins_agent_sync.trigger_online_node_upgrades(
+            server_url=f"http://127.0.0.1:{port}",
+            admin_auth_file=auth_file,
+            force_upgrade=False,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert res["skipped"] is False
+    assert res["failed"] == []
+    assert [item["id"] for item in res["upgraded"]] == ["n1"]
+    assert seen["upgraded_ids"] == ["n1"]
+    assert seen["logout"] is True
+

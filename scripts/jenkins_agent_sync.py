@@ -497,6 +497,12 @@ def trigger_online_node_upgrades(
         return {"skipped": True, "reason": "admin_auth_missing", "upgraded": [], "failed": []}
 
     base = server_url.rstrip("/")
+    parsed_base = urlparse(base)
+    is_loopback_http = parsed_base.scheme == "http" and (parsed_base.hostname or "").lower() in {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    }
     jar = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
@@ -511,6 +517,12 @@ def trigger_online_node_upgrades(
             return json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
 
     _call("POST", "/api/auth/login", {"username": username, "password": password}, timeout=15)
+    if is_loopback_http:
+        # When the local backend enables SECURE_COOKIE=1 behind an HTTPS reverse proxy,
+        # CookieJar stores the session cookie with secure=True and omits it on loopback
+        # http://127.0.0.1 requests. Relax only on verified loopback HTTP.
+        for cookie in jar:
+            cookie.secure = False
     upgraded: list[dict[str, Any]] = []
     skipped_nodes: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
