@@ -2991,7 +2991,7 @@ def test_gui_app_upgrade_routes_to_installer_or_user_runtime_overlay(tmp_path, m
 
     # 2. Modern gui_app self-upgrade writes to user-writable state_dir/runtime/vcat_agent.py (not /Applications)
     state_dir = tmp_path / "gui_state"
-    fake_code = ('AGENT_VERSION = "9.9.9"\n' + "# pad\n" * 300).encode("utf-8")
+    fake_code = ('AGENT_VERSION = "9.9.9"\nclass VcatAgentRunner:\n    pass\n' + "# pad\n" * 300).encode("utf-8")
     fake_sha = hashlib.sha256(fake_code).hexdigest()
 
     def _mock_transport(request: httpx.Request) -> httpx.Response:

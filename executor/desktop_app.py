@@ -66,8 +66,25 @@ def _extract_agent_version_from_source(source: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+def _remove_stale_overlay(overlay_path: Path) -> None:
+    """Safely remove a stale or broken legacy hot-upgrade overlay file without touching credentials/plugins."""
+    for target in (overlay_path, overlay_path.with_suffix(".py.bak")):
+        try:
+            if target.is_file():
+                target.unlink()
+        except OSError:
+            pass
+
+
 def _load_vcat_agent_module(state_dir: Path | None = None):
-    """Load bundled vcat_agent, or a newer verified hot-upgrade overlay from user-writable state_dir/runtime/."""
+    """Load bundled vcat_agent, or a newer verified hot-upgrade overlay from user-writable state_dir/runtime/.
+
+    Self-heals automatically on conflict:
+    - Removes stale overlays whose version <= bundled version (e.g. after installer overwrite upgrade).
+    - Validates loaded overlay exports `VcatAgentRunner` and a healthy `_skill_runtime` (if present).
+    - On any import/validation failure, automatically deletes the broken overlay, cleans poisoned
+      `sys.modules`, and falls back to the bundled version so the GUI shell never crashes on startup.
+    """
     import vcat_agent as bundled_mod  # noqa: E402
 
     base_state = (
@@ -83,25 +100,36 @@ def _load_vcat_agent_module(state_dir: Path | None = None):
         overlay_ver = _extract_agent_version_from_source(src)
         bundled_ver = str(getattr(bundled_mod, "AGENT_VERSION", "0.0.0"))
         if not overlay_ver or _parse_semver_tuple(overlay_ver) <= _parse_semver_tuple(bundled_ver):
+            _remove_stale_overlay(overlay_path)
             return bundled_mod
         overlay_dir = str(overlay_path.parent)
         if overlay_dir not in sys.path:
             sys.path.insert(0, overlay_dir)
         spec = importlib.util.spec_from_file_location("vcat_agent", str(overlay_path))
         if spec is None or spec.loader is None:
+            _remove_stale_overlay(overlay_path)
             return bundled_mod
         mod = importlib.util.module_from_spec(spec)
         sys.modules["vcat_agent"] = mod
         spec.loader.exec_module(mod)
+        if not hasattr(mod, "VcatAgentRunner"):
+            raise RuntimeError("overlay vcat_agent 缺少 VcatAgentRunner")
+        sr = getattr(mod, "_skill_runtime", None)
+        if sr is not None and not all(hasattr(sr, a) for a in ("PluginManager", "LocalAssetRegistry", "SkillRunner")):
+            raise RuntimeError("overlay skill_runtime 缺少核心类 (PluginManager/LocalAssetRegistry/SkillRunner)")
         return mod
     except Exception as exc:
+        _remove_stale_overlay(overlay_path)
+        sr_mod = sys.modules.get("skill_runtime")
+        if sr_mod is not None and not all(hasattr(sr_mod, a) for a in ("PluginManager", "LocalAssetRegistry", "SkillRunner")):
+            sys.modules.pop("skill_runtime", None)
         try:
             import traceback
             log_file = base_state / "logs" / "vcat_agent.log"
             log_file.parent.mkdir(parents=True, exist_ok=True)
             with open(log_file, "a", encoding="utf-8") as fh:
                 fh.write(
-                    f"[desktop_app] 热升级覆盖层加载失败，已回退内置版本 v{getattr(bundled_mod, 'AGENT_VERSION', '?')}: "
+                    f"[desktop_app] 热升级覆盖层加载/校验失败，已自动清理冲突文件并回退内置版本 v{getattr(bundled_mod, 'AGENT_VERSION', '?')}: "
                     f"{exc!r}\n{traceback.format_exc()}\n"
                 )
         except Exception:

@@ -130,37 +130,78 @@ def _ensure_pillow_available() -> bool:
     return False
 
 
+_SKILL_RUNTIME_REQUIRED_ATTRS = ("PluginManager", "LocalAssetRegistry", "SkillRunner")
+_SKILL_RUNTIME_LOAD_ERROR: str = ""
+
+
+def _is_valid_skill_runtime(mod: Any) -> bool:
+    return mod is not None and all(hasattr(mod, attr) for attr in _SKILL_RUNTIME_REQUIRED_ATTRS)
+
+
+def _restore_sys_module(name: str, prev_mod: Any) -> None:
+    if prev_mod is not None:
+        sys.modules[name] = prev_mod
+    else:
+        sys.modules.pop(name, None)
+
+
 def _load_skill_runtime() -> Any | None:
-    """Load skill_runtime from embedded hot-upgrade payload (highest priority), bundle, or sibling file."""
+    """Load skill_runtime from embedded hot-upgrade payload (highest priority), bundle, or sibling file.
+
+    Always restores `sys.modules['skill_runtime']` on failure so a half-executed module can never
+    poison subsequent fallback imports and crash runner initialization with AttributeError.
+    """
+    global _SKILL_RUNTIME_LOAD_ERROR
+    _SKILL_RUNTIME_LOAD_ERROR = ""
+
     if _EMBEDDED_SKILL_RUNTIME_B64:
+        _prev = sys.modules.get("skill_runtime")
         try:
             _src = base64.b64decode(_EMBEDDED_SKILL_RUNTIME_B64.encode("ascii")).decode("utf-8")
             _mod = types.ModuleType("skill_runtime")
             _mod.__file__ = str(Path(__file__).resolve().parent / "skill_runtime.py")
             sys.modules["skill_runtime"] = _mod
             exec(compile(_src, "<embedded:skill_runtime.py>", "exec"), _mod.__dict__)
+            if not _is_valid_skill_runtime(_mod):
+                raise RuntimeError("embedded skill_runtime 缺少 PluginManager/LocalAssetRegistry/SkillRunner")
             return _mod
-        except Exception:
-            pass
+        except Exception as _exc:
+            _SKILL_RUNTIME_LOAD_ERROR = f"embedded: {_exc!r}"
+            _restore_sys_module("skill_runtime", _prev if _is_valid_skill_runtime(_prev) else None)
+
+    if "skill_runtime" in sys.modules and not _is_valid_skill_runtime(sys.modules.get("skill_runtime")):
+        sys.modules.pop("skill_runtime", None)
+
     try:
         import skill_runtime as _sr  # type: ignore
-        return _sr
+
+        if _is_valid_skill_runtime(_sr):
+            return _sr
     except Exception:
         pass
     try:
         from . import skill_runtime as _sr  # type: ignore
-        return _sr
+
+        if _is_valid_skill_runtime(_sr):
+            return _sr
     except Exception:
         pass
     try:
         _sibling = Path(__file__).resolve().parent / "skill_runtime.py"
         if _sibling.is_file():
-            _spec = importlib.util.spec_from_file_location("skill_runtime", str(_sibling))
-            if _spec is not None and _spec.loader is not None:
-                _mod = importlib.util.module_from_spec(_spec)
-                sys.modules["skill_runtime"] = _mod
-                _spec.loader.exec_module(_mod)
-                return _mod
+            _prev = sys.modules.get("skill_runtime")
+            try:
+                _spec = importlib.util.spec_from_file_location("skill_runtime", str(_sibling))
+                if _spec is not None and _spec.loader is not None:
+                    _mod = importlib.util.module_from_spec(_spec)
+                    sys.modules["skill_runtime"] = _mod
+                    _spec.loader.exec_module(_mod)
+                    if not _is_valid_skill_runtime(_mod):
+                        raise RuntimeError("sibling skill_runtime 缺少核心类")
+                    return _mod
+            except Exception as _exc:
+                _SKILL_RUNTIME_LOAD_ERROR = _SKILL_RUNTIME_LOAD_ERROR or f"sibling: {_exc!r}"
+                _restore_sys_module("skill_runtime", _prev if _is_valid_skill_runtime(_prev) else None)
     except Exception:
         pass
     return None
@@ -190,15 +231,20 @@ def _load_workbuddy_bridge() -> Any | None:
     try:
         _sibling = Path(__file__).resolve().parent / "workbuddy_bridge.py"
         if _sibling.is_file():
-            _spec = importlib.util.spec_from_file_location("workbuddy_bridge", str(_sibling))
-            if _spec is not None and _spec.loader is not None:
-                _mod = importlib.util.module_from_spec(_spec)
-                sys.modules["workbuddy_bridge"] = _mod
-                _spec.loader.exec_module(_mod)
-                return _mod
+            _prev = sys.modules.get("workbuddy_bridge")
+            try:
+                _spec = importlib.util.spec_from_file_location("workbuddy_bridge", str(_sibling))
+                if _spec is not None and _spec.loader is not None:
+                    _mod = importlib.util.module_from_spec(_spec)
+                    sys.modules["workbuddy_bridge"] = _mod
+                    _spec.loader.exec_module(_mod)
+                    return _mod
+            except Exception:
+                _restore_sys_module("workbuddy_bridge", _prev)
     except Exception:
         pass
     if _EMBEDDED_WORKBUDDY_BRIDGE_B64:
+        _prev = sys.modules.get("workbuddy_bridge")
         try:
             _src = base64.b64decode(_EMBEDDED_WORKBUDDY_BRIDGE_B64.encode("ascii")).decode("utf-8")
             _mod = types.ModuleType("workbuddy_bridge")
@@ -207,11 +253,104 @@ def _load_workbuddy_bridge() -> Any | None:
             exec(compile(_src, "<embedded:workbuddy_bridge.py>", "exec"), _mod.__dict__)
             return _mod
         except Exception:
-            sys.modules.pop("workbuddy_bridge", None)
+            _restore_sys_module("workbuddy_bridge", _prev)
     return None
 
 
 workbuddy_bridge: Any | None = _load_workbuddy_bridge()
+
+
+def _validate_upgrade_script_compatibility(new_code: bytes) -> None:
+    """Preflight-check a candidate hot-upgrade `vcat_agent.py` BEFORE writing it to disk.
+
+    Verifies:
+    1. UTF-8 decoding and Python syntax compilation of `vcat_agent.py`.
+    2. Top-level imports required by `vcat_agent.py` exist in the current Python / frozen shell.
+    3. Any embedded `_EMBEDDED_SKILL_RUNTIME_B64` compiles and executes cleanly in an isolated
+       namespace AND exposes PluginManager/LocalAssetRegistry/SkillRunner (never poisons sys.modules).
+    4. Any embedded `_EMBEDDED_WORKBUDDY_BRIDGE_B64` compiles cleanly.
+    """
+    import ast
+
+    try:
+        src = new_code.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"升级包编码异常，已中止热升级: {exc}") from exc
+
+    try:
+        compile(src, "vcat_agent.py", "exec")
+    except SyntaxError as exc:
+        raise ValueError(f"升级包语法校验失败，已中止热升级: {exc}") from exc
+
+    _ignored_top = {
+        "__future__",
+        "vcat_agent",
+        "skill_runtime",
+        "workbuddy_bridge",
+        "shell_supervisor",
+        "msvcrt",
+        "winreg",
+        "fcntl",
+    }
+    try:
+        tree = ast.parse(src, filename="vcat_agent.py")
+    except SyntaxError as exc:
+        raise ValueError(f"升级包 AST 解析失败，已中止热升级: {exc}") from exc
+
+    missing_mods: list[str] = []
+    for node in tree.body:
+        mod_names: list[str] = []
+        if isinstance(node, ast.Import):
+            mod_names = [a.name for a in node.names if a.name]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            mod_names = [node.module]
+        for mname in mod_names:
+            root_mod = mname.split(".", 1)[0]
+            if root_mod in _ignored_top or mname in sys.modules or root_mod in sys.builtin_module_names:
+                continue
+            try:
+                if importlib.util.find_spec(mname) is None and importlib.util.find_spec(root_mod) is None:
+                    missing_mods.append(mname)
+            except Exception:
+                missing_mods.append(mname)
+    if missing_mods:
+        raise ValueError(
+            f"当前客户端外壳缺少依赖模块 ({', '.join(sorted(set(missing_mods)))})，已中止热升级以避免启动失败，请点击网页「下载 / 重装」安装最新客户端"
+        )
+
+    m_sr = re.search(
+        r'^_EMBEDDED_SKILL_RUNTIME_B64(?:\s*:\s*str)?\s*=\s*"([^"]+)"',
+        src,
+        re.M,
+    )
+    if m_sr:
+        probe_name = f"_vcat_upgrade_probe_sr_{secrets.token_hex(4)}"
+        try:
+            sr_src = base64.b64decode(m_sr.group(1).encode("ascii")).decode("utf-8")
+            probe_mod = types.ModuleType(probe_name)
+            probe_mod.__file__ = "<upgrade-preflight:skill_runtime.py>"
+            sys.modules[probe_name] = probe_mod
+            exec(compile(sr_src, "<upgrade-preflight:skill_runtime.py>", "exec"), probe_mod.__dict__)
+            if not _is_valid_skill_runtime(probe_mod):
+                raise RuntimeError("内嵌 skill_runtime 缺少核心类 (PluginManager/LocalAssetRegistry/SkillRunner)")
+        except Exception as exc:
+            raise ValueError(
+                f"当前客户端外壳与新版 skill_runtime 不兼容 ({exc!r})，已中止热升级以避免启动崩溃，请点击网页「下载 / 重装」安装最新客户端"
+            ) from exc
+        finally:
+            sys.modules.pop(probe_name, None)
+
+    m_wb = re.search(
+        r'^_EMBEDDED_WORKBUDDY_BRIDGE_B64(?:\s*:\s*str)?\s*=\s*"([^"]+)"',
+        src,
+        re.M,
+    )
+    if m_wb:
+        try:
+            wb_src = base64.b64decode(m_wb.group(1).encode("ascii")).decode("utf-8")
+            compile(wb_src, "<upgrade-preflight:workbuddy_bridge.py>", "exec")
+        except Exception as exc:
+            raise ValueError(f"新版内嵌 workbuddy_bridge 校验失败 ({exc!r})，已中止热升级") from exc
 
 
 def _raise_for_status(resp: Any) -> Any:
@@ -1989,13 +2128,19 @@ class VcatAgentRunner:
         self._last_account_snapshot_sent_ts: float = 0.0
         self._last_account_snapshot_hash: str = ""
         self._account_snapshot_dirty: bool = True
-        self.plugin_manager = _skill_runtime.PluginManager(self.state_dir) if _skill_runtime else None
-        self.local_assets = _skill_runtime.LocalAssetRegistry(self.state_dir) if _skill_runtime else None
+        _sr_valid = _is_valid_skill_runtime(_skill_runtime)
+        self.plugin_manager = _skill_runtime.PluginManager(self.state_dir) if _sr_valid else None
+        self.local_assets = _skill_runtime.LocalAssetRegistry(self.state_dir) if _sr_valid else None
         self.skill_runner = (
             _skill_runtime.SkillRunner(self.state_dir, self.plugin_manager, self.local_assets)
-            if (_skill_runtime and self.plugin_manager and self.local_assets)
+            if (_sr_valid and self.plugin_manager and self.local_assets)
             else None
         )
+        if not _sr_valid and _SKILL_RUNTIME_LOAD_ERROR:
+            logging.getLogger("vcat_agent").warning(
+                "skill_runtime 未能完整加载，已降级禁用本机工坊能力: %s",
+                _SKILL_RUNTIME_LOAD_ERROR,
+            )
         self._cached_host_caps: dict[str, Any] = {}
         self._cached_host_caps_ts: float = 0.0
 
@@ -3709,8 +3854,8 @@ class VcatAgentRunner:
         if header_sha and actual_sha != header_sha:
             raise ValueError("Agent 升级包 SHA-256 与响应头不匹配，已中止升级")
 
-        # Compile check before overwriting current script
-        compile(new_code.decode("utf-8"), "vcat_agent.py", "exec")
+        # Compile + runtime compatibility preflight BEFORE overwriting disk or restarting
+        _validate_upgrade_script_compatibility(new_code)
 
         resolved_target_ver = target_version or (resp.headers.get("X-Agent-Version") or AGENT_VERSION)
         if callable(self._shell_upgrade_callback):
@@ -3749,12 +3894,20 @@ class VcatAgentRunner:
             backup_file = target_file.with_suffix(".py.bak")
             shutil.copy2(target_file, backup_file)
         tmp_file = target_file.parent / f".vcat_agent_upgrade_{secrets.token_hex(4)}.tmp"
-        tmp_file.write_bytes(new_code)
         try:
-            os.chmod(tmp_file, 0o755)
-        except OSError:
-            pass
-        os.replace(tmp_file, target_file)
+            tmp_file.write_bytes(new_code)
+            try:
+                os.chmod(tmp_file, 0o755)
+            except OSError:
+                pass
+            os.replace(tmp_file, target_file)
+        except Exception:
+            try:
+                if tmp_file.exists():
+                    tmp_file.unlink()
+            except OSError:
+                pass
+            raise
 
         if should_restart:
             def _delayed_restart() -> None:

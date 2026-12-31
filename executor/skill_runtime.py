@@ -15,7 +15,6 @@ Provides:
 """
 from __future__ import annotations
 
-from array import array
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import base64
@@ -43,7 +42,6 @@ import time
 from typing import Any, Callable
 from urllib.parse import unquote, urlparse
 import urllib.request
-import wave
 
 RUNNER_PROTOCOL_VERSION = "v2"
 
@@ -1404,11 +1402,76 @@ def _synthesize_lanshu_sound_bed(path: Path, story: dict[str, Any], options: dic
         else:
             add_tone(at, hz, 0.16, 780.0, sweep=1.04)
 
-    samples = array("h", (max(-32767, min(32767, round(v))) for v in buf))
-    with wave.open(str(path), "wb") as wf:
-        wf.setparams((1, 2, rate, 0, "NONE", "not compressed"))
-        wf.writeframes(samples.tobytes())
+    return _write_pcm16_mono_wav(path, buf, rate)
+
+
+def _write_pcm16_mono_wav(path: Path, buf: list[float], sample_rate: int) -> Path:
+    """Write a standard 16-bit PCM mono WAV file using only `struct` (works on old frozen binaries without `wave`/`array`)."""
+    rate = max(1, int(sample_rate))
+    total = len(buf)
+    data_size = total * 2
+    riff_size = 36 + data_size
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        riff_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,          # PCM
+        1,          # mono
+        rate,
+        rate * 2,   # byte rate
+        2,          # block align
+        16,         # bits per sample
+        b"data",
+        data_size,
+    )
+    chunk_size = 65536
+    with path.open("wb") as fh:
+        fh.write(header)
+        for offset in range(0, total, chunk_size):
+            slice_ints = [max(-32767, min(32767, round(v))) for v in buf[offset : offset + chunk_size]]
+            fh.write(struct.pack(f"<{len(slice_ints)}h", *slice_ints))
     return path
+
+
+def _read_wav_duration_sec(audio_path: Path) -> float:
+    """Read WAV duration in seconds with pure-struct RIFF fallback when stdlib `wave` is absent."""
+    try:
+        import wave as _wave
+
+        with _wave.open(str(audio_path), "rb") as wf:
+            if wf.getframerate() > 0:
+                return round(wf.getnframes() / wf.getframerate(), 2)
+    except Exception:
+        pass
+    try:
+        with audio_path.open("rb") as fh:
+            head = fh.read(12)
+            if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+                return 0.0
+            byte_rate = 0
+            data_bytes = 0
+            while True:
+                chunk_hdr = fh.read(8)
+                if len(chunk_hdr) < 8:
+                    break
+                cid, csize = struct.unpack("<4sI", chunk_hdr)
+                if cid == b"fmt " and csize >= 16:
+                    fmt = fh.read(csize)
+                    if len(fmt) >= 12:
+                        _, _, _, byte_rate = struct.unpack("<HHII", fmt[:12])
+                elif cid == b"data":
+                    data_bytes = csize
+                    break
+                else:
+                    fh.seek(csize + (csize & 1), os.SEEK_CUR)
+            if byte_rate > 0 and data_bytes > 0:
+                return round(data_bytes / byte_rate, 2)
+    except Exception:
+        pass
+    return 0.0
 
 
 def _synthesize_markmap_audio_bed(
@@ -1477,11 +1540,7 @@ def _synthesize_markmap_audio_bed(
                     sig = 0.55 * (rng.random() * 2.0 - 1.0) + 0.45 * math.sin(math.tau * freq_base * t)
                     buf[start_i + off] += amp_sfx * 0.55 * env * grain * sig
 
-    samples = array("h", (max(-32767, min(32767, round(v))) for v in buf))
-    with wave.open(str(out_wav), "wb") as wf:
-        wf.setparams((1, 2, rate, 0, "NONE", "not compressed"))
-        wf.writeframes(samples.tobytes())
-    return out_wav
+    return _write_pcm16_mono_wav(out_wav, buf, rate)
 
 
 def _mm_strip_inline_md(text: str) -> str:
@@ -3345,18 +3404,10 @@ class SkillRunner:
         output_dir: Path,
         cancel_ev: threading.Event,
     ) -> dict[str, Any]:
-        import wave
-
         audio_path = Path(str(params.get("audio_file") or ""))
         if not audio_path.is_file():
             raise RuntimeError(f"待转写音频文件不存在: {audio_path}")
-        duration_sec = 0.0
-        try:
-            with wave.open(str(audio_path), "rb") as wf:
-                if wf.getframerate() > 0:
-                    duration_sec = round(wf.getnframes() / wf.getframerate(), 2)
-        except Exception:
-            pass
+        duration_sec = _read_wav_duration_sec(audio_path)
 
         transcript_text = ""
         asr_engine = "audio_extracted_no_local_asr_pack"

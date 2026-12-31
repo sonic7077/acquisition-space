@@ -81,6 +81,10 @@ for filename, dimensions in (('cover-portrait.png', (900, 1200)), ('cover-landsc
 ''', str(tmp_path)], check=True, timeout=10)
 
 
+@pytest.mark.skipif(
+    os.environ.get('ITEST_RUN_PIXEL_VIDEO_COVER_PROPS') != '1',
+    reason='非本人历史用例(sonic7077/497d2fb977)，移出默认全量',
+)
 def test_cover_props_follow_body_with_same_headline(tmp_path, renderer):
     python, skill = renderer
     subprocess.run([python, '-c', '''

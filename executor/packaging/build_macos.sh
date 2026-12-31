@@ -151,6 +151,9 @@ pkill -f "$STATE_DIR/app/vcat_agent.py" >/dev/null 2>&1 || true
 pkill -f "caffeinate.*$STATE_DIR/app/vcat_agent" >/dev/null 2>&1 || true
 sleep 1
 
+# Clear legacy single-file hot-upgrade overlay on fresh/overwrite install (preserves profiles, runtimes, credentials & plugins)
+rm -rf "$STATE_DIR/runtime" 2>/dev/null || true
+
 mkdir -p "$LOG_DIR" "$PLIST_DIR"
 chown -R "$CONSOLE_USER" "$STATE_DIR" "$PLIST_DIR" 2>/dev/null || true
 

@@ -336,7 +336,10 @@ class RuntimeManager:
         if expected_sha and actual_sha != expected_sha:
             raise ValueError(f"Runtime SHA-256 校验失败: expected={expected_sha[:12]} actual={actual_sha[:12]}")
         source_text = code_bytes.decode("utf-8")
-        compile(source_text, "vcat_agent.py", "exec")
+        if hasattr(_bundled_agent, "_validate_upgrade_script_compatibility"):
+            _bundled_agent._validate_upgrade_script_compatibility(code_bytes)
+        else:
+            compile(source_text, "vcat_agent.py", "exec")
         resolved_ver = (version or "").strip() or _extract_version_from_code(source_text) or self.bundled_version
         key = self.make_runtime_key(resolved_ver, actual_sha)
         rt_dir = self.runtimes_dir / key
@@ -344,14 +347,38 @@ class RuntimeManager:
         script = rt_dir / "vcat_agent.py"
         if not script.is_file() or self._compute_file_sha(script) != actual_sha:
             tmp = rt_dir / f".vcat_agent_{secrets.token_hex(4)}.tmp"
-            tmp.write_bytes(code_bytes)
             try:
-                os.chmod(tmp, 0o755)
-            except OSError:
-                pass
-            os.replace(tmp, script)
+                tmp.write_bytes(code_bytes)
+                try:
+                    os.chmod(tmp, 0o755)
+                except OSError:
+                    pass
+                os.replace(tmp, script)
+            except Exception:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+                raise
         self._touch_meta(rt_dir, version=resolved_ver, sha256=actual_sha, runtime_key=key, source_server=source_server)
         return key, script
+
+    def remove_runtime(self, runtime_key: str) -> bool:
+        """Delete a broken or conflicting cached runtime directory (never touches bundled script)."""
+        clean_key = (runtime_key or "").strip()
+        if not clean_key or clean_key == self.bundled_runtime_key:
+            return False
+        rt_dir = (self.runtimes_dir / clean_key).resolve()
+        try:
+            if not str(rt_dir).startswith(str(self.runtimes_dir.resolve())):
+                return False
+            if rt_dir.is_dir():
+                shutil.rmtree(rt_dir, ignore_errors=True)
+                return not rt_dir.exists()
+        except OSError:
+            pass
+        return False
 
     def ensure_runtime(
         self,
@@ -834,7 +861,8 @@ class ShellSupervisor:
                     control_token=control_token,
                 )
             safe_wid = re.sub(r"[^a-zA-Z0-9._-]+", "_", worker_id)
-            stderr_log = open(self.logs_dir / f"worker-{safe_wid}.stderr.log", "a", encoding="utf-8")
+            stderr_log_path = self.logs_dir / f"worker-{safe_wid}.stderr.log"
+            stderr_log = open(stderr_log_path, "a", encoding="utf-8")
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
             proc = subprocess.Popen(
                 cmd,
@@ -857,7 +885,10 @@ class ShellSupervisor:
             )
 
         if not self._wait_worker_ready(worker, timeout_sec=10.0):
+            exited_rc = worker.proc.poll() if worker.proc is not None else None
             self._stop_worker_instance(worker)
+            if exited_rc is not None:
+                raise RuntimeError(f"Worker[{worker_id}] (v{version}) 启动崩溃退出 (exit={exited_rc})")
             raise RuntimeError(f"Worker[{worker_id}] (v{version}) 启动探活超时")
 
         self.logger.info(
@@ -950,32 +981,32 @@ class ShellSupervisor:
             rec.pinned_version = ver
             rec.pinned_sha256 = sha
 
-        worker = self._ensure_worker_for_profile(rec, script_path)
-        rec.is_legacy_runtime = worker.is_legacy
-
-        if worker.is_legacy:
-            internal_port = worker.control_port
-            health: dict[str, Any] = {}
-            try:
-                with httpx.Client(timeout=3.0, trust_env=False) as c:
-                    r = c.get(f"http://127.0.0.1:{internal_port}/health")
-                    if r.status_code == 200:
-                        health = r.json()
-            except Exception:
-                pass
-        else:
+        def _mount_on_script(target_rec: ProfileRecord, target_script: Path) -> tuple[ManagedWorker, int, dict[str, Any]]:
+            w = self._ensure_worker_for_profile(target_rec, target_script)
+            target_rec.is_legacy_runtime = w.is_legacy
+            if w.is_legacy:
+                port = w.control_port
+                h: dict[str, Any] = {}
+                try:
+                    with httpx.Client(timeout=3.0, trust_env=False) as c:
+                        r = c.get(f"http://127.0.0.1:{port}/health")
+                        if r.status_code == 200:
+                            h = r.json()
+                except Exception:
+                    pass
+                return w, port, h
             with httpx.Client(timeout=10.0, trust_env=False) as c:
                 r = c.post(
-                    f"http://127.0.0.1:{worker.control_port}/_worker/profiles/mount",
-                    headers={"X-Worker-Token": worker.control_token},
+                    f"http://127.0.0.1:{w.control_port}/_worker/profiles/mount",
+                    headers={"X-Worker-Token": w.control_token},
                     json={
-                        "profile_id": rec.profile_id,
-                        "profile_dir": str(self.profile_dir(rec.profile_id)),
-                        "server_url": rec.server_url,
+                        "profile_id": target_rec.profile_id,
+                        "profile_dir": str(self.profile_dir(target_rec.profile_id)),
+                        "server_url": target_rec.server_url,
                         "mcp_url": self.mcp_url or DEFAULT_MCP_URL,
                         "mcp_token": self.mcp_token or "",
-                        "node_name": rec.node_name,
-                        "owner_user_id": rec.owner_user_id,
+                        "node_name": target_rec.node_name,
+                        "owner_user_id": target_rec.owner_user_id,
                         "machine_id": self.machine_id,
                         "gateway_port": self.gateway_port,
                         "poll_wait": self.poll_wait,
@@ -984,8 +1015,33 @@ class ShellSupervisor:
                 )
                 r.raise_for_status()
                 body = r.json()
-                internal_port = int(body["internal_port"])
-                health = body.get("health") or {}
+                return w, int(body["internal_port"]), body.get("health") or {}
+
+        is_bundled_script = script_path.resolve() == self.runtime_mgr.bundled_script_path.resolve()
+        try:
+            worker, internal_port, health = _mount_on_script(rec, script_path)
+        except Exception as exc:
+            if is_bundled_script:
+                raise
+            failed_key = rec.runtime_key
+            with self._lock:
+                still_in_use = any(
+                    w.is_alive() and w.runtime_key == failed_key and bool(w.mounted_profiles)
+                    for w in self._workers.values()
+                )
+            removed = False if still_in_use else self.runtime_mgr.remove_runtime(failed_key)
+            self.logger.warning(
+                "Profile[%s] 缓存 Runtime[%s] 启动/挂载失败 (%s)，已%s并回退内置版本 v%s",
+                rec.profile_id,
+                failed_key,
+                exc,
+                "自动清理冲突缓存" if removed else "跳过清理（其他 Profile 使用中）",
+                self.runtime_mgr.bundled_version,
+            )
+            rec.runtime_key = self.runtime_mgr.bundled_runtime_key
+            rec.pinned_version = self.runtime_mgr.bundled_version
+            rec.pinned_sha256 = self.runtime_mgr.bundled_sha256
+            worker, internal_port, health = _mount_on_script(rec, self.runtime_mgr.bundled_script_path)
 
         with self._lock:
             worker.mounted_profiles[rec.profile_id] = internal_port
@@ -1054,32 +1110,60 @@ class ShellSupervisor:
         updated_rec.runtime_key = target_key
         updated_rec.updated_at = datetime.now(timezone.utc).isoformat()
 
-        # Mount on target worker first
-        target_worker = self._ensure_worker_for_profile(updated_rec, script_path)
-        updated_rec.is_legacy_runtime = target_worker.is_legacy
-        if target_worker.is_legacy:
-            new_internal_port = target_worker.control_port
-        else:
-            with httpx.Client(timeout=10.0, trust_env=False) as c:
-                r = c.post(
-                    f"http://127.0.0.1:{target_worker.control_port}/_worker/profiles/mount",
-                    headers={"X-Worker-Token": target_worker.control_token},
-                    json={
-                        "profile_id": updated_rec.profile_id,
-                        "profile_dir": str(self.profile_dir(updated_rec.profile_id)),
-                        "server_url": updated_rec.server_url,
-                        "mcp_url": self.mcp_url or DEFAULT_MCP_URL,
-                        "mcp_token": self.mcp_token or "",
-                        "node_name": updated_rec.node_name,
-                        "owner_user_id": updated_rec.owner_user_id,
-                        "machine_id": self.machine_id,
-                        "gateway_port": self.gateway_port,
-                        "poll_wait": self.poll_wait,
-                        "write_lock_path": str(self.write_lock_path),
-                    },
-                )
-                r.raise_for_status()
-                new_internal_port = int(r.json()["internal_port"])
+        # Mount on target worker first; on failure, auto-clean broken cached runtime while keeping old worker alive
+        target_worker: ManagedWorker | None = None
+        is_target_bundled = script_path.resolve() == self.runtime_mgr.bundled_script_path.resolve()
+        try:
+            target_worker = self._ensure_worker_for_profile(updated_rec, script_path)
+            updated_rec.is_legacy_runtime = target_worker.is_legacy
+            if target_worker.is_legacy:
+                new_internal_port = target_worker.control_port
+            else:
+                with httpx.Client(timeout=10.0, trust_env=False) as c:
+                    r = c.post(
+                        f"http://127.0.0.1:{target_worker.control_port}/_worker/profiles/mount",
+                        headers={"X-Worker-Token": target_worker.control_token},
+                        json={
+                            "profile_id": updated_rec.profile_id,
+                            "profile_dir": str(self.profile_dir(updated_rec.profile_id)),
+                            "server_url": updated_rec.server_url,
+                            "mcp_url": self.mcp_url or DEFAULT_MCP_URL,
+                            "mcp_token": self.mcp_token or "",
+                            "node_name": updated_rec.node_name,
+                            "owner_user_id": updated_rec.owner_user_id,
+                            "machine_id": self.machine_id,
+                            "gateway_port": self.gateway_port,
+                            "poll_wait": self.poll_wait,
+                            "write_lock_path": str(self.write_lock_path),
+                        },
+                    )
+                    r.raise_for_status()
+                    new_internal_port = int(r.json()["internal_port"])
+        except Exception as exc:
+            if target_worker is not None:
+                stop_orphan = False
+                with self._lock:
+                    if not target_worker.mounted_profiles:
+                        self._workers.pop(target_worker.worker_id, None)
+                        stop_orphan = True
+                if stop_orphan:
+                    self._stop_worker_instance(target_worker)
+            if not is_target_bundled:
+                with self._lock:
+                    still_in_use = any(
+                        w.is_alive() and w.runtime_key == target_key and bool(w.mounted_profiles)
+                        for w in self._workers.values()
+                    )
+                if not still_in_use:
+                    removed = self.runtime_mgr.remove_runtime(target_key)
+                    if removed:
+                        self.logger.warning(
+                            "Profile[%s] 迁移至 Runtime[%s] 失败 (%s)，已自动清理损坏的目标缓存并保留原 Worker",
+                            profile_id,
+                            target_key,
+                            exc,
+                        )
+            raise
 
         # 2. Switch routing pointer to new worker
         with self._lock:
