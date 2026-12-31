@@ -258,7 +258,7 @@ export function Field({
     const target = e.target as HTMLElement | null;
     if (
       !target?.closest(
-        'input, select, textarea, button, a, [role="button"], [contenteditable="true"]',
+        'input, select, textarea, button, a, [role="button"], [role="combobox"], [role="listbox"], [role="option"], [contenteditable="true"]',
       )
     ) {
       e.preventDefault();

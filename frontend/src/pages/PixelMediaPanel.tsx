@@ -1,6 +1,7 @@
 import { Clock, Film, Loader2, Paperclip, RefreshCw, SlidersHorizontal, Volume2, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { api, post, type Row } from "../api";
+import AdaptiveSelect from "../components/AdaptiveSelect";
 import ChanjingAudioPlayer, { preloadChanjingPreview } from "../components/ChanjingAudioPlayer";
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
@@ -1052,62 +1053,84 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     </div>}
     {formVisible && config && <form ref={formRef} className="pixel-media-form" onSubmit={generate}>
       <div className="pixel-form-row">
-        <Field label="生成方案"><select value={selectedPlanKey} disabled={busy} onChange={event => {
-          const val = event.target.value;
-          if (val === "animation") {
-            if (ANIMATION_SCHEME_IDS.has(scheme.id)) return;
-            const next = animationSchemes.find(item => item.variants.some(style => style.available !== false)) ?? animationSchemes[0];
-            if (next) {
-              const nextVariant = next.variants.find(item => item.available !== false) ?? next.variants[0];
-              setSchemeId(next.id);
-              setVariantId(nextVariant.id);
-            }
-            return;
-          }
-          const next = schemes.find(item => item.id === val);
-          if (next) {
-            const nextVariant = next.variants.find(item => item.available !== false) ?? next.variants[0];
-            setSchemeId(next.id);
-            setVariantId(nextVariant.id);
-            if (next.id === "framevideo" && nextVariant.id === "agent") {
-              setDigitalPerson("public");
-            }
-          }
-        }}>
-          {animationSchemes.length > 0 && (
-            <option
-              value="animation"
-              disabled={animationSchemes.every(item => item.variants.every(style => style.available === false))}
-            >
-              动画方案
-            </option>
-          )}
-          {otherSchemes.map(item => <option value={item.id} key={item.id} disabled={item.variants.every(style => style.available === false)}>
-            {item.name}
-          </option>)}
-        </select></Field>
+        <Field label="生成方案">
+          <AdaptiveSelect
+            ariaLabel="生成方案"
+            value={selectedPlanKey}
+            disabled={busy}
+            options={[
+              ...(animationSchemes.length > 0
+                ? [
+                    {
+                      value: "animation",
+                      label: "动画方案",
+                      disabled: animationSchemes.every((item) =>
+                        item.variants.every((style) => style.available === false),
+                      ),
+                    },
+                  ]
+                : []),
+              ...otherSchemes.map((item) => ({
+                value: item.id,
+                label: item.name,
+                disabled: item.variants.every((style) => style.available === false),
+              })),
+            ]}
+            onChange={(val) => {
+              if (val === "animation") {
+                if (ANIMATION_SCHEME_IDS.has(scheme.id)) return;
+                const next =
+                  animationSchemes.find((item) =>
+                    item.variants.some((style) => style.available !== false),
+                  ) ?? animationSchemes[0];
+                if (next) {
+                  const nextVariant =
+                    next.variants.find((item) => item.available !== false) ?? next.variants[0];
+                  setSchemeId(next.id);
+                  setVariantId(nextVariant.id);
+                }
+                return;
+              }
+              const next = schemes.find((item) => item.id === val);
+              if (next) {
+                const nextVariant =
+                  next.variants.find((item) => item.available !== false) ?? next.variants[0];
+                setSchemeId(next.id);
+                setVariantId(nextVariant.id);
+                if (next.id === "framevideo" && nextVariant.id === "agent") {
+                  setDigitalPerson("public");
+                }
+              }
+            }}
+          />
+        </Field>
         {isAnimationGroup ? (
           totalAnimationVariants > 1 ? (
             <div className="pixel-style-options">
-              <Field label="生成风格"><select value={`${scheme.id}:${variant.id}`} disabled={busy} onChange={event => {
-                const raw = event.target.value;
-                const sep = raw.indexOf(":");
-                if (sep < 0) return;
-                const nextSchemeId = raw.slice(0, sep);
-                const nextVariantId = raw.slice(sep + 1);
-                if (nextSchemeId !== scheme.id) {
-                  setSchemeId(nextSchemeId);
-                }
-                setVariantId(nextVariantId);
-              }}>
-                {animationSchemes.flatMap(group =>
-                  group.variants.map(item => (
-                    <option key={`${group.id}:${item.id}`} value={`${group.id}:${item.id}`} disabled={item.available === false}>
-                      {item.name}{item.available === false ? "（暂不可用）" : ""}
-                    </option>
-                  )),
-                )}
-              </select></Field>
+              <Field label="生成风格">
+                <AdaptiveSelect
+                  ariaLabel="生成风格"
+                  value={`${scheme.id}:${variant.id}`}
+                  disabled={busy}
+                  options={animationSchemes.flatMap((group) =>
+                    group.variants.map((item) => ({
+                      value: `${group.id}:${item.id}`,
+                      label: `${item.name}${item.available === false ? "（暂不可用）" : ""}`,
+                      disabled: item.available === false,
+                    })),
+                  )}
+                  onChange={(raw) => {
+                    const sep = raw.indexOf(":");
+                    if (sep < 0) return;
+                    const nextSchemeId = raw.slice(0, sep);
+                    const nextVariantId = raw.slice(sep + 1);
+                    if (nextSchemeId !== scheme.id) {
+                      setSchemeId(nextSchemeId);
+                    }
+                    setVariantId(nextVariantId);
+                  }}
+                />
+              </Field>
               {demoUrl && <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
                 查看 Demo
               </button>}
@@ -1121,15 +1144,22 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           ) : null
         ) : activeVariants.length > 1 ? (
           <div className="pixel-style-options">
-            <Field label="生成风格"><select value={variant.id} disabled={busy} onChange={event => {
-              const nextVariant = event.target.value;
-              setVariantId(nextVariant);
-              if (scheme.id === "framevideo" && nextVariant === "agent") setDigitalPerson("public");
-            }}>
-              {activeVariants.map(item => <option value={item.id} key={item.id} disabled={item.available === false}>
-                {item.name}{item.available === false ? "（暂不可用）" : ""}
-              </option>)}
-            </select></Field>
+            <Field label="生成风格">
+              <AdaptiveSelect
+                ariaLabel="生成风格"
+                value={variant.id}
+                disabled={busy}
+                options={activeVariants.map((item) => ({
+                  value: item.id,
+                  label: `${item.name}${item.available === false ? "（暂不可用）" : ""}`,
+                  disabled: item.available === false,
+                }))}
+                onChange={(nextVariant) => {
+                  setVariantId(nextVariant);
+                  if (scheme.id === "framevideo" && nextVariant === "agent") setDigitalPerson("public");
+                }}
+              />
+            </Field>
             {demoUrl && <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
               查看 Demo
             </button>}
@@ -1237,27 +1267,44 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       {(showsPerson || pickTransitionGender) && (
         <div className="pixel-form-row">
           {showsPerson && <Field label="数字人形象">
-            <select value={digitalPerson} disabled={busy}
-              onChange={event => {
-                const next = event.target.value as DigitalPerson;
+            <AdaptiveSelect
+              ariaLabel="数字人形象"
+              value={digitalPerson}
+              disabled={busy}
+              options={[
+                { value: "public", label: "公共数字人" },
+                {
+                  value: "self",
+                  disabled: !config.personal_avatar,
+                  label: config.personal_avatar
+                    ? `本人数字人 · ${config.personal_avatar.name}`
+                    : config.using_system_media
+                      ? "本人数字人（请先在「个人配置 → 禅境数字人」完成认证并绑定）"
+                      : "本人数字人（请先在系统设置完成认证并绑定）",
+                },
+              ]}
+              onChange={(raw) => {
+                const next = raw as DigitalPerson;
                 setDigitalPerson(next);
                 if (next !== "public") setPublicAvatar("");
-              }}>
-              <option value="public">公共数字人</option>
-              <option value="self" disabled={!config.personal_avatar}>
-                {config.personal_avatar
-                  ? `本人数字人 · ${config.personal_avatar.name}`
-                  : config.using_system_media
-                    ? "本人数字人（请先在「个人配置 → 禅境数字人」完成认证并绑定）"
-                    : "本人数字人（请先在系统设置完成认证并绑定）"}
-              </option>
-            </select>
+              }}
+            />
           </Field>}
-          {pickTransitionGender && <Field label="公共数字人形象性别"><select value={transitionGender} disabled={busy}
-            onChange={event => { setTransitionGender(event.target.value as Gender); setPublicAvatar(""); }}>
-            <option value="male">男性形象</option>
-            <option value="female">女性形象</option>
-          </select></Field>}
+          {pickTransitionGender && <Field label="公共数字人形象性别">
+            <AdaptiveSelect
+              ariaLabel="公共数字人形象性别"
+              value={transitionGender}
+              disabled={busy}
+              options={[
+                { value: "male", label: "男性形象" },
+                { value: "female", label: "女性形象" },
+              ]}
+              onChange={(raw) => {
+                setTransitionGender(raw as Gender);
+                setPublicAvatar("");
+              }}
+            />
+          </Field>}
         </div>
       )}
       <div className="pixel-audio-grid">
@@ -1308,13 +1355,32 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
 
         {audioProvider === "minimax" && (
           <Field label="选择 MiniMax 视频音频">
-            <select
-              data-testid="audio-voice-selector"
+            <AdaptiveSelect
+              ariaLabel="选择 MiniMax 视频音频"
+              testId="audio-voice-selector"
               value={minimaxSelectValue}
               disabled={busy || !minimaxAvailable}
-              aria-describedby={isFramevideo ? "pixel-framevideo-notice" : undefined}
-              onChange={event => {
-                const raw = event.target.value;
+              ariaDescribedBy={isFramevideo ? "pixel-framevideo-notice" : undefined}
+              options={[
+                { value: "", label: "请选择具体视频音频…" },
+                { value: "male", label: "默认男声" },
+                { value: "female", label: "默认女声" },
+                ...(config.minimax_voice_configured
+                  ? config.minimax_voices?.length
+                    ? config.minimax_voices.map((item) => ({
+                        value: `minimax:${item.id}`,
+                        label: `我的克隆声音 · ${item.voice_name}${item.is_default ? "（默认）" : ""}`,
+                      }))
+                    : [
+                        {
+                          value: "minimax:__default__",
+                          label: `我的克隆声音 · ${config.minimax_voice_name || "个人音色"}`,
+                        },
+                      ]
+                  : []),
+                { value: "minimax:upload", label: "临时上传参考音频克隆" },
+              ]}
+              onChange={(raw) => {
                 clearVoiceRelatedErrors();
                 setAudio(undefined);
                 setAuthorized(false);
@@ -1340,65 +1406,49 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                   if (recId && recId !== "__default__") setSelectedVoiceRecordId(recId);
                 }
               }}
-            >
-              <option value="">请选择具体视频音频…</option>
-              <option value="male">默认男声</option>
-              <option value="female">默认女声</option>
-              {config.minimax_voice_configured && (config.minimax_voices?.length ? (
-                config.minimax_voices.map((item) => (
-                  <option key={item.id} value={`minimax:${item.id}`}>
-                    我的克隆声音 · {item.voice_name}{item.is_default ? "（默认）" : ""}
-                  </option>
-                ))
-              ) : (
-                <option value="minimax:__default__">
-                  我的克隆声音 · {config.minimax_voice_name || "个人音色"}
-                </option>
-              ))}
-              <option value="minimax:upload">临时上传参考音频克隆</option>
-            </select>
+            />
           </Field>
         )}
 
         {audioProvider === "chanjing" && (
           <Field label="选择禅境视频音频">
-            <select
-              data-testid="audio-voice-selector"
+            <AdaptiveSelect
+              ariaLabel="选择禅境视频音频"
+              testId="audio-voice-selector"
               value={usingChanjingAudio ? selectedVoice : ""}
               disabled={busy || !chanjingAudioAvailable}
-              aria-describedby={isFramevideo ? "pixel-framevideo-notice" : undefined}
-              onChange={event => {
-                const raw = event.target.value as Voice | "";
+              ariaDescribedBy={isFramevideo ? "pixel-framevideo-notice" : undefined}
+              options={[
+                { value: "", label: "请选择具体视频音频…" },
+                config.chanjing_audio_voice_id
+                  ? {
+                      value: "chanjing",
+                      disabled: !isFramevideo && config.chanjing_audio_voice_source === 1,
+                      label: `${config.chanjing_audio_voice_bound ? "已绑定个人声音" : "默认音色"} · ${config.chanjing_audio_voice_name || config.chanjing_audio_voice_id}${
+                        !isFramevideo && config.chanjing_audio_voice_source === 1
+                          ? "（主站音色仅支持数字人口播，动画方案请改选公共音色或克隆 OpenAPI 音色）"
+                          : ""
+                      }`,
+                    }
+                  : { value: "chanjing", label: "禅境音频 · 自动匹配中文公共音色" },
+                { value: "chanjing_male", label: "禅境公共男声" },
+                { value: "chanjing_female", label: "禅境公共女声" },
+              ]}
+              onChange={(raw) => {
+                const next = raw as Voice | "";
                 clearVoiceRelatedErrors();
-                if (!raw) {
+                if (!next) {
                   setVoice("");
                   return;
                 }
-                if (raw === "chanjing_male" || raw === "chanjing_female") {
-                  const nextGender: Gender = raw === "chanjing_female" ? "female" : "male";
+                if (next === "chanjing_male" || next === "chanjing_female") {
+                  const nextGender: Gender = next === "chanjing_female" ? "female" : "male";
                   if (nextGender !== avatarGender) setPublicAvatar("");
                   setTransitionGender(nextGender);
                 }
-                setVoice(raw);
+                setVoice(next);
               }}
-            >
-              <option value="">请选择具体视频音频…</option>
-              {config.chanjing_audio_voice_id ? (
-                <option
-                  value="chanjing"
-                  disabled={!isFramevideo && config.chanjing_audio_voice_source === 1}
-                >
-                  {config.chanjing_audio_voice_bound ? "已绑定个人声音" : "默认音色"} · {config.chanjing_audio_voice_name || config.chanjing_audio_voice_id}
-                  {!isFramevideo && config.chanjing_audio_voice_source === 1
-                    ? "（主站音色仅支持数字人口播，动画方案请改选公共音色或克隆 OpenAPI 音色）"
-                    : ""}
-                </option>
-              ) : (
-                <option value="chanjing">禅境音频 · 自动匹配中文公共音色</option>
-              )}
-              <option value="chanjing_male">禅境公共男声</option>
-              <option value="chanjing_female">禅境公共女声</option>
-            </select>
+            />
           </Field>
         )}
       </div>

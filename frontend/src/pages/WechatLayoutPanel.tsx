@@ -23,6 +23,7 @@ import {
   Video,
 } from "lucide-react";
 import { api, post, type Row } from "../api";
+import AdaptiveSelect from "../components/AdaptiveSelect";
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import ImageLightbox, { type LightboxImage } from "../components/ImageLightbox";
@@ -1103,28 +1104,26 @@ export default function WechatLayoutPanel({
               </summary>
               <div className="wx-more-themes-body">
                 <Field label="全部主题">
-                  <select
-                    aria-label="选择文章排版主题"
+                  <AdaptiveSelect
+                    ariaLabel="选择文章排版主题"
                     disabled={rendering}
                     value={themeId}
-                    onChange={(e) => void selectTheme(e.target.value)}
-                  >
-                    {groupedAllThemes.length > 1
-                      ? groupedAllThemes.map(([grp, list]) => (
-                          <optgroup key={grp} label={`${grp}（${list.length}）`}>
-                            {list.map((t) => (
-                              <option key={t.id} value={t.id}>
-                                {t.name} · {t.category}
-                              </option>
-                            ))}
-                          </optgroup>
-                        ))
-                      : themes.map((t) => (
-                          <option key={t.id} value={t.id}>
-                            {t.name} · {t.category}
-                          </option>
-                        ))}
-                  </select>
+                    options={
+                      groupedAllThemes.length > 1
+                        ? groupedAllThemes.flatMap(([grp, list]) =>
+                            list.map((t) => ({
+                              value: t.id,
+                              label: `${t.name} · ${t.category}`,
+                              group: `${grp}（${list.length}）`,
+                            })),
+                          )
+                        : themes.map((t) => ({
+                            value: t.id,
+                            label: `${t.name} · ${t.category}`,
+                          }))
+                    }
+                    onChange={(val) => void selectTheme(val)}
+                  />
                 </Field>
                 <div className="mofang-brand-row">
                   <label className="mofang-brand-label" htmlFor="mofang-brand-select">

@@ -123,24 +123,43 @@ test("视频生成方案合并为动画方案且移除公众号图文选项，�
   const drawer = page.getByRole("dialog", { name: "媒体上传" });
   await drawer.getByRole("radio", { name: "根据文案生成" }).check();
 
-  const planSelect = drawer.getByRole("combobox", { name: "生成方案" });
-  await expect(planSelect.locator("option")).toHaveText(["动画方案", "数字人"]);
-  await expect(planSelect).toHaveValue("animation");
+  const pickOption = async (combobox: ReturnType<typeof drawer.getByRole>, value: string) => {
+    await combobox.click();
+    const listbox = page.getByRole("listbox");
+    await expect(listbox).toBeVisible();
+    await listbox.locator(`[role="option"][data-value="${value}"]`).click();
+    await expect(listbox).toHaveCount(0);
+  };
 
-  // Style dropdown combines both pixel & lanshu under 动画方案
+  const planSelect = drawer.getByRole("combobox", { name: "生成方案" });
+  await expect(planSelect).toHaveAttribute("data-value", "animation");
+  await planSelect.click();
+  await expect(page.getByRole("listbox").getByRole("option")).toHaveText(["动画方案", "数字人"]);
+  await page.keyboard.press("Escape");
+
+  // Style dropdown combines both pixel & lanshu under 动画方案 and opens downward inside viewport
   const styleSelect = drawer.getByRole("combobox", { name: "生成风格" });
-  await expect(styleSelect).toHaveValue("pixel:arcade");
-  await styleSelect.selectOption("lanshu:drafting");
-  await expect(styleSelect).toHaveValue("lanshu:drafting");
+  await expect(styleSelect).toHaveAttribute("data-value", "pixel:arcade");
+  await styleSelect.click();
+  const styleListbox = page.getByRole("listbox");
+  await expect(styleListbox).toBeVisible();
+  const triggerBox = await styleSelect.boundingBox();
+  const menuBox = await styleListbox.boundingBox();
+  expect(triggerBox).not.toBeNull();
+  expect(menuBox).not.toBeNull();
+  expect(menuBox!.y).toBeGreaterThanOrEqual(triggerBox!.y + triggerBox!.height);
+  expect(menuBox!.y).toBeGreaterThan(0);
+  await styleListbox.locator('[role="option"][data-value="lanshu:drafting"]').click();
+  await expect(styleSelect).toHaveAttribute("data-value", "lanshu:drafting");
 
   // Switching to 数字人 and back to 动画方案 works seamlessly
-  await planSelect.selectOption("framevideo");
+  await pickOption(planSelect, "framevideo");
   await expect(drawer.getByRole("combobox", { name: "生成风格" })).toHaveCount(0);
-  await planSelect.selectOption("animation");
+  await pickOption(planSelect, "animation");
   await expect(drawer.getByRole("combobox", { name: "生成风格" })).toBeVisible();
 
   // Select a lanshu variant and submit -> sends real backend scheme=lanshu & variant=drafting
-  await drawer.getByRole("combobox", { name: "生成风格" }).selectOption("lanshu:drafting");
+  await pickOption(drawer.getByRole("combobox", { name: "生成风格" }), "lanshu:drafting");
   await drawer.getByRole("button", { name: /生成视频/ }).click();
   await expect.poll(() => postedScheme).toBe("lanshu");
   await expect.poll(() => postedVariant).toBe("drafting");
