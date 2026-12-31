@@ -585,7 +585,7 @@ def test_chanjing_audio_settings_catalog_and_video_generation(env, monkeypatch):
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(16000)
-        wf.writeframes(b'\x00\x00' * 16000)
+        wf.writeframes(b'\x80\x00\x80\xff' * 8000)
     wav_bytes = wav_buf.getvalue()
 
     def cj_handler(request: httpx.Request):
@@ -680,6 +680,12 @@ def test_chanjing_audio_settings_catalog_and_video_generation(env, monkeypatch):
         (work / 'video.mp4').write_bytes(b'chanjing-audio-mp4')
 
     monkeypatch.setattr(pixel_media, 'run_command', fake_run_command)
+    monkeypatch.setattr(pixel_media, 'llm_director_ready', lambda _: True)
+    monkeypatch.setattr(pixel_media, 'direct_storyboard', lambda _, **kw: {
+        'source': 'ai_storyboard', 'duration': kw['audio_duration'],
+        'beats': [{'start': 0, 'end': kw['audio_duration'], 'text': kw['body'],
+                   'layout': 'hero', 'headline': kw['title']}],
+    })
     assert pixel_media.run_once(app)
     assert seen['wav_exists'] is True
     assert len(seen['captions']) == 1
@@ -1040,8 +1046,8 @@ def test_chanjing_caption_rows_deduplicates_overlaps():
     assert rows[-1][1] <= 6.0
 
 
-def test_lanshu_video_falls_back_to_builtin_when_hf_verify_fails(tmp_path, monkeypatch):
-    """If HyperFrames output fails verify_render, lanshu_video must clean stale video.mp4 and fall back cleanly."""
+def test_lanshu_video_rejects_invalid_hf_output(tmp_path, monkeypatch):
+    import pytest
     import struct
     import wave
     import sys as _sys
@@ -1070,11 +1076,6 @@ def test_lanshu_video_falls_back_to_builtin_when_hf_verify_fails(tmp_path, monke
     def fake_mix(_w):
         pass
 
-    def fake_builtin(work, spec, sb):
-        calls['builtin'] += 1
-        assert not (work / 'video.mp4').exists(), 'stale HF video.mp4 should be removed before builtin fallback'
-        (work / 'video.mp4').write_bytes(b'clean-builtin-output')
-
     def fake_verify(work, scheme, expected, *, covers=True):
         calls['verify'] += 1
         if (work / 'video.mp4').read_bytes() == b'corrupt-hf-output':
@@ -1085,14 +1086,13 @@ def test_lanshu_video_falls_back_to_builtin_when_hf_verify_fails(tmp_path, monke
     monkeypatch.setattr(lanshu_video, 'runtime_ready', lambda: True)
     monkeypatch.setattr(lanshu_video, 'render_lanshu', fake_render_lanshu)
     monkeypatch.setattr(lanshu_video, 'mix_narration', fake_mix)
-    monkeypatch.setattr(lanshu_video, 'render_builtin_lanshu', fake_builtin)
     monkeypatch.setattr(lanshu_video, 'verify_render', fake_verify)
     monkeypatch.setattr(_sys, 'argv', ['lanshu_video.py', '--manifest', str(manifest)])
 
-    lanshu_video.main()
-    assert calls['builtin'] == 1
-    assert calls['verify'] == 2
-    assert (tmp_path / 'video.mp4').read_bytes() == b'clean-builtin-output'
+    with pytest.raises(ValueError, match='static frames'):
+        lanshu_video.main()
+    assert calls['verify'] == 1
+    assert not (tmp_path / 'video.mp4').exists()
 
 
 def test_lanshu_3d_templates_removed_and_rejected(env, monkeypatch):

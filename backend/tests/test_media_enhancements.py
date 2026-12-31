@@ -545,7 +545,7 @@ def test_builtin_lanshu_auto_demos_and_metaphor_query_fix(tmp_path, monkeypatch)
     monkeypatch.setattr(pyav_media, 'ffprobe_bin', lambda: None)
     monkeypatch.setenv('ACQUISITION_AUTO_DEMOS', '1')
 
-    assert pixel_media.lanshu_runtime_ready() is True
+    assert pixel_media.lanshu_runtime_ready() is False
 
     # Real 1920x1080 built-in Lanshu render + cover + verify_render
     lwork = tmp_path / 'lanshu_job'
@@ -571,7 +571,8 @@ def test_builtin_lanshu_auto_demos_and_metaphor_query_fix(tmp_path, monkeypatch)
     from scripts.video_story import prepare_storyboard
     from scripts.video_validation import verify_render
     sb = prepare_storyboard(lwork, json.loads(manifest.read_text(encoding='utf-8')))
-    lanshu_video.render_builtin_lanshu(lwork, json.loads(manifest.read_text(encoding='utf-8')), sb)
+    from scripts.lanshu_builtin import render_builtin_lanshu
+    render_builtin_lanshu(lwork, json.loads(manifest.read_text(encoding='utf-8')), sb)
     lanshu_video.render_covers(lwork, '蓝书风格服务端测试', sb)
     info = verify_render(lwork, 'lanshu', sb['duration'] + lanshu_runtime.OUTRO_TAIL_SECONDS, covers=True)
     assert (info['width'], info['height'], info['fps']) == (1920, 1080, 30)
@@ -587,13 +588,13 @@ def test_builtin_lanshu_auto_demos_and_metaphor_query_fix(tmp_path, monkeypatch)
         cfg = admin.get('/api/assets/pixel/config').json()
         schemes = {s['id']: s['variants'] for s in cfg['schemes']}
         assert len(schemes['lanshu']) == 10
-        assert all(v['available'] and v.get('demo_url') for v in schemes['lanshu'])
+        assert all(not v['available'] for v in schemes['lanshu'])
         assert all(v['available'] and v.get('demo_url') for v in schemes['pixel'])
 
-        demo_resp = admin.get('/api/assets/pixel/demos/lanshu/editorial', headers={'Range': 'bytes=0-1023'})
-        assert demo_resp.status_code in (200, 206)
-        assert demo_resp.headers['content-type'] == 'video/mp4'
-        assert len(demo_resp.content) > 512
+        from scripts import style_demos
+        monkeypatch.setattr(style_demos, 'lanshu_hf_ready', lambda: False)
+        demo_resp = admin.get('/api/assets/pixel/demos/lanshu/editorial')
+        assert demo_resp.status_code == 404
 
 
 def test_social_cards_for_wechat_tietu_and_moments_with_non_admin_and_security(tmp_path):

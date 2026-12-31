@@ -524,6 +524,15 @@ def test_markmap_custom_audio_outline_preview_and_deliverables_api(env, monkeypa
     }).is_success
 
     draft = short_draft(client, ip)
+    # The preview must not present a rule outline as a model-generated one.
+    monkeypatch.setattr(pixel_media, "llm_director_ready", lambda _: False)
+    blocked = client.post("/api/assets/pixel/markmap-outline-preview", json={
+        "draft_id": draft["id"], "version": draft["version"],
+    })
+    assert blocked.status_code == 409
+    monkeypatch.setattr(pixel_media, "llm_director_ready", lambda _: True)
+    monkeypatch.setattr(pixel_media, "direct_markmap_outline", lambda *a, **kw:
+                        sanitize_outline_md("# 核对清单\n## 要点\n- 材料\n## 操作\n- 确认"))
     # 1. Pre-render outline preview endpoint works
     prev = client.post("/api/assets/pixel/markmap-outline-preview", json={
         "draft_id": draft["id"],

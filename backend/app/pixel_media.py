@@ -359,19 +359,16 @@ def render_ready():
 def lanshu_engine_mode():
     from scripts.lanshu_runtime import runtime_ready
     from scripts.lanshu_video import cover_font
-    from scripts.lanshu_builtin import builtin_ready
 
     if not audio_ready():
         return 'none'
     if runtime_ready() and cover_font():
         return 'hyperframes'
-    if os.environ.get('ACQUISITION_LANSHU_RUNTIME', '').strip():
-        return 'none'
-    return 'builtin' if builtin_ready() else 'none'
+    return 'none'
 
 
 def lanshu_runtime_ready():
-    return lanshu_engine_mode() != 'none'
+    return lanshu_engine_mode() == 'hyperframes'
 
 
 def markmap_runtime_ready():
@@ -612,7 +609,7 @@ def queue_info_for_job(db, row, viewer=None) -> dict:
 
 def job_view(row, *, db=None, viewer=None, app=None):
     fields = ('draft_id', 'version', 'status', 'progress', 'error', 'cover', 'covers', 'cover_ratios',
-              'scheme', 'variant', 'aspect_ratio', 'quality', 'director_mode', 'render_engine',
+              'scheme', 'variant', 'aspect_ratio', 'quality', 'director_mode', 'render_engine', 'director_brief',
               'render_mode', 'render_node_name', 'render_metrics',
               'beats_source', 'word_timing', 'voice', 'prompt', 'replace_job_id',
               'transition_person', 'transition_gender', 'public_avatar_id', 'framevideo_self',
@@ -1153,7 +1150,6 @@ def register(app, get_db, current, audit):
 
     @app.post('/api/assets/pixel/markmap-outline-preview')
     def preview_markmap_outline(data: dict, user=Depends(current), db=Depends(get_db)):
-        from scripts.markmap_runtime import build_default_outline
         draft_id = str((data or {}).get('draft_id') or '').strip()
         try:
             ver = int((data or {}).get('version') or 0)
@@ -1167,22 +1163,14 @@ def register(app, get_db, current, audit):
         title = str(draft.payload.get('title') or '').strip()
         body = str(draft.payload.get('body') or '').strip()
         db.commit()
-        outline_md = None
+        if not llm_director_ready(app):
+            raise HTTPException(409, '请先配置文字模型，无法自动提炼导图大纲')
         source = 'ai_markmap_outline'
-        if llm_director_ready(app):
-            outline_md = direct_markmap_outline(
-                app,
-                title=title,
-                body=body,
-                captions=[],
-                prompt=prompt_text,
-                owner_persona=owner_persona,
-            )
-            if not outline_md:
-                raise HTTPException(502, 'AI 导演提炼思维导图大纲失败，请稍后重试或检查模型配置')
-        else:
-            outline_md = build_default_outline(title, body, [])
-            source = 'rule_markmap_outline'
+        outline_md = direct_markmap_outline(
+            app, title=title, body=body, captions=[], prompt=prompt_text, owner_persona=owner_persona,
+        )
+        if not outline_md:
+            raise HTTPException(502, 'AI 导演提炼思维导图大纲失败，请稍后重试或检查模型配置')
         content_lines = [ln for ln in outline_md.splitlines() if ln.startswith(('#', '-', '  -'))]
         chapter_count = sum(1 for ln in content_lines if ln.startswith('## '))
         return {
@@ -2011,6 +1999,7 @@ def run_command(command, work, timeout, error, progress=None, *, exit_errors=Non
     poll = 3 if (progress or ctx_cancel or ctx_detail) else None
     with log_path.open('ab') as log, log_path.open('rb') as reader:
         reader.seek(0, os.SEEK_END)
+        start_offset = reader.tell()
         proc = subprocess.Popen(command, cwd=work, env=env, stdout=log, stderr=log, start_new_session=True)
         with _ACTIVE_STATE_LOCK:
             _ACTIVE_PROCS.add(proc)
@@ -2022,17 +2011,22 @@ def run_command(command, work, timeout, error, progress=None, *, exit_errors=Non
                 try:
                     code = proc.wait(timeout=min(remaining, poll) if poll else remaining)
                     if code:
-                        tail = ''
-                        try:
-                            raw_log = log_path.read_text(encoding='utf-8', errors='replace')
-                            lines = [ln.strip() for ln in raw_log.splitlines() if ln.strip()][-12:]
-                            if lines:
-                                tail = ' | '.join(lines)[-800:]
-                        except OSError:
-                            pass
-                        LOG.warning('Pixel media job %s: %s exited with status %s%s',
-                                    work.name, Path(command[1]).name, code, f' — {tail}' if tail else '')
-                        raise RenderError((exit_errors or {}).get(code, error))
+                        reader.seek(0, os.SEEK_END)
+                        reader.seek(max(start_offset, reader.tell() - 8192))
+                        tail = reader.read().decode('utf-8', errors='replace')
+                        reason = next((msg for marker, msg in (
+                            ('static frames', '成片画面长时间静止，未通过动态检查，请调整分镜后重新生成'),
+                            ('video duration differs', '成片与口播时长不一致，请检查配音和字幕时间轴'),
+                            ('expected one video and one audio', '成片缺少有效的视频或音频轨道'),
+                            ('unexpected canvas or frame rate', '成片画幅或帧率与所选规格不一致'),
+                            ('未通过 HyperFrames', '蓝书动效未通过 HyperFrames 校验，请重新编排'),
+                            ('Jaycen v5 官方预检', '像素分镜未通过动作或画面预检，请重新编排'),
+                            ('Jaycen v5 官方成片 QA', '像素成片未通过画质检查，请调整镜头后重试'),
+                            ('思维导图预览或视觉审片未通过', '思维导图预览或视觉审片未通过，请重新编排'),
+                            ('No space left on device', '渲染空间不足，请释放磁盘空间后重试'),
+                        ) if marker in tail), error)
+                        LOG.warning('Media job %s: %s exited with status %s', work.name, Path(command[1]).name, code)
+                        raise RenderError((exit_errors or {}).get(code, reason))
                     return
                 except subprocess.TimeoutExpired:
                     if ctx_cancel is not None:
@@ -2942,48 +2936,124 @@ def _try_render_timeline_via_client(
     for tmp_name in ('timeline-bundle.tar.gz', 'mix.m4a', 'video.mp4', 'cover-portrait.png', 'cover-landscape.png'):
         (work / tmp_name).unlink(missing_ok=True)
     if callable(write_detail):
-        write_detail('本机渲染未完成，已自动回落云端继续渲染...')
+        write_detail('本机渲染未完成，正在云端使用相同分镜和画质继续生成…')
     return False
 
 
-def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=None, secrets=None, app=None):
+def _inspect_narration(path):
+    """Read complete PCM frames once per compilation, never on progress polling."""
+    digest = hashlib.sha256()
+    try:
+        with wave.open(str(path), 'rb') as wf:
+            rate, frames = wf.getframerate(), wf.getnframes()
+            stride = wf.getsampwidth() * wf.getnchannels()
+            if not rate or not 0 < frames <= 600 * rate:
+                raise RenderError('配音时长无效，请检查音频文件')
+            first_frame, varying = None, False
+            remaining = frames
+            while remaining:
+                count = min(remaining, 32768)
+                chunk = wf.readframes(count)
+                if len(chunk) != count * stride:
+                    raise RenderError('配音文件不完整，请重新上传或生成配音')
+                digest.update(chunk)
+                if not varying:
+                    first_frame = first_frame or chunk[:stride]
+                    varying = chunk != first_frame * count
+                remaining -= count
+            if not varying:
+                raise RenderError('配音全程静音或没有有效波形，请重新上传或生成配音')
+            return frames / rate, digest.hexdigest()
+    except (OSError, EOFError, wave.Error):
+        raise RenderError('配音文件缺失或损坏，请重新上传或生成配音') from None
+
+
+def _director_outputs(payload):
+    scheme = payload.get('scheme')
+    if scheme == 'markmap':
+        return ['markmap_outline.md', 'markmap_storyboard_plan.json', 'markmap_qa_report.json',
+                'markmap-project/dist/mindmap.html', 'markmap-project/assets/audio/demo_tts.wav',
+                *('markmap-project/video/' + name for name in (
+                    'timeline.json', 'player.html', 'storyboard.json', 'stage_meta.json', 'layout.json', 'timing.json'))]
+    if scheme == 'flat':
+        return ['flat_plan.json']
+    if scheme == 'lanshu' and payload.get('quality') == 'refined':
+        return ['storyboard.json', 'custom_beats.js']
+    return ['storyboard.json']
+
+
+def _director_checkpoint(work, payload, signature):
+    outputs = {}
+    for name in _director_outputs(payload):
+        path = work / name
+        if not path.stat().st_size:
+            raise ValueError('分镜或渲染文件为空')
+        digest = hashlib.sha256()
+        with path.open('rb') as stream:
+            for block in iter(lambda: stream.read(262144), b''):
+                digest.update(block)
+        outputs[name] = digest.hexdigest()
+    return {'version': 1, 'inputs': signature, 'outputs': outputs}
+
+
+def _can_resume_director(work, payload, checkpoint, signature):
+    try:
+        previous = json.loads(checkpoint.read_text(encoding='utf-8'))
+        return (isinstance(previous, dict) and previous.get('inputs') == signature
+                and previous == _director_checkpoint(work, payload, signature))
+    except (OSError, ValueError):
+        return False
+
+
+def _verified_markmap_plan(work):
+    try:
+        qa = json.loads((work / 'markmap_qa_report.json').read_text(encoding='utf-8'))
+        plan = json.loads((work / 'markmap_storyboard_plan.json').read_text(encoding='utf-8'))
+        from scripts.markmap_runtime import valid_preview_report
+        return (valid_preview_report(qa) and isinstance(plan, dict)
+                and isinstance(plan.get('shots'), list) and bool(plan['shots'])
+                and (work / 'markmap_outline.md').is_file())
+    except (OSError, ValueError):
+        return False
+
+
+def require_video_director(app, payload):
+    if not llm_director_ready(app):
+        raise RenderError('请在系统设置中启用文字模型，AI 导演就绪后再生成视频')
+    if payload.get('scheme') == 'lanshu' and not lanshu_runtime_ready():
+        raise RenderError(LANSHU_UNAVAILABLE)
+    payload['strict_ai_director'] = True
+
+
+def direct_video_inputs(app, work, payload, stage):
     resuming = bool(payload.get('_resuming'))
     is_calibration = bool(payload.get('calibration_of'))
-    reusing_audio = bool(payload.get('reuse_audio') and _saved_narration_valid(work))
-    if (resuming or reusing_audio) and _saved_narration_valid(work):
-        LOG.info(
-            '%s pixel media job %s: reusing saved narration.wav & captions.json',
-            'Calibrating' if is_calibration else 'Resuming',
-            Path(work).name,
-        )
-        stage('calibrating' if is_calibration else 'rendering', 20 if is_calibration else 40)
-    elif payload.get('voice') == 'custom_audio':
-        from scripts.markmap_runtime import ingest_custom_audio_and_srt
-        stage('narrating', 18)
-        detail_cb = getattr(_JOB_CONTEXT, 'detail', None)
-        if detail_cb:
-            detail_cb('正在解析自录配音与字幕时间轴（优先以当前审批稿件为基准）…')
-        audio_file = work / str(payload.get('custom_audio_file') or '')
-        srt_file = (work / str(payload['custom_srt_file'])) if payload.get('custom_srt_file') else None
-        try:
-            ingest_custom_audio_and_srt(
-                audio_file,
-                srt_path=srt_file,
-                draft_body=payload.get('body') or '',
-                use_draft_script=bool(payload.get('use_draft_script', True)),
-                work_dir=work,
-            )
-        except Exception as exc:
-            raise RenderError(str(exc) or '自录配音解析失败') from None
-        stage('narrating', 34)
-    elif payload.get('voice') in CHANJING_AUDIO_VOICES:
-        generate_chanjing_narration(work, payload, chanjing_audio_creds, stage)
-    else:
-        generate_minimax_narration(work, payload, minimax_config or {}, secrets, stage)
     captions_path = work / 'captions.json'
-    if app is not None and captions_path.is_file():
+    if not captions_path.is_file():
+        raise RenderError('缺少口播字幕时间轴，无法编排分镜')
+    if app is not None:
         try:
-            captions = json.loads(captions_path.read_text(encoding='utf-8'))
+            from scripts.video_story import caption_intervals
+            audio_duration, audio_digest = _inspect_narration(work / 'narration.wav')
+            try:
+                captions = json.loads(captions_path.read_text(encoding='utf-8'))
+                caption_intervals(captions, audio_duration)
+            except (ValueError, TypeError, OverflowError):
+                raise RenderError('配音字幕时间轴无效，请检查字幕顺序和音频时长') from None
+            inputs = {key: payload.get(key) for key in (
+                'title', 'generic_title', 'body', 'scheme', 'variant', 'quality', 'prompt', 'owner_persona',
+                'aspect_ratio', 'markmap_style', 'markmap_badge_enabled', 'custom_outline_provided',
+                'calibration_of', 'calibration_feedback', 'calibration_round', 'calibration_history',
+                'calibration_focus_times',
+            )}
+            signature = hashlib.sha256(json.dumps(
+                [inputs, captions, audio_duration, audio_digest], sort_keys=True, allow_nan=False,
+            ).encode()).hexdigest()
+            checkpoint = work / 'director-checkpoint.json'
+            resuming = resuming and _can_resume_director(work, payload, checkpoint, signature)
+            if not resuming:
+                checkpoint.unlink(missing_ok=True)
+                (work / 'markmap_qa_report.json').unlink(missing_ok=True)
             calibration_context = None
             if is_calibration:
                 diag_path = work / 'calibration_diagnosis.json'
@@ -3001,12 +3071,6 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
                     detail_cb = getattr(_JOB_CONTEXT, 'detail', None)
                     if detail_cb:
                         detail_cb('正在附带原视频抽帧审片，定位内容与进度偏差…')
-                    wav_dur = 0.0
-                    try:
-                        with wave.open(str(work / 'narration.wav'), 'rb') as wf:
-                            wav_dur = wf.getnframes() / float(wf.getframerate())
-                    except Exception:
-                        wav_dur = 0.0
                     diagnosis = analyze_video_for_calibration(
                         app,
                         video_path=(work / 'calibration_source.mp4') if (work / 'calibration_source.mp4').is_file() else None,
@@ -3018,7 +3082,7 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
                         previous_plan=previous_plan,
                         feedback=payload.get('calibration_feedback') or payload.get('prompt') or '',
                         history=payload.get('calibration_history') or [],
-                        duration=wav_dur,
+                        duration=audio_duration,
                         focus_times=payload.get('calibration_focus_times') or [],
                         calibration_round=int(payload.get('calibration_round') or 1),
                     )
@@ -3044,29 +3108,26 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
                 if mm_style not in ('clean', 'rich'):
                     mm_style = 'clean'
                 mm_badge_enabled = payload.get('markmap_badge_enabled')
-                strict_ai = llm_director_ready(app)
-                payload['strict_ai_director'] = strict_ai
                 outline_path = work / 'markmap_outline.md'
                 keep_existing_outline = bool(
                     (resuming and outline_path.is_file())
                     or (payload.get('custom_outline_provided') and outline_path.is_file())
                 )
                 if not keep_existing_outline:
-                    if strict_ai:
-                        mm_outline = direct_markmap_outline(
-                            app,
-                            title=payload.get('title') or '',
-                            body=payload.get('body') or '',
-                            captions=captions,
-                            prompt=payload.get('prompt', ''),
-                            owner_persona=payload.get('owner_persona'),
-                            calibration_context=calibration_context,
-                        )
-                        if not mm_outline:
-                            raise RenderError('思维导图 AI 大纲提炼失败（已禁止静默降级为规则模式），请重试或检查 AI 模型配置')
-                        outline_path.write_text(mm_outline, encoding='utf-8')
+                    mm_outline = direct_markmap_outline(
+                        app,
+                        title=payload.get('title') or '',
+                        body=payload.get('body') or '',
+                        captions=captions,
+                        prompt=payload.get('prompt', ''),
+                        owner_persona=payload.get('owner_persona'),
+                        calibration_context=calibration_context,
+                    )
+                    if not mm_outline:
+                        raise RenderError('思维导图 AI 大纲提炼失败（已禁止静默降级为规则模式），请重试或检查 AI 模型配置')
+                    outline_path.write_text(mm_outline, encoding='utf-8')
                 sb_plan_path = work / 'markmap_storyboard_plan.json'
-                if not (resuming and sb_plan_path.is_file()) and strict_ai:
+                if not (resuming and _verified_markmap_plan(work)):
                     from scripts.markmap_runtime import (
                         build_markmap_player_and_preview,
                         prepare_markmap_stage,
@@ -3075,7 +3136,7 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
                     if detail_cb:
                         detail_cb('正在执行离线语音句级对齐与导图坐标测量…')
                     mm_layout, mm_timing, _ = prepare_markmap_stage(
-                        work,
+                        work, allow_rule_fallback=False,
                         title=payload.get('title') or '',
                         body=payload.get('body') or '',
                         captions=captions,
@@ -3167,13 +3228,15 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
                                 title=payload.get('title') or '',
                                 markmap_style=mm_style,
                             )
+                    if not vlm_qa.get('passed') or (auto_repaired and not vlm_qa.get('vision_used')):
+                        raise RenderError('导图关键帧视觉检查未通过，已停止渲染，请调整分镜后重试')
                     (work / 'markmap_qa_report.json').write_text(
                         json.dumps({
                             'pre_render_qa_done': True,
                             'timeline_warnings': 0,
                             'preview_frames': [{'time': f['time'], 'mean_luma': f['mean_luma']} for f in preview_frames],
                             'vlm_qa_used': bool(vlm_qa.get('vision_used')),
-                            'vlm_qa_passed': bool(vlm_qa.get('passed', True)),
+                            'vlm_qa_passed': bool(vlm_qa.get('vision_used') and vlm_qa.get('passed')),
                             'vlm_qa_summary': str(vlm_qa.get('summary') or ''),
                             'vlm_qa_issues': vlm_qa.get('issues') or [],
                             'auto_repaired': auto_repaired,
@@ -3182,28 +3245,35 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
                     )
             elif payload.get('scheme') == 'flat':
                 flat_plan_path = work / 'flat_plan.json'
-                if not (resuming and flat_plan_path.is_file()):
-                    with wave.open(str(work / 'narration.wav'), 'rb') as wf:
-                        wav_dur = wf.getnframes() / float(wf.getframerate())
+                from scripts.flat_runtime import require_flat_plan
+                cached_plan = None
+                if resuming and flat_plan_path.is_file():
+                    try:
+                        cached_plan = require_flat_plan(json.loads(flat_plan_path.read_text(encoding='utf-8')), audio_duration)
+                    except (OSError, ValueError, TypeError):
+                        LOG.info('Discarding invalid flat plan for %s', work.name)
+                if not cached_plan:
                     flat_plan = direct_flat_storyboard(
                         app,
                         title=payload.get('title') or '',
                         body=payload.get('body') or '',
                         captions=captions,
-                        duration=wav_dur,
+                        duration=audio_duration,
                         prompt=payload.get('prompt', ''),
                         owner_persona=payload.get('owner_persona'),
                         calibration_context=calibration_context,
                     )
-                    if flat_plan:
-                        flat_plan_path.write_text(json.dumps(flat_plan, ensure_ascii=False), encoding='utf-8')
+                    require_flat_plan(flat_plan, audio_duration)
+                    flat_plan_path.write_text(json.dumps(flat_plan, ensure_ascii=False), encoding='utf-8')
             else:
+                from scripts.video_story import require_directed_storyboard
                 storyboard_path = work / 'storyboard.json'
                 directed = None
                 if resuming and storyboard_path.is_file():
                     try:
                         cached_sb = json.loads(storyboard_path.read_text(encoding='utf-8'))
-                        if isinstance(cached_sb, dict) and isinstance(cached_sb.get('beats'), list) and cached_sb['beats']:
+                        require_directed_storyboard(cached_sb, audio_duration, payload.get('quality'))
+                        if cached_sb:
                             if payload.get('owner_persona'):
                                 cached_sb['persona'] = dict(payload['owner_persona'])
                             else:
@@ -3225,13 +3295,17 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
                         quality=payload.get('quality', 'ai'),
                         owner_persona=payload.get('owner_persona'),
                         generic_title=payload.get('generic_title') or '',
+                        audio_duration=audio_duration,
                         calibration_context=calibration_context,
                     )
+                    require_directed_storyboard(directed, audio_duration, payload.get('quality'))
+                    (work / 'custom_beats.js').unlink(missing_ok=True)
                     storyboard_path.write_text(json.dumps(directed, ensure_ascii=False), encoding='utf-8')
-                if (payload.get('scheme') == 'lanshu'
-                        and payload.get('quality') == 'refined'
-                        and lanshu_engine_mode() == 'hyperframes'
-                        and not (resuming and (work / 'custom_beats.js').is_file())):
+                custom_file = work / 'custom_beats.js'
+                if payload.get('scheme') == 'lanshu' and payload.get('quality') == 'refined':
+                    from .video_director import validate_custom_beats_js
+                    if resuming and custom_file.is_file() and validate_custom_beats_js(custom_file.read_text())[0]:
+                        return
                     stage('rendering', 43)
                     custom_js = author_lanshu_beats_js(
                         app,
@@ -3243,12 +3317,67 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
                         owner_persona=payload.get('owner_persona'),
                         calibration_context=calibration_context,
                     )
-                    if custom_js:
-                        (work / 'custom_beats.js').write_text(custom_js, encoding='utf-8')
+                    if not custom_js or not validate_custom_beats_js(custom_js)[0]:
+                        raise RenderError('蓝书精修动效未生成或脚本校验失败，已停止生成')
+                    custom_file.write_text(custom_js, encoding='utf-8')
+            if payload.get('scheme') == 'markmap' and not _verified_markmap_plan(work):
+                raise RenderError('导图未通过预览和时间轴校验，请重新编排')
+            record = _director_checkpoint(work, payload, signature)
+            temporary = checkpoint.with_suffix('.tmp')
+            temporary.write_text(json.dumps(record), encoding='utf-8')
+            temporary.replace(checkpoint)
         except RenderError:
             raise
         except Exception as exc:
-            LOG.warning('AI video director skipped for %s (%s): %s', work.name, type(exc).__name__, str(exc)[:180])
+            LOG.warning('AI video director failed for %s (%s)', work.name, type(exc).__name__)
+            reason = str(exc).splitlines()[0][:160] if isinstance(exc, ValueError) and str(exc) else type(exc).__name__
+            if isinstance(exc, RuntimeError):
+                reason = str(exc).split('：', 1)[0][:80] if str(exc).startswith(('导图', '思维导图', 'Markmap ', '缺少')) else '渲染准备失败，请检查运行环境'
+            if any(part in reason.lower() for part in ('http', 'token', 'api_key', 'authorization', 'secret')):
+                reason = '模型请求失败，请检查模型配置和连接'
+            raise RenderError(f'AI 导演编排失败：{reason}') from None
+
+
+def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=None, secrets=None, app=None):
+    if app is not None:
+        require_video_director(app, payload)
+    resuming = bool(payload.get('_resuming'))
+    is_calibration = bool(payload.get('calibration_of'))
+    saved_audio = (resuming or payload.get('reuse_audio')) and _saved_narration_valid(work)
+    if payload.get('reuse_audio') and not saved_audio:
+        raise RenderError('已选复用的配音或字幕损坏，未重新扣费合成，请检查原任务')
+    if saved_audio:
+        LOG.info(
+            '%s pixel media job %s: reusing saved narration.wav & captions.json',
+            'Calibrating' if is_calibration else 'Resuming',
+            Path(work).name,
+        )
+        stage('calibrating' if is_calibration else 'rendering', 20 if is_calibration else 40)
+    elif payload.get('voice') == 'custom_audio':
+        from scripts.markmap_runtime import ingest_custom_audio_and_srt
+        stage('narrating', 18)
+        detail_cb = getattr(_JOB_CONTEXT, 'detail', None)
+        if detail_cb:
+            detail_cb('正在解析自录配音与字幕时间轴（优先以当前审批稿件为基准）…')
+        audio_file = work / str(payload.get('custom_audio_file') or '')
+        srt_file = (work / str(payload['custom_srt_file'])) if payload.get('custom_srt_file') else None
+        try:
+            ingest_custom_audio_and_srt(
+                audio_file,
+                srt_path=srt_file,
+                draft_body=payload.get('body') or '',
+                use_draft_script=bool(payload.get('use_draft_script', True)),
+                work_dir=work,
+            )
+        except Exception as exc:
+            raise RenderError(str(exc) or '自录配音解析失败') from None
+        stage('narrating', 34)
+    elif payload.get('voice') in CHANJING_AUDIO_VOICES:
+        generate_chanjing_narration(work, payload, chanjing_audio_creds, stage)
+    else:
+        generate_minimax_narration(work, payload, minimax_config or {}, secrets, stage)
+    if app is not None:
+        direct_video_inputs(app, work, payload, stage)
     manifest = work / 'job.json'
     manifest.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
     if payload.get('scheme') in ('lanshu', 'markmap', 'flat'):
@@ -3543,7 +3672,9 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
         agent = framevideo and row.payload.get('variant') == 'agent'
         ready = saved.get('enabled') and not recovering and not framevideo and (
             lanshu_runtime_ready() if scheme == 'lanshu'
-            else (jaycen_pixel_ready() if scheme == 'pixel' else render_ready())
+            else flat_runtime_ready() if scheme == 'flat'
+            else markmap_runtime_ready() if scheme == 'markmap'
+            else jaycen_pixel_ready() if scheme == 'pixel' else render_ready()
         )
         chanjing_cred_source = 'none'
         job_requester = db.get(User, row.payload.get('requested_by'))
@@ -3976,6 +4107,17 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                 keep.add(video_covers.CACHE_DIR)
             clean_job_files(work, keep)
             extra_meta = {}
+            if scheme in ('flat', 'pixel', 'lanshu') and not cover_only:
+                plan_file = work / ('flat_plan.json' if scheme == 'flat' else 'storyboard.json')
+                if plan_file.is_file():
+                    try:
+                        plan_data = json.loads(plan_file.read_text(encoding='utf-8'))
+                        brief = plan_data.get('brief') if isinstance(plan_data, dict) else None
+                        keys = ('question', 'point', 'thread')
+                        if isinstance(brief, dict) and all(isinstance(brief.get(k), str) and brief[k] for k in keys):
+                            extra_meta['director_brief'] = {k: brief[k][:300] for k in keys}
+                    except (OSError, ValueError):
+                        LOG.info('Director brief unavailable for %s', work.name)
             if render_meta:
                 if render_meta.get('storyboard_source'):
                     extra_meta['director_mode'] = render_meta['storyboard_source']

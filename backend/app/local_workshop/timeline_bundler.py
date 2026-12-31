@@ -148,6 +148,7 @@ def prepare_flat_bundle(work: Path, spec: dict[str, Any], *, client_preprocess: 
         STAGEKIT_DIR,
         _mix_flat_audio,
         _render_flat_sfx,
+        require_flat_plan,
         sanitize_flat_plan,
     )
     from scripts.video_schemes import render_options
@@ -173,7 +174,7 @@ def prepare_flat_bundle(work: Path, spec: dict[str, Any], *, client_preprocess: 
             raw_plan = json.loads(plan_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             raw_plan = None
-    plan = sanitize_flat_plan(
+    plan = require_flat_plan(raw_plan, duration) if spec.get("strict_ai_director") else sanitize_flat_plan(
         raw_plan,
         title=title,
         body=body,
@@ -300,6 +301,16 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preproces
     )
     from scripts.video_schemes import render_options
 
+    strict = bool(spec.get("strict_ai_director"))
+    if strict:
+        # Send the server-built player to older clients as well: no client-side rule planner.
+        client_preprocess = False
+        from ..pixel_media import _verified_markmap_plan
+        if not _verified_markmap_plan(work) or not (work / "markmap_outline.md").is_file():
+            raise RuntimeError("缺少通过校验的导图分镜或大纲")
+
+        qa = json.loads((work / "markmap_qa_report.json").read_text(encoding="utf-8"))
+        qa["preview_frame_count"] = len(qa.pop("preview_frames"))
     work = Path(work).resolve()
     narration_wav = work / "narration.wav"
     if not narration_wav.is_file():
@@ -337,7 +348,7 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preproces
             markmap_cmd = [*node_cli, str(markmap_bin), str(proj / "outline.md"), "-o", str(dist_dir / "mindmap.html"), "--no-open"]
             mm_res = subprocess.run(markmap_cmd, cwd=proj, env=env, capture_output=True, text=True, timeout=90)
             if mm_res.returncode != 0 or not (dist_dir / "mindmap.html").is_file():
-                if outline_source == "ai_markmap_outline":
+                if not strict and outline_source == "ai_markmap_outline":
                     outline_md = build_default_outline(spec.get("title") or "", spec.get("body") or "", captions)
                     outline_source = "rule_markmap_outline_fallback"
                     (proj / "outline.md").write_text(outline_md, encoding="utf-8")
@@ -461,6 +472,8 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preproces
             outline_md = sanitize_outline_md(outline_file.read_text(encoding="utf-8"), fallback_title=spec.get("title") or "")
             outline_source = "ai_markmap_outline"
         else:
+            if strict:
+                raise RuntimeError("缺少思维导图大纲")
             outline_md = build_default_outline(spec.get("title") or "", spec.get("body") or "", captions)
             outline_source = "rule_markmap_outline"
         (proj / "outline.md").write_text(outline_md, encoding="utf-8")
@@ -481,7 +494,7 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preproces
 
         meas_res = subprocess.run([*node_cli, "measure.mjs"], cwd=tools_dir, env=env, capture_output=True, text=True, timeout=90)
         if meas_res.returncode != 0 or not (video_dir / "layout.json").is_file():
-            if outline_source == "ai_markmap_outline":
+            if not strict and outline_source == "ai_markmap_outline":
                 outline_md = build_default_outline(spec.get("title") or "", spec.get("body") or "", captions)
                 outline_source = "rule_markmap_outline_fallback"
                 (proj / "outline.md").write_text(outline_md, encoding="utf-8")
@@ -506,6 +519,7 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preproces
             layout,
             timing,
             ai_plan=ai_plan,
+            allow_rule_fallback=not strict,
             owner_persona=spec.get("owner_persona"),
             prompt=spec.get("prompt") or "",
             markmap_style=mm_style,
@@ -576,7 +590,9 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preproces
         "render_meta": {
             "lanshu_engine": "client_markmap",
             "markmap_cli": MARKMAP_CLI_VERSION,
-            "storyboard_source": outline_source,
+            "storyboard_source": "ai_markmap_storyboard" if strict else outline_source,
+            **({"qa": {**qa, "timing_source": timing.get("timing_source"),
+                       "alignment_warning": timing.get("alignment_warning")}} if strict else {}),
             "resolution": "1920x1080",
             "aspect_ratio": "16:9",
             "fps": 30,
@@ -619,7 +635,7 @@ def prepare_lanshu_bundle(work: Path, spec: dict[str, Any], *, client_preprocess
     options = render_options(spec.get("prompt", ""))
 
     storyboard_path = work / "storyboard.json"
-    if storyboard_path.is_file():
+    if storyboard_path.is_file() and not spec.get("strict_ai_director"):
         storyboard = json.loads(storyboard_path.read_text(encoding="utf-8"))
     else:
         storyboard = prepare_storyboard(work, spec)
@@ -704,6 +720,8 @@ def prepare_lanshu_bundle(work: Path, spec: dict[str, Any], *, client_preprocess
                 stream.write(f"window.{var_name} = {json.dumps(value, allow_nan=False)};\n")
 
         custom_beats = work / "custom_beats.js"
+        if spec.get("quality") == "refined" and not custom_beats.is_file():
+            raise RuntimeError("蓝书精修缺少专属动效脚本")
         if custom_beats.is_file():
             shutil.copyfile(custom_beats, stage / "beats.js")
             beats_source = "ai_custom_beats"
@@ -768,19 +786,15 @@ def prepare_lanshu_bundle(work: Path, spec: dict[str, Any], *, client_preprocess
                 encoding="utf-8",
             )
 
-        # Optional lightweight validation when LLM authored custom_beats.js; fall back cleanly on syntax/runtime issue
-        if beats_source == "ai_custom_beats" and settings is not None:
+        if beats_source == "ai_custom_beats":
+            if settings is None:
+                raise RuntimeError("蓝书精修需要 HyperFrames 校验环境")
             hf_root, node_cli, browser = settings
             cli = [*node_cli, str(hf_root / "node_modules/hyperframes/bin/hyperframes.mjs")]
             hf_env = {**safe_environment(), "HYPERFRAMES_BROWSER_PATH": str(browser)}
-            try:
-                ok, _ = _run_hf_check_detailed(cli, stage, hf_env, allow_advisory_visual=True, style=style)
-                if not ok:
-                    shutil.copyfile(SOURCES / "performed_beats.js", stage / "beats.js")
-                    beats_source = "performed_beats_fallback"
-            except Exception:
-                shutil.copyfile(SOURCES / "performed_beats.js", stage / "beats.js")
-                beats_source = "performed_beats_fallback"
+            ok, _ = _run_hf_check_detailed(cli, stage, hf_env, allow_advisory_visual=False, style=style)
+            if not ok:
+                raise RuntimeError("蓝书精修动效未通过 HyperFrames 校验")
 
         bundle_meta = {
             "engine": "lanshu",
@@ -1089,22 +1103,6 @@ def _write_proportional_captions(text: str, duration_sec: float, captions_path: 
     return rows
 
 
-def _write_silent_narration_wav(path: Path, duration_sec: float, sr_hz: int = 48000) -> float:
-    eff_dur = max(3.0, float(duration_sec))
-    n_frames = int(round(eff_dur * sr_hz))
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sr_hz)
-        block = b"\x00\x00" * 48000
-        rem = n_frames
-        while rem > 0:
-            take = min(rem, 48000)
-            wf.writeframes(block[: take * 2])
-            rem -= take
-    return eff_dur
-
-
 def prepare_workshop_timeline_inputs(
     app,
     db,
@@ -1119,13 +1117,12 @@ def prepare_workshop_timeline_inputs(
     progress_cb: Any = None,
     node_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Prepare narration.wav, captions.json, optional AI storyboard, and lightweight bundle for Local Workshop."""
+    """Prepare narration.wav, captions.json, AI storyboard, and lightweight bundle for Local Workshop."""
     from ..integrations import minimax_tts
     from ..minimax_voice import resolve_job_minimax_config
     from ..pixel_media import (
-        direct_flat_storyboard,
-        direct_markmap_outline,
-        direct_storyboard,
+        direct_video_inputs,
+        require_video_director,
         generate_minimax_narration,
     )
 
@@ -1153,7 +1150,10 @@ def prepare_workshop_timeline_inputs(
         "voice": str(opts.get("voice") or "minimax"),
     }
 
-    # 1. Produce narration.wav & captions.json (uploaded audio -> MiniMax TTS -> offline speech-rate fallback)
+    spec["quality"] = "refined" if opts.get("quality") == "refined" else "ai"
+    spec["markmap_style"] = opts.get("markmap_style") or "clean"
+    require_video_director(app, spec)
+    # Use the supplied narration or synthesize it before requesting a storyboard.
     if audio_source_path is not None and Path(audio_source_path).is_file():
         _emit("narrating", 20, "正在处理上传配音与字幕对齐…")
         ffmpeg_bin = _resolve_ffmpeg_bin()
@@ -1184,59 +1184,15 @@ def prepare_workshop_timeline_inputs(
 
                     generate_minimax_narration(work, spec, mm_cfg, secrets, _tts_stage)
                     tts_done = narration_wav.is_file() and captions_path.is_file()
-        except Exception:
-            tts_done = False
+        except Exception as exc:
+            raise RuntimeError("口播配音失败，请检查音频服务或上传录音") from exc
         if not tts_done:
-            char_count = max(12, len(re.sub(r"\s+", "", spec["body"])))
-            est_dur = max(4.0, min(600.0, round(char_count / 4.2, 2)))
-            _write_silent_narration_wav(narration_wav, est_dur)
-            _write_proportional_captions(spec["body"], est_dur, captions_path)
+            raise RuntimeError("缺少有效配音，请配置音频服务或上传录音")
     else:
         _emit("narrating", 42, "已复用现有配音与字幕时间轴…")
 
-    # 2. Optional AI storyboard/outline direction (falls back cleanly to deterministic builder if offline)
-    if app is not None and captions_path.is_file():
-        _emit("directing", 50, "AI 导演正在编排分镜与动画时间轴…")
-        try:
-            captions = json.loads(captions_path.read_text(encoding="utf-8"))
-            if scheme == "markmap" and not (work / "markmap_outline.md").is_file():
-                mm_outline = direct_markmap_outline(
-                    app,
-                    title=spec["title"],
-                    body=spec["body"],
-                    captions=captions,
-                    prompt=spec["prompt"],
-                )
-                if mm_outline:
-                    (work / "markmap_outline.md").write_text(mm_outline, encoding="utf-8")
-            elif scheme == "flat" and not (work / "flat_plan.json").is_file():
-                with wave.open(str(narration_wav), "rb") as wf:
-                    wav_dur = wf.getnframes() / float(wf.getframerate())
-                flat_plan = direct_flat_storyboard(
-                    app,
-                    title=spec["title"],
-                    body=spec["body"],
-                    captions=captions,
-                    duration=wav_dur,
-                    prompt=spec["prompt"],
-                )
-                if flat_plan:
-                    (work / "flat_plan.json").write_text(json.dumps(flat_plan, ensure_ascii=False), encoding="utf-8")
-            elif scheme == "lanshu" and not (work / "storyboard.json").is_file():
-                directed = direct_storyboard(
-                    app,
-                    title=spec["title"],
-                    body=spec["body"],
-                    captions=captions,
-                    scheme="lanshu",
-                    variant=spec["variant"],
-                    aspect_ratio="16:9",
-                    prompt=spec["prompt"],
-                )
-                if isinstance(directed, dict) and directed.get("beats"):
-                    (work / "storyboard.json").write_text(json.dumps(directed, ensure_ascii=False), encoding="utf-8")
-        except Exception:
-            pass
+    _emit("directing", 50, "AI 导演正在编排分镜与动画时间轴…")
+    direct_video_inputs(app, work, spec, lambda _, pct: _emit("directing", max(50, pct), "正在校验分镜…"))
 
     _emit("bundling", 74, "正在打包渲染舞台资源与混音…")
     bundle = prepare_timeline_bundle(scheme, work, spec, node_info=node_info)

@@ -2,7 +2,7 @@
 
 Generates official-grade 1080p style preview clips using:
 - Native 16:9 Pixkit engine for Pixel styles (arcade / console / quest)
-- Real HyperFrames 1920x1080@30fps engine for all 10 2D Lanshu styles when ready (with builtin fallback)
+- Real HyperFrames 1920x1080@30fps engine for all 10 2D Lanshu styles when ready
 
 Tracks each demo with a sidecar `.meta.json` (`DEMO_VERSION` + render engine) so stale pre-upgrade
 or fallback demos are automatically regenerated once full runtime (HyperFrames + Whisper) is ready.
@@ -24,7 +24,6 @@ import numpy as np
 if __package__:
     from .flat_runtime import render_flat, runtime_ready as flat_rt_ready
     from .jaycen_bridge import jaycen_ready as jaycen_px_ready
-    from .lanshu_builtin import render_builtin_lanshu
     from .lanshu_runtime import render_lanshu, runtime_ready as lanshu_hf_ready
     from .lanshu_video import mix_narration
     from .markmap_runtime import render_markmap, runtime_ready as markmap_rt_ready
@@ -33,7 +32,6 @@ if __package__:
 else:
     from flat_runtime import render_flat, runtime_ready as flat_rt_ready
     from jaycen_bridge import jaycen_ready as jaycen_px_ready
-    from lanshu_builtin import render_builtin_lanshu
     from lanshu_runtime import render_lanshu, runtime_ready as lanshu_hf_ready
     from lanshu_video import mix_narration
     from markmap_runtime import render_markmap, runtime_ready as markmap_rt_ready
@@ -117,7 +115,7 @@ def is_demo_fresh(
     if not meta or meta.get('version') != expected_ver:
         return False
     if scheme == 'lanshu':
-        hf_needed = lanshu_hf_ready() if require_hyperframes is None else require_hyperframes
+        hf_needed = require_hyperframes is not False
         if hf_needed and meta.get('engine') != 'hyperframes':
             return False
     return True
@@ -658,26 +656,12 @@ def ensure_style_demo(
                     'external_covers': True,
                     'prompt': '',
                 }, ensure_ascii=False), encoding='utf-8')
-                if lanshu_hf_ready():
-                    try:
-                        render_lanshu(manifest)
-                        mix_narration(work)
-                        rendered = work / 'video.mp4'
-                        engine_used = 'hyperframes'
-                    except Exception as exc:
-                        hf_error = f'{type(exc).__name__}: {str(exc)[:240]}'
-                        LOG.warning('HyperFrames style demo failed for %s (%s); using built-in fallback', variant, hf_error)
-                        rendered = render_builtin_lanshu(
-                            work, {'title': title, 'body': body, 'variant': variant, 'prompt': ''}, sb,
-                            width=1280, height=720, fps=24, include_outro=False,
-                        )
-                        engine_used = 'builtin'
-                else:
-                    rendered = render_builtin_lanshu(
-                        work, {'title': title, 'body': body, 'variant': variant, 'prompt': ''}, sb,
-                        width=1280, height=720, fps=24, include_outro=False,
-                    )
-                    engine_used = 'builtin'
+                if not lanshu_hf_ready():
+                    return None
+                render_lanshu(manifest)
+                mix_narration(work)
+                rendered = work / 'video.mp4'
+                engine_used = 'hyperframes'
 
             if rendered.is_file() and rendered.stat().st_size > 1024:
                 staging = demo_dir / f'.tmp-{variant}.mp4'
@@ -720,7 +704,7 @@ def demos_status(data_dir: Path) -> dict:
 
     for variant in LANSHU_STYLES:
         meta = read_demo_meta(data_dir, 'lanshu', variant)
-        if is_demo_fresh(data_dir, 'lanshu', variant, require_hyperframes=hf_ready):
+        if is_demo_fresh(data_dir, 'lanshu', variant):
             if meta and meta.get('engine') == 'hyperframes':
                 fresh_hyperframes += 1
             else:

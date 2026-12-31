@@ -31,6 +31,8 @@ type CalibrationDiagnosis = {
   global_adjustments?: string[];
   frame_count?: number;
   vision_used?: boolean;
+  audit_mode?: string;
+  vision_warning?: string;
   model?: string;
   source_video_attached?: boolean;
 };
@@ -62,6 +64,7 @@ type PixelJob = {
   aspect_ratio?: "16:9" | "9:16";
   quality?: "ai" | "refined";
   director_mode?: string;
+  director_brief?: { question: string; point: string; thread: string };
   render_engine?: string;
   beats_source?: string;
   word_timing?: string;
@@ -478,6 +481,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const variant = activeVariants.find(item => item.id === variantId) ?? activeVariants[0];
   const demoUrl = variant.available === false ? undefined : variant.demo_url;
   const isFramevideo = scheme.id === "framevideo";
+  const needsDirector = !isFramevideo && !config?.llm_director_ready;
   const supportsTransition = !isFramevideo;
   const publicTransition = supportsTransition && transition && digitalPerson === "public";
   const selectedVoice: Voice | "" = voice && ALL_VOICES.has(voice) ? (voice as Voice) : "";
@@ -822,7 +826,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
 
   async function generate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || !config?.enabled || active || !canGenerateWithVoice
+    if (busy || needsDirector || !config?.enabled || active || !canGenerateWithVoice
         || !canGenerateWithPerson || variant.available === false) return;
     setError("");
     setDismissedFailedJobId("");
@@ -1424,7 +1428,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                 </div>
               )}
               <p className="muted pixel-scheme-note" style={{ margin: 0 }}>
-                成片前自动执行时间轴 0 警告校验与关键帧视觉审片（严禁 AI 静默降级），完成后同步交付 MP4 成片、离线交互导图 HTML、高清全览大图 PNG 与 SRT 字幕。
+                成片前检查时间轴和关键帧，配置视觉模型后还会逐帧抽检排版，完成后同步交付 MP4 成片、离线交互导图 HTML、高清全览大图 PNG 与 SRT 字幕。
               </p>
             </fieldset>
           )}
@@ -1444,7 +1448,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                 </label>
               </div>
               <p className="muted pixel-scheme-note" style={{ marginTop: 6, marginBottom: 0 }}>
-                说明：两种模式扣除积分相同，均由 AI 自动编排视觉节奏与图表；深度定制会额外编写本集专属动效脚本，若校验未通过将自动回退标准版，不影响出片。
+                说明：两种模式扣除积分相同，均由 AI 自动编排视觉节奏与图表；深度定制会额外编写本集专属动效脚本，若脚本或渲染校验未通过，将停止生成并提示原因。
               </p>
             </fieldset>
           )}
@@ -1457,7 +1461,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                 color: config.llm_director_ready ? "#15803d" : "#b45309",
               }}
             >
-              AI 导演：{config.llm_director_ready ? "已就绪" : "未配置模型（走增强规则）"}
+              AI 导演：{config.llm_director_ready ? "按文案编排 · 已就绪" : "请先在系统设置中启用文字模型"}
             </span>
             {supportsTransition && (
               <label className="check-row" style={{ margin: 0 }}>
@@ -2014,7 +2018,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           setPrompt("");
         }}>取消</button>}
         <button className="primary" type="submit"
-          disabled={busy || !canGenerateWithVoice || !canGenerateWithPerson || variant.available === false}>
+          disabled={busy || needsDirector || !canGenerateWithVoice || !canGenerateWithPerson || variant.available === false}>
           {busy ? "正在提交…" : job ? "提交重新生成" : coverRatios.length ? "生成视频和封面" : "生成视频"}
         </button>
       </div>
@@ -2093,6 +2097,24 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           </div>
         </div>
       )}
+      {preview.director_mode && (
+        <p className="muted" style={{ margin: "0 0 6px", fontSize: 12 }}>
+          {preview.director_mode.startsWith("rule_") ? "历史版本 · 规则分镜"
+            : preview.director_mode.endsWith("storyboard") && preview.director_mode.startsWith("ai_")
+              ? "AI 分镜" : "历史版本 · 分镜来源未确认"}
+          {preview.beats_source === "ai_custom_beats" ? " · 专属动效"
+            : preview.beats_source === "performed_beats_fallback" ? " · 曾回退标准动效" : ""}
+          {preview.render_engine ? " · " + preview.render_engine : ""}
+        </p>
+      )}
+      {preview.director_brief && (
+        <details key={preview.id} style={{ marginBottom: 10, fontSize: 13, lineHeight: 1.65 }}>
+          <summary style={{ cursor: "pointer" }}>查看文案理解与分镜设计</summary>
+          <div><strong>要回答的问题：</strong>{preview.director_brief.question}</div>
+          <div><strong>核心观点：</strong>{preview.director_brief.point}</div>
+          <div><strong>画面主线：</strong>{preview.director_brief.thread}</div>
+        </details>
+      )}
       {preview.render_node_name && (
         <p className="muted" style={{ margin: "0 0 6px", fontSize: 12, color: "#166534" }}>
           ⚡ 由厚客户端「{preview.render_node_name}」本机加速渲染
@@ -2137,14 +2159,16 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
               <CheckCircle2 size={14} color="#16a34a" /> 思维导图交付成果与质检
             </strong>
             <span className="pill" style={{ fontSize: 11.5, background: "rgba(22,163,74,0.12)", color: "#15803d" }}>
-              时间轴 {activePreview.markmap_qa?.timeline_warnings ?? 0} 警告
+              {activePreview.markmap_qa?.timeline_warnings == null ? "暂无时间轴报告" : "时间轴警告数：" + activePreview.markmap_qa.timeline_warnings}
             </span>
             {(activePreview.markmap_qa?.preview_frame_count ?? 0) > 0 && (
               <span className="pill" style={{ fontSize: 11.5, background: "rgba(37,99,235,0.1)", color: "#1d4ed8" }}>
                 已抽帧质检 {activePreview.markmap_qa!.preview_frame_count} 帧
                 {activePreview.markmap_qa?.vlm_qa_used
-                  ? (activePreview.markmap_qa.auto_repaired ? " · 视觉审片已自动返修" : " · 视觉审片通过")
-                  : ""}
+                  ? (activePreview.markmap_qa.vlm_qa_passed
+                      ? (activePreview.markmap_qa.auto_repaired ? " · 返修后审片通过" : " · 视觉审片通过")
+                      : " · 视觉审片未通过")
+                  : " · 仅程序检查"}
               </span>
             )}
             {activePreview.markmap_qa?.timing_source && (
@@ -2239,9 +2263,17 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             <span className="video-calibration-badge">
               第 {activePreview.calibration_round ?? activePreview.calibration_diagnosis.round ?? 1} 轮校准记录
             </span>
-            {activePreview.calibration_diagnosis.vision_used && (
+            {activePreview.calibration_diagnosis.vision_used ? (
               <span className="video-calibration-meta">
                 已附带原视频抽帧 {activePreview.calibration_diagnosis.frame_count ?? 0} 帧审片
+                {activePreview.calibration_diagnosis.model ? `（${activePreview.calibration_diagnosis.model}）` : ""}
+              </span>
+            ) : (
+              <span
+                className="video-calibration-meta"
+                style={{ background: "#fef3c7", color: "#92400e", borderColor: "#fcd34d" }}
+              >
+                未连通视觉审片（仅文本/规则校准）
               </span>
             )}
             {activePreview.reuse_audio && <span className="video-calibration-meta">复用原配音</span>}
@@ -2258,6 +2290,11 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             )}
           </div>
           <p className="video-calibration-diagnosis-summary">{activePreview.calibration_diagnosis.summary}</p>
+          {activePreview.calibration_diagnosis.vision_warning && (
+            <p className="video-calibration-diagnosis-feedback" style={{ color: "#92400e" }}>
+              提示：{activePreview.calibration_diagnosis.vision_warning}
+            </p>
+          )}
           {activePreview.calibration_feedback && (
             <p className="video-calibration-diagnosis-feedback">本轮调整要求：{activePreview.calibration_feedback}</p>
           )}

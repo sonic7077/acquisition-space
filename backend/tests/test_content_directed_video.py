@@ -1,0 +1,229 @@
+"""Production jobs stop at the first missing creative input, before substitution or rendering."""
+import json
+import wave
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image
+
+from backend.app import pixel_media as media, video_director as director
+from backend.app.local_workshop.timeline_bundler import prepare_workshop_timeline_inputs
+from scripts.flat_runtime import require_flat_plan, sanitize_flat_plan
+from scripts.video_story import prepare_storyboard
+
+
+def narration(work, line="先打湿滤纸，再缓慢注水"):
+    with wave.open(str(work / "narration.wav"), "wb") as wf:
+        wf.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wf.writeframes(bytes([7, 0, 249, 255]) * 48000)
+    (work / "captions.json").write_text(json.dumps([[0, 6, line]]))
+
+
+def test_no_model_does_not_charge_narration(tmp_path, monkeypatch):
+    monkeypatch.setattr(media, "llm_director_ready", lambda _: False)
+    monkeypatch.setattr(media, "generate_minimax_narration", lambda *_: pytest.fail("unexpected TTS"))
+    with pytest.raises(media.RenderError, match="文字模型"):
+        media.generate(tmp_path, {"scheme": "pixel"}, lambda *_: None, app=object())
+
+
+def test_workshop_no_voice_does_not_generate_silence(tmp_path, monkeypatch):
+    monkeypatch.setattr(media, "llm_director_ready", lambda _: True)
+    with pytest.raises(RuntimeError, match="配音"):
+        prepare_workshop_timeline_inputs(SimpleNamespace(state=SimpleNamespace()), None, "owner", tmp_path,
+                                         scheme="flat", title="手冲", source_text="打湿滤纸")
+    assert not (tmp_path / "narration.wav").exists()
+
+
+@pytest.mark.parametrize("reply", [None, "incomplete", '{"beats":[null]}',
+    '{"beats":[{"start":0,"end":4,"text":"打湿滤纸","headline":"手冲","layout":"hero"}]}',
+    '{"beats":[{"start":0,"end":6,"stage_skin":"desk","action":"flip_card","actor_mood":"nod","text":"太空望远镜","headline":"宇宙","layout":"hero"}]}'])
+def test_invalid_director_output_never_becomes_an_ai_storyboard(monkeypatch, reply):
+    monkeypatch.setattr(director, "llm_director_ready", lambda _: True)
+    monkeypatch.setattr(director, "_call_director_llm", lambda *a, **kw: reply)
+    with pytest.raises(ValueError):
+        director.direct_storyboard(object(), title="手冲", body="打湿滤纸", captions=[[0, 6, "打湿滤纸"]],
+                                   scheme="pixel", variant="arcade")
+
+
+def test_process_anchor_order_and_exact_timing():
+    act = {"stage": "process_map", "from": 0, "to": 6,
+           "props": {"mode": "timeline", "title": "种子", "items": [
+               {"label": "萌芽", "anchor": "发芽"}, {"label": "开花", "anchor": "开花"}]}}
+    kwargs = dict(title="变化", body="发芽和开花", captions=[[0, 2, "发芽"], [3.7, 6, "开花"]],
+                  duration=6, strict=True)
+    result = require_flat_plan(sanitize_flat_plan({"acts": [act]}, **kwargs), 6)
+    assert [x["at"] for x in result["shots"][0]["props"]["items"]] == [0, 3.7]
+    act["props"]["items"].reverse()
+    with pytest.raises(ValueError, match="锚点"):
+        sanitize_flat_plan({"acts": [act]}, **kwargs)
+
+
+def test_long_script_keeps_tail_and_continuous_scenes(monkeypatch):
+    caps = [[i * 4, i * 4 + 4, f"原话{i}。"] for i in range(60)]
+    monkeypatch.setattr(director, "llm_director_ready", lambda _: True)
+    def respond(*_, user_payload, **kw):
+        request = json.loads(user_payload)
+        assert request["target_acts"] > 12
+        assert "原话59" in request["timeline"][-1]["text"]
+        return json.dumps({"brief":{"question":"如何变化","point":"按顺序推进","thread":"原话"}, "acts": [{"stage": "process_map", "from": i * 4, "to": i * 4 + 8,
+            "props": {"mode": "cause", "title": "变化", "items": [
+                {"label": f"原话{j}", "anchor": f"原话{j}"} for j in (i, i + 1)]}} for i in range(0, 60, 2)]})
+    monkeypatch.setattr(director, "_call_director_llm", respond)
+    plan = director.direct_flat_storyboard(object(), title="变化", body="", captions=caps, duration=240)
+    assert len(plan["shots"]) == 30
+    assert plan["shots"][-1]["to"] == 240
+    assert all(s["stage"] == "process_map" for s in plan["shots"])
+
+
+def test_strict_render_does_not_accept_rules(tmp_path):
+    narration(tmp_path)
+    (tmp_path / "storyboard.json").write_text('{"source":"rule_storyboard","beats":[{}]}')
+    with pytest.raises(ValueError, match="AI 分镜"):
+        prepare_storyboard(tmp_path, {"strict_ai_director": True})
+    with pytest.raises(ValueError, match="AI 分镜"):
+        require_flat_plan({"source": "rule_flat_plan", "shots": [{}]}, 6)
+
+
+def test_refined_job_without_script_stops(tmp_path, monkeypatch):
+    narration(tmp_path)
+    monkeypatch.setattr(media, "direct_storyboard", lambda *a, **kw: {
+        "source": "ai_refined_storyboard", "beats": [
+            {"start": 0, "end": 6, "text": "打湿滤纸", "headline": "手冲", "layout": "hero"}]})
+    monkeypatch.setattr(media, "author_lanshu_beats_js", lambda *a, **kw: None)
+    with pytest.raises(media.RenderError, match="精修"):
+        media.direct_video_inputs(object(), tmp_path, {"scheme": "lanshu", "quality": "refined"}, lambda *_: None)
+    assert not (tmp_path / "director-checkpoint.json").exists()
+
+
+def test_markmap_bad_vision_reply_is_not_a_pass(tmp_path, monkeypatch):
+    path = tmp_path / "preview.png"
+    Image.new("RGB", (80, 50), "green").save(path)
+    monkeypatch.setattr(director, "_resolve_vision_candidates", lambda _: [1])
+    args = dict(preview_frames=[{"path": str(path)}], layout={}, timing={}, storyboard={}, title="种子")
+    monkeypatch.setattr(director, "_call_calibration_vision_llm", lambda *a, **kw: ('{}', True, 'test'))
+    with pytest.raises(ValueError, match="视觉模型"):
+        director.audit_markmap_preview_frames(object(), **args)
+    monkeypatch.setattr(director, "_call_calibration_vision_llm",
+                        lambda *a, **kw: ('{"passed":false,"issues":[]}', True, 'test'))
+    assert director.audit_markmap_preview_frames(object(), **args)["passed"] is False
+
+
+@pytest.mark.parametrize("kind", ["silent", "truncated", "captions"])
+def test_bad_saved_audio_fails_before_directing_or_charging(tmp_path, monkeypatch, kind):
+    narration(tmp_path)
+    wav = tmp_path / "narration.wav"
+    if kind == "silent":
+        wav.write_bytes(wav.read_bytes()[:44] + bytes(192000))
+    elif kind == "truncated":
+        wav.write_bytes(wav.read_bytes()[:-100])
+    else:
+        (tmp_path / "captions.json").write_text('[[0,18,"太长"]]')
+    monkeypatch.setattr(media, "llm_director_ready", lambda _: True)
+    monkeypatch.setattr(media, "generate_minimax_narration", lambda *_: pytest.fail("duplicate TTS"))
+    monkeypatch.setattr(media, "direct_storyboard", lambda *a, **kw: pytest.fail("invalid audio"))
+    with pytest.raises(media.RenderError, match="静音|不完整|时间轴"):
+        media.generate(tmp_path, {"scheme":"pixel", "_resuming":True}, lambda *_: None, app=object())
+
+
+def test_correct_content_once_and_resume_without_duplicate_tts(tmp_path, monkeypatch):
+    calls = []
+    tts = []
+    def speak(work, *args):
+        tts.append(1)
+        narration(work)
+    def respond(*args, **kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            return '{"acts":[]}'
+        return json.dumps({"acts":[{"stage":"process_map", "from":0, "to":6,
+            "props":{"title":"手冲", "mode":"steps", "items":[
+                {"anchor":"打湿","label":"打湿滤纸"}, {"anchor":"注水","label":"缓慢注水"}]}}]})
+    monkeypatch.setattr(media, "generate_minimax_narration", speak)
+    monkeypatch.setattr(media, "llm_director_ready", lambda _: True)
+    monkeypatch.setattr(director, "llm_director_ready", lambda _: True)
+    monkeypatch.setattr(director, "_call_director_llm", respond)
+    monkeypatch.setattr(media, "_try_render_timeline_via_client", lambda *_: True)
+    spec = {"scheme":"flat", "body":"先打湿滤纸，再缓慢注水"}
+    def generate():
+        media.generate(tmp_path, spec, lambda *_: None, app=object())
+    generate()
+    assert len(calls) == 2 and calls[0]["user_payload"] == calls[1]["user_payload"]
+    assert "分镜为空" in calls[-1]["system_prompt"]
+    assert (tmp_path / "director-checkpoint.json").is_file()
+    spec["_resuming"] = True
+    generate()
+    assert len(calls) == 2
+    plan = tmp_path / "flat_plan.json"
+    plan.write_text(plan.read_text().replace("手冲", "串稿"))
+    generate()
+    assert len(calls) == 3 and "串稿" not in plan.read_text()
+    spec["aspect_ratio"] = "9:16"
+    generate()
+    assert len(calls) == 4
+    wav = tmp_path / "narration.wav"
+    wav.write_bytes(wav.read_bytes()[:-2] + bytes(2))
+    generate()
+    assert len(calls) == 5 and tts == [1]
+
+
+@pytest.mark.parametrize("response,expected", [(None,1), ("not-json",2), ("invalid-number",2)])
+def test_correction_limit_and_ungrounded_chart(monkeypatch, response, expected):
+    calls = []
+    def reply(*args, **kw):
+        calls.append(1)
+        if response == "invalid-number":
+            return json.dumps({"beats":[{"layout":"number", "start":0, "end":6, "headline":"入场费",
+                            "text":"票价50元", "metric":{"value":500,"display":"500元"}}]})
+        return response
+    monkeypatch.setattr(director, "llm_director_ready", lambda _: True)
+    monkeypatch.setattr(director, "_call_director_llm", reply)
+    with pytest.raises(ValueError, match="未返回|纠正后"):
+        director.direct_storyboard(object(), title="入场费", body="票价50元", captions=[[0,6,"票价50元"]],
+                                   scheme="lanshu", variant="editorial")
+    assert len(calls) == expected
+
+
+def test_qa_cannot_be_forged_by_truthy_strings():
+    from scripts.markmap_runtime import valid_preview_report
+    qa = {"pre_render_qa_done":True, "timeline_warnings":0, "preview_frames":[{"time":1}],
+          "vlm_qa_used":True, "vlm_qa_passed":"false"}
+    assert not valid_preview_report(qa)
+    assert valid_preview_report({**qa, "vlm_qa_passed":True})
+    assert not valid_preview_report({**qa, "vlm_qa_passed":True, "preview_frames":[]})
+
+
+def test_new_objects_are_content_driven_and_accept_no_markup():
+    obj = {"label":"木屋", "anchor":"木屋", "motion":"rise",
+           "layers":[["teal","M10 45 L90 45 L90 95 L10 95 Z"],["gold","M0 45 L50 0 L100 45 Z"]]}
+    items = [obj, {**obj,"anchor":"屋顶","label":"屋顶","motion":"swing"}]
+    raw = {"acts":[{"stage":"object_scene","from":0,"to":6,"props":{"title":"怎么搭建","items":items}}]}
+    def compile_scene():
+        return sanitize_flat_plan(raw, title="建造", body="", captions=[[0,3,"木屋"],[3,6,"屋顶"]], duration=6, strict=True)
+    plan = require_flat_plan(compile_scene(), 6)
+    assert [item["at"] for item in plan["shots"][0]["props"]["items"]] == [0,3]
+    for bad in ("<svg></svg>", "M0 0 L999 0 Z", "M0 0 L1 2 Z url(abc)"):
+        obj["layers"][0][1] = bad
+        with pytest.raises(ValueError, match="实物图形"):
+            compile_scene()
+
+
+def test_no_implicit_chart_rotation_for_a_style_preference(monkeypatch):
+    monkeypatch.setattr(director, "llm_director_ready", lambda _: True)
+    lines = ["海边下雨了", "阳光穿过水滴", "看到了彩虹"]
+    caps = [[i*6, i*6+6, text] for i,text in enumerate(lines)]
+    authored = {"brief":{"question":"为何有彩虹","point":"光与水滴","thread":"阳光"},
+                "beats":[{"start":a,"end":b,"text":text,"headline":text,"layout":"hero"} for a,b,text in caps]}
+    monkeypatch.setattr(director, "_call_director_llm",lambda *a,**kw:json.dumps(authored))
+    result = director.direct_storyboard(object(), title="雨后",body="".join(lines),captions=caps,
+                                       scheme="lanshu",variant="editorial",prompt="多用柱状图")
+    assert result["brief"]["thread"] == "阳光"
+    assert all(b["layout"] == "hero" and "bars" not in b for b in result["beats"])
+
+
+def test_render_error_does_not_report_previous_jobs_or_raw_log(tmp_path):
+    import sys
+    (tmp_path / "output.log").write_text("static frames")
+    with pytest.raises(media.RenderError, match="口播时长") as warning:
+        media.run_command([sys.executable, "-c", "raise ValueError('video duration differs from narration internal-details')"],
+                          tmp_path, 10, "渲染失败")
+    assert "internal-details" not in str(warning.value)

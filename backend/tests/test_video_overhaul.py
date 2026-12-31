@@ -45,21 +45,18 @@ def test_validate_custom_beats_js_security_and_contract():
         assert ok is False
 
 
-def test_direct_storyboard_parses_rich_llm_json_and_falls_back_cleanly(env, monkeypatch):
+def test_direct_storyboard_parses_rich_llm_json_and_requires_model(env, monkeypatch):
     app, client, _, _ = env
     captions = [
         [0.0, 2.0, '买重疾险别只看保费，先看赔付比例。'],
         [2.0, 4.5, '对比两款方案，A 款仅赔 50%，B 款赔 100%。'],
         [4.5, 7.0, '保额减去免赔额等于实际到手理赔金。'],
     ]
-    # Without LLM enabled -> falls back to enriched rule storyboard
-    fallback = video_director.direct_storyboard(
-        app, title='重疾险避坑', body=''.join(c[2] for c in captions),
-        captions=captions, scheme='lanshu', variant='editorial', aspect_ratio='16:9',
-    )
-    assert fallback['source'] == 'rule_storyboard'
-    assert len(fallback['beats']) >= 2
-    assert all('layout' in b and 'headline' in b and 'keywords' in b for b in fallback['beats'])
+    with pytest.raises(ValueError, match='文字模型'):
+        video_director.direct_storyboard(
+            app, title='重疾险避坑', body=''.join(c[2] for c in captions),
+            captions=captions, scheme='lanshu', variant='editorial', aspect_ratio='16:9',
+        )
 
     # Enable model config and stub LLM response
     assert client.put('/api/settings', json={

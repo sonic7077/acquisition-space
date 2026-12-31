@@ -689,7 +689,95 @@ export function makeMoneyTable(cfg = {}) {
   };
 }
 
+// Each anchor is local to this scene. Recompute state from t so parallel renders can seek.
+function makeProcessMap({ title, mode, items }) {
+  const ink = '#183747', teal = '#007866', paper = '#fff7e8', gold = '#ffb550';
+  const node = group();
+  const split = mode === 'compare', stack = mode === 'steps';
+  node.append(roundRect(0, 0, 1920, 1080, 0, paper));
+  for (let i = 0; i < 24; i++) {
+    node.append(S('path', { d: 'M 0 ' + (40 + i * 44) + ' h 1920', stroke: '#ebdfca', opacity: 0.55 }));
+  }
+  node.append(T(title, 960, 233, fitSize(title, 1450, 82), ink));
+  const stride = 1560 / items.length;
+  const cells = items.map(({ label, at }, i) => {
+    const x = stack ? 960 : 180 + stride * (i + 0.5);
+    const y = stack ? 564 + (i - (items.length - 1) / 2) * 132 : 535;
+    const w = stack ? 1080 : stride - 56, h = stack ? 106 : split ? 298 : 164;
+    const cell = group();
+    const accent = split && i === 1 ? '#ba4e28' : teal;
+    const bg = roundRect(-w / 2, -h / 2, w, h, 26, '#ffffff', { stroke: ink, 'stroke-width': 4 });
+    const word = T(label, stack ? 44 : 0, 18, fitSize(label, w - (stack ? 190 : 36), split ? 67 : 52), ink);
+    cell.append(roundRect(-w / 2 + 7, -h / 2 + 8, w, h, 26, ink), bg, word);
+    if (stack) {
+      cell.append(S('circle', { cx: -452, cy: 0, r: 34, fill: gold }), T(String(i + 1), -452, 14, 40, ink));
+    } else if (mode === 'timeline') {
+      cell.append(S('circle', { cx: 0, cy: 168, r: 18, fill: accent, stroke: ink, 'stroke-width': 3 }));
+    } else if (mode === 'cause' && i) {
+      cell.append(S('path', { d: 'M ' + (-w / 2 - 43) + ' -20 l 28 20 l -28 20', fill: 'none', stroke: ink, 'stroke-width': 9 }));
+    }
+    const line = mode === 'timeline' && i ? S('path', {
+      d: 'M ' + (x - stride) + ' 703 h ' + stride, stroke: teal, 'stroke-width': 7, 'stroke-dasharray': stride,
+    }) : null;
+    if (line) node.append(line);
+    node.append(cell);
+    return { cell, bg, word, x, y, at, accent, line };
+  });
+  if (split) node.append(T('／', 960, 558, 68, ink));
+  return { node, update(t, local) {
+    cells.forEach(({ cell, bg, word, x, y, at, accent, line }, i) => {
+      const k = easeOutCubic(clamp((local - at) / 0.34));
+      const active = local >= at && (!cells[i + 1] || local < cells[i + 1].at);
+      cell.setAttribute('opacity', k);
+      cell.setAttribute('transform', 'translate(' + x + ' ' + (y + 36 * (1 - k)) + ')');
+      bg.setAttribute('fill', active ? accent : '#ffffff');
+      word.setAttribute('fill', active ? '#ffffff' : ink);
+      if (line) line.setAttribute('stroke-dashoffset', stride * (1 - k));
+    });
+  } };
+}
+
+// Model-authored vector shapes, never HTML, CSS, URLs or executable code.
+function makeObjectScene({ title, items }) {
+  const palette = { ink: '#183747', teal: '#008875', gold: '#ffc35b', coral: '#e46447', white: '#ffffff', sky: '#90c9dc' };
+  const node = group();
+  const stride = 1660 / items.length, size = Math.min(438, stride - 78);
+  node.append(roundRect(0, 0, 1920, 1080, 0, '#fcf5e6'),
+    T(title, 960, 232, fitSize(title, 1500, 75), palette.ink));
+  const objects = items.map(({ label, at, motion, layers }, i) => {
+    const x = 130 + stride * (i + 0.5);
+    const frame = group({ transform: 'translate(' + x + ' 535)' });
+    const sprite = group();
+    const glyph = group({ transform: 'scale(' + size / 100 + ') translate(-50 -50)' });
+    for (const [color, d] of layers) {
+      glyph.append(S('path', { d, fill: palette[color], stroke: palette.ink,
+        'stroke-width': 1.1, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+    }
+    sprite.append(glyph);
+    const caption = T(label, 0, 306, fitSize(label, stride - 32, 50), palette.ink);
+    frame.append(S('ellipse', { cx: 0, cy: size / 2 + 14, rx: size * .42, ry: 13, fill: '#e1d8c7' }), sprite, caption);
+    node.append(frame);
+    return { frame, sprite, caption, motion, at };
+  });
+  return { node, update(t, local) {
+    objects.forEach(({ frame, sprite, caption, motion, at }, i) => {
+      const age = local - at, reveal = easeOutCubic(clamp(age / .52));
+      const active = !objects[i + 1] || local < objects[i + 1].at;
+      const wave = active ? Math.sin(age * 4) : 0;
+      const dx = motion === 'slide' ? (reveal - 1) * 128 : 0;
+      const dy = motion === 'rise' ? (1 - reveal) * 110 : -4 * wave;
+      const rotate = motion === 'swing' ? wave * 6 : 0;
+      const scale = .79 + .21 * reveal + (motion === 'pulse' ? wave * .048 : 0);
+      frame.setAttribute('opacity', reveal);
+      caption.setAttribute('fill', active ? palette.teal : palette.ink);
+      sprite.setAttribute('transform', 'translate(' + dx + ' ' + dy + ') rotate(' + rotate + ') scale(' + scale + ')');
+    });
+  } };
+}
+
 export const STAGE_MAKERS = {
+  object_scene: makeObjectScene,
+  process_map: makeProcessMap,
   service_window: makeServiceWindow,
   night_desk: makeNightDesk,
   notice_board: makeNoticeBoard,

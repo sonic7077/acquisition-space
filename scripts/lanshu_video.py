@@ -7,14 +7,12 @@ from pathlib import Path
 import subprocess
 
 if __package__:
-    from .lanshu_builtin import render_builtin_lanshu
     from .lanshu_runtime import OUTRO_TAIL_SECONDS, render_lanshu, runtime_ready
     from .pyav_media import extract_frame_rgb, ffmpeg_bin, find_any_font, load_font
     from .video_schemes import render_options
     from .video_story import prepare_storyboard
     from .video_validation import verify_render
 else:
-    from lanshu_builtin import render_builtin_lanshu
     from lanshu_runtime import OUTRO_TAIL_SECONDS, render_lanshu, runtime_ready
     from pyav_media import extract_frame_rgb, ffmpeg_bin, find_any_font, load_font
     from video_schemes import render_options
@@ -154,25 +152,18 @@ def main():
     expected_duration = _narration_duration(work, storyboard['duration']) + OUTRO_TAIL_SECONDS
     generic_title = str(spec.get('generic_title') or spec.get('title') or '').strip()
     title = render_options(spec.get('prompt', '')).get('cover') or spec.get('title') or generic_title or spec.get('cover') or ''
-    used_builtin = False
-    if runtime_ready():
-        try:
-            render_lanshu(manifest)
-            mix_narration(work)
-            verify_render(work, 'lanshu', expected_duration, covers=False)
-        except Exception as exc:
-            print(f'LANSHU_HF_FALLBACK: {type(exc).__name__}: {str(exc)[:240]}', flush=True)
-            for stale in ('video.mp4', 'video-mixed.mp4'):
-                (work / stale).unlink(missing_ok=True)
-            render_builtin_lanshu(work, spec, storyboard)
-            used_builtin = True
-    else:
-        render_builtin_lanshu(work, spec, storyboard)
-        used_builtin = True
-    if not spec.get('external_covers'):
-        render_covers(work, title, storyboard)
-    if used_builtin or not spec.get('external_covers'):
+    if not runtime_ready():
+        raise RuntimeError('蓝书完整渲染需要 HyperFrames，请先检查运行环境')
+    try:
+        render_lanshu(manifest)
+        mix_narration(work)
+        if not spec.get('external_covers'):
+            render_covers(work, title, storyboard)
         verify_render(work, 'lanshu', expected_duration, covers=not spec.get('external_covers'))
+    except Exception:
+        for stale in ('video.mp4', 'video-mixed.mp4'):
+            (work / stale).unlink(missing_ok=True)
+        raise
     print('PROGRESS 100', flush=True)
 
 

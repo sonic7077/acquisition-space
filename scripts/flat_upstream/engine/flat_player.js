@@ -140,7 +140,8 @@ async function boot() {
 
   // Build unique scene instances per scene_group so continuous multi-angle shots share animation state
   const shots = (plan.shots || []).map((raw, i) => {
-    const stageKey = STAGE_MAKERS[raw.stage] ? raw.stage : 'service_window';
+    const stageKey = raw.stage;
+    if (!Object.hasOwn(STAGE_MAKERS, stageKey)) throw new Error('未知平涂舞台：' + stageKey);
     const maker = STAGE_MAKERS[stageKey];
     const obj = maker(raw.props || {});
     const camG = group({ transform: camTransform(raw.cam) });
@@ -213,6 +214,11 @@ async function boot() {
 
     const cur = shots.find(s => t >= s.from - 1e-6 && t < s.to) || shots[shots.length - 1];
     if (cur) {
+      // Keep production notes and internal shot numbers out of the published picture.
+      const directed = plan.source === 'ai_flat_storyboard';
+      const owner = plan.badge && (plan.badge.name || plan.badge.role);
+      segHUD.node.setAttribute('visibility', !directed || owner ? 'visible' : 'hidden');
+      potHUD.node.setAttribute('visibility', directed ? 'hidden' : 'visible');
       segHUD.set(cur.tab);
       potHUD.set(cur.pot);
     }
