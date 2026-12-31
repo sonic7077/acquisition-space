@@ -32,9 +32,6 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-os.environ.setdefault("ACQ_VCAT_INSTALL_KIND", "gui_app")
-os.environ["ACQ_VCAT_HOT_UPGRADE_ENABLED"] = "1"
-
 
 def _maybe_exec_worker_script(argv: list[str]) -> int | None:
     """When invoked as `<frozen_exe> --exec-worker-script <path> [args...]`, execute that script directly."""
@@ -327,6 +324,9 @@ def _format_profile_label(p: dict) -> str:
 
 
 def main() -> int:
+    os.environ.setdefault("ACQ_VCAT_INSTALL_KIND", "gui_app")
+    os.environ["ACQ_VCAT_HOT_UPGRADE_ENABLED"] = "1"
+
     worker_rc = _maybe_exec_worker_script(sys.argv)
     if worker_rc is not None:
         return worker_rc

@@ -752,4 +752,397 @@ def test_cos_multipart_upload_aborts_on_unrecoverable_part_failure(tmp_path: Pat
         server.server_close()
 
     assert aborted == ["abort-me-1"]
+    assert uploader._active_uploads == set()
+
+
+def test_cos_concurrent_multipart_uploads_race_free_sorted_merge_and_manifest_last(tmp_path: Path) -> None:
+    """Verify multi-file + multi-part concurrency has zero temp-file race, sorts PartNumber ascending,
+    retries transient failed parts independently, and uploads manifest.json strictly last."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import hashlib
+    import threading
+    import time as _real_time
+    from urllib.parse import parse_qs, urlparse
+    import xml.etree.ElementTree as ET
+
+    lock = threading.Lock()
+    objects: dict[str, bytes] = {}
+    multipart_parts: dict[str, dict[int, bytes]] = {}
+    complete_part_orders: dict[str, list[int]] = {}
+    part_attempts: dict[tuple[str, int], int] = {}
+    upload_order: list[str] = []
+    inflight = {"cur": 0, "max": 0}
+    uid_seq = {"n": 0}
+
+    class ConcurrentMockCosHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            key = parsed.path.lstrip("/")
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length) if length else b""
+
+            if "uploads" in qs:
+                with lock:
+                    uid_seq["n"] += 1
+                    uid = f"concurrent-uid-{uid_seq['n']}"
+                    multipart_parts[uid] = {}
+                resp = f"<InitiateMultipartUploadResult><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>".encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+
+            if "uploadId" in qs:
+                uid = qs["uploadId"][0]
+                root = ET.fromstring(body.decode("utf-8"))
+                order: list[int] = []
+                merged = bytearray()
+                with lock:
+                    for part_el in root.findall("Part"):
+                        pnum = int(part_el.findtext("PartNumber") or "0")
+                        order.append(pnum)
+                        merged.extend(multipart_parts[uid][pnum])
+                    objects[key] = bytes(merged)
+                    complete_part_orders[key] = order
+                    upload_order.append(key)
+                resp = b'<CompleteMultipartUploadResult><ETag>"merged-concurrent"</ETag></CompleteMultipartUploadResult>'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+
+            self.send_response(400)
+            self.end_headers()
+
+        def do_PUT(self) -> None:
+            parsed = urlparse(self.path)
+            key = parsed.path.lstrip("/")
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length) if length else b""
+
+            if "partNumber" in qs and "uploadId" in qs:
+                pnum = int(qs["partNumber"][0])
+                uid = qs["uploadId"][0]
+                with lock:
+                    inflight["cur"] += 1
+                    inflight["max"] = max(inflight["max"], inflight["cur"])
+                    attempt = part_attempts.get((key, pnum), 0) + 1
+                    part_attempts[(key, pnum)] = attempt
+                try:
+                    # Delay earlier parts slightly so higher part numbers finish first (forces out-of-order completion).
+                    _real_time.sleep(0.04 if pnum <= 2 else 0.01)
+                    if pnum == 3 and attempt <= 2:
+                        self.send_response(503)
+                        self.end_headers()
+                        self.wfile.write(b"transient blackhole")
+                        return
+                    with lock:
+                        multipart_parts[uid][pnum] = body
+                    etag = f'"{hashlib.md5(body).hexdigest()}"'
+                    self.send_response(200)
+                    self.send_header("ETag", etag)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                finally:
+                    with lock:
+                        inflight["cur"] -= 1
+
+            with lock:
+                objects[key] = body
+                upload_order.append(key)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_HEAD(self) -> None:
+            key = urlparse(self.path).path.lstrip("/")
+            with lock:
+                data = objects.get(key)
+            if data is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ConcurrentMockCosHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    files_spec = {
+        "macos_arm64": ("AcquisitionAgent-macOS-arm64.pkg", bytes((i * 17 + 3) % 256 for i in range(6500))),
+        "macos_x64": ("AcquisitionAgent-macOS-x64.pkg", bytes((i * 29 + 7) % 256 for i in range(6900))),
+        "windows_x64": ("AcquisitionAgent-Windows-x64-Setup.exe", bytes((i * 43 + 11) % 256 for i in range(6200))),
+    }
+    installers_meta: dict[str, dict[str, object]] = {}
+    for os_key, (fname, data) in files_spec.items():
+        (bundle_dir / fname).write_bytes(data)
+        installers_meta[os_key] = {
+            "filename": fname,
+            "size_bytes": len(data),
+            "cos_object_key": f"workshop-agent-installers/{fname}",
+        }
+    manifest_file = bundle_dir / "manifest.json"
+    manifest_file.write_text(
+        json.dumps({
+            "source_hash": "0123456789abcdef",
+            "cos_bucket": "demo-bucket",
+            "cos_region": "ap-beijing",
+            "cos_prefix": "workshop-agent-installers",
+            "installers": installers_meta,
+        }),
+        encoding="utf-8",
+    )
+
+    try:
+        with patch.object(upload_cos_installers.time, "sleep"):
+            res = upload_cos_installers.sync_bundle_to_cos(
+                bundle_dir=bundle_dir,
+                manifest_path=manifest_file,
+                secret_id="AKID_DEMO",
+                secret_key="SK_DEMO",
+                endpoint=f"http://127.0.0.1:{port}",
+                part_size=1024,
+                max_attempts=6,
+                part_workers=4,
+                file_workers=3,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert inflight["max"] >= 2, f"Expected concurrent part uploads, got max inflight={inflight['max']}"
+    assert upload_order[-1] == "workshop-agent-installers/manifest.json"
+    for _os_key, (fname, expected_bytes) in files_spec.items():
+        obj_key = f"workshop-agent-installers/{fname}"
+        assert objects[obj_key] == expected_bytes
+        expected_parts = (len(expected_bytes) + 1024 - 1) // 1024
+        assert complete_part_orders[obj_key] == list(range(1, expected_parts + 1))
+        assert part_attempts[(obj_key, 3)] == 3
+    assert res["uploaded_keys"][-1] == "workshop-agent-installers/manifest.json"
+
+
+def test_cos_per_runner_single_upload_and_verify_existing_fallback_plus_stale_cleanup(tmp_path: Path) -> None:
+    """Verify per-runner --single-file uploads are skipped via HEAD in merge-manifest while missing binaries
+    fall back to upload, and stale incomplete multipart uploads older than threshold are aborted."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import hashlib
+    import threading
+    from urllib.parse import parse_qs, urlparse
+    import xml.etree.ElementTree as ET
+
+    lock = threading.Lock()
+    objects: dict[str, bytes] = {}
+    object_meta_sha: dict[str, str] = {}
+    upload_meta_sha: dict[str, str] = {}
+    multipart_parts: dict[str, dict[int, bytes]] = {}
+    aborted_stale: list[tuple[str, str]] = []
+    put_or_complete_keys: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:
+            qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            if "uploads" in qs:
+                resp = (
+                    b"<ListMultipartUploadsResult>"
+                    b"<Upload><Key>workshop-agent-installers/old.exe</Key>"
+                    b"<UploadId>stale-uid-1</UploadId><Initiated>2020-01-01T00:00:00.000Z</Initiated></Upload>"
+                    b"<Upload><Key>workshop-agent-installers/fresh.exe</Key>"
+                    b"<UploadId>fresh-uid-2</UploadId><Initiated>2099-01-01T00:00:00.000Z</Initiated></Upload>"
+                    b"</ListMultipartUploadsResult>"
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_DELETE(self) -> None:
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            with lock:
+                aborted_stale.append((parsed.path.lstrip("/"), qs.get("uploadId", [""])[0]))
+            self.send_response(204)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            key = parsed.path.lstrip("/")
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length) if length else b""
+            if "uploads" in qs:
+                uid = f"u-{len(multipart_parts) + 1}"
+                with lock:
+                    multipart_parts[uid] = {}
+                    upload_meta_sha[uid] = (self.headers.get("x-cos-meta-sha256") or "").strip().lower()
+                resp = f"<InitiateMultipartUploadResult><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>".encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+            if "uploadId" in qs:
+                uid = qs["uploadId"][0]
+                root = ET.fromstring(body.decode("utf-8"))
+                merged = bytearray()
+                with lock:
+                    for part_el in root.findall("Part"):
+                        merged.extend(multipart_parts[uid][int(part_el.findtext("PartNumber") or "0")])
+                    objects[key] = bytes(merged)
+                    if upload_meta_sha.get(uid):
+                        object_meta_sha[key] = upload_meta_sha[uid]
+                    put_or_complete_keys.append(key)
+                resp = b'<CompleteMultipartUploadResult><ETag>"ok"</ETag></CompleteMultipartUploadResult>'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+            self.send_response(400)
+            self.end_headers()
+
+        def do_PUT(self) -> None:
+            parsed = urlparse(self.path)
+            key = parsed.path.lstrip("/")
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length) if length else b""
+            if "partNumber" in qs and "uploadId" in qs:
+                uid = qs["uploadId"][0]
+                pnum = int(qs["partNumber"][0])
+                with lock:
+                    multipart_parts[uid][pnum] = body
+                self.send_response(200)
+                self.send_header("ETag", f'"{hashlib.md5(body).hexdigest()}"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            with lock:
+                objects[key] = body
+                if self.headers.get("x-cos-meta-sha256"):
+                    object_meta_sha[key] = self.headers["x-cos-meta-sha256"].strip().lower()
+                put_or_complete_keys.append(key)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_HEAD(self) -> None:
+            key = urlparse(self.path).path.lstrip("/")
+            with lock:
+                data = objects.get(key)
+                msha = object_meta_sha.get(key, "")
+            if data is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            if msha:
+                self.send_header("x-cos-meta-sha256", msha)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    arm_file = bundle_dir / "AcquisitionAgent-macOS-arm64.pkg"
+    win_file = bundle_dir / "AcquisitionAgent-Windows-x64-Setup.exe"
+    arm_file.write_bytes(b"A" * 2600)
+    win_file.write_bytes(b"W" * 2400)
+    manifest_file = bundle_dir / "manifest.json"
+    manifest_file.write_text(
+        json.dumps({
+            "source_hash": "fedcba9876543210",
+            "cos_bucket": "demo-bucket",
+            "cos_region": "ap-beijing",
+            "cos_prefix": "workshop-agent-installers",
+            "installers": {
+                "macos_arm64": {"filename": arm_file.name, "cos_object_key": f"workshop-agent-installers/{arm_file.name}"},
+                "windows_x64": {"filename": win_file.name, "cos_object_key": f"workshop-agent-installers/{win_file.name}"},
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    try:
+        with patch.object(upload_cos_installers.time, "sleep"):
+            # Simulate macOS runner pre-uploading arm64 while Windows runner skipped
+            upload_cos_installers.upload_single_installer_to_cos(
+                local_file=arm_file,
+                object_key=f"workshop-agent-installers/{arm_file.name}",
+                secret_id="AKID_DEMO",
+                secret_key="SK_DEMO",
+                endpoint=f"http://127.0.0.1:{port}",
+                part_size=1024,
+                part_workers=3,
+            )
+            put_or_complete_keys.clear()
+
+            res = upload_cos_installers.sync_bundle_to_cos(
+                bundle_dir=bundle_dir,
+                manifest_path=manifest_file,
+                secret_id="AKID_DEMO",
+                secret_key="SK_DEMO",
+                endpoint=f"http://127.0.0.1:{port}",
+                part_size=1024,
+                part_workers=4,
+                file_workers=2,
+                verify_existing_binaries=True,
+                cleanup_stale_uploads_hours=1.0,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert res["verified_existing_keys"] == [f"workshop-agent-installers/{arm_file.name}"]
+    assert put_or_complete_keys == [
+        f"workshop-agent-installers/{win_file.name}",
+        "workshop-agent-installers/manifest.json",
+    ]
+    assert aborted_stale == [("workshop-agent-installers/old.exe", "stale-uid-1")]
+    assert objects[f"workshop-agent-installers/{win_file.name}"] == b"W" * 2400
+
+
+def test_build_agent_installers_workflow_yaml_valid_and_configured_for_parallel_cos() -> None:
+    import yaml
+
+    wf_path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "build-agent-installers.yml"
+    raw = wf_path.read_text(encoding="utf-8")
+    parsed = yaml.safe_load(raw)
+    assert isinstance(parsed, dict)
+    jobs = parsed["jobs"]
+    assert set(jobs.keys()) >= {"build-macos", "build-windows", "merge-manifest"}
+    assert "--single-file" in raw
+    assert "--verify-existing-binaries" in raw
+    assert "--part-workers 4" in raw
+    assert "--connect-timeout 8" in raw
+    assert "--part-max-time 15" in raw
+    assert "--speed-time 6" in raw
+    assert "--max-attempts 12" in raw
+    assert "COS_ENDPOINT" in raw
+
 

@@ -343,7 +343,7 @@ def find_or_trigger_actions_run(
     release_tag: str,
     token: str,
     force_build: bool = False,
-    wait_timeout: int = 900,
+    wait_timeout: int = 1080,
     max_cancelled_retries: int = 1,
 ) -> dict[str, Any]:
     list_path = f"/repos/{gh_repo}/actions/workflows/{workflow_file}/runs?branch={quote(branch, safe='')}&per_page=15"
@@ -618,7 +618,7 @@ def run_agent_sync(
     admin_auth_file: Path | None = None,
     server_url: str = "http://127.0.0.1:8787",
     owner: str = "acquisition-space:acquisition-space",
-    wait_timeout: int = 900,
+    wait_timeout: int = 1080,
     force_build: bool = False,
     upgrade_online_nodes: bool = True,
     force_upgrade_nodes: bool = False,
@@ -702,7 +702,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--admin-auth-file", default="/etc/acquisition-jenkins/admin-auth.env")
     parser.add_argument("--server-url", default="http://127.0.0.1:8787")
     parser.add_argument("--owner", default="acquisition-space:acquisition-space")
-    parser.add_argument("--wait-timeout", type=int, default=900)
+    parser.add_argument("--wait-timeout", type=int, default=1080)
     parser.add_argument("--force-build", action="store_true")
     parser.add_argument("--skip-node-upgrade", action="store_true")
     parser.add_argument("--force-upgrade-nodes", action="store_true")
