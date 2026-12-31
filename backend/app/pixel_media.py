@@ -608,6 +608,7 @@ def job_view(row, *, db=None, viewer=None, app=None):
     view = {
         'id': row.id,
         'created_at': row.created_at,
+        'updated_at': row.updated_at,
         'saved_voice': bool(payload.get('saved_voice')),
         **{field: payload[field] for field in fields if field in payload},
     }
@@ -1410,7 +1411,14 @@ def register(app, get_db, current, audit):
         if not cover_settings(db).get('enabled'):
             raise HTTPException(409, '请管理员先启用封面生图')
         cov_units = max(1, len(job_cover_ratios(row.payload)))
-        next_payload = {**row.payload, 'cover_only': True, 'cover_error': None, 'status': 'queued', 'progress': 0}
+        next_payload = {
+            **row.payload,
+            'cover_only': True,
+            'reused_covers': False,
+            'cover_error': None,
+            'status': 'queued',
+            'progress': 0,
+        }
         credits_svc = getattr(app.state, 'credits', None)
         if credits_svc is not None:
             hold = credits_svc.reserve_credits(
@@ -1554,7 +1562,11 @@ def register(app, get_db, current, audit):
         source_has_covers = bool(
             requested_covers and all((source_work / OUTPUTS[kind][0]).is_file() for kind in requested_covers)
         )
-        effective_keep_covers = bool(data.keep_covers and source_has_covers)
+        style_changed = (
+            target_scheme != (src_p.get('scheme') or '')
+            or target_variant != (src_p.get('variant') or '')
+        )
+        effective_keep_covers = bool(data.keep_covers and source_has_covers and not style_changed)
 
         minimax_cfg, minimax_cred_source = effective_minimax_settings(db, user, app.state.secrets)
         chanjing_audio_cfg, chanjing_audio_creds, chanjing_audio_source = effective_chanjing_audio_settings(

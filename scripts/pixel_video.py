@@ -319,37 +319,113 @@ def cover_title(px, canvas, title, cx, cy, width, preferred_size):
     _sticker_text_block(px, canvas, title, cx, cy, width, preferred_size, max_rows=2)
 
 
-def cover_image(px, path, size, title, sprites, character, colors, *, body='', reference_title=''):
+def _pixel_title_block(px, canvas, text, cx, cy, width, preferred_size, *,
+                       fill=(255, 224, 118), outline=(22, 18, 28), shadow=(10, 12, 20), max_rows=2):
+    """Crisp pixel-styled high-contrast title block matching dark pixel stages."""
+    text = display_text(text)
+    if not text:
+        return
+    size = preferred_size
+    rows = [text]
+    for size in range(preferred_size, 32, -2):
+        rows = list(wrap((text,), px.font(size), width))
+        if len(rows) <= max_rows:
+            break
+    if len(rows) > max_rows:
+        rows = rows[:max_rows]
+        while rows[-1] and px.font(size).getlength(rows[-1] + '…') > width:
+            rows[-1] = rows[-1][:-1]
+        rows[-1] += '…'
+    step = size * 1.18
+    font = px.font(size)
+    draw = ImageDraw.Draw(canvas)
+    outline_w = max(5, round(size * 0.09))
+    shadow_off = max(5, round(size * 0.07))
+    for index, row in enumerate(rows):
+        y = cy + (index - (len(rows) - 1) / 2) * step
+        draw.text((cx + shadow_off, y + shadow_off), row, font=font, fill=shadow + (220,),
+                  stroke_width=outline_w, stroke_fill=shadow + (220,), anchor='mm')
+        draw.text((cx, y), row, font=font, fill=fill + (255,),
+                  stroke_width=outline_w, stroke_fill=outline + (255,), anchor='mm')
+
+
+def cover_image(px, path, size, title, sprites, character, colors, *, body='', reference_title='', variant='arcade'):
     width, height = size
     portrait = height > width
-    # Clean warm-cream notebook grid paper matching the reference 3:4 & 4:3 cover pattern
-    grid_bg = (252, 249, 242)
-    grid_line = (224, 206, 178)
-    canvas = Image.new('RGBA', (width, height), grid_bg + (255,))
-    draw = ImageDraw.Draw(canvas)
-    cell = 44 if portrait else 48
-    for x in range(0, width, cell):
-        draw.line((x, 0, x, height), fill=grid_line + (195,), width=2)
-    for y in range(0, height, cell):
-        draw.line((0, y, width, y), fill=grid_line + (195,), width=2)
-    # Subtle corner speckle flecks (clean breathing space)
-    rng = random.Random(2026)
-    for _ in range(18):
-        side_x = rng.randint(12, int(width * 0.08)) if rng.random() < 0.5 else rng.randint(int(width * 0.92), width - 12)
-        side_y = rng.randint(16, height - 16)
-        r = rng.choice((3, 4, 5))
-        dot_c = (242, 204, 48, 220) if rng.random() < 0.25 else (44, 38, 34, 210)
-        draw.ellipse((side_x - r, side_y - r, side_x + r, side_y + r), fill=dot_c)
+    vkey = (variant or 'arcade').strip().lower()
+    if vkey == 'console':
+        bg_top, bg_bot = (12, 30, 38), (22, 54, 62)
+        grid_line = (38, 92, 98, 120)
+        title_fill, title_outline = (242, 250, 252), (10, 24, 30)
+        arrow_fill, arrow_outline = (74, 214, 188, 255), (12, 28, 34, 255)
+        plaque_fill, plaque_border, plaque_text = (16, 44, 52, 245), (74, 214, 188, 255), (242, 250, 252, 255)
+        star_colors = ((74, 214, 188, 220), (245, 194, 73, 210))
+    elif vkey == 'quest':
+        bg_top, bg_bot = (36, 26, 21), (62, 42, 30)
+        grid_line = (104, 72, 48, 95)
+        title_fill, title_outline = (255, 216, 108), (34, 20, 14)
+        arrow_fill, arrow_outline = (242, 157, 83, 255), (38, 24, 16, 255)
+        plaque_fill, plaque_border, plaque_text = (78, 46, 30, 245), (242, 192, 104, 255), (255, 244, 218, 255)
+        star_colors = ((255, 212, 102, 230), (242, 157, 83, 210))
+    else:
+        # arcade: Jaycen v5 dark dusk-city pixel stage
+        bg_top, bg_bot = (18, 27, 50), (48, 44, 76)
+        grid_line = (72, 82, 124, 90)
+        title_fill, title_outline = (255, 218, 108), (20, 16, 30)
+        arrow_fill, arrow_outline = (255, 196, 78, 255), (26, 20, 34, 255)
+        plaque_fill, plaque_border, plaque_text = (108, 44, 34, 245), (248, 198, 96, 255), (255, 246, 226, 255)
+        star_colors = ((255, 236, 168, 230), (168, 208, 255, 200))
 
-    # 1) Top thick white-sticker-outlined bold headline (strictly follows draft title verbatim)
-    top_y = int(height * (0.145 if portrait else 0.165))
+    canvas = Image.new('RGBA', (width, height), bg_top + (255,))
+    draw = ImageDraw.Draw(canvas)
+    # Stepped pixel gradient backdrop (authentic 16-bit band aesthetic)
+    band_h = 18
+    for y in range(0, height, band_h):
+        ratio = y / max(1, height - 1)
+        c = tuple(int(round(bg_top[i] + (bg_bot[i] - bg_top[i]) * ratio)) for i in range(3))
+        draw.rectangle((0, y, width, min(height, y + band_h)), fill=c + (255,))
+    if vkey == 'console':
+        step = 48
+        for x in range(0, width, step):
+            draw.line((x, 0, x, height), fill=grid_line, width=2)
+        for y in range(0, height, step):
+            draw.line((0, y, width, y), fill=grid_line, width=2)
+    else:
+        # Pixel city skyline silhouette along lower horizon
+        rng = random.Random(2026 if vkey == 'arcade' else 2027)
+        skyline_base = int(height * 0.88)
+        bx = 0
+        while bx < width:
+            bw = rng.choice((64, 80, 96, 112))
+            bh = rng.randint(int(height * 0.14), int(height * 0.30))
+            b_color = (14, 20, 38, 230) if vkey == 'arcade' else (30, 20, 16, 225)
+            draw.rectangle((bx, skyline_base - bh, bx + bw - 6, height), fill=b_color)
+            win_c = (255, 212, 118, 210) if vkey == 'arcade' else (248, 174, 86, 210)
+            for wy in range(skyline_base - bh + 18, skyline_base - 18, 26):
+                for wx in range(bx + 12, bx + bw - 22, 22):
+                    if rng.random() < 0.42:
+                        draw.rectangle((wx, wy, wx + 10, wy + 12), fill=win_c)
+            bx += bw
+        for _ in range(28):
+            sx = rng.randint(16, width - 16)
+            sy = rng.randint(16, int(height * 0.46))
+            sz = rng.choice((4, 6))
+            draw.rectangle((sx, sy, sx + sz, sy + sz), fill=rng.choice(star_colors))
+
+    # Outer pixel frame border
+    pad = 18
+    draw.rectangle((pad, pad, width - pad, height - pad), outline=plaque_border, width=4)
+
+    # 1) Top pixel-styled bold headline (strictly follows draft title verbatim)
+    top_y = int(height * (0.155 if portrait else 0.175))
     clean_title_txt = display_text(title)
     manual_parts = [p.strip() for p in re.split(r'[｜|]', clean_title_txt) if p.strip()]
     top_txt = manual_parts[0][:20] if len(manual_parts) >= 2 else clean_title_txt[:24]
-    _sticker_text_block(px, canvas, top_txt, width // 2, top_y,
-                        int(width * 0.86), 98 if portrait else 92, max_rows=2)
+    _pixel_title_block(px, canvas, top_txt, width // 2, top_y,
+                       int(width * 0.86), 94 if portrait else 88,
+                       fill=title_fill, outline=title_outline, max_rows=2)
 
-    # 2) Middle paired pixel props + bidirectional comparison arrow + cream bordered label plaques
+    # 2) Middle paired pixel props + bidirectional pixel arrow + dark pixel signboard plaques
     mid_y = int(height * (0.52 if portrait else 0.50))
     spread = int(width * (0.25 if portrait else 0.22))
     prop_sz = int(min(width, height) * (0.27 if portrait else 0.26))
@@ -358,7 +434,6 @@ def cover_image(px, path, size, title, sprites, character, colors, *, body='', r
     px.put(canvas, left_sprite.resize((prop_sz, prop_sz), Image.Resampling.NEAREST), width // 2 - spread, mid_y)
     px.put(canvas, right_sprite.resize((prop_sz, prop_sz), Image.Resampling.NEAREST), width // 2 + spread, mid_y)
 
-    # Crisp pixel-style bidirectional arrow ↔ between left and right prop clusters
     ay = mid_y + int(prop_sz * 0.18)
     ax = width // 2
     aw = int(width * 0.048)
@@ -369,9 +444,8 @@ def cover_image(px, path, size, title, sprites, character, colors, *, body='', r
         (ax + aw - 22, ay + ah + 8), (ax + aw - 22, ay + ah // 2),
         (ax - aw + 22, ay + ah // 2), (ax - aw + 22, ay + ah + 8),
     ]
-    draw.polygon(arrow_pts, fill=(132, 186, 255, 255), outline=(36, 32, 28, 255))
+    draw.polygon(arrow_pts, fill=arrow_fill, outline=arrow_outline)
 
-    # Cream rounded pixel-bordered label plaques underneath each prop
     lbl_l, lbl_r = _extract_cover_pair_labels(body, f'{reference_title} {title}')
     plaque_y = mid_y + prop_sz // 2 + (54 if portrait else 44)
     plaque_w = int(width * (0.37 if portrait else 0.30))
@@ -379,15 +453,16 @@ def cover_image(px, path, size, title, sprites, character, colors, *, body='', r
     plaque_font = px.font(34 if portrait else 32)
     for pcx, lbl in ((width // 2 - spread, lbl_l), (width // 2 + spread, lbl_r)):
         box = (pcx - plaque_w // 2, plaque_y - plaque_h // 2, pcx + plaque_w // 2, plaque_y + plaque_h // 2)
-        draw.rounded_rectangle((box[0] + 5, box[1] + 5, box[2] + 5, box[3] + 5), radius=14, fill=(176, 158, 132, 145))
-        draw.rounded_rectangle(box, radius=14, fill=(254, 244, 214, 255), outline=(44, 38, 34, 255), width=4)
-        draw.text((pcx, plaque_y), display_text(lbl)[:9], font=plaque_font, fill=(34, 30, 26, 255), anchor='mm')
+        draw.rectangle((box[0] + 6, box[1] + 6, box[2] + 6, box[3] + 6), fill=(10, 10, 16, 180))
+        draw.rectangle(box, fill=plaque_fill, outline=plaque_border, width=4)
+        draw.text((pcx, plaque_y), display_text(lbl)[:9], font=plaque_font, fill=plaque_text, anchor='mm')
 
     # 3) Optional bottom subtitle ONLY when title explicitly uses a two-part `｜` split
     if len(manual_parts) >= 2:
         bot_y = int(height * (0.87 if portrait else 0.875))
-        _sticker_text_block(px, canvas, manual_parts[1][:20], width // 2, bot_y,
-                            int(width * 0.78), 64 if portrait else 56, max_rows=2)
+        _pixel_title_block(px, canvas, manual_parts[1][:20], width // 2, bot_y,
+                           int(width * 0.78), 62 if portrait else 54,
+                           fill=(255, 248, 232), outline=title_outline, max_rows=2)
 
     canvas.convert('RGB').save(path, 'PNG')
 
@@ -403,9 +478,9 @@ def render_covers(px, directory, title, body, *, palette=0, variant='arcade', re
     accent = PALETTES[palette % len(PALETTES)][3]
     character, _ = variant_characters(px, variant, accent)
     cover_image(px, directory / 'cover-portrait.png', PORTRAIT_COVER, title, sprites, character, colors,
-                body=body, reference_title=reference_title)
+                body=body, reference_title=reference_title, variant=variant)
     cover_image(px, directory / 'cover-landscape.png', LANDSCAPE_COVER, title, sprites, character, colors,
-                body=body, reference_title=reference_title)
+                body=body, reference_title=reference_title, variant=variant)
 
 
 def find_transcribe_script(skill_dir: Path) -> Path | None:

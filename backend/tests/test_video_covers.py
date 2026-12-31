@@ -483,3 +483,143 @@ def test_cover_persistent_connect_timeout_surfaces_proxy_actionable_hint(tmp_pat
     assert attempts == ['http://127.0.0.1:1082', None, 'http://127.0.0.1:1082', None]
     msg = str(exc_info.value)
     assert 'ConnectTimeout' in msg and '轮换链路' in msg and '重试生成高清封面' in msg
+
+
+def test_every_video_style_generates_distinct_authentic_cover_prompt_without_grid_leakage():
+    from scripts import video_schemes
+
+    seen_prompts: dict[tuple[str, str], str] = {}
+    for scheme, variants in video_schemes.STYLES.items():
+        for variant in variants:
+            key = (scheme, variant)
+            assert key in video_covers.VIDEO_STYLE_COVER_SPECS, f'Missing VIDEO_STYLE_COVER_SPECS for {key}'
+            assert key in video_covers.VIDEO_STYLE_COVER_ART_DIRECTION, f'Missing VIDEO_STYLE_COVER_ART_DIRECTION for {key}'
+            prompt = video_covers.cover_prompt(
+                '竖向 3:4',
+                '居民养老险能提前交2027吗',
+                '先核对当地经办口径与缴费年度，别在页面里盲目勾选。',
+                media_type='video',
+                ratio_key='portrait',
+                reference_title='居民养老险能提前交2027吗',
+                scheme=scheme,
+                variant=variant,
+            )
+            compact = video_covers.safe_compact_cover_prompt(
+                '竖向 3:4',
+                '居民养老险能提前交2027吗',
+                media_type='video',
+                ratio_key='portrait',
+                scheme=scheme,
+                variant=variant,
+            )
+            seen_prompts[key] = prompt
+            assert '居民养老险能提前交2027吗' in prompt
+            assert '居民养老险能提前交2027吗' in compact
+            if key == ('lanshu', 'notebook'):
+                assert '方格' in prompt and '手帐' in prompt
+                assert '方格' in compact and '手帐' in compact
+            else:
+                for forbidden in ('方格笔记纸', '方格纸', '粗白贴纸外描边', '米黄底黑框圆角标签牌'):
+                    assert forbidden not in prompt, f'Leaked "{forbidden}" into {key} cover_prompt'
+                    assert forbidden not in compact, f'Leaked "{forbidden}" into {key} safe_compact_cover_prompt'
+
+    # Pixel styles must genuinely enforce 16-bit pixel art and stay distinct across variants
+    for variant, marker in (('arcade', '红果夜城'), ('console', '科技终端'), ('quest', '冒险图鉴')):
+        p = seen_prompts[('pixel', variant)]
+        assert '16-bit' in p and '像素' in p and marker in p
+    assert len({seen_prompts[('pixel', v)] for v in ('arcade', 'console', 'quest')}) == 3
+
+    # Distinct visual media for flat/vector, markmap/mindmap, lanshu/chalkboard, lanshu/comic, framevideo/presenter
+    assert '#F0C25C' in seen_prompts[('flat', 'vector')] and '无描边' in seen_prompts[('flat', 'vector')]
+    assert '思维导图' in seen_prompts[('markmap', 'mindmap')] and '分支' in seen_prompts[('markmap', 'mindmap')]
+    assert '黑板' in seen_prompts[('lanshu', 'chalkboard')] and '粉笔' in seen_prompts[('lanshu', 'chalkboard')]
+    assert '波普漫画' in seen_prompts[('lanshu', 'comic')] and '网点' in seen_prompts[('lanshu', 'comic')]
+    assert '演播室' in seen_prompts[('framevideo', 'presenter')]
+
+    # Distinct visual groups must produce distinct prompts (excluding presenter/agent alias)
+    non_alias = {k: v for k, v in seen_prompts.items() if k != ('framevideo', 'agent')}
+    assert len(set(non_alias.values())) == len(non_alias)
+
+
+def test_pixel_fallback_local_covers_render_dark_pixel_stage_not_white_notebook(tmp_path):
+    from pathlib import Path
+    from scripts import pixel_video
+
+    root = Path(__file__).resolve().parents[2]
+    px = pixel_video.load_engine(root, aspect_ratio='16:9')
+    for variant in ('arcade', 'console', 'quest'):
+        out_dir = tmp_path / f'px-{variant}'
+        out_dir.mkdir()
+        pixel_video.render_covers(
+            px, out_dir, '居民养老险能提前交2027吗', '核对参保年度与官方缴费渠道。',
+            variant=variant, reference_title='居民养老险能提前交2027吗',
+        )
+        with Image.open(out_dir / 'cover-portrait.png') as im:
+            assert im.size == (900, 1200)
+            r, g, b = im.getpixel((40, 40))
+            assert (r + g + b) / 3 < 90, f'Expected dark pixel backdrop for {variant}, got RGB=({r},{g},{b})'
+
+
+def test_cover_regenerate_and_calibration_style_switch_pass_selected_style(env, monkeypatch):
+    app, admin, ip, _ = env
+    monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
+    monkeypatch.setattr(pixel_media, 'jaycen_pixel_ready', lambda: True)
+    monkeypatch.setattr(pixel_media, 'lanshu_runtime_ready', lambda: True)
+    monkeypatch.setattr(pixel_media, 'flat_runtime_ready', lambda: True)
+    assert admin.put('/api/settings', json={
+        'pixel_media': {'enabled': True},
+        'minimax_tts': {'enabled': True, 'base_url': 'https://tts.example', 'api_key': 'tts-key', 'model': 'speech-02-hd'},
+        'image_generation': {'enabled': True, 'base_url': 'https://images.example/v1', 'model': 'img-v1', 'api_key': 'img-key'},
+    }).is_success
+    draft = short_draft(admin, ip)
+
+    seen_cover_calls: list[tuple[str, str, str]] = []
+
+    def handle_cover(request):
+        req_json = json.loads(request.content)
+        seen_cover_calls.append((req_json['size'], req_json['prompt'], ''))
+        return _png_response(req_json['size'])
+
+    orig_gen = video_covers.generate
+    monkeypatch.setattr(
+        video_covers,
+        'generate',
+        lambda *args, **kwargs: orig_gen(*args, **kwargs, transport=httpx.MockTransport(handle_cover)),
+    )
+    monkeypatch.setattr(pixel_media, 'generate', lambda work, payload, stage, **kw: (work / 'video.mp4').write_bytes(b'video-mp4'))
+
+    # 1. Generate pixel/arcade video + portrait cover -> prompt must be 16-bit pixel arcade (not white grid paper)
+    j1 = admin.post('/api/assets/pixel', data={
+        'draft_id': draft['id'],
+        'version': str(draft['version']),
+        'voice': 'male',
+        'scheme': 'pixel',
+        'variant': 'arcade',
+        'cover_ratios': 'portrait',
+    }).raise_for_status().json()
+    assert pixel_media.run_once(app)
+    assert len(seen_cover_calls) == 1
+    assert '16-bit' in seen_cover_calls[0][1] and '红果夜城' in seen_cover_calls[0][1]
+    assert '方格笔记纸' not in seen_cover_calls[0][1]
+
+    # 2. Regenerate covers on ready job -> must re-invoke image API in same pixel/arcade style without re-rendering video
+    regen = admin.post(f"/api/assets/pixel/{j1['id']}/covers")
+    assert regen.status_code == 202, regen.text
+    assert pixel_media.run_once(app)
+    assert len(seen_cover_calls) == 2
+    assert '16-bit' in seen_cover_calls[1][1] and '红果夜城' in seen_cover_calls[1][1]
+
+    # 3. Calibrate while switching style from pixel/arcade -> flat/vector even with keep_covers=True -> must NOT reuse old pixel covers!
+    cal = admin.post(f"/api/assets/pixel/{j1['id']}/calibrate", json={
+        'feedback': '切换为平涂矢量质感风格重新出片',
+        'scheme': 'flat',
+        'variant': 'vector',
+        'keep_audio': False,
+        'keep_covers': True,
+    })
+    assert cal.status_code == 202, cal.text
+    assert cal.json()['reused_covers'] is False
+    assert pixel_media.run_once(app)
+    assert len(seen_cover_calls) == 3
+    assert '平涂矢量' in seen_cover_calls[2][1] and '#F0C25C' in seen_cover_calls[2][1]
+    assert '红果夜城' not in seen_cover_calls[2][1]

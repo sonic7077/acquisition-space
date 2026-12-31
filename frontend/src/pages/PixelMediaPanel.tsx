@@ -111,6 +111,7 @@ type PixelJob = {
   };
   cancel_requested?: boolean;
   created_at?: string;
+  updated_at?: string;
   version_index?: number;
   calibration_of?: string;
   calibration_round?: number;
@@ -1647,6 +1648,11 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             </label>
           ))}
         </div>
+        {coverRatios.length > 0 && (
+          <p className="muted pixel-scheme-note" style={{ marginTop: 6, marginBottom: 0 }}>
+            封面视觉将严格按当前所选视频风格（{variant.name}）同步生成。
+          </p>
+        )}
       </fieldset>
       {isFramevideo && <p id="pixel-framevideo-notice" className="muted">
         提交后，当前稿件将由所选音频服务合成配音并驱动数字人生成视频，可能消耗数字人时长额度。
@@ -1975,7 +1981,10 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             <legend>选择发布封面（可多选，也可不选）</legend>
             <div className="pixel-cover-options">
               {generatedCovers.map(option => <label key={option}>
-                <img src={`/api/assets/pixel/${activePreview.id}/${option}`} alt={coverLabels[option]} />
+                <img
+                  src={`/api/assets/pixel/${activePreview.id}/${option}${activePreview.updated_at || activePreview.created_at ? `?v=${encodeURIComponent(activePreview.updated_at || activePreview.created_at || "")}` : ""}`}
+                  alt={coverLabels[option]}
+                />
                 <span>
                   <input type="checkbox" aria-label={coverLabels[option]}
                     checked={(activePreview.status === "attached" ? attachedCovers : effectiveCovers).includes(option)}
@@ -2014,9 +2023,11 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                 {(activePreview.calibration_round ?? 0) > 0 ? "继续视频校准" : "视频校准"}
               </button>
             )}
-            {coverFailed && config?.image_cover_enabled && activePreview.id === job?.id && <button type="button" disabled={busy} onClick={generateCovers}>
-              重试生成高清封面
-            </button>}
+            {config?.image_cover_enabled && activePreview.id === job?.id && activePreview.status === "ready" && !needsAutoCover && generatedCovers.length > 0 && (
+              <button type="button" disabled={busy} onClick={generateCovers}>
+                {coverFailed ? "重试生成高清封面" : "重新生成封面"}
+              </button>
+            )}
             {activePreview.status === "ready" && !needsAutoCover && (
               <button type="button" className="primary" disabled={busy}
                 onClick={() => attach(coverFailed ? [] : undefined)}>

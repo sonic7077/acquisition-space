@@ -70,6 +70,8 @@ class AiCoverGenerateInput(BaseModel):
     ratios: list[CoverRatioLiteral] = Field(default=['portrait', 'landscape'], min_length=1, max_length=4)
     cover_title: str = Field(default='', max_length=120)
     media_type: Literal['video', 'wechat', 'tietu', 'moments'] | None = None
+    scheme: str = Field(default='', max_length=40)
+    variant: str = Field(default='', max_length=50)
 
 
 class AiCoverAttachInput(BaseModel):
@@ -949,11 +951,15 @@ def register(app, get_db, current, audit):
             or str(draft.payload.get('cover') or '').strip()
             or '精彩内容'
         )
-        video_scheme, video_variant = (
-            _latest_video_scheme_for_draft(db, draft_id, data.version)
-            if media_type == 'video'
-            else ('', '')
-        )
+        if media_type == 'video':
+            req_scheme = (data.scheme or '').strip().lower()
+            req_variant = (data.variant or '').strip().lower()
+            if req_scheme or req_variant:
+                video_scheme, video_variant = req_scheme, req_variant
+            else:
+                video_scheme, video_variant = _latest_video_scheme_for_draft(db, draft_id, data.version)
+        else:
+            video_scheme, video_variant = '', ''
         body = str(draft.payload.get('body') or '')
         if not body.strip():
             raise HTTPException(422, '当前稿件正文为空，无法根据文案生成封面')
