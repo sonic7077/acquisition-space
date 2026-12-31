@@ -325,3 +325,28 @@ def test_truncated_plan_corrects_only_once(monkeypatch):
     with pytest.raises(director.TruncatedPlan):
         director._request_validated_plan(None, validate=dict, system_prompt="test", max_tokens=12000)
     assert attempts == [12000, 16000]
+
+
+def test_vector_normalization_and_bounded_patch(monkeypatch):
+    import json
+    from backend.app import video_director as vd
+    from scripts.flat_runtime import normalize_layer
+    assert normalize_layer(["ink","m1 2 h50 v3.5 l-5 0 z"])[1] == "M1 2 L51 2 L51 5.5 L46 5.5 Z"
+    for path in ("M0 0 L1000 0", "M0 0 l-1 0", "M0 0Z", "M0 0 L1 2<script>", "M0 0"+"L2 3"*130):
+        with pytest.raises(ValueError):
+            normalize_layer(["ink",path])
+    obj = dict(label="信封", layers=[["ink","M0 0H10V10Z"],["sky","M0 0L999 0"]])
+    plan = dict(acts=[dict(stage="object_scene", props=dict(items=[
+        obj,dict(layers=[["gold","M0 0L1 2Z"]]*2)]))])
+    calls = []
+    def mock(_, **kw):
+        calls.append(kw)
+        if len(calls)==1:
+            return json.dumps(plan)
+        problem, = json.loads(kw["user_payload"])
+        assert problem["id"] == "第1幕第1物件第2层"
+        return json.dumps({problem["id"]:["sky","M0 0L99 0Z"]})
+    monkeypatch.setattr(vd, "_call_director_llm", mock)
+    result = vd._request_validated_plan(None, validate=lambda x:x, system_prompt="", repair_layers=True)
+    assert len(calls)==2
+    assert result["acts"][0]["props"]["items"][0]["layers"][1][1]=="M0 0 L99 0 Z"
