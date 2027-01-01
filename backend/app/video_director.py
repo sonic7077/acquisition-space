@@ -755,11 +755,28 @@ def direct_storyboard(
     generic_title: str = '',
     calibration_context: dict[str, Any] | None = None,
     audio_duration: float | None = None,
+    requester: str | None = None,
+    draft_id: str | None = None,
 ) -> dict[str, Any]:
     """Use only the supplied script and speech timeline to direct the selected renderer."""
     is_pixel = scheme == 'pixel'
     if not llm_director_ready(app):
         raise ValueError('AI 导演尚未配置文字模型')
+
+    from .video_learning import count_reused_in_storyboard, recall_storyboard_lessons
+    from scripts.content_objects import validate_and_sync_beat_objects
+
+    direction_rules = _flat_direction_rules(body, captions, calibration_context)
+    session_factory = getattr(getattr(app, 'state', None), 'Session', None)
+    examples: list[dict[str, Any]] = []
+    if session_factory is not None and requester and draft_id:
+        try:
+            with session_factory() as db:
+                examples = recall_storyboard_lessons(db, requester, draft_id, scheme, direction_rules)
+        except Exception:
+            examples = []
+    learned_tracks = [tr for ex in examples for tr in ex.get('tracks', [])][:6]
+    learned_components = [comp for ex in examples for comp in ex.get('components', [])][:4]
 
     parsed_directives = render_options(prompt)
     directive_rules = []
@@ -894,6 +911,13 @@ def direct_storyboard(
         '   - chalk: 逻辑推导流/三联小窗（flow: ["要点1","要点2","要点3"]）\n'
         '   - journey: 闯关路径/时间线里程碑（landmarks: ["节点1","节点2","节点3"], level_up: true）\n'
         '   - dialogue: 双人对话，立场与原文一致（dialogue: [{speaker:"client",text},{speaker:"host",text}]）\n'
+        '   - object_scene: 【按文案现场绘制专属物件与机制演示 — 杜绝固化 Demo 模板】\n'
+        '     objects: [{label(<=10字短标签), anchor(本镜口播中按顺序逐字摘取的原文锚点), motion("rise"|"slide"|"swing"|"pulse"), '
+        'layers:[[颜色名, 0至100边界内仅含M/L/H/V/Q/C/Z的闭合或线段路径], ...（2-12层）], '
+        'parts?:[{layers:[从1起图层序号], pivot:[x,y], track:[[0,0,0,0], [ms,dx,dy,角度], ...]}], track?:[[0,0,0,0], [ms,dx,dy,角度], ...](首帧必为[0,0,0,0], ms<=4000), link_to?:本镜另一物件序号(从1起)}]，'
+        '每镜 2–3 个物件；颜色名仅用 ink/teal/gold/coral/white/sky。'
+        '超过 24 秒的完整文稿至少安排 1–2 镜 object_scene，直接把文稿里最具体的实物、场景或机制画出来，绝不套用与文案无关的固定图标！'
+        '若 component_library / motion_library 含历史高分复用组件且语义契合，可直接复用其结构或动作轨迹。\n'
         '   - summary: 结尾金句与收获卡片（takeaways: ["要点1","要点2","要点3"]）\n'
         '4. 每拍的 `keywords` 必须是该拍口播 `text` 中原样出现过的 1–3 个核心词（用于精准逐字高亮与动效触发）。\n'
         '5. `headline` 控制在 6–12 字，直击痛点/结论；`subline` 8–18 字；`stamp` 2–4 字短印章（取自当前段落的主题）。\n'
@@ -920,8 +944,12 @@ def direct_storyboard(
         'target_beats': target_beats,
         'style_brief': style_context,
         'owner_persona': owner_persona,
-        'user_director_prompt': prompt or '无额外要求，按最契合口播内容的方式设计高信息密度视觉分镜，严禁退化成静态 PPT。',
+        'user_director_prompt': prompt or '无额外要求，按最契合口播内容的方式设计高信息密度视觉分镜，优先用 object_scene 现场绘制本篇专属物件，严禁套用固化 Demo 模板或静态 PPT。',
         'parsed_directives': parsed_directives,
+        'direction_rules': direction_rules,
+        'learned_layouts': [{'tags': ex['tags'], 'layouts': ex['layouts']} for ex in examples],
+        'motion_library': learned_tracks,
+        'component_library': learned_components,
         'total_duration': total_dur_sec,
         'body': body,
         'captions': caption_rows,
@@ -977,12 +1005,29 @@ def direct_storyboard(
                     _check_spoken_metric(row, speech, 'value_text')
             elif b_ly == 'number':
                 _check_spoken_metric(b.get('metric'), speech, 'display')
+            elif b_ly == 'object_scene':
+                b['objects'] = validate_and_sync_beat_objects(
+                    b.get('objects'), matching, b['start'], b['end'], min_items=2, max_items=3,
+                )
+
+        if (
+            total_dur_sec > 24.0
+            and str(body or '').strip()
+            and not parsed_directives.get('segment_layouts')
+            and not any(str(b.get('layout') or '').strip().lower() == 'object_scene' for b in parsed['beats'])
+        ):
+            raise ValueError('完整文稿请至少安排 1 镜 object_scene 按本段口播现场绘制专属物件，不能全片仅用固定文字版式')
 
         parsed['source'] = 'ai_refined_storyboard' if quality == 'refined' else 'ai_storyboard'
         enriched = enrich_storyboard(parsed, title, body, captions, duration=total_dur_sec, prompt=prompt,
                                      pixel_v5=is_pixel, preserve_direction=True)
         enriched['brief'] = brief
         enriched['source'] = parsed['source']
+        enriched['direction_rules'] = direction_rules
+        enriched['learning_stats'] = {
+            'references': len(examples),
+            'reused': count_reused_in_storyboard(enriched, learned_tracks, learned_components),
+        }
         if is_pixel:
             from scripts.jaycen_bridge import preflight_pixel_storyboard
             enriched = preflight_pixel_storyboard(
@@ -1064,7 +1109,7 @@ def author_lanshu_beats_js(
             'subline': b.get('subline'),
             'keywords': b.get('keywords'),
             'stamp': b.get('stamp'),
-            **{k: b[k] for k in ('compare', 'bars', 'metric', 'formula', 'steps', 'receipt', 'callout', 'flow', 'dialogue', 'takeaways') if k in b},
+            **{k: b[k] for k in ('compare', 'bars', 'metric', 'formula', 'steps', 'receipt', 'callout', 'flow', 'dialogue', 'takeaways', 'objects') if k in b},
         }
         for b in (storyboard.get('beats') or [])
     ]

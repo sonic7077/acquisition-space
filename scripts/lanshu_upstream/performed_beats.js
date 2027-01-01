@@ -116,6 +116,111 @@
     return s;
   }
 
+  function objectPalette(th) {
+    return {
+      ink: th.ink,
+      white: th.dark ? "#f5eedc" : "#fffcf4",
+      teal: th.accent2 || "#2a8c82",
+      gold: "#e5a934",
+      coral: th.warn || th.accent || "#d95b43",
+      sky: "#5fa8dc",
+    };
+  }
+
+  function interpTrack(track, elapsedMs) {
+    if (!Array.isArray(track) || !track.length) return [0, 0, 0];
+    const tMs = Math.max(0, Number(elapsedMs) || 0);
+    if (tMs <= track[0][0]) return [track[0][1] || 0, track[0][2] || 0, track[0][3] || 0];
+    for (let i = 0; i < track.length - 1; i++) {
+      const a = track[i], b = track[i + 1];
+      if (tMs <= b[0]) {
+        const span = Math.max(1, b[0] - a[0]);
+        let u = (tMs - a[0]) / span;
+        u = u * u * (3 - 2 * u);
+        return [
+          a[1] + (b[1] - a[1]) * u,
+          a[2] + (b[2] - a[2]) * u,
+          a[3] + (b[3] - a[3]) * u,
+        ];
+      }
+    }
+    const last = track[track.length - 1];
+    return [last[1] || 0, last[2] || 0, last[3] || 0];
+  }
+
+  function buildDrawnObjectSvg(obj, th, size) {
+    const pal = objectPalette(th);
+    const svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", "0 0 100 100");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.style.display = "block";
+    svg.style.overflow = "visible";
+
+    const rootG = svgEl(svg, "g", {});
+    const layers = Array.isArray(obj.layers) ? obj.layers : [];
+    const parts = Array.isArray(obj.parts) ? obj.parts : [];
+    const layerToPart = new Map();
+    const partGroups = [];
+
+    for (let p = 0; p < parts.length; p++) {
+      const part = parts[p];
+      if (!part || !Array.isArray(part.layers)) continue;
+      const g = svgEl(rootG, "g", {});
+      const entry = {
+        g,
+        pivot: Array.isArray(part.pivot) ? part.pivot : [50, 50],
+        track: Array.isArray(part.track) ? part.track : null,
+      };
+      partGroups.push(entry);
+      for (const lId of part.layers) layerToPart.set(Number(lId), g);
+    }
+
+    layers.forEach((layer, idx) => {
+      if (!Array.isArray(layer) || layer.length !== 2) return;
+      const [tok, dStr] = layer;
+      const col = pal[String(tok)] || th.accent;
+      const targetG = layerToPart.get(idx + 1) || rootG;
+      const isClosed = /Z\s*$/i.test(String(dStr).trim());
+      const openStroke = (!th.dark && String(tok) === "white") ? (th.muted || th.ink) : col;
+      svgEl(targetG, "path", {
+        d: String(dStr),
+        fill: th.chalk ? "none" : (isClosed ? col : "none"),
+        stroke: th.chalk ? col : (th.comic ? "#151622" : (isClosed ? th.ink : openStroke)),
+        "stroke-width": th.chalk ? "3.2" : (th.comic ? "2.6" : (isClosed ? "1.6" : "4.2")),
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+        "fill-opacity": th.dark && isClosed ? "0.92" : "1",
+      });
+    });
+
+    return {
+      svg,
+      update(localSec) {
+        const ms = Math.max(0, localSec * 1000);
+        if (partGroups.length) {
+          for (const pg of partGroups) {
+            if (!pg.track) continue;
+            const [dx, dy, ang] = interpTrack(pg.track, ms);
+            pg.g.setAttribute(
+              "transform",
+              `translate(${dx.toFixed(2)} ${dy.toFixed(2)}) rotate(${ang.toFixed(2)} ${pg.pivot[0]} ${pg.pivot[1]})`
+            );
+          }
+        } else if (Array.isArray(obj.track)) {
+          const [dx, dy, ang] = interpTrack(obj.track, ms);
+          rootG.setAttribute("transform", `translate(${dx.toFixed(2)} ${dy.toFixed(2)}) rotate(${ang.toFixed(2)} 50 50)`);
+        } else if (obj.motion === "swing") {
+          const ang = (3.4 * Math.sin(localSec * 3.2)).toFixed(2);
+          rootG.setAttribute("transform", `rotate(${ang} 50 50)`);
+        } else if (obj.motion === "pulse") {
+          const sc = (1 + 0.04 * Math.sin(localSec * 3.6)).toFixed(3);
+          rootG.setAttribute("transform", `translate(50 50) scale(${sc}) translate(-50 -50)`);
+        }
+      },
+    };
+  }
+
   function beatForLine(line, story) {
     const beats = window.ACQUISITION_BEATS || [];
     let best = line.visual || {};
@@ -721,6 +826,80 @@
         }
       });
 
+    } else if (data.layout === "object_scene" && Array.isArray(data.objects) && data.objects.length) {
+      const objs = data.objects.slice(0, 4);
+      const stageRow = el("div", body, {
+        display: "flex", alignItems: "stretch", justifyContent: "center",
+        gap: (tiny ? 8 : 16) + "px", width: "100%", flex: "1",
+      });
+      const svgSize = tiny ? 96 : compact ? 132 : (objs.length <= 2 ? 210 : 188);
+      const beatBase = Number.isFinite(data.start) ? Number(data.start) : line.start;
+      const lineDur = Math.max(0.4, line.end - line.start);
+      const rendered = objs.map((obj, idx) => {
+        const rawAt = beatBase + Math.max(0, Number(obj.at ?? idx * 0.45));
+        const atSec = rawAt < line.start
+          ? line.start + idx * 0.04
+          : (rawAt <= line.end - 0.18
+            ? rawAt
+            : line.start + Math.min(idx * 0.22, lineDur * 0.45));
+        const motionBase = rawAt < line.start ? rawAt : atSec;
+        const card = el("div", stageRow, {
+          flex: "1", minWidth: "0",
+          display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
+          gap: (tiny ? 6 : 10) + "px",
+          padding: (tiny ? 8 : compact ? 12 : 16) + "px",
+          borderRadius: th.comic ? "4px" : "14px",
+          background: th.cardBg,
+          border: `${th.comic ? "3px" : "1.5px"} solid ${th.border}`,
+          opacity: "0",
+          transform: obj.motion === "slide" ? "translateX(-18px)" : "translateY(16px)",
+        });
+        const art = buildDrawnObjectSvg(obj, th, svgSize);
+        card.appendChild(art.svg);
+        const lbl = el("div", card, {
+          fontSize: (tiny ? 15 : compact ? 19 : 23) + "px",
+          fontFamily: crispSans, fontWeight: "700",
+          color: th.ink, textAlign: "center", lineHeight: "1.28",
+          padding: "3px 10px", borderRadius: "999px",
+          background: th.dark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.05)",
+        }, String(obj.label || ""));
+        const nextObj = objs[idx + 1];
+        const linkGlyph = (typeof obj.link_to === "number" && obj.link_to === idx + 2 && idx < objs.length - 1)
+          ? "→"
+          : (nextObj && typeof nextObj.link_to === "number" && nextObj.link_to === idx + 1 ? "←" : "");
+        const linkArrow = linkGlyph
+          ? el("div", stageRow, {
+            alignSelf: "center", fontSize: (tiny ? 20 : 30) + "px",
+            fontWeight: "900", color: th.accent, opacity: "0", flexShrink: "0",
+          }, linkGlyph)
+          : null;
+        return { card, lbl, art, atSec, motionBase, motion: obj.motion || "rise", linkArrow };
+      });
+      updaters.push((t) => {
+        let activeIdx = 0;
+        for (let i = 0; i < rendered.length; i++) {
+          if (t >= rendered[i].atSec) activeIdx = i;
+        }
+        for (let i = 0; i < rendered.length; i++) {
+          const r = rendered[i];
+          const localSec = Math.max(0, t - r.motionBase);
+          const u = ease((t - r.atSec) / 0.30);
+          r.card.style.opacity = String(u);
+          if (r.motion === "slide") {
+            r.card.style.transform = `translateX(${((1 - u) * -18).toFixed(1)}px)`;
+          } else {
+            r.card.style.transform = `translateY(${((1 - u) * 16).toFixed(1)}px)`;
+          }
+          r.card.style.borderColor = i === activeIdx ? th.accent : th.border;
+          r.lbl.style.color = i === activeIdx ? th.accent : th.ink;
+          if (u > 0.01) r.art.update(localSec);
+          if (r.linkArrow) {
+            const nxtAt = rendered[i + 1] ? rendered[i + 1].atSec : r.atSec + 0.25;
+            r.linkArrow.style.opacity = String(ease((t - Math.max(r.atSec, nxtAt) - 0.06) / 0.25));
+          }
+        }
+      });
+
     } else if (data.layout === "dialogue") {
       const dlg = data.dialogue || [
         { speaker: "client", text: data.headline },
@@ -950,6 +1129,61 @@
       big.mesh.position.set(0, 3.05, 0.25);
       holder.add(big.mesh);
       animMeshes.push({ mesh: ring, kind: "spin", idx: 0 });
+    } else if (data.layout === "object_scene" && Array.isArray(data.objects) && data.objects.length) {
+      const objs = data.objects.slice(0, 3);
+      const pal = objectPalette(THEMES["v6-cinematic"]);
+      const spanX = objs.length <= 2 ? 3.2 : 2.8;
+      objs.forEach((obj, idx) => {
+        const cvs = document.createElement("canvas");
+        cvs.width = 256;
+        cvs.height = 256;
+        const ctx = cvs.getContext("2d");
+        if (ctx) {
+          ctx.fillStyle = "rgba(18, 28, 44, 0.92)";
+          ctx.strokeStyle = "#f2c15a";
+          ctx.lineWidth = 6;
+          ctx.fillRect(8, 8, 240, 240);
+          ctx.strokeRect(8, 8, 240, 240);
+          ctx.save();
+          ctx.translate(28, 28);
+          ctx.scale(2.0, 2.0);
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          const layers = Array.isArray(obj.layers) ? obj.layers : [];
+          for (const layer of layers) {
+            if (!Array.isArray(layer) || layer.length !== 2) continue;
+            const [tok, dStr] = layer;
+            const col = pal[String(tok)] || "#7ec2eb";
+            try {
+              const p2d = new Path2D(String(dStr));
+              if (/Z\s*$/i.test(String(dStr).trim())) {
+                ctx.fillStyle = col;
+                ctx.fill(p2d);
+                ctx.strokeStyle = "#0e1622";
+                ctx.lineWidth = 1.8;
+                ctx.stroke(p2d);
+              } else {
+                ctx.strokeStyle = col;
+                ctx.lineWidth = 4.0;
+                ctx.stroke(p2d);
+              }
+            } catch { /* ignore malformed path */ }
+          }
+          ctx.restore();
+        }
+        const tex = new THREE.CanvasTexture(cvs);
+        const cardMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.35, metalness: 0.15 });
+        const cardMesh = new THREE.Mesh(new THREE.BoxGeometry(2.1, 2.1, 0.18), cardMat);
+        const x = (idx - (objs.length - 1) / 2) * spanX;
+        cardMesh.position.set(x, 3.2, 0);
+        holder.add(cardMesh);
+        animMeshes.push({ mesh: cardMesh, kind: "float", idx });
+        const lblPl = api.text(String(obj.label || "").slice(0, 10), 2.5, 0.62, {
+          font: '700 42px "Noto Sans SC"', tint: "#ffd66b",
+        });
+        lblPl.mesh.position.set(x, 1.82, 0.14);
+        holder.add(lblPl.mesh);
+      });
     } else if (data.layout === "steps" || data.layout === "journey") {
       const count = 3;
       for (let idx = 0; idx < count; idx++) {
@@ -1038,6 +1272,7 @@
       borderBottom: "2px solid rgba(43,36,29,0.18)", paddingBottom: "4px",
     }, (data.stamp ? `【${data.stamp}】` : "") + data.headline + (index === 0 ? sitcomHostTag : ""));
 
+    const sitcomArts = [];
     if (data.layout === "bars" && data.bars?.length) {
       for (const r of data.bars.slice(0, 3)) {
         const row = el("div", board, { display: "flex", alignItems: "center", gap: "10px", fontSize: "19px" });
@@ -1052,6 +1287,19 @@
     } else if (data.layout === "compare" && data.compare) {
       el("div", board, { fontSize: "20px", color: "#9e3325" }, `✗ ${data.compare.left_body}`);
       el("div", board, { fontSize: "21px", fontWeight: "800", color: "#216e47" }, `✓ ${data.compare.right_body}`);
+    } else if (data.layout === "object_scene" && Array.isArray(data.objects) && data.objects.length) {
+      const sitcomTh = THEMES["v1-editorial"];
+      const beatBase = Number.isFinite(data.start) ? Number(data.start) : line.start;
+      const row = el("div", board, {
+        display: "flex", alignItems: "center", justifyContent: "space-around", gap: "8px", paddingTop: "4px",
+      });
+      data.objects.slice(0, 3).forEach((obj, idx) => {
+        const col = el("div", row, { display: "flex", flexDirection: "column", alignItems: "center", gap: "4px" });
+        const art = buildDrawnObjectSvg(obj, sitcomTh, 68);
+        col.appendChild(art.svg);
+        el("div", col, { fontSize: "15px", fontWeight: "700", color: "#221c16" }, String(obj.label || ""));
+        sitcomArts.push({ art, base: beatBase + Math.max(0, Number(obj.at ?? idx * 0.4)) });
+      });
     } else if (data.layout === "number" && data.metric) {
       el("div", board, { fontSize: "48px", fontWeight: "900", color: "#c23b2b", textAlign: "center" }, data.metric.display || data.cue);
       el("div", board, { fontSize: "20px", color: "#5e5347", textAlign: "center" }, data.metric.caption || data.subline);
@@ -1079,6 +1327,9 @@
           : 0;
         board.style.opacity = vis.toFixed(3);
         board.style.visibility = vis > 0.01 ? "visible" : "hidden";
+        if (vis > 0.01 && sitcomArts.length) {
+          for (const sa of sitcomArts) sa.art.update(Math.max(0, t - sa.base));
+        }
       },
     };
   }

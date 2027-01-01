@@ -3378,6 +3378,8 @@ def direct_video_inputs(app, work, payload, stage):
                         generic_title=payload.get('generic_title') or '',
                         audio_duration=audio_duration,
                         calibration_context=calibration_context,
+                        requester=payload.get('requested_by'),
+                        draft_id=payload.get('draft_id'),
                     )
                     require_directed_storyboard(directed, audio_duration, payload.get('quality'))
                     (work / 'custom_beats.js').unlink(missing_ok=True)
@@ -4234,6 +4236,13 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                                 from .flat_learning import lesson_from_plan
                                 extra_meta['flat_lesson'] = lesson_from_plan(plan_data)
                                 extra_meta['learning_stats'] = plan_data['learning_stats']
+                            elif scheme in ('pixel', 'lanshu') and isinstance(plan_data, dict):
+                                from .video_learning import extract_storyboard_lesson
+                                sb_lesson = extract_storyboard_lesson(plan_data, scheme)
+                                if sb_lesson:
+                                    extra_meta['storyboard_lesson'] = sb_lesson
+                                if isinstance(plan_data.get('learning_stats'), dict):
+                                    extra_meta['learning_stats'] = plan_data['learning_stats']
                             brief = plan_data.get('brief') if isinstance(plan_data, dict) else None
                             keys = ('question', 'point', 'thread')
                             if isinstance(brief, dict) and all(isinstance(brief.get(k), str) and brief[k] for k in keys):

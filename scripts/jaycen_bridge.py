@@ -83,6 +83,7 @@ _LAYOUT_PREFERRED_SKIN: dict[str, dict[str, tuple[str, ...]]] = {
         "journey": ("city", "hongguo_night"),
         "dialogue": ("hongguo_night", "boardroom"),
         "summary": ("hongguo_night", "city"),
+        "object_scene": ("desk", "paper_cream", "interior", "hongguo_night"),
     },
     "quest": {
         "hero": ("night_street",),
@@ -97,6 +98,7 @@ _LAYOUT_PREFERRED_SKIN: dict[str, dict[str, tuple[str, ...]]] = {
         "journey": ("city", "hongguo_night"),
         "dialogue": ("night_street", "boardroom"),
         "summary": ("night_street",),
+        "object_scene": ("paper_cream", "desk", "interior", "hongguo_night"),
     },
     "console": {
         "hero": ("trading", "city"),
@@ -111,6 +113,7 @@ _LAYOUT_PREFERRED_SKIN: dict[str, dict[str, tuple[str, ...]]] = {
         "journey": ("city", "phone"),
         "dialogue": ("boardroom", "city"),
         "summary": ("city", "trading"),
+        "object_scene": ("boardroom", "paper_cool", "desk", "trading"),
     },
 }
 
@@ -128,6 +131,7 @@ _LAYOUT_DEFAULT_ACTION: dict[str, tuple[str, str, str]] = {
     "journey": ("walk_street", "wave", "!"),
     "dialogue": ("dialogue_qa", "wave", "?"),
     "summary": ("seal_policy", "wave", "!"),
+    "object_scene": ("point_chart", "point", "!"),
 }
 
 
@@ -747,6 +751,9 @@ def _split_long_beat_on_captions(
     b_start = float(beat.get("start", 0.0))
     b_end = float(beat.get("end", b_start + 1.0))
     dur = b_end - b_start
+    # Keep content-drawn object_scene beats intact (their objects carry per-word spoken anchors)
+    if beat.get("layout") == "object_scene" and isinstance(beat.get("objects"), list) and beat.get("objects"):
+        return [beat]
     orig_steps = list(beat.get("steps") or []) if beat.get("layout") == "steps" else []
     need_step_split = len(orig_steps) > 3 or (len(orig_steps) >= 2 and dur > max_sec)
     if dur <= max_sec and not need_step_split:
@@ -1052,6 +1059,157 @@ def preflight_pixel_storyboard(
 
 # =====================================================================
 #  3. ARCADE — Hongguo v5 Acting Stage (字落实物 + 表演优先 + 2x 特写)
+def _render_pixel_object_scene(
+    img: Image.Image,
+    d: ImageDraw.ImageDraw,
+    texts: list[tuple],
+    mods,
+    *,
+    variant: str,
+    beat: dict,
+    focus: str,
+    t: float,
+    start: float,
+    end: float,
+    trigger: float,
+    u_in: float,
+    is_light: bool,
+    is_punched: bool,
+    chap_n: int = 1,
+) -> tuple[int, int, int, int] | None:
+    """Render bespoke AI-drawn copy-grounded pixel objects on the 480x270 Jaycen stage."""
+    try:
+        from .content_objects import render_pixel_object_sprite
+    except ImportError:
+        from content_objects import render_pixel_object_sprite  # type: ignore
+
+    HK = mods["HK"]
+    FK = mods["FK"]
+    CH = mods["CH"]
+    MK = mods["MK"]
+
+    objects = [o for o in (beat.get("objects") or []) if isinstance(o, dict)][:4]
+    if not objects:
+        return None
+
+    # Live acting character on left lane reacting when objects arrive
+    if variant == "console":
+        HK.person_react(
+            d, 46, 214, t, seed=0.6, coat=(46, 122, 138), hair=(36, 38, 46),
+            walk=False, kind="broker", t0=trigger, act="point", dur=1.0,
+        )
+        if t >= trigger:
+            HK.react_icon(d, 64, 168, HK.ramp(t, trigger, 1.2), "!")
+        _draw_console_frame(d, 86, 44, 462, 216, border_col="#50e8d0")
+        _push_lines(texts, HK, 274, 55, focus, 340, max_chars=15, max_lines=1, max_size=28, min_size=20, fill=HK.GOLD_L, stroke=1)
+        x_lo, x_hi, top_y = 98, 450, 74
+    elif variant == "quest":
+        _draw_plaque_1080(d, texts, HK, 286, 32, chap_n, focus, u_in, is_light=is_light)
+        HK.person_react(
+            d, 52, 214, t, seed=0.9, coat=(138, 86, 42), hair=(42, 32, 26),
+            walk=False, kind="broker", t0=trigger, act="point", dur=1.0,
+        )
+        if t >= trigger:
+            HK.react_icon(d, 70, 166, HK.ramp(t, trigger, 1.2), "!")
+        x_lo, x_hi, top_y = 104, 456, 66
+    else:
+        _draw_arcade_actor(d, CH, HK, "boss", 54, 216, t, trigger, act="point", react="!")
+        HK.iron_plate(d, 108, 24, 456, 54, fill=(22, 34, 48), edge=HK.GOLD)
+        _push_lines(texts, HK, 282, 39, focus, 330, max_chars=15, max_lines=1, max_size=34, min_size=22, fill=HK.GOLD_L, stroke=2)
+        x_lo, x_hi, top_y = 104, 456, 64
+
+    n_obj = len(objects)
+    avail_w = x_hi - x_lo
+    slot_w = avail_w / max(1, n_obj)
+    sprite_sz = min(84, max(54, int(slot_w * 0.68)))
+    centers: list[tuple[int, int, float]] = []
+
+    active_idx = 0
+    for idx, obj in enumerate(objects):
+        at_rel = float(obj.get("at") if obj.get("at") is not None else idx * 0.45)
+        entry_t = start + max(0.0, at_rel)
+        cx = int(round(x_lo + slot_w * (idx + 0.5)))
+        cy = top_y + sprite_sz // 2 + 12
+        centers.append((cx, cy, entry_t))
+        if t >= entry_t:
+            active_idx = idx
+
+    # Draw directional `link_to` arrows behind sprites once both endpoints have appeared
+    arrow_col = (88, 232, 212) if variant == "console" else ((176, 98, 28) if is_light else HK.GOLD_L)
+    for idx, obj in enumerate(objects):
+        target_1 = obj.get("link_to")
+        if not isinstance(target_1, int) or not (1 <= target_1 <= n_obj) or target_1 == idx + 1:
+            continue
+        x1, y1, t1 = centers[idx]
+        x2, y2, t2 = centers[target_1 - 1]
+        link_start = max(t1, t2) + 0.12
+        u_link = HK.ramp(t, link_start, 0.35)
+        if u_link <= 0.02:
+            continue
+        sign = 1 if x2 > x1 else -1
+        ax0 = x1 + sign * (sprite_sz // 2 + 4)
+        ax1 = x2 - sign * (sprite_sz // 2 + 6)
+        cur_x = int(round(ax0 + (ax1 - ax0) * u_link))
+        ay = (y1 + y2) // 2
+        if abs(cur_x - ax0) >= 4:
+            for px in range(min(ax0, cur_x), max(ax0, cur_x), 5):
+                d.rectangle([px, ay - 1, min(px + 2, max(ax0, cur_x)), ay + 1], fill=arrow_col)
+            if u_link > 0.72:
+                d.polygon([(cur_x, ay - 4), (cur_x + sign * 5, ay), (cur_x, ay + 4)], fill=arrow_col)
+
+    # Render each custom pixel object + label plaque synced to its spoken anchor
+    for idx, obj in enumerate(objects):
+        cx, cy, entry_t = centers[idx]
+        if t < entry_t - 0.05:
+            continue
+        u_obj = HK.ramp(t, entry_t, 0.32)
+        motion = str(obj.get("motion") or "rise")
+        off_x = off_y = 0
+        if motion == "rise":
+            off_y = int(round((1.0 - u_obj) * 20.0))
+        elif motion == "slide":
+            off_x = int(round((1.0 - u_obj) * -22.0))
+        elif motion == "pulse":
+            off_y = int(round(-4.0 * math.sin(u_obj * math.pi)))
+
+        # Crisp pixel pedestal shadow
+        sh_w = int(sprite_sz * 0.42 * max(0.3, u_obj))
+        sh_y = cy + sprite_sz // 2 + 3
+        d.ellipse([cx - sh_w, sh_y - 3, cx + sh_w, sh_y + 3], fill=(14, 18, 26))
+
+        local_t = max(0.0, t - entry_t)
+        sprite = render_pixel_object_sprite(obj, sprite_sz, local_t, variant=variant)
+        px0 = cx - sprite.width // 2 + off_x
+        py0 = cy - sprite.height // 2 + off_y
+        img.paste(sprite, (px0, py0), sprite)
+
+        # Crisp 1080p Zpix short label badge centered under sprite
+        lbl_w = min(int(slot_w) - 10, 118)
+        lx0, lx1 = cx - lbl_w // 2, cx + lbl_w // 2
+        ly0, ly1 = cy + sprite_sz // 2 + 12, cy + sprite_sz // 2 + 38
+        is_active = (idx == active_idx)
+        if variant == "console":
+            d.rectangle([lx0, ly0, lx1, ly1], fill="#102938", outline="#50e8d0" if is_active else "#2a566b")
+        elif variant == "quest":
+            FK.panel(d, lx0, ly0, lx1, ly1, fill="#1a2634", border=FK.GOLD if is_active else "#6e8ca0", hi="#f8e6b4", cut=2)
+        else:
+            HK.iron_plate(d, lx0, ly0, lx1, ly1, fill=(24, 34, 48), edge=HK.GOLD_L if is_active else HK.GOLD_D, rivet=False)
+        _push_lines(
+            texts, HK, cx, (ly0 + ly1) / 2.0, _clean(obj.get("label") or "", 10),
+            lbl_w - 8, max_chars=7, max_lines=2, max_size=26, min_size=18,
+            fill=HK.GOLD_L if is_active else HK.WHITE, stroke=1,
+        )
+        if is_active and local_t < 0.55:
+            MK.draw_sparkle(d, cx + sprite_sz // 2 - 4, cy - sprite_sz // 2 + 4, u_obj)
+
+    if is_punched and centers:
+        fcx, fcy, _ = centers[min(active_idx, len(centers) - 1)]
+        px = max(0, min(480 - 240, fcx - 120))
+        py = max(0, min(270 - 135, fcy - 62))
+        return (px, py, 240, 135)
+    return None
+
+
 # =====================================================================
 def _render_arcade_v5(
     mods,
@@ -1436,6 +1594,13 @@ def _render_arcade_v5(
         if is_punched:
             punch_rect = (228, 66, 240, 135)
 
+    elif layout == "object_scene" and beat.get("objects"):
+        punch_rect = _render_pixel_object_scene(
+            img, d, texts, mods, variant="arcade", beat=beat, focus=focus,
+            t=t, start=start, end=end, trigger=trigger, u_in=u_in,
+            is_light=is_light, is_punched=is_punched,
+        )
+
     else:  # summary
         has_outro, p_name, p_role = _effective_outro_parts(persona, outro_line)
         _draw_arcade_actor(d, CH, HK, "boss", 66, 214, t, trigger, act="wave")
@@ -1799,6 +1964,13 @@ def _render_console_v3(
             _push_lines(texts, HK, 336, 183, a_txt, 208, max_chars=12, max_lines=2, max_size=24, min_size=18, fill=(255, 246, 214), stroke=0)
         if is_punched:
             punch_rect = (218, 82, 240, 135)
+
+    elif layout == "object_scene" and beat.get("objects"):
+        punch_rect = _render_pixel_object_scene(
+            img, d, texts, mods, variant="console", beat=beat, focus=focus,
+            t=t, start=start, end=end, trigger=trigger, u_in=u_in,
+            is_light=_is_light, is_punched=is_punched,
+        )
 
     else:  # summary
         has_outro, p_name, p_role = _effective_outro_parts(persona, outro_line)
@@ -2210,6 +2382,14 @@ def _render_quest_v3(
             punch_rect = (224, 38, 240, 135)
         FK.dust(d, t)
 
+    elif layout == "object_scene" and beat.get("objects"):
+        img, d, is_light = _make_stage_bg(mods, "quest", layout, stage_skin, scene_bg, t, part)
+        punch_rect = _render_pixel_object_scene(
+            img, d, texts, mods, variant="quest", beat=beat, focus=focus,
+            t=t, start=start, end=end, trigger=trigger, u_in=u_in,
+            is_light=is_light, is_punched=is_punched, chap_n=chap_n,
+        )
+
     else:  # summary
         has_outro, p_name, p_role = _effective_outro_parts(persona, outro_line)
         img, d = FK.street_bg(t)
@@ -2359,6 +2539,7 @@ def build_jaycen_sfx_track(
         "journey": ("chirp", 0.95),
         "dialogue": ("pop", 1.0),
         "summary": ("stone", 0.90),
+        "object_scene": ("pop", 1.0),
     }
 
     for beat in beats or []:
@@ -2413,6 +2594,11 @@ def build_jaycen_sfx_track(
             rows = (beat.get("receipt") or {}).get("rows") or []
             for idx in range(min(4, len(rows))):
                 AK.put(buf, start + 0.16 + idx * 0.22, AK.abacus(n=5, vol=0.18), 0.95)
+        elif layout == "object_scene":
+            for obj in (beat.get("objects") or [])[:4]:
+                if isinstance(obj, dict) and obj.get("at") is not None:
+                    o_t = max(start + 0.05, min(end - 0.08, start + float(obj["at"])))
+                    AK.put(buf, o_t, AK.click(vol=0.26) if variant == "console" else AK.pop(vol=0.26), 0.95)
 
         # 4) 2x closeup punch & mid-shot second-beat tactile cue
         p_win = _punch_window(start, end, trigger, layout)

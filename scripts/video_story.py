@@ -88,7 +88,7 @@ VALID_MOTIFS = set(MOTIFS.keys())
 VALID_KINDS = {'opening', 'compare', 'steps', 'warning', 'number', 'close', 'scene'}
 VALID_LAYOUTS = {
     'hero', 'compare', 'bars', 'number', 'formula', 'steps',
-    'receipt', 'warning', 'chalk', 'journey', 'dialogue', 'summary',
+    'receipt', 'warning', 'chalk', 'journey', 'dialogue', 'summary', 'object_scene',
 }
 VALID_SCENE_BGS = {
     'city', 'study', 'chalk', 'classroom', 'stage', 'street',
@@ -1347,6 +1347,9 @@ def _enrich_beat(beat: dict, index: int, total: int, title: str, prev_layout: st
             takeaways = [_clean_phrase_limit(c, 20, prefer_second_if_filler=False) for c in clauses[:3]] or [headline[:20]]
         out['takeaways'] = takeaways
         out['points'] = takeaways
+    elif layout == 'object_scene':
+        raw_objs = beat.get('objects') if isinstance(beat.get('objects'), list) else []
+        out['objects'] = raw_objs[:4]
 
     out.pop('_rows', None)
     out.pop('_readable_text', None)
