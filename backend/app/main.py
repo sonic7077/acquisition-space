@@ -2427,6 +2427,8 @@ def create_app(data_dir=None):
         history = list(row.payload.get('history', []))
         history.append({k: row.payload.get(k) for k in ('version', 'skill', 'title', 'body', 'publish_copy', 'fact_status')})
         patch = {k: v for k, v in data.items() if k in ('skill', 'title', 'body', 'publish_copy', 'reference', 'cover', 'fact_status')}
+        if 'title' in patch and ('cover' not in patch or not str(patch.get('cover') or '').strip()):
+            patch['cover'] = str(patch.get('title') or '').strip()
         if 'demand_highlights' in data:
             raw_hl = data.get('demand_highlights')
             if raw_hl is None:

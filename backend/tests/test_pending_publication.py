@@ -701,3 +701,90 @@ def test_admin_generates_derivatives_for_member_draft_with_different_owner_manua
     group = next(item for item in listing if item['id'] == parent['id'])
     assert {ch['skill'] for ch in group['children']} == set(skills)
 
+
+def test_draft_title_syncs_cover_and_pending_content_exposes_failed_media_jobs(env):
+    app, client, ip, _ = env
+    # 1) Updating draft title without cover syncs cover = title cleanly
+    draft = client.post('/api/drafts', json={
+        'ip_id': ip['id'],
+        'skill': 'original-video-writer',
+        'title': '旧标题',
+        'cover': '旧封面字',
+        'body': '这是测试正文内容，用于验证标题封面统一和媒体失败提醒。',
+    }).json()
+    edited = client.patch(f"/api/drafts/{draft['id']}", json={
+        'version': draft['version'],
+        'title': '少儿医疗险怎么选？分五档看',
+        'body': draft['body'],
+    }).json()
+    assert edited['title'] == '少儿医疗险怎么选？分五档看'
+    assert edited['cover'] == '少儿医疗险怎么选？分五档看'
+    assert client.post(f"/api/drafts/{draft['id']}/approve", json={'version': edited['version']}).is_success
+
+    # 2) Failed pixel_media_jobs exposes prominent failed media_job summary on pending-content
+    with app.state.Session.begin() as db:
+        owner_id = db.get(Record, draft['id']).owner_id
+        db.add(Record(
+            id='pm-fail-1',
+            kind='pixel_media_jobs',
+            ip_id=ip['id'],
+            owner_id=owner_id,
+            payload={
+                'draft_id': draft['id'],
+                'version': edited['version'],
+                'status': 'failed',
+                'progress': 42,
+                'error': '配音额度不足，请充值后重试',
+            },
+        ))
+    item = next(x for x in client.get('/api/assets/pending-content').json() if x['id'] == draft['id'])
+    assert item['media_job']['status'] == 'failed'
+    assert item['media_job']['stage'] == '视频生成失败'
+    assert '配音额度不足' in item['media_job']['error']
+
+    # 3) Once a newer job succeeds/attaches for same draft+version, older failed job no longer surfaces
+    with app.state.Session.begin() as db:
+        owner_id = db.get(Record, draft['id']).owner_id
+        db.add(Record(
+            id='pm-ok-2',
+            kind='pixel_media_jobs',
+            ip_id=ip['id'],
+            owner_id=owner_id,
+            payload={
+                'draft_id': draft['id'],
+                'version': edited['version'],
+                'status': 'ready',
+                'progress': 100,
+            },
+        ))
+    item2 = next(x for x in client.get('/api/assets/pending-content').json() if x['id'] == draft['id'])
+    assert item2['media_job']['status'] == 'ready'
+
+    # 4) Failed baoyu_graphic_sessions exposes failed status on pending-content too
+    tietu = client.post('/api/drafts', json={
+        'ip_id': ip['id'],
+        'skill': 'tietu-writer',
+        'title': '图文贴失败提醒测试',
+        'body': '这是图文贴测试正文，核验失败提醒展示。',
+    }).json()
+    assert client.post(f"/api/drafts/{tietu['id']}/approve", json={'version': 1}).is_success
+    with app.state.Session.begin() as db:
+        owner_id = db.get(Record, tietu['id']).owner_id
+        db.add(Record(
+            id=f"baoyu:{tietu['id']}:v1",
+            kind='baoyu_graphic_sessions',
+            ip_id=ip['id'],
+            owner_id=owner_id,
+            payload={
+                'draft_id': tietu['id'],
+                'version': 1,
+                'active_skill': 'baoyu-xhs-images',
+                'xhs': {'status': 'failed', 'progress': 35, 'error': '生图模型连接超时'},
+            },
+        ))
+    t_item = next(x for x in client.get('/api/assets/pending-content').json() if x['id'] == tietu['id'])
+    assert t_item['media_job']['status'] == 'failed'
+    assert t_item['media_job']['stage'] == '图文贴生成失败'
+    assert '生图模型连接超时' in t_item['media_job']['error']
+
+

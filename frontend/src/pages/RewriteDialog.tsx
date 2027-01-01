@@ -3,7 +3,6 @@ import { api, post, saveText, type Row } from '../api';
 import { Field, Modal, Notice, Badge, STATE } from '../components/ui';
 import CartoonLoading from '../components/CartoonLoading';
 import { type Ctx, useRows } from '../context';
-import WritingStrategyPicker, { emptyWritingStrategy, type WritingStrategyValue } from '../components/WritingStrategyPicker';
 import './MaterialWriterDialog.css';
 import './RewriteDialog.css';
 
@@ -144,8 +143,6 @@ export default function RewriteDialog({
   const [personalSkill, setPersonalSkill] = useState(initialSkill);
   const [reference, setReference] = useState(draft.reference || '');
   const [instructions, setInstructions] = useState('');
-  const [strategy, setStrategy] = useState<WritingStrategyValue>(() => emptyWritingStrategy(initialSkill));
-  const [context, setContext] = useState<Row | null>(null);
   const [busy, setBusy] = useState(false);
   const [requestId, setRequestId] = useState(() => crypto.randomUUID());
   const [job, setJob] = useState<Row | null>(null);
@@ -158,7 +155,6 @@ export default function RewriteDialog({
   const chosen = writers.find((w) => w.id === writerId);
   const skill = chosen?.is_system ? chosen.skill : personalSkill;
   const fallbackId = (personal.find((w) => w.is_default) || personal[0] || defaults.find((w) => w.skill === initialSkill) || defaults[0])?.id;
-  const kouboLocked = false;
 
   useEffect(() => {
     if (!writerId && fallbackId) setWriterId(fallbackId);
@@ -191,7 +187,6 @@ export default function RewriteDialog({
   }, [draft.id]);
 
   function invalidate() {
-    setContext(null);
     setRequestId(crypto.randomUUID());
   }
 
@@ -237,12 +232,12 @@ export default function RewriteDialog({
 
   const valid = !!chosen && (skill !== 'viral-rewrite-writer' || !!reference.trim());
 
-  async function submit(generate: boolean) {
+  async function submit() {
     if (!chosen) return;
     setBusy(true);
     try {
       const r = await c.run(
-        () => post(`/drafts/${draft.id}/rewrite${generate ? '' : '/context'}`, {
+        () => post(`/drafts/${draft.id}/rewrite`, {
           writer_id: chosen.id,
           writer_version: chosen.version,
           version: draft.version,
@@ -253,26 +248,22 @@ export default function RewriteDialog({
           need_id: null,
           instructions,
           request_id: requestId,
-          koubo_route: kouboLocked ? 'auto' : (strategy.koubo_route || null),
-          world_name: kouboLocked ? '' : strategy.world_name.trim(),
-          primary_style: strategy.primary_style || null,
-          secondary_style: strategy.secondary_style || null,
+          koubo_route: 'auto',
+          world_name: '',
+          primary_style: null,
+          secondary_style: null,
         }),
-        generate ? '改编任务已提交，原稿保留，正在后台生成中' : undefined,
+        '改编任务已提交，原稿保留，正在后台生成中',
       );
       if (r) {
-        if (generate) {
-          setRecentJob(null);
-          setPollError('');
-          setNowMs(Date.now());
-          setJob({
-            ...r,
-            skill: r.skill || skill,
-            client_started_at: new Date().toISOString(),
-          });
-        } else {
-          setContext(r);
-        }
+        setRecentJob(null);
+        setPollError('');
+        setNowMs(Date.now());
+        setJob({
+          ...r,
+          skill: r.skill || skill,
+          client_started_at: new Date().toISOString(),
+        });
       }
     } finally {
       setBusy(false);
@@ -352,32 +343,12 @@ export default function RewriteDialog({
           placeholder="例如：开头用真实场景，重点回答预算问题。"
         />
       </Field>
-      <WritingStrategyPicker
-        skill={skill}
-        topic={`${draft.title || ''} ${instructions}`.trim()}
-        reference={reference || String(draft.body || '')}
-        value={strategy}
-        disabled={!!job}
-        kouboLocked={kouboLocked}
-        onChange={(next) => { setStrategy(next); invalidate(); }}
-      />
       <Notice>改编使用所选写手版本和共享库里相关的已核验资料。审稿时请核查事实并批准候选稿。</Notice>
       {!job && (
         <div className="modal-actions">
-          <button disabled={!valid || busy} onClick={() => submit(false)}>预览改编上下文</button>
-          <button className="primary" disabled={!valid || busy} onClick={() => submit(true)}>
+          <button className="primary" disabled={!valid || busy} onClick={() => submit()}>
             {busy ? '正在提交改编…' : '提交AI改编'}
           </button>
-        </div>
-      )}
-      {context && (
-        <div className="rewrite-preview">
-          <p>
-            {context.writer_snapshot.name} · 知识 {context.sources.length} 条
-            {skill !== 'viral-rewrite-writer' && context.word_limit ? ` · 正文上限 ${context.word_limit} 字` : ''}
-          </p>
-          <textarea className="context-text" aria-label="改编提示包" readOnly value={context.prompt} />
-          <button onClick={() => saveText('改编提示包.txt', context.prompt)}>导出提示包</button>
         </div>
       )}
       {job && jobDisplay && (

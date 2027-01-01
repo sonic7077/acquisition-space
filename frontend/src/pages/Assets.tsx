@@ -2,7 +2,7 @@ import { Pagination, usePagination } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowUpRight,
+  AlertTriangle,
   ChevronRight,
   FolderOpen,
   HardDrive,
@@ -27,7 +27,6 @@ import Teleprompter from "./Teleprompter";
 import PendingContentDialog from "./PendingContentDialog";
 import PixelMediaPanel from "./PixelMediaPanel";
 import { PERSONAL_SETTINGS_TAB_KEY } from "./PersonalSettingsPage";
-import { materialJumpTarget } from "./materialHelpers";
 import AiCoverPanel from "./AiCoverPanel";
 import SocialCardPanel from "./SocialCardPanel";
 import MofangWechatPanel from "./MofangWechatPanel";
@@ -469,10 +468,17 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
         : formatGenerateButtonLabel(draft.skill);
     const mediaJob = draft.media_job as Row | null | undefined;
     const showMediaProgress = Boolean(mediaJob && (mediaJob.active || mediaJob.status === "ready"));
+    const showMediaFailed = Boolean(mediaJob && mediaJob.status === "failed");
     const mediaPct = showMediaProgress
       ? Math.max(0, Math.min(100, Math.round(Number(mediaJob?.progress ?? 0))))
       : 0;
     const mediaStage = showMediaProgress ? String(mediaJob?.stage || "正在生成") : "";
+    const mediaFailStage = showMediaFailed
+      ? String(mediaJob?.stage || `${formatCategoryShortName(draft.skill)}生成失败`)
+      : "";
+    const mediaFailError = showMediaFailed
+      ? String(mediaJob?.error || "生成失败，请点击查看并重试")
+      : "";
     return (
       <div className="pending-media-action-wrap">
         <div className="pending-media-action-btns">
@@ -522,6 +528,25 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               value={mediaPct}
               aria-label={`${formatCategoryShortName(draft.skill)}生成进度 ${mediaPct}%`}
             />
+          </button>
+        )}
+        {showMediaFailed && (
+          <button
+            type="button"
+            role="alert"
+            className="pending-media-failed-alert"
+            title={`${mediaFailStage}：${mediaFailError}`}
+            onClick={(event) => {
+              previewTrigger.current = event.currentTarget;
+              openUpload(draft.id);
+            }}
+          >
+            <span className="pending-media-failed-head">
+              <AlertTriangle size={13} strokeWidth={2.4} aria-hidden="true" />
+              <strong>{mediaFailStage}</strong>
+              <span className="pending-media-failed-cta">点击重试</span>
+            </span>
+            <span className="pending-media-failed-detail">{mediaFailError}</span>
           </button>
         )}
       </div>
@@ -896,32 +921,37 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                       >
                         <td>
                           <div className="pending-title">
-                            <button
-                              className={`pending-expand${hasSubItems ? " has-children" : ""}${hasFailed ? " has-failed" : ""}${open ? " is-open" : ""}`}
-                              type="button"
-                              disabled={!hasSubItems}
-                              title={
-                                hasSubItems
-                                  ? `${open ? "点击收起" : "点击展开查看"} ${totalSubCount} 条衍生任务${approvedNeedMediaCount > 0 ? `（含 ${approvedNeedMediaCount} 篇已批准待制作媒体）` : ""}${hasFailed ? `（存在失败：${unfinishedSummary}）` : hasUnfinished ? `（提示：${unfinishedSummary}）` : ""}`
-                                  : "暂无衍生子稿"
-                              }
-                              aria-label={`${open ? "收起" : "展开"}${parent.title}的子项`}
-                              aria-expanded={open}
-                              onClick={() => toggle(parent.id)}
-                            >
-                              <ChevronRight size={15} strokeWidth={2.5} className="pending-expand-icon" />
-                              {hasSubItems && (
+                            {hasSubItems ? (
+                              <button
+                                className={`pending-expand has-children${hasFailed ? " has-failed" : ""}${open ? " is-open" : ""}`}
+                                type="button"
+                                title={`已处理，${open ? "点击收起" : "点击展开查看"} ${totalSubCount} 条衍生任务${approvedNeedMediaCount > 0 ? `（含 ${approvedNeedMediaCount} 篇已批准待制作媒体）` : ""}${hasFailed ? `（存在失败：${unfinishedSummary}）` : hasUnfinished ? `（提示：${unfinishedSummary}）` : ""}`}
+                                aria-label={`${open ? "收起" : "已处理，展开"}${parent.title}的子项`}
+                                aria-expanded={open}
+                                onClick={() => toggle(parent.id)}
+                              >
+                                <ChevronRight size={15} strokeWidth={2.5} className="pending-expand-icon" />
                                 <span className="pending-expand-label">
-                                  {open ? "收起" : `展开(${totalSubCount})`}
+                                  {open ? "收起" : `已处理(${totalSubCount})`}
                                 </span>
-                              )}
-                              {hasFailed && (
-                                <span
-                                  className="pending-expand-alert-dot"
-                                  aria-label={`有 ${totalFailedCount} 项失败任务`}
-                                />
-                              )}
-                            </button>
+                                {hasFailed && (
+                                  <span
+                                    className="pending-expand-alert-dot"
+                                    aria-label={`有 ${totalFailedCount} 项失败任务`}
+                                  />
+                                )}
+                              </button>
+                            ) : (
+                              <button
+                                className="pending-expand is-unprocessed"
+                                type="button"
+                                title="尚未生成多平台衍生文案，点击打开开始生成"
+                                aria-label={`未处理，打开${parent.title}生成衍生文案`}
+                                onClick={(event) => openPreview(parent.id, event.currentTarget)}
+                              >
+                                <span className="pending-expand-label">未处理</span>
+                              </button>
+                            )}
                             <FormatCategoryIcon skill={parent.skill} />
                             <button
                               className="text-button"
@@ -978,23 +1008,9 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                           </div>
                         </td>
                         <td>
-                          {(showParentMediaActions || (parent.origin_material?.exists && parent.origin_material?.id && c.can("materials"))) && (
+                          {showParentMediaActions && (
                             <div className="pending-row-actions">
-                              {parent.origin_material?.exists && parent.origin_material?.id && c.can("materials") && (
-                                <button
-                                  type="button"
-                                  className="text-button"
-                                  title={`原始素材：${parent.origin_material.title || "查看原始素材"}`}
-                                  onClick={() => {
-                                    const target = materialJumpTarget(parent.origin_material, true);
-                                    c.go(target.page, String(parent.origin_material.id));
-                                  }}
-                                >
-                                  原始素材
-                                  <ArrowUpRight size={13} />
-                                </button>
-                              )}
-                              {showParentMediaActions && mediaActions(parent)}
+                              {mediaActions(parent)}
                             </div>
                           )}
                         </td>
@@ -1032,23 +1048,29 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                               </td>
                               <td>
                                 {job.status === "failed" && !parent.read_only && (
-                                  <div className="pending-row-actions">
-                                    <button
-                                      className="text-button"
-                                      type="button"
-                                      disabled={retryingJobId === job.id}
-                                      onClick={() => void retryFailedJob(parent, job)}
-                                    >
-                                      {retryingJobId === job.id ? "重试中…" : "重试生成"}
-                                    </button>
-                                    <button
-                                      className="text-button"
-                                      type="button"
-                                      aria-haspopup="dialog"
-                                      onClick={(event) => openPreview(parent.id, event.currentTarget)}
-                                    >
-                                      重新选择
-                                    </button>
+                                  <div className="pending-media-action-wrap">
+                                    <span className="pending-job-failed-pill" role="alert">
+                                      <AlertTriangle size={12} strokeWidth={2.4} aria-hidden="true" />
+                                      生成失败
+                                    </span>
+                                    <div className="pending-row-actions">
+                                      <button
+                                        className="text-button"
+                                        type="button"
+                                        disabled={retryingJobId === job.id}
+                                        onClick={() => void retryFailedJob(parent, job)}
+                                      >
+                                        {retryingJobId === job.id ? "重试中…" : "重试生成"}
+                                      </button>
+                                      <button
+                                        className="text-button"
+                                        type="button"
+                                        aria-haspopup="dialog"
+                                        onClick={(event) => openPreview(parent.id, event.currentTarget)}
+                                      >
+                                        重新选择
+                                      </button>
+                                    </div>
                                   </div>
                                 )}
                               </td>
@@ -1060,10 +1082,11 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                           const childApproved = isDraftApproved(child);
                           const childNeedsMedia =
                             childApproved && child.needs_media === true && !mediaComplete(child);
+                          const childMediaFailed = Boolean(child.media_job && child.media_job.status === "failed");
                           const justApproved = Boolean(approvedNotice?.draftId && approvedNotice.draftId === child.id);
                           return (
                             <tr
-                              className={`pending-child${childNeedsMedia ? " is-need-media" : ""}${justApproved ? " is-just-approved" : ""}`}
+                              className={`pending-child${childMediaFailed ? " is-media-failed" : childNeedsMedia ? " is-need-media" : ""}${justApproved ? " is-just-approved" : ""}`}
                               key={child.id}
                             >
                               <td>
@@ -1084,9 +1107,11 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                                 <div className="pending-child-status-cell">
                                   <div className="pending-child-status-row">
                                     <Badge value={child.status} />
-                                    {childNeedsMedia && !child.media_job?.active && (
+                                    {childMediaFailed ? (
+                                      <span className="badge bad">媒体生成失败</span>
+                                    ) : childNeedsMedia && !child.media_job?.active ? (
                                       <span className="pending-child-need-tag">待制作媒体</span>
-                                    )}
+                                    ) : null}
                                   </div>
                                   {childApproved && child.approved_at && (
                                     <small className="pending-child-approved-time">

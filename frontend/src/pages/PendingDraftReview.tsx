@@ -8,8 +8,7 @@ import { LiveReviewChecks, ReviewChecks, type ReviewCheck } from "./ReviewChecks
 import RuleWarningConfirmModal, { collectDraftRuleWarnings, type UnifiedWarningItem } from "../components/RuleWarningConfirmModal";
 
 const textFields = [
-  ["title", "标题", 1],
-  ["cover", "封面字", 1],
+  ["title", "标题封面", 1],
   ["body", "正文", 8],
   ["publish_copy", "简述", 3],
 ] as const;
@@ -74,10 +73,11 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!edit || busy || copyTooLong) return;
-    const { version, title, cover = "", body, publish_copy = "" } = edit;
+    const { version, title, body, publish_copy = "" } = edit;
+    const nextCover = String(title ?? "").trim();
     const saved = await reviewAction(
-      () => patch(path, { version, title, cover: cover ?? "", body, publish_copy: publish_copy ?? "" }),
-      "稿件已保存，请审核当前内容",
+      () => patch(path, { version, title, cover: nextCover, body, publish_copy: publish_copy ?? "" }),
+      "文案已保存，请审核当前内容",
     );
     if (saved) setEdit(undefined);
   }
@@ -119,7 +119,7 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
       </>
     ) : !approved && !draft.read_only ? (
       <>
-        <button type="button" disabled={busy || loading} onClick={() => startEdit(draft)}>编辑稿件</button>
+        <button type="button" disabled={busy || loading} onClick={() => startEdit(draft)}>编辑文案</button>
         <button type="button" className="primary" disabled={busy || loading || isAnalysisOnly}
           onClick={handleApproveClick}>批准通过</button>
       </>
@@ -155,7 +155,7 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
         onApplyAiSuggestion={busy ? undefined : fields => setEdit({ ...edit, ...fields })}
         data={{
         draft_id: draft.id, version: edit.version, skill: draft.skill,
-        title: edit.title, body: edit.body, cover: edit.cover ?? "",
+        title: edit.title, body: edit.body, cover: edit.title ?? "",
         publish_copy: edit.publish_copy ?? "",
       }} />
       {fallbackInlineActions && reviewActions && <div className="modal-actions">{reviewActions}</div>}
@@ -170,7 +170,7 @@ export default function PendingDraftReview({ item, run, busy, setBusy, renderCop
           skill: draft.skill,
           title: draft.title ?? "",
           body: draft.body ?? "",
-          cover: draft.cover ?? "",
+          cover: draft.title ?? "",
           publish_copy: draft.publish_copy ?? "",
         } : undefined}
         onApplyAiSuggestion={!draft.read_only && !busy && !loading ? fields => startEdit({ ...draft, ...fields }) : undefined}

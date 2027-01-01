@@ -16,7 +16,6 @@ import {
 function draftCopy(draft: Row, body?: ReactNode) {
   return (
     <>
-      {draft.cover && <p className="muted pending-cover">封面字 · {draft.cover}</p>}
       {body ?? <IllustratedBody draft={draft} />}
       {draft.publish_copy && (
         <div className="draft-output-details">

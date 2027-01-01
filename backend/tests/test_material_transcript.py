@@ -428,9 +428,11 @@ def test_search_queues_transcript_and_worker_reports_progress_and_syncs(setup, m
     assert run_once(app)
     material, = client.get('/api/records/materials').json()
     url = f'/api/materials/{material["id"]}/transcript'
-    assert client.get(url).json()['status'] == 'queued'
-    assert material['transcript_status'] == 'queued'
+    # Topic-library search does NOT auto-queue transcripts; they are queued on-demand when calling writer.
+    assert client.get(url).json()['status'] == 'idle'
+    assert material.get('transcript_status') in (None, '', 'idle')
     assert client.post(url + '?background=true', json={}).status_code == 202
+    assert client.get(url).json()['status'] == 'queued'
     assert not calls
     with ThreadPoolExecutor(max_workers=1) as executor:
         work = executor.submit(run_once, app)

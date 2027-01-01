@@ -226,7 +226,13 @@ def resolve_reference_transcript(
 
 PIXEL_ACTIVE_STATUSES = {'queued', 'calibrating', 'narrating', 'presenting', 'rendering', 'covering'}
 AI_MEDIA_ACTIVE_STATUSES = {'queued', 'running'}
-MEDIA_JOB_KINDS = ('pixel_media_jobs', 'wechat_image_jobs', 'social_card_jobs', 'ai_cover_jobs')
+MEDIA_JOB_KINDS = (
+    'pixel_media_jobs',
+    'wechat_image_jobs',
+    'social_card_jobs',
+    'ai_cover_jobs',
+    'baoyu_graphic_sessions',
+)
 PIXEL_STAGE_LABELS = {
     'queued': '排队等待生成',
     'calibrating': '正在视频校准',
@@ -235,22 +241,77 @@ PIXEL_STAGE_LABELS = {
     'rendering': '正在渲染视频',
     'covering': '正在生成封面',
     'ready': '已生成，待确认关联',
+    'failed': '视频生成失败',
 }
 
 
 def media_job_summary(job: Record) -> dict | None:
     p = job.payload or {}
+    if job.kind == 'baoyu_graphic_sessions':
+        active_skill = str(p.get('active_skill') or 'baoyu-xhs-images')
+        if active_skill == 'baoyu-infographic':
+            order = ('infographic', 'xhs', 'cover')
+        elif active_skill == 'baoyu-cover-image':
+            order = ('cover', 'xhs', 'infographic')
+        else:
+            order = ('xhs', 'infographic', 'cover')
+        labels = {'xhs': '图文贴', 'infographic': '信息图', 'cover': '封面'}
+        for key in order:
+            sec = p.get(key)
+            if not isinstance(sec, dict):
+                continue
+            st = str(sec.get('status') or '')
+            if st in AI_MEDIA_ACTIVE_STATUSES:
+                pct = max(5, min(99, int(sec.get('progress') or 5)))
+                return {
+                    'id': job.id,
+                    'kind': job.kind,
+                    'status': st,
+                    'active': True,
+                    'progress': pct,
+                    'stage': str(sec.get('stage') or f'正在生成{labels[key]}'),
+                }
+        for key in order:
+            sec = p.get(key)
+            if not isinstance(sec, dict):
+                continue
+            if str(sec.get('status') or '') == 'failed':
+                return {
+                    'id': job.id,
+                    'kind': job.kind,
+                    'status': 'failed',
+                    'active': False,
+                    'progress': max(0, min(100, int(sec.get('progress') or 0))),
+                    'stage': f'{labels[key]}生成失败',
+                    'error': str(sec.get('error') or '生成失败，请点击查看并重试')[:200],
+                }
+        for key in order:
+            sec = p.get(key)
+            if not isinstance(sec, dict):
+                continue
+            if str(sec.get('status') or '') == 'ready':
+                return {
+                    'id': job.id,
+                    'kind': job.kind,
+                    'status': 'ready',
+                    'active': False,
+                    'progress': 100,
+                    'stage': f'{labels[key]}已生成，待确认关联',
+                }
+        return None
+
     status = str(p.get('status') or '')
     if job.kind == 'pixel_media_jobs':
         active = status in PIXEL_ACTIVE_STATUSES
         ready = status == 'ready'
-        if not (active or ready):
+        failed = status == 'failed'
+        if not (active or ready or failed):
             return None
         pct = 100 if ready else max(0, min(100, int(p.get('progress') or 0)))
         stage = PIXEL_STAGE_LABELS.get(status, '视频生成中')
         if status == 'queued' and pct == 0:
             pct = 2
-        return {
+        out = {
             'id': job.id,
             'kind': job.kind,
             'status': status,
@@ -258,14 +319,31 @@ def media_job_summary(job: Record) -> dict | None:
             'progress': pct,
             'stage': stage,
         }
+        if failed:
+            out['error'] = str(p.get('error') or '生成失败，请点击查看并重试')[:200]
+        return out
     active = status in AI_MEDIA_ACTIVE_STATUSES
     ready = status == 'ready'
-    if not (active or ready):
+    failed = status == 'failed'
+    if not (active or ready or failed):
         return None
     pct = 100 if ready else max(0, min(100, int(p.get('progress') or 0)))
-    default_stage = '已生成，待勾选关联' if ready else ('排队等待生成' if status == 'queued' else '正在生成媒体')
+    default_stage = (
+        '生成失败'
+        if failed
+        else ('已生成，待勾选关联' if ready else ('排队等待生成' if status == 'queued' else '正在生成媒体'))
+    )
     raw_stage = str(p.get('stage') or '').strip()
-    if ready:
+    if failed:
+        if job.kind == 'ai_cover_jobs':
+            stage = '封面生成失败'
+        elif job.kind == 'social_card_jobs':
+            stage = '图文卡片生成失败'
+        elif job.kind == 'wechat_image_jobs':
+            stage = '配图生成失败'
+        else:
+            stage = raw_stage or default_stage
+    elif ready:
         previews = p.get('previews') or p.get('cards') or p.get('images') or []
         cnt = len(previews) if isinstance(previews, list) else 0
         if job.kind == 'ai_cover_jobs':
@@ -280,7 +358,7 @@ def media_job_summary(job: Record) -> dict | None:
         stage = raw_stage or default_stage
     if status == 'queued' and pct == 0:
         pct = 5
-    return {
+    out = {
         'id': job.id,
         'kind': job.kind,
         'status': status,
@@ -288,6 +366,9 @@ def media_job_summary(job: Record) -> dict | None:
         'progress': pct,
         'stage': stage,
     }
+    if failed:
+        out['error'] = str(p.get('error') or '生成失败，请点击查看并重试')[:200]
+    return out
 
 
 def draft_fields(
@@ -378,10 +459,11 @@ def register(app, get_db, current, audit, review_image_fields):
                 if p.get('source_type') != 'ai_generated' and app.state.ops_service._asset_record_available(asset):
                     media_types.setdefault((p.get('draft_id'), p.get('draft_version')), set()).add(p['type'])
         media_jobs: dict[tuple[str, int], dict] = {}
+        seen_latest_by_kind: set[tuple[str, int, str]] = set()
         for mrow in db.scalars(
             select(Record)
             .where(Record.kind.in_(MEDIA_JOB_KINDS))
-            .order_by(Record.created_at.desc(), Record.id.desc())
+            .order_by(Record.updated_at.desc(), Record.created_at.desc(), Record.id.desc())
         ):
             if not live_record(mrow, mrow.kind) or not can_record(db, user, mrow):
                 continue
@@ -390,6 +472,13 @@ def register(app, get_db, current, audit, review_image_fields):
             d_ver = mp.get('version')
             if not d_id or d_ver is None:
                 continue
+            # Skip cancelled jobs when finding the latest meaningful job per kind
+            if str(mp.get('status') or '') == 'cancelled':
+                continue
+            kind_key = (str(d_id), int(d_ver), mrow.kind)
+            if kind_key in seen_latest_by_kind:
+                continue
+            seen_latest_by_kind.add(kind_key)
             summary = media_job_summary(mrow)
             if not summary:
                 continue

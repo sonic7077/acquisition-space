@@ -54,15 +54,48 @@ type TranscriptApiResult = {
   error?: string;
 };
 
+const AUTO_WRITE_CHAIN_KEY = 'pending_auto_write_after_transcript_v1';
+
+function readAutoWriteChain(): Record<string, number> {
+  try {
+    const raw = window.sessionStorage.getItem(AUTO_WRITE_CHAIN_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    if (!parsed || typeof parsed !== 'object') return {};
+    const now = Date.now();
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'number' && now - v < 30 * 60 * 1000) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function markAutoWriteChain(matId: string, active: boolean) {
+  try {
+    const cur = readAutoWriteChain();
+    if (active) cur[matId] = Date.now();
+    else delete cur[matId];
+    window.sessionStorage.setItem(AUTO_WRITE_CHAIN_KEY, JSON.stringify(cur));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function estimateJobProgress(job: Row, startedFallbackMs: number): { percent: number; stage: string } {
   const base = Math.max(0, Math.min(100, Math.round(Number(job.progress ?? 0))));
-  if (job.status === 'completed') return { percent: 100, stage: job.stage || '文案已生成' };
+  if (job.status === 'completed') return { percent: 100, stage: job.stage || '对标通用文案已生成' };
   if (job.status === 'failed') return { percent: base, stage: job.stage || '生成失败' };
-  if (job.status === 'queued') return { percent: Math.max(8, base || 8), stage: job.stage || '写手任务排队中' };
+  if (job.status === 'queued') return { percent: Math.max(8, base || 8), stage: job.stage || '步骤 2/2 · 对标通用文案排队中' };
   const startedMs = job.started_at ? Date.parse(job.started_at) : startedFallbackMs;
   const elapsedSec = Number.isFinite(startedMs) ? Math.max(0, (Date.now() - startedMs) / 1000) : 0;
   const estimated = base >= 85 ? base : Math.min(92, Math.max(base || 22, Math.round(22 + (elapsedSec / 45) * 66)));
-  return { percent: estimated, stage: job.stage || '写手正在生成通用母稿' };
+  const rawStage = String(job.stage || '').trim();
+  const stage = rawStage
+    ? (rawStage.startsWith('步骤') ? rawStage : `步骤 2/2 · ${rawStage}`)
+    : '步骤 2/2 · 正在生成对标通用文案';
+  return { percent: estimated, stage };
 }
 
 export default function PendingMaterials(
@@ -257,8 +290,11 @@ export default function PendingMaterials(
     setInlineTask(matId, {
       phase: 'submitting',
       percent: 12,
-      stage: allowEmptyForImageOcr ? '正在提交任务（后台将自动 OCR 识别多图笔记）…' : '正在提交写手任务…',
+      stage: allowEmptyForImageOcr
+        ? '步骤 1/2 · 正在识别配图文案并提交对标通用文案生成…'
+        : '步骤 2/2 · 逐字稿就绪，正在提交对标通用文案生成…',
     });
+    markAutoWriteChain(matId, false);
     try {
       const created = await post(`/materials/${matId}/writing`, {
         writer_id: String(initWriter.id || 'default:ip-writer-skill-builder'),
@@ -282,7 +318,9 @@ export default function PendingMaterials(
       setInlineTask(matId, {
         phase: 'writing',
         percent: 18,
-        stage: '写手任务已提交，正在生成通用母稿…',
+        stage: allowEmptyForImageOcr
+          ? '步骤 1/2 · 正在识别多图笔记并生成对标通用文案…'
+          : '步骤 2/2 · 正在生成对标通用文案…',
         jobId,
         startedAt,
       });
@@ -302,7 +340,6 @@ export default function PendingMaterials(
 
   async function startInlineWriter(r: Row) {
     const matId = String(r.id);
-    if (r.transcript_status === 'failed') return;
     const currentTask = inlineTasks[matId];
     if (currentTask && ['starting', 'transcribing', 'submitting', 'writing'].includes(currentTask.phase)) {
       return;
@@ -328,7 +365,7 @@ export default function PendingMaterials(
     setInlineTask(matId, {
       phase: 'starting',
       percent: 5,
-      stage: '正在检查转写与任务状态…',
+      stage: needsTranscript ? '步骤 1/2 · 正在检查逐字稿状态…' : '正在检查任务状态…',
     });
 
     try {
@@ -357,7 +394,7 @@ export default function PendingMaterials(
         // continue even if latest-job check fails
       }
 
-      // 2. If video supports speech transcription (or already has a manual transcript), check/run transcription inline
+      // 2. Step 1/2: extract transcript on-demand for video materials (including retry after prior failure)
       if (needsTranscript || r.transcript_status === 'completed') {
         let tr = await api<TranscriptApiResult>(`/materials/${matId}/transcript`, {
           signal: ctrl.signal,
@@ -365,33 +402,25 @@ export default function PendingMaterials(
         });
         if (!mountedRef.current || ctrl.signal.aborted) return;
 
-        if (tr.status === 'failed') {
-          clearInlineWatch(matId);
-          setInlineTasks((prev) => {
-            const next = { ...prev };
-            delete next[matId];
-            return next;
-          });
-          setPulse((v) => v + 1);
-          c.notify(tr.error || '该素材逐字稿提取失败，请先点击「重试提取」或「补录逐字稿」');
-          return;
-        }
-
         if (tr.status === 'completed' && (tr.text || tr.has_text)) {
           await submitInlineWriterJob(r, String(tr.text || ''));
           return;
         }
 
-        if (tr.status === 'idle') {
+        if (tr.status === 'idle' || tr.status === 'failed') {
+          markAutoWriteChain(matId, true);
           tr = await api<TranscriptApiResult>(`/materials/${matId}/transcript?background=true`, {
             method: 'POST',
             body: '{}',
             signal: ctrl.signal,
           });
           if (!mountedRef.current || ctrl.signal.aborted) return;
+        } else {
+          markAutoWriteChain(matId, true);
         }
 
         if (tr.status === 'completed' && (tr.text || tr.has_text)) {
+          markAutoWriteChain(matId, false);
           await submitInlineWriterJob(r, String(tr.text || ''));
           return;
         }
@@ -399,7 +428,7 @@ export default function PendingMaterials(
         setInlineTask(matId, {
           phase: 'transcribing',
           percent: Math.max(5, Number(tr.progress ?? 5)),
-          stage: tr.stage || '正在后台提取逐字稿…',
+          stage: `步骤 1/2 · ${tr.stage || '正在提取逐字稿…'}`,
         });
 
         let trFailures = 0;
@@ -414,22 +443,25 @@ export default function PendingMaterials(
             trFailures = 0;
             if (latestTr.status === 'completed' && (latestTr.text || latestTr.has_text)) {
               clearInlineWatch(matId);
+              markAutoWriteChain(matId, false);
               await submitInlineWriterJob(r, String(latestTr.text || ''));
               return;
             }
             if (latestTr.status === 'failed') {
               clearInlineWatch(matId);
+              markAutoWriteChain(matId, false);
               setInlineTasks((prev) => {
                 const next = { ...prev };
                 delete next[matId];
                 return next;
               });
               setPulse((v) => v + 1);
-              c.notify(latestTr.error || '逐字稿提取失败，请点击「重试提取」或「补录逐字稿」');
+              c.notify(latestTr.error || '逐字稿提取失败，可重新点击「调用写手」或「补录逐字稿」');
               return;
             }
             if (latestTr.status === 'idle') {
               clearInlineWatch(matId);
+              markAutoWriteChain(matId, false);
               setInlineTask(matId, {
                 phase: 'failed',
                 percent: 0,
@@ -441,7 +473,7 @@ export default function PendingMaterials(
             setInlineTask(matId, {
               phase: 'transcribing',
               percent: Math.max(5, Number(latestTr.progress ?? 5)),
-              stage: latestTr.stage || '正在提取逐字稿…',
+              stage: `步骤 1/2 · ${latestTr.stage || '正在提取逐字稿…'}`,
             });
           } catch {
             if (!mountedRef.current || ctrl.signal.aborted) return;
@@ -470,6 +502,7 @@ export default function PendingMaterials(
     } catch (err) {
       if (!mountedRef.current || ctrl.signal.aborted) return;
       clearInlineWatch(matId);
+      markAutoWriteChain(matId, false);
       const msg = getError(err);
       setInlineTask(matId, {
         phase: 'failed',
@@ -721,6 +754,32 @@ export default function PendingMaterials(
       ctrl.abort();
     };
   }, [version]);
+
+  // Resume step-by-step auto-chain (transcript -> generic copy) if user navigated away during step 1.
+  useEffect(() => {
+    if (!materials.length) return;
+    const chain = readAutoWriteChain();
+    const chainIds = Object.keys(chain);
+    if (!chainIds.length) return;
+    for (const matId of chainIds) {
+      const mat = materials.find((item) => String(item.id) === matId);
+      if (!mat) continue;
+      if (mat.status === 'adopted' || (draftsByMaterial.get(matId)?.length || 0) > 0) {
+        markAutoWriteChain(matId, false);
+        continue;
+      }
+      if (mat.transcript_status === 'failed') {
+        markAutoWriteChain(matId, false);
+        continue;
+      }
+      const cur = inlineTasks[matId];
+      if (cur && ['starting', 'transcribing', 'submitting', 'writing'].includes(cur.phase)) continue;
+      if (['queued', 'running', 'completed'].includes(String(mat.transcript_status || ''))) {
+        void startInlineWriter(mat);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [materials, draftsByMaterial]);
 
   const transcriptPending = (r: Row) =>
     ['queued', 'running'].includes(r.transcript_status) || r.transcript_feishu_status === 'pending';
@@ -1151,12 +1210,12 @@ export default function PendingMaterials(
             );
             const serverTranscriptRunning = ['queued', 'running'].includes(r.transcript_status);
             const transcriptFailed = r.transcript_status === 'failed';
-            const writerDisabled = transcriptFailed || inlineRunning;
-            const writerDisabledTitle = transcriptFailed
-              ? `逐字稿提取失败${r.transcript_error ? `（${r.transcript_error}）` : ''}，请先点击下方「重试提取」或「补录逐字稿」`
-              : inlineRunning
-                ? (inlineTask?.stage || '正在执行转写与写手任务…')
-                : '直接在此处完成逐字稿转写并调用写手生成文案';
+            const writerDisabled = inlineRunning;
+            const writerDisabledTitle = inlineRunning
+              ? (inlineTask?.stage || '正在按步骤执行逐字稿提取与对标通用文案生成…')
+              : transcriptFailed
+                ? `上次逐字稿提取失败${r.transcript_error ? `（${r.transcript_error}）` : ''}，点击将重新按步骤提取逐字稿并生成对标通用文案，或使用下方「补录逐字稿」`
+                : '按步骤自动完成逐字稿提取并生成对标通用文案';
 
             return (
               <div className="topic-actions">

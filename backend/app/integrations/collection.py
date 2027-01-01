@@ -14,7 +14,6 @@ from .common import (
 )
 from . import tikhub, platforms, persona_search, backup_providers
 from .author_profile import fetch_author_profile, is_valid_xhs_user_id
-from .transcript import enqueue_transcript
 
 
 def stable(kind, ip_id, key, platform='douyin'):
@@ -755,7 +754,8 @@ class Collector:
                         m_save['comments_has_more'] = False
                         m_save['comments_fetched_at'] = now()
                     row = upsert(db, 'materials', self.run['ip_id'], self.run['owner_id'], m_save['platform_id'], m_save)
-                    enqueue_transcript(db, row, self.run['owner_id'])
+                    # Transcripts are no longer auto-queued during topic-library search;
+                    # they are extracted on-demand step-by-step when calling a writer in Pending Materials.
                     material = as_record(row)
                     candidates[row.id] = material
                     platform_materials[row.id] = material

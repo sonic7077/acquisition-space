@@ -1,6 +1,6 @@
 import { Pagination, usePagination, PaginatedList } from "../components/Pagination";
 import DeleteRecordButton from "../components/DeleteRecordButton";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { Search, Plus, Sparkles, ArrowDownToLine, Trash2, ArrowUpRight, FileText } from "lucide-react";
 import { api, post, patch, type Row } from "../api";
 import { Badge, Empty, Card, Modal, Field, Notice, fmt, getError } from "../components/ui";
@@ -38,7 +38,8 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     [rewrite, setRewrite] = useState<Row | null>(null),
     [detailDraft, setDetailDraft] = useState<Row | null>(null),
     [detailLoading, setDetailLoading] = useState(false),
-    detailCacheRef = useRef<Map<string, Row>>(new Map());
+    detailCacheRef = useRef<Map<string, Row>>(new Map()),
+    editFormId = useId();
 
   const sensitiveRefreshTriggered = useRef(false);
   useEffect(() => {
@@ -270,6 +271,8 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
     if (saving || publishCopyTooLong) return;
     const form = new FormData(e.currentTarget);
     const fields = Object.fromEntries(form);
+    const nextTitle = String(fields.title ?? "").trim();
+    fields.cover = nextTitle;
     const baseline = editBaseline.current;
     if (baseline) {
       if (fields.reference === (baseline.reference ?? "")) delete fields.reference;
@@ -347,7 +350,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               <Search size={15} />
               <input
                 aria-label="搜索稿件标题"
-                placeholder="搜索稿件标题、封面字或文体"
+                placeholder="搜索稿件标题或文体"
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
               />
@@ -392,7 +395,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                             </button>
                             <div className="draft-row-sub">
                               {wordCount != null && <small className="muted">正文 {wordCount} 字</small>}
-                              {d.cover && <small className="muted">· 封面字：{d.cover}</small>}
                             </div>
                           </td>
                           <td>
@@ -509,7 +511,6 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               )}
               <div className="draft-meta">
                 <Badge value={current.status} />
-                <span>封面字：{current.cover || "未设置"}</span>
                 {current.read_only && <span className="badge">共享 · 只读</span>}
                 <div className="draft-meta-actions">
                   {!current.read_only && !isCurrentApproved && (
@@ -745,12 +746,22 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
 
       {edit && (
         <Modal
-          title={edit.id ? "编辑稿件" : "新建稿件"}
+          title={edit.id ? "编辑文案" : "新建文案"}
+          headerActions={
+            <button
+              type="submit"
+              form={editFormId}
+              className="primary"
+              disabled={saving || publishCopyTooLong}
+            >
+              {saving ? "正在保存…" : "确认保存"}
+            </button>
+          }
           onClose={() => {
             if (!saving) setEdit(null);
           }}
         >
-          <form onSubmit={save}>
+          <form id={editFormId} onSubmit={save}>
             <div className="form-grid">
               <Field label="文体">
                 <select
@@ -771,20 +782,13 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 </select>
               </Field>
             </div>
-            <Field label="标题">
+            <Field label="标题封面">
               <input
                 name="title"
                 required
                 maxLength={2000}
                 value={edit.title ?? ""}
-                onChange={(event) => setEdit({ ...edit, title: event.target.value })}
-              />
-            </Field>
-            <Field label="封面字">
-              <input
-                name="cover"
-                value={edit.cover ?? ""}
-                onChange={(event) => setEdit({ ...edit, cover: event.target.value })}
+                onChange={(event) => setEdit({ ...edit, title: event.target.value, cover: event.target.value })}
               />
             </Field>
             {Array.isArray(edit.demand_highlights) && edit.demand_highlights.length > 0 && (
@@ -864,7 +868,7 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
               onCleanFormat={(fields) => setEdit(cleanedDraft(edit, fields))}
               onApplyAiSuggestion={(fields) => {
                 setEdit(cleanedDraft(edit, fields));
-                c.notify("已将 AI 修改建议应用到当前稿件，核对后请点击「保存新版本」");
+                c.notify("已将 AI 修改建议应用到当前文案，核对后请点击右上角「确认保存」");
               }}
               data={{
                 draft_id: edit.id,
@@ -873,16 +877,11 @@ export default function Drafts(c: Ctx & { initialDraftId?: string }) {
                 title: edit.title ?? "",
                 body: edit.body ?? "",
                 reference: edit.reference_restricted ? undefined : edit.reference,
-                cover: edit.cover ?? "",
+                cover: edit.title ?? "",
                 publish_copy: edit.publish_copy ?? "",
               }}
             />
             {saveError && <p className="error-text" role="alert">保存失败：{saveError}</p>}
-            <div className="modal-actions">
-              <button className="primary" disabled={saving || publishCopyTooLong}>
-                {saving ? "正在保存…" : "保存新版本"}
-              </button>
-            </div>
           </form>
         </Modal>
       )}

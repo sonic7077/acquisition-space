@@ -33,9 +33,6 @@ import {
   scrollMaterialRowIntoView,
   shouldPreviewSourceInModal,
   sourcePlatform,
-  transcriptLabel,
-  transcriptSynced,
-  transcriptSyncTime,
 } from './materialHelpers';
 
 const DEFAULT_PLATFORMS = ['douyin', 'xiaohongshu', 'wechat_channels'];
@@ -441,11 +438,7 @@ export default function Topics(
   }, [budgetError, serviceLoaded, budgetAutoRetries]);
 
   const active = runs.some((r) => r.task === 'collection' && ['queued', 'running'].includes(r.status));
-  const transcriptPending = (r: Row) =>
-    ['queued', 'running'].includes(r.transcript_status) || r.transcript_feishu_status === 'pending';
-  const processingTranscripts = rows.some(transcriptPending);
-  const backgroundActive = allRuns.some((r) => ['queued', 'running'].includes(r.status)) ||
-    materials.some(transcriptPending);
+  const backgroundActive = allRuns.some((r) => ['queued', 'running'].includes(r.status));
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -602,21 +595,17 @@ export default function Topics(
       .toLowerCase()
       .includes(q.toLowerCase()),
   ).sort((a, b) =>
-    sort === 'transcript_sync'
-      ? (Number(transcriptSynced(b)) - Number(transcriptSynced(a)))
-        || (transcriptSyncTime(b) - transcriptSyncTime(a))
-        || (collectedTime(b) - collectedTime(a))
-      : sort === 'multiplier'
-        ? compareViral(a, b)
-        : sort === 'reference'
-          ? (b.discovery?.reference_score ?? -1) - (a.discovery?.reference_score ?? -1)
-          : sort === 'date'
-            ? (b.published_at || 0) - (a.published_at || 0)
-            : sort === 'comments'
-              ? (b.comments_count || 0) - (a.comments_count || 0)
-              : sort === 'collected'
-                ? collectedTime(b) - collectedTime(a)
-                : (b.likes || 0) - (a.likes || 0),
+    sort === 'multiplier'
+      ? compareViral(a, b)
+      : sort === 'reference'
+        ? (b.discovery?.reference_score ?? -1) - (a.discovery?.reference_score ?? -1)
+        : sort === 'date'
+          ? (b.published_at || 0) - (a.published_at || 0)
+          : sort === 'comments'
+            ? (b.comments_count || 0) - (a.comments_count || 0)
+            : sort === 'collected'
+              ? collectedTime(b) - collectedTime(a)
+              : (b.likes || 0) - (a.likes || 0),
   );
   const materialPage = usePagination(shown, JSON.stringify([q, tab, source, sort]));
 
@@ -1483,7 +1472,6 @@ export default function Topics(
           </select>
           <select aria-label="列表排序" value={sort} onChange={(e) => setSort(e.target.value)}>
             <option value="collected">按采集时间倒序</option>
-            <option value="transcript_sync">是否同步逐字稿按时间倒序</option>
             <option value="likes">按点赞排序</option>
             <option value="multiplier">按爆款指标</option>
             <option value="reference">按综合参考分</option>
@@ -1500,36 +1488,13 @@ export default function Topics(
       {rowActionBusy && (
         <CartoonLoading compact floating text={rowActionBusy.label} />
       )}
-      {(active || processingTranscripts) && <CartoonLoading compact text={active ? '搜索任务正在后台执行，内容与评论将自动刷新，请稍等…' : '逐字稿正在后台提取与同步，选为对标素材后可在「待处理素材」查看详情，请稍等…'} />}
+      {active && <CartoonLoading compact text="搜索任务正在后台执行，内容与评论将自动刷新，请稍等…" />}
       {materialsError && !rows.length && <div className="button-row"><p className="error-text" role="alert">素材列表读取失败：{materialsError}</p><button type="button" onClick={reloadMaterials}>重新加载</button></div>}
       {materialsLoading && !rows.length ? <CartoonLoading text="正在加载爆款素材，请稍等…" /> : shown.length ? <div className="table-scroll"><table className="topics-table"><thead><tr><th>素材 / 来源博主</th>{isAdmin && <th>获取人</th>}<th>采集时间</th><th>互动数据</th><th>爆款指标</th><th>操作</th></tr></thead><tbody>{materialPage.items.map((r) => {
         const a = authors.find((item) => item.id === r.author_id), d = r.discovery || {};
         const viral = describeViral(r, d);
         const pubAge = describePublishedAge(r.published_at);
         const sourceKeyword = r.keywords?.join('、') || r.keyword;
-        const transcript = transcriptLabel(r);
-        const transcriptIncomplete = r.transcript_status && ['failed', 'queued', 'running'].includes(r.transcript_status);
-        const synced = r.transcript_feishu_status
-          ? r.transcript_feishu_status === 'synced'
-          : (!transcriptIncomplete && !!r.feishu_synced_at);
-        const syncStateLabel = synced
-          ? '逐字稿已同步'
-          : r.transcript_feishu_status === 'pending'
-            ? '逐字稿同步中'
-            : r.transcript_feishu_status === 'failed'
-              ? '逐字稿同步失败'
-              : r.transcript_feishu_status === 'conflict'
-                ? '逐字稿同步冲突'
-                : transcriptIncomplete && r.feishu_synced_at
-                  ? '作品信息已同步'
-                  : '逐字稿未同步';
-        const syncStateTitle = String(r.transcript_feishu_message || '逐字稿同步状态')
-          .replace(/飞书多维表|飞书作品表/g, '云端作品表')
-          .replace(/飞书逐字稿同步|飞书回写|飞书同步/g, '逐字稿同步')
-          .replace(/飞书/g, '逐字稿');
-        const syncStateError = r.transcript_feishu_status === 'failed' || r.transcript_feishu_status === 'conflict';
-        const canRetryTranscriptFeishu = !r.read_only && feishuReady && r.transcript_status === 'completed'
-          && r.transcript_feishu_status && !['synced', 'pending'].includes(r.transcript_feishu_status);
         const leadCount = Number(r.lead_count ?? r.collected_comments ?? 0);
         const isRowBusy = rowActionBusy?.id === r.id;
         const isManual = isManualMaterial(r);
@@ -1696,60 +1661,6 @@ export default function Topics(
                     {isRowBusy && rowActionBusy?.action === 'exclude' ? <><Loader2 size={12} className="inline-spin" /> 处理中…</> : '不要'}
                   </button>
                 </>
-              )}
-              {transcript && (
-                <small
-                  className={
-                    r.transcript_status === 'failed'
-                      ? 'error-text'
-                      : ['queued', 'running'].includes(r.transcript_status)
-                        ? 'transcript-inline-busy'
-                        : 'muted'
-                  }
-                  title={r.transcript_status === 'failed' ? (r.transcript_error || '逐字稿提取失败') : (r.transcript_stage || '')}
-                >
-                  {['queued', 'running'].includes(r.transcript_status) && <Loader2 size={12} className="inline-spin" />}
-                  {transcript}
-                </small>
-              )}
-              {r.transcript_status === 'failed' && !r.read_only && (
-                <button
-                  type="button"
-                  className="text-button"
-                  disabled={Boolean(rowActionBusy)}
-                  onClick={() =>
-                    void runRowAction(
-                      r.id,
-                      'retry_transcript',
-                      '正在重新加入逐字稿提取队列，请稍等…',
-                      () => post(`/materials/${r.id}/transcript?background=true`, {}),
-                      '已重新加入逐字稿提取队列',
-                    )
-                  }
-                >
-                  {isRowBusy && rowActionBusy?.action === 'retry_transcript' ? <><Loader2 size={12} className="inline-spin" /> 提交中…</> : '重试提取'}
-                </button>
-              )}
-              {feishuReady && (
-                <small className={syncStateError ? 'error-text' : (transcriptIncomplete && r.feishu_synced_at ? 'muted' : undefined)} title={syncStateTitle}>{syncStateLabel}</small>
-              )}
-              {canRetryTranscriptFeishu && (
-                <button
-                  type="button"
-                  className="text-button"
-                  disabled={Boolean(rowActionBusy)}
-                  onClick={() =>
-                    void runRowAction(
-                      r.id,
-                      'retry_sync',
-                      '正在提交逐字稿同步，请稍等…',
-                      () => post(`/materials/${r.id}/transcript/feishu`, {}),
-                      '已提交逐字稿同步',
-                    )
-                  }
-                >
-                  {isRowBusy && rowActionBusy?.action === 'retry_sync' ? <><Loader2 size={12} className="inline-spin" /> 同步中…</> : '重新同步'}
-                </button>
               )}
               {canOpenMaterialReport(r, a) && c.can('reports') && <button className="text-button" onClick={() => c.go('reports', r.id)}>数据复盘</button>}
             </div>

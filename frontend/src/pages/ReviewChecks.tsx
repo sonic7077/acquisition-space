@@ -12,7 +12,7 @@ type MatchedSentence = {
 
 type CopyField = "title" | "cover" | "body" | "publish_copy";
 export type CleanedFields = Partial<Record<CopyField, string>>;
-const fieldNames: Record<CopyField, string> = { title: "标题", cover: "封面字", body: "正文", publish_copy: "简述" };
+const fieldNames: Record<CopyField, string> = { title: "标题封面", cover: "标题封面", body: "正文", publish_copy: "简述" };
 
 export interface DeliveryPack {
   verify_items?: { kind: string; excerpt: string; tip: string }[];
