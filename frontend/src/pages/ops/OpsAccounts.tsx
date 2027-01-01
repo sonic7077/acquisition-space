@@ -798,7 +798,7 @@ export default function OpsAccounts(c: Ctx) {
                 maxLength={80}
                 value={wxName}
                 disabled={wxSaving}
-                placeholder="例如：张伟保险规划笔记"
+                placeholder="例如：某某保险规划笔记"
                 onChange={(e) => setWxName(e.target.value)}
               />
             </Field>
@@ -844,7 +844,7 @@ export default function OpsAccounts(c: Ctx) {
                   maxLength={8}
                   value={wxAuthor}
                   disabled={wxSaving}
-                  placeholder="可选，如：张伟"
+                  placeholder="可选，如：某某"
                   onChange={(e) => setWxAuthor(e.target.value)}
                 />
               </Field>

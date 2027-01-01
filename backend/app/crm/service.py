@@ -4450,7 +4450,7 @@ def build_customer_import_template_xlsx() -> bytes:
     today = business_today()
     next_3d = (date.fromisoformat(today) + timedelta(days=3)).isoformat()
     sample_values = [
-        '【示例】张女士',
+        '【示例】某某',
         '抖音',
         '新客户',
         'B',
@@ -4460,8 +4460,8 @@ def build_customer_import_template_xlsx() -> bytes:
         '未成交',
         '34岁宝妈，一家三口，丈夫体检查出轻度脂肪肝，重点关注家庭百万医疗与重疾保障，预算约1.2万/年',
         '已初步沟通健康告知情况，约定周五晚8点发送家庭保障初版方案',
-        '抖音张姐(一家三口)',
-        '张女士-抖音',
+        '抖音某某(一家三口)',
+        '某某-抖音',
         '抖音,保险咨询',
         '13800000000',
         '1.2万/年',
@@ -4495,7 +4495,7 @@ def build_customer_import_template_xlsx() -> bytes:
     guide.column_dimensions['B'].width = 72
     guide_rows = [
         ('字段名称', '填写规则与可选值说明'),
-        ('客户名*', '必填。如：张女士、李先生。系统导入时会自动检测完全重名客户并给予明确提示。'),
+        ('客户名*', '必填。如：某某。系统导入时会自动检测完全重名客户并给予明确提示。'),
         ('客户来源', f'选填。可选：{" / ".join(CUSTOMER_SOURCES)}'),
         ('客户属性', f'选填（默认 新客户）。可选：{" / ".join(CUSTOMER_TYPES)}'),
         ('跟进等级', '选填（默认 C）。可选：S / A / B / C'),

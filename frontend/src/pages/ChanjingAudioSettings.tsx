@@ -419,7 +419,7 @@ export default function ChanjingAudioSettings({
                 value={cloneName}
                 maxLength={40}
                 disabled={cloning}
-                placeholder="例如：张总口播音色"
+                placeholder="例如：某某口播音色"
                 onChange={(e) => setCloneName(e.target.value)}
               />
             </Field>

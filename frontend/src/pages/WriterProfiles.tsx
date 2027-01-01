@@ -504,7 +504,7 @@ export default function WriterProfiles({ c, onRewrite }: Props) {
                   disabled={!isEditingForm || busy}
                   maxLength={80}
                   value={data.name}
-                  placeholder="例如：张总、李总"
+                  placeholder="例如：某某"
                   onChange={(event) => changeFields({ name: event.target.value })}
                 />
               </Field>
