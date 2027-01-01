@@ -1096,6 +1096,53 @@ def compile_studio_skill_plan(
     )
 
 
+OFFICIAL_BASELINE_VIDEO_SKILL_IDS: tuple[str, ...] = (
+    "copy-pixel-explainer",
+    "copy-framevideo-compositor",
+)
+
+
+def _materialize_baseline_studio_skill(entry: dict[str, Any]) -> dict[str, Any]:
+    """Synthesize a published-equivalent studio skill dict from LEGACY_SKILLS without requiring DB onboarding."""
+    sid = str(entry["skill_id"])
+    return {
+        "id": sid,
+        "legacy_id": str(entry.get("legacy_id") or ""),
+        "name": str(entry.get("name") or sid),
+        "summary": str(entry.get("summary") or entry.get("name") or ""),
+        "description": str(entry.get("description") or entry.get("summary") or entry.get("name") or ""),
+        "family": str(entry.get("family") or "video"),
+        "execution_mode": str(entry.get("execution_mode") or "client_hybrid"),
+        "compiler_kind": str(entry.get("compiler_kind") or ""),
+        "required_packs": list(entry.get("required_packs") or []),
+        "optional_packs": list(entry.get("optional_packs") or []),
+        "tags": dict(entry.get("default_tags") or {}),
+        "status": "lab_published",
+        "builtin_baseline": True,
+    }
+
+
+def list_official_baseline_video_skills() -> list[dict[str, Any]]:
+    """Return official baseline video skills (pixel + digital human) so main video catalog never drops them."""
+    by_sid = {str(item.get("skill_id") or ""): item for item in LEGACY_SKILL_CATALOG}
+    out: list[dict[str, Any]] = []
+    for sid in OFFICIAL_BASELINE_VIDEO_SKILL_IDS:
+        entry = by_sid.get(sid)
+        if entry:
+            out.append(_materialize_baseline_studio_skill(entry))
+    return out
+
+
+def get_official_baseline_studio_skill(skill_id: str) -> dict[str, Any] | None:
+    sid = str(skill_id or "").strip()
+    if sid not in OFFICIAL_BASELINE_VIDEO_SKILL_IDS:
+        return None
+    for item in LEGACY_SKILL_CATALOG:
+        if str(item.get("skill_id") or "") == sid:
+            return _materialize_baseline_studio_skill(item)
+    return None
+
+
 def list_studio_skills(db, *, only_published: bool = False) -> list[dict[str, Any]]:
     rows = db.scalars(
         select(Record).where(Record.kind == STUDIO_SKILL_KIND).order_by(Record.updated_at.desc())

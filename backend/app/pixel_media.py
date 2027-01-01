@@ -1183,6 +1183,30 @@ def register(app, get_db, current, audit):
             headers={'Cache-Control': 'public, max-age=86400'} if auto_demo_enabled() else None,
         )
 
+    @app.get('/api/assets/pixel/demos/{scheme}/{variant}/poster')
+    def style_demo_poster(scheme: str, variant: str, user=Depends(current), db=Depends(get_db)):
+        path = style_demo_file(scheme, variant)
+        if path is None and auto_demo_enabled() and scheme in ('pixel', 'lanshu', 'markmap', 'flat') and variant in STYLES.get(scheme, {}):
+            db.commit()
+            try:
+                from scripts.style_demos import ensure_style_demo
+                path = ensure_style_demo(app.state.data_dir, scheme, variant, skill_dir=skill_dir())
+            except Exception as exc:
+                LOG.warning('Auto-generating style demo %s/%s for poster failed: %s', scheme, variant, exc)
+                path = None
+        if path is None:
+            raise HTTPException(404, '当前风格暂无 Demo 封面')
+        from scripts.style_demos import ensure_style_demo_poster
+        poster_path = ensure_style_demo_poster(app.state.data_dir, scheme, variant, mp4_path=path)
+        if poster_path is None or not poster_path.is_file():
+            raise HTTPException(404, '当前风格封面生成失败')
+        db.commit()
+        return FileResponse(
+            poster_path,
+            media_type='image/jpeg',
+            headers={'Cache-Control': 'public, max-age=86400'},
+        )
+
     @app.get('/api/assets/pixel')
     def status(draft_id: str, version: int, user=Depends(current), db=Depends(get_db)):
         from .integrations.writing_skills import prepare_tts_pronunciation

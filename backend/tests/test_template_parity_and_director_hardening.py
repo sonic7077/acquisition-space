@@ -307,6 +307,106 @@ def test_unified_templates_expand_1_to_1_with_legacy_schemes(tmp_path: Path, mon
     assert px_tpl["input_schema"]["supported_aspects"] == ["16:9"]
     assert px_tpl["input_schema"]["allow_custom_audio"] is True
 
+    # Strict Server-mode group ordering: 像素风(3) -> 信息图(10) -> 思维导图(1) -> 平涂矢量(1) -> 数字人口播(1) -> 本机快速合片(1)
+    ordered_groups = []
+    for t in video_tpls:
+        g = t.get("template_group")
+        if not ordered_groups or ordered_groups[-1] != g:
+            ordered_groups.append(g)
+    assert ordered_groups == ["像素风", "信息图", "思维导图", "平涂矢量", "数字人口播", "本机快速合片"]
+
+    # Every Server-engine video template MUST attach its real Server MP4 demo URL AND cached poster_url
+    for t in video_tpls:
+        eng = t.get("engine_scheme")
+        if eng in ("pixel", "lanshu", "markmap", "flat"):
+            dd = t.get("default_demo") or {}
+            outs = dd.get("outputs") or []
+            assert outs and outs[0]["modality"] == "video"
+            assert outs[0]["asset_url"].startswith(f"/api/assets/pixel/demos/{eng}/{t['default_variant']}")
+            assert outs[0]["poster_url"].startswith(f"/api/assets/pixel/demos/{eng}/{t['default_variant']}/poster")
+
     card_tpls = media_tree._list_unified_templates(fake_app, None, fake_user, "card")
     card_groups = {t.get("template_group") for t in card_tpls}
     assert {"杂志留白", "商务网格", "朋友圈", "公众号"}.issubset(card_groups)
+
+
+def test_builtin_official_video_baselines_work_without_db_publish(tmp_path: Path, monkeypatch):
+    """Even when Skill Studio DB has ZERO lab_published rows, all 17 video templates appear in exact Server order."""
+    from backend.app.local_workshop import media_tree
+    from backend.app.local_workshop.studio import get_official_baseline_studio_skill
+
+    monkeypatch.setattr(media_tree, "list_studio_skills", lambda db, only_published=True: [])
+    monkeypatch.setattr(media_tree, "ensure_default_demos", lambda *a, **kw: {})
+    monkeypatch.setattr(media_tree, "list_visible_customer_skills", lambda *a, **kw: [])
+
+    fake_app = SimpleNamespace(state=SimpleNamespace(data_dir=tmp_path))
+    fake_user = SimpleNamespace(id="u-test", role="user")
+    video_tpls = media_tree._list_unified_templates(fake_app, None, fake_user, "video")
+    assert len(video_tpls) == 17
+    assert video_tpls[0]["id"] == "copy-pixel-explainer:arcade"
+    assert video_tpls[3]["id"].endswith(":editorial")
+    assert video_tpls[13]["template_group"] == "思维导图"
+    assert video_tpls[14]["template_group"] == "平涂矢量"
+    assert video_tpls[15]["id"] == "copy-framevideo-compositor"
+    assert video_tpls[16]["id"] == "workshop-media-video-local"
+
+    # Official baseline skills resolve cleanly without DB rows
+    assert get_official_baseline_studio_skill("copy-pixel-explainer") is not None
+    assert get_official_baseline_studio_skill("copy-framevideo-compositor") is not None
+
+    # Descriptive root node display meta replaces generic "首次生成极轻小样"
+    tpl_lbl, voice_lbl = media_tree._resolve_root_node_display_meta(
+        "video", "copy-lanshu-explainer", "蓝书", {"variant": "chalkboard", "voice": "chanjing_female"}
+    )
+    assert tpl_lbl == "信息图 · 黑板报"
+    assert voice_lbl == "蝉镜音频"
+
+
+def test_style_demo_poster_extraction_and_disk_cache(tmp_path: Path):
+    """ensure_style_demo_poster extracts a <=480px JPEG from MP4 and reuses cache until MP4 mtime advances."""
+    import os
+    import time
+    import av
+    import numpy as np
+    from PIL import Image
+    from scripts.style_demos import ensure_style_demo_poster
+
+    demo_dir = tmp_path / "video-style-demos" / "pixel"
+    demo_dir.mkdir(parents=True)
+    mp4_path = demo_dir / "arcade.mp4"
+
+    # Generate a tiny 640x360 1s solid-color MP4 via PyAV
+    with av.open(str(mp4_path), mode="w") as container:
+        stream = container.add_stream("libx264", rate=10)
+        stream.width = 640
+        stream.height = 360
+        stream.pix_fmt = "yuv420p"
+        arr = np.zeros((360, 640, 3), dtype=np.uint8)
+        arr[:, :, 0] = 32
+        arr[:, :, 1] = 128
+        arr[:, :, 2] = 220
+        for _ in range(10):
+            frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            for pkt in stream.encode(frame):
+                container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+
+    poster1 = ensure_style_demo_poster(tmp_path, "pixel", "arcade", mp4_path=mp4_path)
+    assert poster1 is not None and poster1.is_file()
+    with Image.open(poster1) as img:
+        assert img.format == "JPEG"
+        assert img.width == 480
+        assert img.height == 270
+    mtime1 = poster1.stat().st_mtime
+
+    # Second call hits disk cache without rewriting
+    poster2 = ensure_style_demo_poster(tmp_path, "pixel", "arcade", mp4_path=mp4_path)
+    assert poster2 == poster1
+    assert poster2.stat().st_mtime == mtime1
+
+    # Advancing MP4 mtime invalidates and refreshes poster
+    future_ts = time.time() + 10
+    os.utime(mp4_path, (future_ts, future_ts))
+    poster3 = ensure_style_demo_poster(tmp_path, "pixel", "arcade", mp4_path=mp4_path)
+    assert poster3 is not None and poster3.stat().st_mtime != mtime1

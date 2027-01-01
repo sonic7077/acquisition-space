@@ -717,6 +717,11 @@ def resolve_any_workshop_skill(db, skill_id: str) -> dict[str, Any] | None:
     rec = db.get(Record, skill_id)
     if rec and rec.kind == STUDIO_SKILL_KIND:
         return dict(rec.payload or {})
+    from .studio import get_official_baseline_studio_skill
+
+    baseline = get_official_baseline_studio_skill(skill_id)
+    if baseline:
+        return baseline
     return None
 
 
