@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -96,9 +97,11 @@ MARKMAP_DELIVERABLES = {
     'mindmap_overview': ('mindmap-overview.png', 'image/png'),
     'markmap_outline': ('markmap_outline.md', 'text/markdown; charset=utf-8'),
     'narration_srt': ('narration.srt', 'text/plain; charset=utf-8'),
+    'contact_sheet': ('contact-sheet-9.png', 'image/png'),
 }
 CALIBRATION_ARTIFACTS = (
     'narration.wav',
+    'narration.mp3',
     'captions.json',
     'whisper_words.json',
     'storyboard.json',
@@ -116,6 +119,12 @@ CALIBRATION_ARTIFACTS = (
     'custom_audio_meta.json',
     'custom_beats.js',
     'script_orchestration.json',
+    'presenter-source.mp4',
+    'explainer-source.mp4',
+    'contact-sheet-9.png',
+    'packaging-metrics.json',
+    'compare_classic',
+    'compare_enhanced',
 )
 FRAMEVIDEO_SOURCES = ('narration.wav', 'presenter-source.mp4')
 TRANSITION_SOURCES = ('explainer-source.mp4', 'narration.wav', 'captions.json')
@@ -164,7 +173,7 @@ def job_lane(payload: dict | None) -> Literal['cloud', 'local']:
     p = payload or {}
     if p.get('scheme') == 'framevideo':
         return 'cloud'
-    if p.get('prefer_client_lane') and p.get('scheme') in ('flat', 'markmap', 'lanshu'):
+    if p.get('prefer_client_lane') and p.get('scheme') in ('flat', 'markmap', 'lanshu', 'pixel'):
         return 'cloud'
     return 'local'
 
@@ -665,7 +674,9 @@ def job_view(row, *, db=None, viewer=None, app=None):
               'calibration_of', 'calibration_round', 'calibration_feedback',
               'calibration_diagnosis', 'calibration_history', 'reuse_audio', 'reused_covers',
               'markmap_style', 'markmap_badge_enabled', 'markmap_badge_org', 'markmap_badge_license',
-              'markmap_qa', 'flat_canvas_qa', 'use_draft_script', 'custom_audio_name', 'custom_srt_name')
+              'markmap_qa', 'flat_canvas_qa', 'use_draft_script', 'custom_audio_name', 'custom_srt_name',
+              'packaging_mode', 'enhance_options', 'accent_color', 'packaging_metrics',
+              'compare_variants', 'active_variant', 'cloud_chanjing_sec')
     payload = row.payload
     view = {
         'id': row.id,
@@ -687,6 +698,13 @@ def job_view(row, *, db=None, viewer=None, app=None):
         work = job_root(app, row.id)
         view['can_calibrate'] = (work / 'video.mp4').is_file()
         view['can_reuse_audio'] = bool(_saved_narration_valid(work) and payload.get('scheme') != 'framevideo')
+        view['has_presenter_source'] = (work / 'presenter-source.mp4').is_file()
+        view['has_contact_sheet'] = (work / 'contact-sheet-9.png').is_file()
+        if 'packaging_metrics' not in view and (work / 'packaging-metrics.json').is_file():
+            try:
+                view['packaging_metrics'] = json.loads((work / 'packaging-metrics.json').read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                pass
         ratios = job_cover_ratios(payload)
         view['can_reuse_covers'] = bool(ratios and all((work / OUTPUTS[c][0]).is_file() for c in ratios))
         if payload.get('scheme') == 'markmap':
@@ -1256,6 +1274,11 @@ def register(app, get_db, current, audit):
                 public_avatar_id: str = Form('', max_length=128), framevideo_self: bool = Form(False),
                 cover_ratios: str | None = Form(None),
                 render_mode: Literal['auto', 'cloud_only'] = Form('auto'),
+                packaging_mode: Literal['classic', 'enhanced'] = Form('enhanced'),
+                enable_keypoint_callouts: bool = Form(True),
+                enable_loudnorm_lufs16: bool = Form(True),
+                enable_contact_sheet_9: bool = Form(True),
+                accent_color: str = Form('#226448', max_length=16),
                 user=Depends(current), db=Depends(get_db)):
         draft = draft_for(db, user, draft_id, version, write=True)
         existing = current_job(db, draft_id, version)
@@ -1308,9 +1331,13 @@ def register(app, get_db, current, audit):
         if framevideo:
             agent = variant == 'agent'
             _, f_creds, f_source = effective_chanjing_settings(db, user, app.state.secrets, agent=agent)
-            if f_source == 'none' or not f_creds or not framevideo_runtime_ready():
+            has_presenter_client = bool(
+                render_mode != 'cloud_only'
+                and _find_online_timeline_client_info(db, user, required_op='media.presenter_package')
+            )
+            if f_source == 'none' or not f_creds or (not framevideo_runtime_ready() and not has_presenter_client):
                 raise HTTPException(409, '请先在「个人配置 → 禅境数字人」或「系统设置 → 数字人」启用凭证并检查渲染环境')
-            if not transition_runtime_ready():
+            if not transition_runtime_ready() and not has_presenter_client:
                 raise HTTPException(409, '请管理员检查 FFmpeg 运行环境后再将音频接入数字人')
         transition = transition_person != 'none'
         if transition and framevideo:
@@ -1394,8 +1421,24 @@ def register(app, get_db, current, audit):
                    'aspect_ratio': effective_aspect, 'quality': effective_quality,
                    'render_mode': render_mode,
                    'prompt': prompt, 'saved_voice': use_saved_reference, 'cover_ratios': requested_covers}
-        if scheme in ('flat', 'markmap', 'lanshu') and render_mode != 'cloud_only' and _find_online_timeline_client_info(db, user):
+        if scheme in ('flat', 'markmap', 'lanshu', 'pixel') and render_mode != 'cloud_only' and _find_online_timeline_client_info(db, user, required_op='render.pixel_video' if scheme == 'pixel' else 'render.timeline_video'):
             payload['prefer_client_lane'] = True
+        if framevideo or transition:
+            from .local_workshop.presenter_pipeline import normalize_enhance_options, normalize_packaging_mode
+
+            norm_pmode = normalize_packaging_mode(packaging_mode)
+            payload['packaging_mode'] = norm_pmode
+            payload['active_variant'] = norm_pmode
+            payload['enhance_options'] = normalize_enhance_options(
+                norm_pmode,
+                keypoint_callouts=enable_keypoint_callouts,
+                loudnorm_lufs16=enable_loudnorm_lufs16,
+                contact_sheet_9=enable_contact_sheet_9,
+            )
+            if accent_color.strip():
+                payload['accent_color'] = accent_color.strip()[:16]
+            if render_mode != 'cloud_only' and _find_online_timeline_client_info(db, user, required_op='media.presenter_package'):
+                payload['prefer_client_lane'] = True
         if transition:
             payload['transition_person'] = transition_person
         if allow_transition_gender:
@@ -2006,7 +2049,7 @@ def register(app, get_db, current, audit):
         return job_view(row, viewer=user, app=app)
 
     @app.get('/api/assets/pixel/{key}/{output}')
-    def preview(key: str, output: Literal['video', 'portrait', 'landscape', 'mindmap_html', 'mindmap_overview', 'markmap_outline', 'narration_srt'],
+    def preview(key: str, output: Literal['video', 'portrait', 'landscape', 'mindmap_html', 'mindmap_overview', 'markmap_outline', 'narration_srt', 'contact_sheet'],
                 download: bool = False,
                 user=Depends(current), db=Depends(get_db)):
         row, _ = require_job(key, db, user)
@@ -2026,12 +2069,179 @@ def register(app, get_db, current, audit):
             'mindmap_overview': '导图全览.png',
             'markmap_outline': '导图大纲.md',
             'narration_srt': '口播字幕.srt',
+            'contact_sheet': '9格质检拼图.png',
         }
         return FileResponse(
             path,
             media_type=mime,
             filename=(download_names.get(output, filename) if download else None),
         )
+
+    @app.post('/api/assets/pixel/{key}/repackage-compare')
+    def repackage_presenter_compare(
+        key: str,
+        body: dict[str, Any],
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        """Zero-Chanjing-Bean A/B comparison: reuse saved `presenter-source.mp4` to package classic vs enhanced variant."""
+        from .local_workshop.presenter_pipeline import (
+            normalize_enhance_options,
+            normalize_packaging_mode,
+            run_local_presenter_package,
+        )
+
+        row, _ = require_job(key, db, user, write=True)
+        work = job_root(app, row.id)
+        src_video = work / 'presenter-source.mp4'
+        if not src_video.is_file():
+            raise HTTPException(409, '该任务未保留原始数字人底片 (presenter-source.mp4)，无法零成本重新包装对比')
+
+        req_mode = normalize_packaging_mode(body.get('packaging_mode'), default='enhanced')
+        enh_opts = normalize_enhance_options(
+            req_mode,
+            keypoint_callouts=body.get('enable_keypoint_callouts'),
+            loudnorm_lufs16=body.get('enable_loudnorm_lufs16'),
+            contact_sheet_9=body.get('enable_contact_sheet_9'),
+        )
+        accent = str(body.get('accent_color') or row.payload.get('accent_color') or '#226448').strip() or '#226448'
+        force_server = bool(body.get('force_server_fallback', False))
+
+        # Preserve original primary variant snapshot before comparison if not yet saved
+        orig_mode = normalize_packaging_mode(row.payload.get('active_variant') or row.payload.get('packaging_mode') or 'classic', default='classic')
+        compare_variants = dict(row.payload.get('compare_variants') or {})
+        orig_dir = work / f'compare_{orig_mode}'
+        if orig_mode not in compare_variants and (work / 'video.mp4').is_file():
+            orig_dir.mkdir(parents=True, exist_ok=True)
+            for src_fn in ('video.mp4', 'cover-portrait.png', 'cover-landscape.png', 'contact-sheet-9.png', 'packaging-metrics.json'):
+                if (work / src_fn).is_file():
+                    shutil.copy2(work / src_fn, orig_dir / src_fn)
+            compare_variants[orig_mode] = {
+                'mode': orig_mode,
+                'has_video': (orig_dir / 'video.mp4').is_file(),
+                'has_portrait': (orig_dir / 'cover-portrait.png').is_file(),
+                'has_landscape': (orig_dir / 'cover-landscape.png').is_file(),
+                'has_contact_sheet': (orig_dir / 'contact-sheet-9.png').is_file(),
+                'packaging_metrics': row.payload.get('packaging_metrics') or {'packaging_mode': orig_mode},
+                'updated_at': row.updated_at or now(),
+            }
+
+        target_dir = work / f'compare_{req_mode}'
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        client_info = None if force_server else _find_online_timeline_client_info(db, user, required_op='media.presenter_package')
+        pkg_metrics: dict[str, Any] = {}
+        if client_info:
+            # Dispatch directly to user's online thick client (0 server CPU, 0 Chanjing beans)
+            tmp_payload = {
+                **row.payload,
+                'packaging_mode': req_mode,
+                'enhance_options': enh_opts,
+                'accent_color': accent,
+            }
+            pkg_metrics = _dispatch_presenter_to_thick_client(
+                app,
+                work,
+                tmp_payload,
+                lambda _s, _p: None,
+                client_info=client_info,
+                target_dir=target_dir,
+                has_explainer_transition=bool(row.payload.get('transition_person') and (work / 'explainer-source.mp4').is_file()),
+            )
+        elif force_server:
+            narr = next((work / n for n in ('narration.mp3', 'narration.m4a', 'narration.wav') if (work / n).is_file()), None)
+            expl = (work / 'explainer-source.mp4') if (row.payload.get('transition_person') and (work / 'explainer-source.mp4').is_file()) else None
+            local_res = run_local_presenter_package(
+                state_dir=app.state.data_dir / 'local-presenter-sandbox',
+                job_id=f'cmp-{row.id}-{req_mode}',
+                input_file=src_video,
+                output_dir=target_dir,
+                title=str(row.payload.get('title') or ''),
+                body=str(row.payload.get('body') or ''),
+                packaging_mode=req_mode,
+                enhance_options=enh_opts,
+                aspect_ratio=str(row.payload.get('aspect_ratio') or '9:16'),
+                accent_color=accent,
+                narration_file=narr,
+                explainer_file=expl,
+            )
+            pkg_metrics = local_res['packaging_metrics']
+        else:
+            raise HTTPException(
+                409,
+                '本机执行端未在线，已禁止自动回落服务器重渲染。请启动本机执行端后重试，或显式勾选临时云端渲染过渡模式。',
+            )
+
+        compare_variants[req_mode] = {
+            'mode': req_mode,
+            'has_video': (target_dir / 'video.mp4').is_file(),
+            'has_portrait': (target_dir / 'cover-portrait.png').is_file(),
+            'has_landscape': (target_dir / 'cover-landscape.png').is_file(),
+            'has_contact_sheet': (target_dir / 'contact-sheet-9.png').is_file(),
+            'packaging_metrics': pkg_metrics,
+            'updated_at': now(),
+        }
+        row.payload = {**row.payload, 'compare_variants': compare_variants}
+        row.updated_at = now()
+        audit(db, user, f'数字人零禅豆同底片生成对比版({req_mode})', row.id)
+        db.commit()
+        return {
+            'ok': True,
+            'job_id': row.id,
+            'mode': req_mode,
+            'variant': compare_variants[req_mode],
+            'compare_variants': compare_variants,
+            'job': job_view(row, viewer=user, app=app),
+        }
+
+    @app.get('/api/assets/pixel/{key}/compare/{mode}/{output}')
+    def preview_compare_variant(
+        key: str,
+        mode: Literal['classic', 'enhanced'],
+        output: Literal['video', 'portrait', 'landscape', 'contact_sheet'],
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        row, _ = require_job(key, db, user)
+        fname, mime = (OUTPUTS[output] if output in OUTPUTS else MARKMAP_DELIVERABLES[output])
+        path = job_root(app, row.id) / f'compare_{mode}' / fname
+        if not path.is_file():
+            raise HTTPException(404, '对比版本文件尚未生成')
+        db.commit()
+        return FileResponse(path, media_type=mime)
+
+    @app.post('/api/assets/pixel/{key}/select-variant')
+    def select_presenter_compare_variant(
+        key: str,
+        body: dict[str, Any],
+        user=Depends(current),
+        db=Depends(get_db),
+    ):
+        """Promote `classic` or `enhanced` comparison variant to be the active published video of this job."""
+        mode = str(body.get('mode') or '').strip().lower()
+        if mode not in ('classic', 'enhanced'):
+            raise HTTPException(422, 'mode 必须为 classic 或 enhanced')
+        row, _ = require_job(key, db, user, write=True)
+        work = job_root(app, row.id)
+        src_dir = work / f'compare_{mode}'
+        if not (src_dir / 'video.mp4').is_file():
+            raise HTTPException(404, f'尚未生成 {mode} 对比版本')
+        for fn in ('video.mp4', 'cover-portrait.png', 'cover-landscape.png', 'contact-sheet-9.png', 'packaging-metrics.json'):
+            if (src_dir / fn).is_file():
+                shutil.copy2(src_dir / fn, work / fn)
+            elif fn == 'contact-sheet-9.png':
+                (work / fn).unlink(missing_ok=True)
+        variant_meta = (row.payload.get('compare_variants') or {}).get(mode) or {}
+        row.payload = {
+            **row.payload,
+            'packaging_mode': mode,
+            'active_variant': mode,
+            'packaging_metrics': variant_meta.get('packaging_metrics') or row.payload.get('packaging_metrics'),
+        }
+        row.updated_at = now()
+        audit(db, user, f'切换数字人发布成片版本({mode})', row.id)
+        db.commit()
+        return job_view(row, viewer=user, app=app)
 
 
 def run_command(command, work, timeout, error, progress=None, *, exit_errors=None):
@@ -2267,9 +2477,10 @@ def generate_chanjing_narration(work, payload, credentials, stage=None):
 
 
 def generate_framevideo(work, payload, stage, checkpoint, *, credentials, minimax_config=None,
-                        chanjing_audio_creds=None, secrets=None):
+                        chanjing_audio_creds=None, secrets=None, app=None):
     from .integrations.chanjing import ChanjingError, error_message
 
+    t_cloud0 = monotonic()
     voice = payload['voice']
     avatar_gender = (
         payload.get('transition_gender', 'male')
@@ -2302,7 +2513,8 @@ def generate_framevideo(work, payload, stage, checkpoint, *, credentials, minima
             except ChanjingError as exc:
                 raise RenderError(error_message(exc)) from exc
             prepare_presenter_wav(work / 'presenter-source.mp4', work / 'narration.wav', work, '无法从数字人成片提取配音轨道')
-            compose_framevideo(work, payload, stage)
+            payload['cloud_chanjing_sec'] = round(monotonic() - t_cloud0, 2)
+            _call_with_optional_app(compose_framevideo, work, payload, stage, app=app)
             return
         seconds = generate_chanjing_narration(work, payload, chanjing_audio_creds or credentials, stage)
         narration = work / 'presenter.wav'
@@ -2318,7 +2530,8 @@ def generate_framevideo(work, payload, stage, checkpoint, *, credentials, minima
                 service.acceptance_with_audio(narration, seconds, gender=avatar_gender, work=work, **options)
         except ChanjingError as exc:
             raise RenderError(error_message(exc)) from exc
-        compose_framevideo(work, payload, stage)
+        payload['cloud_chanjing_sec'] = round(monotonic() - t_cloud0, 2)
+        _call_with_optional_app(compose_framevideo, work, payload, stage, app=app)
         return
 
     if voice in ('minimax', 'male', 'female') and minimax_config and secrets:
@@ -2336,7 +2549,8 @@ def generate_framevideo(work, payload, stage, checkpoint, *, credentials, minima
                 service.acceptance_with_audio(narration, seconds, gender=avatar_gender, work=work, **options)
         except ChanjingError as exc:
             raise RenderError(error_message(exc)) from exc
-        compose_framevideo(work, payload, stage)
+        payload['cloud_chanjing_sec'] = round(monotonic() - t_cloud0, 2)
+        _call_with_optional_app(compose_framevideo, work, payload, stage, app=app)
         return
 
     try:
@@ -2354,7 +2568,22 @@ def generate_framevideo(work, payload, stage, checkpoint, *, credentials, minima
     except ChanjingError as exc:
         raise RenderError(error_message(exc)) from exc
 
-    compose_framevideo(work, payload, stage)
+    payload['cloud_chanjing_sec'] = round(monotonic() - t_cloud0, 2)
+    _call_with_optional_app(compose_framevideo, work, payload, stage, app=app)
+
+
+def _call_with_optional_app(fn, *args, app=None, **kwargs):
+    """Pass `app=` only when the target callable accepts it (keeps compatibility with monkeypatched doubles)."""
+    if app is not None:
+        try:
+            sig = inspect.signature(fn)
+            if 'app' in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                kwargs['app'] = app
+        except (TypeError, ValueError):
+            kwargs['app'] = app
+    return fn(*args, **kwargs)
 
 
 def files_ready(work, names):
@@ -2369,7 +2598,7 @@ def transition_runtime_ready():
     return bool(ffmpeg_executable() or pyav_available())
 
 
-def recover_framevideo(work, payload, stage, *, credentials):
+def recover_framevideo(work, payload, stage, *, credentials, app=None):
     from .integrations.chanjing import ChanjingError, error_message
 
     if not cloud_sources_ready(work, False):
@@ -2390,11 +2619,134 @@ def recover_framevideo(work, payload, stage, *, credentials):
                     )
         except ChanjingError as exc:
             raise RenderError(error_message(exc)) from exc
-    compose_framevideo(work, payload, stage)
+    _call_with_optional_app(compose_framevideo, work, payload, stage, app=app)
 
 
-def compose_framevideo(work, payload, stage):
+def _dispatch_presenter_to_thick_client(
+    app,
+    work: Path,
+    payload: dict[str, Any],
+    stage,
+    *,
+    client_info: dict[str, Any],
+    target_dir: Path | None = None,
+    has_explainer_transition: bool = False,
+) -> dict[str, Any]:
+    """Dispatch Digital Human / Presenter Stage 2 post-production to the user's online thick client."""
+    from .db import AgentCommand
+    from .local_workshop.presenter_pipeline import build_presenter_dispatch_payload
+    from .local_workshop.service import enqueue_agent_workshop_command
+
+    node_id = client_info['node_id']
+    node_name = client_info['node_name']
+    pm_id = Path(work).name
+    action_id = f'pm-presenter-{pm_id}-{uid()[:6]}'
+    write_detail = getattr(_JOB_CONTEXT, 'detail', None)
+    cancel_check = getattr(_JOB_CONTEXT, 'cancel_check', None)
+
+    platform_key = str((client_info.get('node_info') or {}).get('platform_key') or 'macos_arm64')
+    plan, media_refs = build_presenter_dispatch_payload(
+        data_dir=app.state.data_dir,
+        job_id=pm_id,
+        pm_id=pm_id,
+        work_dir=work,
+        title=str(payload.get('title') or ''),
+        body=str(payload.get('body') or ''),
+        aspect_ratio=str(payload.get('aspect_ratio') or '9:16'),
+        accent_color=str(payload.get('accent_color') or '#226448'),
+        packaging_mode=str(payload.get('packaging_mode') or 'enhanced'),
+        enhance_options=payload.get('enhance_options') if isinstance(payload.get('enhance_options'), dict) else None,
+        has_explainer_transition=has_explainer_transition,
+        platform_key=platform_key,
+    )
+    cloud_upload = {
+        'job_id': pm_id,
+        'upload_base': f'/internal/agents/pixel-media/{pm_id}/artifact',
+        'roles': ['video', 'portrait', 'landscape', 'contact_sheet'],
+    }
+    with app.state.Session() as db:
+        cmd = enqueue_agent_workshop_command(
+            app,
+            db,
+            node_id=node_id,
+            action_id=action_id,
+            tool_name='skill_plan_run',
+            arguments={
+                'job_id': pm_id,
+                'plan': plan,
+                'ensure_packs': plan.get('ensure_packs') or [],
+                'cloud_upload': cloud_upload,
+            },
+            media_refs=media_refs,
+        )
+        cmd_id = cmd.id
+        row = db.get(Record, pm_id)
+        if row and row.kind == KIND and target_dir is None:
+            row.payload = {
+                **row.payload,
+                'render_node_name': node_name,
+                'render_detail': f'数字人底片已就绪，已派发本机【{node_name}】进行后期包装...',
+            }
+            row.updated_at = now()
+            db.commit()
+
+    stage('rendering', 76)
+    t0 = monotonic()
+    while True:
+        if callable(cancel_check):
+            stop_msg = cancel_check()
+            if stop_msg:
+                raise RenderError(stop_msg)
+        with app.state.Session() as db:
+            cmd_row = db.get(AgentCommand, cmd_id)
+            if not cmd_row:
+                raise RenderError('本机执行端数字人后期包装指令中断，请重试')
+            c_status = str(cmd_row.status or '')
+            c_prog = dict(cmd_row.progress_json or {})
+            c_res = dict(cmd_row.result_json or {})
+        if callable(write_detail) and c_prog.get('message'):
+            write_detail(f'本机后期（{node_name}）· {c_prog["message"]}')
+        if c_status == 'succeeded':
+            res_payload = c_res.get('payload') if isinstance(c_res.get('payload'), dict) else {}
+            metrics = res_payload.get('metrics') if isinstance(res_payload.get('metrics'), dict) else {}
+            pkg_metrics = dict(metrics.get('packaging_metrics') or {})
+            pkg_metrics.setdefault('packaging_mode', str(payload.get('packaging_mode') or 'enhanced'))
+            pkg_metrics['rendered_on'] = 'thick_client'
+            pkg_metrics['render_node_name'] = node_name
+            dest = target_dir or work
+            dest.mkdir(parents=True, exist_ok=True)
+            if target_dir is not None:
+                for fn in ('video.mp4', 'cover-portrait.png', 'cover-landscape.png', 'contact-sheet-9.png'):
+                    if (work / fn).is_file():
+                        shutil.copy2(work / fn, target_dir / fn)
+            (dest / 'packaging-metrics.json').write_text(
+                json.dumps(pkg_metrics, ensure_ascii=False, indent=2),
+                encoding='utf-8',
+            )
+            payload['packaging_metrics'] = pkg_metrics
+            payload['render_node_name'] = node_name
+            stage('rendering', 98)
+            return pkg_metrics
+        if c_status in ('failed', 'cancelled', 'expired'):
+            err_msg = str(c_res.get('error') or '本机数字人后期包装执行失败')
+            raise RenderError(f'本机数字人后期包装失败: {err_msg}')
+        if monotonic() - t0 > 900.0:
+            raise RenderError('本机数字人后期包装超时，请检查本机执行端状态')
+        sleep(0.8)
+
+
+def compose_framevideo(work, payload, stage, *, app=None):
     stage('rendering', 75)
+    # Prefer user's online thick client for Stage 2 post-production (0 server CPU, supports classic + enhanced modes)
+    if app is not None and str(payload.get('render_mode') or 'auto') != 'cloud_only' and payload.get('requested_by'):
+        with app.state.Session() as db:
+            req_user = db.get(User, payload['requested_by'])
+            client_info = _find_online_timeline_client_info(db, req_user, required_op='media.presenter_package')
+        if client_info:
+            _dispatch_presenter_to_thick_client(
+                app, work, payload, stage, client_info=client_info, has_explainer_transition=False
+            )
+            return
     manifest = {key: payload[key] for key in ('title', 'cover', 'body', 'prompt', 'external_covers')}
     (work / 'job.json').write_text(json.dumps({**manifest, 'aspect_ratio': normalize_aspect_ratio('framevideo', payload.get('aspect_ratio'))}, ensure_ascii=False), encoding='utf-8')
     # Serialize only the brief local FFmpeg/PyAV mux step across concurrent cloud digital-human workers
@@ -2413,7 +2765,7 @@ def compose_framevideo(work, payload, stage):
                         progress=lambda percent: stage('rendering', 75 + (percent - 45) * 23 // 53))
 
 
-def generate_transition(work, payload, stage, checkpoint, credentials):
+def generate_transition(work, payload, stage, checkpoint, credentials, *, app=None):
     from .integrations.chanjing import ChanjingClient, ChanjingError, error_message
 
     with wave.open(str(work / 'narration.wav'), 'rb') as audio:
@@ -2446,10 +2798,10 @@ def generate_transition(work, payload, stage, checkpoint, credentials):
                                     personal=bool(person_id), transition=True)
     except ChanjingError as exc:
         raise RenderError(error_message(exc)) from exc
-    compose_transition(work, payload, stage)
+    _call_with_optional_app(compose_transition, work, payload, stage, app=app)
 
 
-def recover_transition(work, payload, stage, credentials):
+def recover_transition(work, payload, stage, credentials, *, app=None):
     from .integrations.chanjing import ChanjingClient, ChanjingError, error_message
 
     if not cloud_sources_ready(work, True):
@@ -2462,10 +2814,19 @@ def recover_transition(work, payload, stage, credentials):
                 )
         except ChanjingError as exc:
             raise RenderError(error_message(exc)) from exc
-    compose_transition(work, payload, stage)
+    _call_with_optional_app(compose_transition, work, payload, stage, app=app)
 
 
-def compose_transition(work, payload, stage):
+def compose_transition(work, payload, stage, *, app=None):
+    if app is not None and str(payload.get('render_mode') or 'auto') != 'cloud_only' and payload.get('requested_by'):
+        with app.state.Session() as db:
+            req_user = db.get(User, payload['requested_by'])
+            client_info = _find_online_timeline_client_info(db, req_user, required_op='media.presenter_package')
+        if client_info:
+            _dispatch_presenter_to_thick_client(
+                app, work, payload, stage, client_info=client_info, has_explainer_transition=True
+            )
+            return
     captions = json.loads((work / 'captions.json').read_text(encoding='utf-8'))
     hook_end = max(0.8, min(5, captions[0][1]))
     stage('rendering', 90)
@@ -2808,8 +3169,13 @@ def requeue_active_jobs_on_shutdown(app) -> int:
     return requeued
 
 
-def _find_online_timeline_client_info(db, user: User | None) -> dict[str, Any] | None:
-    """Return online thick client info supporting `render.timeline_video` for this user, or None."""
+def _find_online_timeline_client_info(
+    db,
+    user: User | None,
+    *,
+    required_op: str = 'render.timeline_video',
+) -> dict[str, Any] | None:
+    """Return online thick client info supporting `required_op` for this user, or None."""
     if user is None:
         return None
     from .local_workshop.service import list_workshop_nodes
@@ -2818,22 +3184,31 @@ def _find_online_timeline_client_info(db, user: User | None) -> dict[str, Any] |
     for n in nodes:
         if not n.get('workshop_ready'):
             continue
-        # Only pick nodes owned by the user (or shared/unowned) that explicitly declare render.timeline_video
+        # Only pick nodes owned by the user (or shared/unowned) that explicitly declare required_op
         if n.get('owner_user_id') and n.get('owner_user_id') != user.id:
             continue
         node_row = db.get(ExecutorNode, n['id']) if n.get('id') else None
         caps = dict((node_row.capabilities_json if node_row else None) or {})
         supported_ops = caps.get('supported_ops') or []
-        if 'render.timeline_video' in supported_ops:
+        if required_op in supported_ops:
+            engines = list(caps.get('timeline_video_engines') or ('flat', 'markmap', 'lanshu'))
+            if 'render.pixel_video' in supported_ops and 'pixel' not in engines:
+                engines.append('pixel')
             return {
                 'online': True,
                 'node_id': n['id'],
                 'node_name': n['name'],
                 'platform_key': n.get('platform_key') or '',
-                'engines': list(caps.get('timeline_video_engines') or ('flat', 'markmap', 'lanshu')),
+                'engines': engines,
                 'node_info': n,
             }
     return None
+
+
+_NO_CLIENT_FALLBACK_MSG = (
+    '当前未检测到在线本机执行端（已关闭自动回落服务器渲染以保护线上稳定）。'
+    '请先启动或配对本机执行端后重试；如需临时过渡请手动切换「仅服务器渲染」。'
+)
 
 
 def _try_render_timeline_via_client(
@@ -2842,26 +3217,31 @@ def _try_render_timeline_via_client(
     payload: dict[str, Any],
     stage,
 ) -> bool:
-    """Attempt client-side thick-agent rendering for flat/markmap/lanshu; return False to fall back to cloud."""
+    """Render flat/markmap/lanshu via online thick client.
+
+    Returns False ONLY when explicit `render_mode == 'cloud_only'` or when called without a live app (CLI/unit).
+    Never silently falls back to server rendering when thick client is offline, failed, or timed out.
+    """
     scheme = str(payload.get('scheme') or '').strip().lower()
-    if scheme not in ('flat', 'markmap', 'lanshu'):
+    if scheme not in ('flat', 'markmap', 'lanshu', 'pixel'):
         return False
-    if payload.get('render_mode') == 'cloud_only' or app is None:
+    if payload.get('render_mode') == 'cloud_only' or app is None or not hasattr(app, 'state') or not hasattr(app.state, 'Session'):
         return False
     requested_by = str(payload.get('requested_by') or '').strip()
     if not requested_by:
-        return False
+        raise RenderError(_NO_CLIENT_FALLBACK_MSG)
 
     from .db import AgentCommand
     from .local_workshop.service import enqueue_agent_workshop_command
     from .local_workshop.timeline_bundler import build_timeline_dispatch_payload, prepare_timeline_bundle
     from scripts.video_validation import verify_render
 
+    required_op = 'render.pixel_video' if scheme == 'pixel' else 'render.timeline_video'
     with app.state.Session() as db:
         req_user = db.get(User, requested_by)
-        client_info = _find_online_timeline_client_info(db, req_user)
+        client_info = _find_online_timeline_client_info(db, req_user, required_op=required_op)
     if not client_info:
-        return False
+        raise RenderError(_NO_CLIENT_FALLBACK_MSG)
 
     node_id = client_info['node_id']
     node_name = client_info['node_name']
@@ -2869,6 +3249,10 @@ def _try_render_timeline_via_client(
     action_id = f'pm-timeline-{job_id}-{uid()[:6]}'
     write_detail = getattr(_JOB_CONTEXT, 'detail', None)
     cancel_check = getattr(_JOB_CONTEXT, 'cancel_check', None)
+
+    def _cleanup_tmp() -> None:
+        for tmp_name in ('timeline-bundle.tar.gz', 'mix.m4a', 'video.mp4', 'cover-portrait.png', 'cover-landscape.png'):
+            (work / tmp_name).unlink(missing_ok=True)
 
     try:
         stage('rendering', 43)
@@ -2933,8 +3317,9 @@ def _try_render_timeline_via_client(
             with app.state.Session() as db:
                 cmd_row = db.get(AgentCommand, cmd_id)
                 if not cmd_row:
-                    LOG.warning('Client timeline render command %s disappeared; falling back to cloud', cmd_id)
-                    return False
+                    LOG.warning('Client timeline render command %s disappeared; refusing server fallback', cmd_id)
+                    _cleanup_tmp()
+                    raise RenderError('本机执行端渲染指令异常中断（已关闭自动回落服务器渲染），请重新发起。')
                 c_status = str(cmd_row.status or '')
                 c_prog = dict(cmd_row.progress_json or {})
                 c_res = dict(cmd_row.result_json or {})
@@ -2959,7 +3344,7 @@ def _try_render_timeline_via_client(
                     scheme,
                     expected_dur,
                     covers=not bool(payload.get('external_covers')),
-                    aspect_ratio='16:9',
+                    aspect_ratio=str(payload.get('aspect_ratio') or '16:9'),
                 )
                 meta = {
                     **bundle_info['render_meta'],
@@ -2969,19 +3354,20 @@ def _try_render_timeline_via_client(
                 (work / f'{scheme}-render.json').write_text(
                     json.dumps(meta, ensure_ascii=False, indent=2), encoding='utf-8'
                 )
-                for tmp_name in ('timeline-bundle.tar.gz', 'mix.m4a'):
+                for tmp_name in ('timeline-bundle.tar.gz', 'pixel-bundle.tar.gz', 'mix.m4a', 'narration.m4a'):
                     (work / tmp_name).unlink(missing_ok=True)
                 stage('rendering', 98)
                 return True
 
             if c_status in ('failed', 'expired', 'unknown'):
                 err_msg = str(c_res.get('error_message') or c_status)[:180]
-                LOG.warning('Client timeline render %s failed (%s); falling back to cloud', job_id, err_msg)
-                break
+                LOG.warning('Client timeline render %s failed (%s); refusing server fallback', job_id, err_msg)
+                _cleanup_tmp()
+                raise RenderError(f'本机执行端渲染失败：{err_msg}（已关闭自动回落服务器渲染，请检查本机执行端后重试）')
 
             now_m = monotonic()
             if (now_m - last_activity) > stall_limit or (now_m - t_start) > total_limit:
-                LOG.warning('Client timeline render %s stalled/timed out on node %s; falling back to cloud', job_id, node_name)
+                LOG.warning('Client timeline render %s stalled/timed out on node %s; refusing server fallback', job_id, node_name)
                 try:
                     with app.state.Session() as db:
                         enqueue_agent_workshop_command(
@@ -2990,18 +3376,15 @@ def _try_render_timeline_via_client(
                         )
                 except Exception:
                     pass
-                break
+                _cleanup_tmp()
+                raise RenderError(f'本机执行端（{node_name}）渲染超时未响应（已关闭自动回落服务器渲染，请检查本机执行端后重试）')
             sleep(1.5)
     except RenderError:
         raise
     except Exception as exc:
-        LOG.warning('Client timeline render skipped/failed for %s (%s): %s; falling back to cloud', job_id, type(exc).__name__, str(exc)[:200])
-
-    for tmp_name in ('timeline-bundle.tar.gz', 'mix.m4a', 'video.mp4', 'cover-portrait.png', 'cover-landscape.png'):
-        (work / tmp_name).unlink(missing_ok=True)
-    if callable(write_detail):
-        write_detail('本机渲染未完成，正在云端使用相同分镜和画质继续生成…')
-    return False
+        LOG.warning('Client timeline render failed for %s (%s): %s; refusing server fallback', job_id, type(exc).__name__, str(exc)[:200])
+        _cleanup_tmp()
+        raise RenderError(f'本机执行端渲染异常：{str(exc)[:180]}（已关闭自动回落服务器渲染，请重试）') from None
 
 
 def _inspect_narration(path):
@@ -3601,6 +3984,19 @@ def direct_video_inputs(app, work, payload, stage):
 def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=None, secrets=None, app=None):
     if app is not None:
         require_video_director(app, payload)
+        # Fail fast before spending TTS / LLM tokens if client rendering is required and no thick client is online
+        if (
+            hasattr(app, 'state')
+            and hasattr(app.state, 'Session')
+            and payload.get('render_mode') != 'cloud_only'
+            and payload.get('scheme') in ('flat', 'markmap', 'lanshu', 'pixel')
+            and payload.get('requested_by')
+        ):
+            req_op = 'render.pixel_video' if payload.get('scheme') == 'pixel' else 'render.timeline_video'
+            with app.state.Session() as db:
+                req_user = db.get(User, str(payload.get('requested_by') or '').strip())
+                if not _find_online_timeline_client_info(db, req_user, required_op=req_op):
+                    raise RenderError(_NO_CLIENT_FALLBACK_MSG)
     resuming = bool(payload.get('_resuming'))
     is_calibration = bool(payload.get('calibration_of'))
     saved_audio = (resuming or payload.get('reuse_audio')) and _saved_narration_valid(work)
@@ -3640,7 +4036,7 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
         direct_video_inputs(app, work, payload, stage)
     manifest = work / 'job.json'
     manifest.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
-    if payload.get('scheme') in ('lanshu', 'markmap', 'flat'):
+    if payload.get('scheme') in ('lanshu', 'markmap', 'flat', 'pixel'):
         if _try_render_timeline_via_client(app, work, payload, stage):
             return
 
@@ -3677,16 +4073,7 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
                         '视频渲染失败，请联系管理员',
                         progress=lambda percent: stage('rendering', percent))
 
-    if payload.get('prefer_client_lane') and app is not None:
-        # Guard 4C server CPU when a client-lane job falls back to local server rendering
-        with _slot_lock_path(app.state.data_dir, 'local').open('a') as fallback_lock:
-            fcntl.flock(fallback_lock, fcntl.LOCK_EX)
-            try:
-                _run_server_renderer()
-            finally:
-                fcntl.flock(fallback_lock, fcntl.LOCK_UN)
-    else:
-        _run_server_renderer()
+    _run_server_renderer()
 
 
 def still_writable(db, row):
@@ -4273,22 +4660,27 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                     LOG.warning('Framevideo calibration diagnosis skipped (%s): %s', type(exc).__name__, str(exc)[:140])
             if recovering:
                 if transition:
-                    recover_transition(work, payload, stage, credentials)
+                    _call_with_optional_app(recover_transition, work, payload, stage, credentials, app=app)
                 else:
-                    recover_framevideo(work, payload, stage, credentials=credentials)
+                    _call_with_optional_app(recover_framevideo, work, payload, stage, credentials=credentials, app=app)
             elif framevideo:
                 if using_chanjing_audio:
-                    generate_framevideo(
+                    _call_with_optional_app(
+                        generate_framevideo,
                         work, payload, stage, checkpoint,
-                        credentials=credentials, chanjing_audio_creds=chanjing_audio_creds, secrets=app.state.secrets,
+                        credentials=credentials, chanjing_audio_creds=chanjing_audio_creds, secrets=app.state.secrets, app=app,
                     )
                 elif using_minimax:
-                    generate_framevideo(
+                    _call_with_optional_app(
+                        generate_framevideo,
                         work, payload, stage, checkpoint,
-                        credentials=credentials, minimax_config=minimax_config, secrets=app.state.secrets,
+                        credentials=credentials, minimax_config=minimax_config, secrets=app.state.secrets, app=app,
                     )
                 else:
-                    generate_framevideo(work, payload, stage, checkpoint, credentials=credentials)
+                    _call_with_optional_app(
+                        generate_framevideo,
+                        work, payload, stage, checkpoint, credentials=credentials, app=app,
+                    )
             else:
                 if using_chanjing_audio:
                     generate(
@@ -4309,7 +4701,7 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                         app=app,
                     )
                 if transition:
-                    generate_transition(work, payload, stage, checkpoint, credentials)
+                    _call_with_optional_app(generate_transition, work, payload, stage, checkpoint, credentials, app=app)
         video = work / 'video.mp4'
         if not video.is_file() or not 0 < video.stat().st_size <= MEDIA_LIMIT:
             raise RenderError('生成文件缺失或超过 100 MB')

@@ -21,11 +21,14 @@ ALLOWED_ATOMIC_OPS = frozenset({
     "render.html_snapshot",
     "render.html_frames",
     "render.timeline_video",
+    "render.pixel_video",
     "media.assemble_video",
     "media.video_polish",
+    "media.presenter_package",
     "media.extract_audio",
     "media.probe",
     "asr.transcribe",
+    "plugin.run_signed",
 })
 
 # Security keywords that must NEVER leak into client Execution Plan payloads

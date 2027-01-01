@@ -112,6 +112,42 @@ type PixelJob = {
   render_detail?: string;
   render_mode?: "auto" | "cloud_only";
   render_node_name?: string;
+  packaging_mode?: "classic" | "enhanced";
+  active_variant?: "classic" | "enhanced";
+  has_presenter_source?: boolean;
+  has_contact_sheet?: boolean;
+  cloud_chanjing_sec?: number;
+  packaging_metrics?: {
+    packaging_mode?: "classic" | "enhanced";
+    rendered_on?: string;
+    render_node_name?: string;
+    render_elapsed_sec?: number;
+    duration_sec?: number;
+    keypoint_callout_enabled?: boolean;
+    keypoint_callout_count?: number;
+    callouts?: Array<{ id?: string; tag?: string; label?: string; start_sec: number; end_sec: number }>;
+    loudnorm_enabled?: boolean;
+    target_lufs?: number | null;
+    input_lufs?: number | null;
+    output_lufs?: number | null;
+    contact_sheet_enabled?: boolean;
+    qc_passed?: boolean;
+    black_frame_count?: number;
+    checked_frames?: number;
+    transition_spliced?: boolean;
+  };
+  compare_variants?: Record<
+    string,
+    {
+      mode: "classic" | "enhanced";
+      has_video?: boolean;
+      has_portrait?: boolean;
+      has_landscape?: boolean;
+      has_contact_sheet?: boolean;
+      packaging_metrics?: PixelJob["packaging_metrics"];
+      updated_at?: string;
+    }
+  >;
   render_metrics?: {
     elapsed_sec?: number;
     render_elapsed_sec?: number;
@@ -454,6 +490,12 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [runtimeSetup, setRuntimeSetup] = useState<RuntimeSetup | null>(null);
   const [runtimeInstallBusy, setRuntimeInstallBusy] = useState(false);
   const [pronCalibration, setPronCalibration] = useState<PronunciationCalibration | null>(null);
+  const [packagingMode, setPackagingMode] = useState<"classic" | "enhanced">("enhanced");
+  const [enableKeypointCallouts, setEnableKeypointCallouts] = useState(true);
+  const [enableLoudnormLufs16, setEnableLoudnormLufs16] = useState(true);
+  const [enableContactSheet9, setEnableContactSheet9] = useState(true);
+  const [compareViewMode, setCompareViewMode] = useState<"" | "classic" | "enhanced">("");
+  const [compareBusy, setCompareBusy] = useState(false);
   const query = "/assets/pixel?" + new URLSearchParams({ draft_id: draftId, version: String(version) });
   const progressStage = (() => {
     if (!job || !(job.status in stage)) return undefined;
@@ -845,9 +887,15 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     payload.append("scheme", scheme.id);
     payload.append("variant", variant.id);
     payload.append("aspect_ratio", "16:9");
-    const supportsClientTimeline = scheme.id === "flat" || scheme.id === "markmap" || scheme.id === "lanshu";
+    const supportsClientTimeline = scheme.id === "flat" || scheme.id === "markmap" || scheme.id === "lanshu" || scheme.id === "pixel" || scheme.id === "framevideo";
     if (supportsClientTimeline) {
       payload.append("render_mode", cloudOnlyRender ? "cloud_only" : "auto");
+    }
+    if (isFramevideo || (supportsTransition && transition)) {
+      payload.append("packaging_mode", packagingMode);
+      payload.append("enable_keypoint_callouts", packagingMode === "enhanced" && enableKeypointCallouts ? "true" : "false");
+      payload.append("enable_loudnorm_lufs16", packagingMode === "enhanced" && enableLoudnormLufs16 ? "true" : "false");
+      payload.append("enable_contact_sheet_9", packagingMode === "enhanced" && enableContactSheet9 ? "true" : "false");
     }
     const supportsRefinedDirector = scheme.id === "lanshu" || scheme.id === "flat";
     if (!isFramevideo) {
@@ -2009,13 +2057,83 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             : "可直接描述镜头、图表、对比、重点词、节奏或配色要求，也支持「关闭配乐、暖色、冷色、大字幕、封面文案：…」。"}
         </p>
       </>}
-      {["flat", "markmap", "lanshu"].includes(scheme.id) && config.client_timeline_node?.online && (
+      {(isFramevideo || (supportsTransition && transition)) && (
+        <fieldset
+          style={{
+            margin: "8px 0",
+            padding: "10px 12px",
+            borderRadius: 10,
+            border: "1px solid #d1fae5",
+            background: "#f8fffb",
+          }}
+        >
+          <legend style={{ fontSize: 12.5, fontWeight: 700, color: "#065f46", padding: "0 6px" }}>
+            数字人后期包装模式（厚客户端本机合成 · 0 新增工具）
+          </legend>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+            <button
+              type="button"
+              disabled={busy}
+              className={packagingMode === "enhanced" ? "primary" : ""}
+              style={{ fontSize: 12, padding: "5px 12px" }}
+              onClick={() => setPackagingMode("enhanced")}
+            >
+              ✨ 增强包装模式（lanshu-presenter 推荐）
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              className={packagingMode === "classic" ? "primary" : ""}
+              style={{ fontSize: 12, padding: "5px 12px" }}
+              onClick={() => setPackagingMode("classic")}
+            >
+              经典模式（原版兼容）
+            </button>
+          </div>
+          {packagingMode === "enhanced" ? (
+            <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 12, color: "#14532d" }}>
+              <label className="check-row" style={{ margin: 0 }}>
+                <input
+                  type="checkbox"
+                  checked={enableKeypointCallouts}
+                  disabled={busy}
+                  onChange={(e) => setEnableKeypointCallouts(e.target.checked)}
+                />
+                同步重点提示贴片动效
+              </label>
+              <label className="check-row" style={{ margin: 0 }}>
+                <input
+                  type="checkbox"
+                  checked={enableLoudnormLufs16}
+                  disabled={busy}
+                  onChange={(e) => setEnableLoudnormLufs16(e.target.checked)}
+                />
+                -16 LUFS 专业响度归一
+              </label>
+              <label className="check-row" style={{ margin: 0 }}>
+                <input
+                  type="checkbox"
+                  checked={enableContactSheet9}
+                  disabled={busy}
+                  onChange={(e) => setEnableContactSheet9(e.target.checked)}
+                />
+                9 格自动质检拼图 (3×3)
+              </label>
+            </div>
+          ) : (
+            <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+              保持原版「顶部品牌标题 + 人物画面 + 底部字幕 + 封面」样式，仅将后期合成算力迁至厚客户端；出片后仍可零禅豆一键生成增强版做 A/B 对比。
+            </p>
+          )}
+        </fieldset>
+      )}
+      {["flat", "markmap", "lanshu", "pixel", "framevideo"].includes(scheme.id) && (
         <div
           style={{
             padding: "8px 12px",
             borderRadius: 8,
-            border: "1px solid #bbf7d0",
-            background: "#f0fdf4",
+            border: config.client_timeline_node?.online ? "1px solid #bbf7d0" : "1px solid #fde68a",
+            background: config.client_timeline_node?.online ? "#f0fdf4" : "#fffbeb",
             fontSize: 12,
             display: "flex",
             alignItems: "center",
@@ -2024,17 +2142,19 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             flexWrap: "wrap",
           }}
         >
-          <span style={{ color: "#166534", fontWeight: 500 }}>
-            ⚡ 本机执行端「{config.client_timeline_node.node_name}」在线：将优先利用客户端本地算力加速渲染（离线自动回落云端）
+          <span style={{ color: config.client_timeline_node?.online ? "#166534" : "#92400e", fontWeight: 500 }}>
+            {config.client_timeline_node?.online
+              ? `⚡ 本机执行端「${config.client_timeline_node.node_name}」在线：使用本机算力加速渲染（已关闭自动回落服务器，如需过渡请手动勾选右侧开关）`
+              : "⚠️ 未检测到在线本机执行端：已关闭自动回落服务器渲染以保护线上稳定，请先启动本机执行端（如需临时过渡可手动勾选右侧开关）"}
           </span>
-          <label className="check-row" style={{ margin: 0, color: "#166534" }}>
+          <label className="check-row" style={{ margin: 0, color: config.client_timeline_node?.online ? "#166534" : "#92400e" }}>
             <input
               type="checkbox"
               checked={cloudOnlyRender}
               disabled={busy}
               onChange={(event) => setCloudOnlyRender(event.target.checked)}
             />
-            本次仅使用云端渲染
+            本次仅使用云端渲染（过渡）
           </label>
         </div>
       )}
@@ -2160,12 +2280,16 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       )}
       <video
         ref={videoRef}
-        key={preview.id}
+        key={`${preview.id}-${compareViewMode || "primary"}`}
         controls
         playsInline
         preload="metadata"
         aria-label="视频预览"
-        src={`/api/assets/pixel/${preview.id}/video`}
+        src={
+          compareViewMode && preview.compare_variants?.[compareViewMode]?.has_video
+            ? `/api/assets/pixel/${preview.id}/compare/${compareViewMode}/video`
+            : `/api/assets/pixel/${preview.id}/video`
+        }
         onLoadedMetadata={(event) => {
           const el = event.currentTarget;
           if (Number.isFinite(el.duration) && el.duration > 0) {
@@ -2176,6 +2300,185 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           }
         }}
       />
+      {previewReady && (preview.scheme === "framevideo" || Boolean(preview.transition_person) || Boolean(preview.packaging_metrics)) && (() => {
+        const activeViewKey = (compareViewMode || preview.active_variant || preview.packaging_mode || "classic") as "classic" | "enhanced";
+        const cmpMap = preview.compare_variants || {};
+        const shownMetrics = (compareViewMode && cmpMap[compareViewMode]?.packaging_metrics) || preview.packaging_metrics;
+        const shownMode = (shownMetrics?.packaging_mode || activeViewKey) as "classic" | "enhanced";
+        const altMode: "classic" | "enhanced" = shownMode === "enhanced" ? "classic" : "enhanced";
+        const hasBoth = Boolean(cmpMap.classic?.has_video && cmpMap.enhanced?.has_video);
+        const callouts = shownMetrics?.callouts || [];
+        const sheetUrl = compareViewMode && cmpMap[compareViewMode]?.has_contact_sheet
+          ? `/api/assets/pixel/${preview.id}/compare/${compareViewMode}/contact_sheet`
+          : (preview.has_contact_sheet ? `/api/assets/pixel/${preview.id}/contact_sheet` : "");
+        return (
+          <div
+            style={{
+              marginTop: 10,
+              padding: "10px 12px",
+              borderRadius: 10,
+              border: "1px solid #bbf7d0",
+              background: "#f7fef9",
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+              fontSize: 12.5,
+            }}
+          >
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                <strong style={{ color: "#14532d" }}>
+                  {shownMode === "enhanced" ? "✨ 数字人增强包装（lanshu-presenter）" : "🎬 数字人经典模式（原版兼容）"}
+                </strong>
+                {shownMetrics?.rendered_on === "thick_client" && (
+                  <span className="pill" style={{ fontSize: 11.5, background: "#dcfce7", color: "#166534" }}>
+                    厚客户端后期渲染{typeof shownMetrics.render_elapsed_sec === "number" ? ` ${shownMetrics.render_elapsed_sec}s` : ""}
+                  </span>
+                )}
+                {typeof preview.cloud_chanjing_sec === "number" && (
+                  <span className="pill" style={{ fontSize: 11.5, background: "#eff6ff", color: "#1d4ed8" }}>
+                    云端蝉镜底片 {preview.cloud_chanjing_sec}s
+                  </span>
+                )}
+                {shownMode === "enhanced" && (
+                  <>
+                    <span className="pill" style={{ fontSize: 11.5, background: "#fef3c7", color: "#92400e" }}>
+                      重点贴片 {shownMetrics?.keypoint_callout_count ?? callouts.length} 处
+                    </span>
+                    {shownMetrics?.loudnorm_enabled && (
+                      <span className="pill" style={{ fontSize: 11.5, background: "#ede9fe", color: "#5b21b6" }}>
+                        响度 {shownMetrics.input_lufs != null ? `${shownMetrics.input_lufs}` : "原始"} → {shownMetrics.output_lufs != null ? `${shownMetrics.output_lufs}` : "-16.0"} LUFS
+                      </span>
+                    )}
+                    {shownMetrics?.contact_sheet_enabled && (
+                      <span className="pill" style={{ fontSize: 11.5, background: shownMetrics.qc_passed ? "#dcfce7" : "#fee2e2", color: shownMetrics.qc_passed ? "#166534" : "#991b1b" }}>
+                        {shownMetrics.qc_passed ? "9 格质检通过" : `检测到 ${shownMetrics.black_frame_count ?? 1} 处异常帧`}
+                      </span>
+                    )}
+                  </>
+                )}
+              </div>
+
+              {preview.has_presenter_source && (
+                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                  {hasBoth && (
+                    <>
+                      <button
+                        type="button"
+                        className={activeViewKey === "classic" ? "primary" : ""}
+                        style={{ fontSize: 11.5, padding: "4px 10px" }}
+                        onClick={() => setCompareViewMode("classic")}
+                      >
+                        看经典版
+                      </button>
+                      <button
+                        type="button"
+                        className={activeViewKey === "enhanced" ? "primary" : ""}
+                        style={{ fontSize: 11.5, padding: "4px 10px" }}
+                        onClick={() => setCompareViewMode("enhanced")}
+                      >
+                        看增强版
+                      </button>
+                      {compareViewMode && compareViewMode !== (preview.active_variant || preview.packaging_mode) && (
+                        <button
+                          type="button"
+                          disabled={compareBusy}
+                          style={{ fontSize: 11.5, padding: "4px 10px" }}
+                          onClick={async () => {
+                            setCompareBusy(true);
+                            setError("");
+                            try {
+                              const updated = await post(`/assets/pixel/${preview.id}/select-variant`, { mode: compareViewMode }) as PixelJob;
+                              setJob(old => old?.id === updated.id ? { ...old, ...updated } : old);
+                              setVersions(old => old.map(v => v.id === updated.id ? { ...v, ...updated } : v));
+                              setCompareViewMode("");
+                            } catch (failure) {
+                              setError(getError(failure));
+                            } finally {
+                              setCompareBusy(false);
+                            }
+                          }}
+                        >
+                          设为最终发布成片
+                        </button>
+                      )}
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    disabled={compareBusy || busy}
+                    style={{ fontSize: 11.5, padding: "4px 10px" }}
+                    onClick={async () => {
+                      setCompareBusy(true);
+                      setError("");
+                      try {
+                        const res = await post(`/assets/pixel/${preview.id}/repackage-compare`, {
+                          packaging_mode: altMode,
+                          enable_keypoint_callouts: altMode === "enhanced",
+                          enable_loudnorm_lufs16: altMode === "enhanced",
+                          enable_contact_sheet_9: altMode === "enhanced",
+                        }) as { job?: PixelJob };
+                        if (res?.job) {
+                          const updated = res.job;
+                          setJob(old => old?.id === updated.id ? { ...old, ...updated } : old);
+                          setVersions(old => old.map(v => v.id === updated.id ? { ...v, ...updated } : v));
+                        }
+                        setCompareViewMode(altMode);
+                      } catch (failure) {
+                        setError(getError(failure));
+                      } finally {
+                        setCompareBusy(false);
+                      }
+                    }}
+                  >
+                    {compareBusy
+                      ? "正在复用底片本机包装…"
+                      : `同底片生成${altMode === "enhanced" ? "增强版" : "经典版"}对比（0 禅豆）`}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {callouts.length > 0 && (
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                <span className="muted" style={{ fontSize: 11.5 }}>重点贴片快跳：</span>
+                {callouts.map((kp, idx) => {
+                  const mm = String(Math.floor(kp.start_sec / 60)).padStart(2, "0");
+                  const ss = String(Math.floor(kp.start_sec % 60)).padStart(2, "0");
+                  return (
+                    <button
+                      key={kp.id || idx}
+                      type="button"
+                      style={{ fontSize: 11.5, padding: "2px 8px", borderRadius: 999 }}
+                      onClick={() => {
+                        if (videoRef.current) {
+                          videoRef.current.currentTime = Math.max(0, kp.start_sec + 0.05);
+                          void videoRef.current.play().catch(() => {});
+                        }
+                      }}
+                    >
+                      {mm}:{ss} · {kp.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {sheetUrl && (
+              <details>
+                <summary style={{ cursor: "pointer", fontSize: 12, fontWeight: 600, color: "#166534" }}>
+                  展开查看 9 格自动质检拼图 (3×3 Contact Sheet)
+                </summary>
+                <img
+                  src={sheetUrl}
+                  alt="9 格自动质检拼图"
+                  style={{ width: "100%", maxWidth: 680, marginTop: 8, borderRadius: 8, border: "1px solid #d1fae5" }}
+                />
+              </details>
+            )}
+          </div>
+        );
+      })()}
       {previewReady && activePreview?.scheme === "markmap" && (activePreview.markmap_deliverables || activePreview.markmap_qa) && (
         <div
           style={{

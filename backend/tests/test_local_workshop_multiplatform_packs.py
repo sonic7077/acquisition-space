@@ -380,7 +380,7 @@ def test_other_packs_spec_asr_guard_and_role_aware_error_messages(monkeypatch, t
             },
         )
         assert r_adm.status_code == 409
-        assert "Skill 准入中心" in r_adm.json()["detail"]
+        assert "工具 COS 台账" in r_adm.json()["detail"]
 
 
 def test_media_probe_falls_back_to_ffmpeg_stderr_when_ffprobe_missing(tmp_path: Path):

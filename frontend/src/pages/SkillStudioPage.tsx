@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { api, del, post, put, type Row } from "../api";
 import { Card } from "../components/ui";
+import ToolLandscapePanel from "../components/ToolLandscapePanel";
 import WorkshopTemplatePickerModal from "../components/WorkshopTemplatePickerModal";
 import type { Ctx } from "../context";
 import "./LocalWorkshop.css";
@@ -88,7 +89,7 @@ const ALL_OUTPUT_MODS = ["copywriting", "card_images", "cover_image", "video_por
 const ALL_CHANNELS = ["xiaohongshu", "douyin", "channels", "wechat_mp", "moments", "universal"];
 
 export default function SkillStudioPage({ notify, go }: Ctx) {
-  const [activeTab, setActiveTab] = useState<"admission" | "ops">("admission");
+  const [activeTab, setActiveTab] = useState<"admission" | "landscape" | "ops">("admission");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [overview, setOverview] = useState<Row | null>(null);
@@ -649,6 +650,13 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
           </button>
           <button
             type="button"
+            className={activeTab === "landscape" ? "primary" : "text-button"}
+            onClick={() => setActiveTab("landscape")}
+          >
+            <Wrench size={14} /> Skills 与厚客户端工具台账
+          </button>
+          <button
+            type="button"
             className={activeTab === "ops" ? "primary" : "text-button"}
             onClick={() => setActiveTab("ops")}
           >
@@ -664,7 +672,9 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
         )}
       </div>
 
-      {activeTab === "ops" ? (
+      {activeTab === "landscape" ? (
+        <ToolLandscapePanel notify={notify} />
+      ) : activeTab === "ops" ? (
         <div style={{ display: "grid", gap: 18 }}>
           {/* COS & Agent Installer Distribution */}
           <div className="lw-panel" style={{ display: "grid", gap: 14 }}>

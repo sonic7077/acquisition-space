@@ -29,7 +29,7 @@ from .skills import audit_execution_plan
 
 LOG = logging.getLogger("acquisition.local_workshop.timeline_bundler")
 
-SUPPORTED_TIMELINE_SCHEMES = frozenset({"flat", "markmap", "lanshu"})
+SUPPORTED_TIMELINE_SCHEMES = frozenset({"flat", "markmap", "lanshu", "pixel"})
 
 
 def client_supports_preprocess(node_info: dict[str, Any] | None, capability: str) -> bool:
@@ -108,6 +108,42 @@ def _encode_wav_to_m4a(src_wav: Path, dest_m4a: Path, ffmpeg_bin: str) -> Path:
     )
     tmp.replace(dest_m4a)
     return dest_m4a
+
+
+def _resolve_client_narration_audio(work: Path, voice_wav: Path, ffmpeg_bin: str | None = None) -> Path:
+    """B4: Pass native Minimax `narration.mp3` directly to thick client (0 server FFmpeg calls);
+    fall back to compact M4A transcode only when MP3 is unavailable."""
+    raw_mp3 = work / "narration.mp3"
+    if raw_mp3.is_file() and raw_mp3.stat().st_size > 256:
+        return raw_mp3
+    ff = ffmpeg_bin or _resolve_ffmpeg_bin()
+    return _encode_raw_narration_m4a(voice_wav, work / "narration.m4a", ff)
+
+
+def _build_client_browser_markmap_html(outline_md: str, *, title: str = "") -> str:
+    """B4: Pure-Python HTML shell rendered natively in client Chrome via `pack-web-render@1.3.0` (0 server Node.js)."""
+    from html import escape
+
+    safe_title = escape(str(title or "思维导图").strip()[:60])
+    safe_md = json.dumps(str(outline_md or ""), ensure_ascii=False).replace("</script", "<\\/script")
+    return (
+        "<!doctype html>\n"
+        '<html lang="zh-CN" data-client-markdown-render="1"><head><meta charset="utf-8"/>'
+        f"<title>{safe_title}</title>"
+        "<style>html,body{margin:0;padding:0;width:100%;height:100%;background:#ffffff;overflow:hidden;}"
+        "#mindmap{width:100%;height:100%;display:block;}</style></head>\n"
+        '<body><svg id="mindmap"></svg>\n'
+        f'<script id="mm-outline-md" type="application/json">{safe_md}</script>\n'
+        "<script>\n"
+        "window.__MM_OUTLINE_MD__ = JSON.parse(document.getElementById('mm-outline-md').textContent);\n"
+        "window.__bootClientMarkmap = function(){\n"
+        "  if (typeof window.__renderMarkmapFromMarkdown === 'function') {\n"
+        "    window.__renderMarkmapFromMarkdown(document.getElementById('mindmap'), window.__MM_OUTLINE_MD__);\n"
+        "  }\n"
+        "};\n"
+        "</script>\n"
+        "</body></html>\n"
+    )
 
 
 def _resolve_ffmpeg_bin() -> str:
@@ -213,7 +249,7 @@ def prepare_flat_bundle(work: Path, spec: dict[str, Any], *, client_preprocess: 
     ffmpeg_bin = _resolve_ffmpeg_bin()
     sfx_wav: Path | None = None
     if client_preprocess:
-        audio_m4a = _encode_raw_narration_m4a(voice_wav, work / "narration.m4a", ffmpeg_bin)
+        audio_m4a = _resolve_client_narration_audio(work, voice_wav, ffmpeg_bin)
         sfx_enabled_meta = bool(plan.get("actions"))
     else:
         sfx_wav = _render_flat_sfx(work, plan.get("actions") or [], duration)
@@ -364,9 +400,6 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preproces
 
     if client_preprocess:
         cli_tuple = _resolve_markmap_cli_only()
-        if not cli_tuple:
-            raise RuntimeError("云端 Markmap CLI 环境未就绪")
-        rt_root, node_cli, markmap_bin = cli_tuple
         proj = work / "_client_markmap_light"
         shutil.rmtree(proj, ignore_errors=True)
         video_dir = proj / "video"
@@ -385,17 +418,28 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preproces
                 outline_source = "rule_markmap_outline"
             (proj / "outline.md").write_text(outline_md, encoding="utf-8")
 
-            env = safe_environment()
-            markmap_cmd = [*node_cli, str(markmap_bin), str(proj / "outline.md"), "-o", str(dist_dir / "mindmap.html"), "--no-open"]
-            mm_res = subprocess.run(markmap_cmd, cwd=proj, env=env, capture_output=True, text=True, timeout=90)
-            if mm_res.returncode != 0 or not (dist_dir / "mindmap.html").is_file():
-                if not strict and outline_source == "ai_markmap_outline":
-                    outline_md = build_default_outline(spec.get("title") or "", spec.get("body") or "", captions)
-                    outline_source = "rule_markmap_outline_fallback"
-                    (proj / "outline.md").write_text(outline_md, encoding="utf-8")
-                    mm_res = subprocess.run(markmap_cmd, cwd=proj, env=env, capture_output=True, text=True, timeout=90)
+            use_browser_markmap = bool(spec.get("prefer_browser_markmap")) or (cli_tuple is None)
+            if use_browser_markmap:
+                (dist_dir / "mindmap.html").write_text(
+                    _build_client_browser_markmap_html(outline_md, title=str(spec.get("title") or "")),
+                    encoding="utf-8",
+                )
+            else:
+                rt_root, node_cli, markmap_bin = cli_tuple
+                env = safe_environment()
+                markmap_cmd = [*node_cli, str(markmap_bin), str(proj / "outline.md"), "-o", str(dist_dir / "mindmap.html"), "--no-open"]
+                mm_res = subprocess.run(markmap_cmd, cwd=proj, env=env, capture_output=True, text=True, timeout=90)
                 if mm_res.returncode != 0 or not (dist_dir / "mindmap.html").is_file():
-                    raise RuntimeError(f"Markmap HTML 生成失败：{(mm_res.stderr or mm_res.stdout).strip()[-300:]}")
+                    if not strict and outline_source == "ai_markmap_outline":
+                        outline_md = build_default_outline(spec.get("title") or "", spec.get("body") or "", captions)
+                        outline_source = "rule_markmap_outline_fallback"
+                        (proj / "outline.md").write_text(outline_md, encoding="utf-8")
+                        mm_res = subprocess.run(markmap_cmd, cwd=proj, env=env, capture_output=True, text=True, timeout=90)
+                    if mm_res.returncode != 0 or not (dist_dir / "mindmap.html").is_file():
+                        (dist_dir / "mindmap.html").write_text(
+                            _build_client_browser_markmap_html(outline_md, title=str(spec.get("title") or "")),
+                            encoding="utf-8",
+                        )
             # Persist interactive mindmap.html & outline.md into work dir for user deliverables!
             shutil.copy2(dist_dir / "mindmap.html", work / "mindmap.html")
             (work / "markmap_outline.md").write_text(outline_md, encoding="utf-8")
@@ -413,7 +457,7 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preproces
                     ai_plan = None
 
             ffmpeg_path = find_tool("ffmpeg") or _resolve_ffmpeg_bin()
-            audio_m4a = _encode_raw_narration_m4a(narration_wav, work / "narration.m4a", str(ffmpeg_path))
+            audio_m4a = _resolve_client_narration_audio(work, narration_wav, str(ffmpeg_path))
             est_duration = round(float(timing.get("total") or 6.0) + 0.85, 3)
 
             stage = work / "_client_markmap_stage"
@@ -714,7 +758,7 @@ def prepare_lanshu_bundle(work: Path, spec: dict[str, Any], *, client_preprocess
 
     ffmpeg_bin = _resolve_ffmpeg_bin()
     if client_preprocess:
-        audio_file = _encode_raw_narration_m4a(narration, work / "narration.m4a", ffmpeg_bin)
+        audio_file = _resolve_client_narration_audio(work, narration, ffmpeg_bin)
     else:
         sfx_wav = work / "_client_lanshu_sfx.wav"
         sound_bed(sfx_wav, story, options, style=style)
@@ -896,6 +940,56 @@ def prepare_lanshu_bundle(work: Path, spec: dict[str, Any], *, client_preprocess
     }
 
 
+def prepare_pixel_bundle(work: Path, spec: dict[str, Any]) -> dict[str, Any]:
+    """Stage compact Jaycen v5 Pixel Explainer bundle (job.json + captions.json + storyboard.json + narration.m4a)."""
+    work = Path(work).resolve()
+    voice_wav = work / "narration.wav"
+    if not voice_wav.is_file():
+        raise RuntimeError("缺少 narration.wav 配音文件")
+    with wave.open(str(voice_wav), "rb") as wf:
+        duration = wf.getnframes() / float(wf.getframerate())
+
+    captions_path = work / "captions.json"
+    if not captions_path.is_file():
+        raise RuntimeError("缺少 captions.json 字幕时间轴")
+
+    ffmpeg_bin = _resolve_ffmpeg_bin()
+    audio_m4a = _resolve_client_narration_audio(work, voice_wav, ffmpeg_bin)
+
+    stage = work / "_client_pixel_stage"
+    shutil.rmtree(stage, ignore_errors=True)
+    stage.mkdir(parents=True, exist_ok=True)
+    try:
+        (stage / "job.json").write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
+        shutil.copyfile(captions_path, stage / "captions.json")
+        sb_path = work / "storyboard.json"
+        if sb_path.is_file():
+            shutil.copyfile(sb_path, stage / "storyboard.json")
+        archive = _pack_directory_to_tar_gz(stage, work / "pixel-bundle.tar.gz")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+    aspect_ratio = str(spec.get("aspect_ratio") or "16:9")
+    return {
+        "engine": "pixel",
+        "entry_html": "",
+        "bundle_archive": archive,
+        "audio_file": audio_m4a,
+        "duration_sec": round(duration, 3),
+        "cover_title": str(spec.get("generic_title") or spec.get("title") or "像素科普讲解").strip(),
+        "cover_at_sec": None,
+        "client_preprocess": False,
+        "aspect_ratio": aspect_ratio,
+        "render_meta": {
+            "pixel_engine": "jaycen-v5-acting-full" if aspect_ratio == "16:9" else "pixkit",
+            "aspect_ratio": aspect_ratio,
+            "resolution": "1920x1080" if aspect_ratio == "16:9" else "720x1280",
+            "fps": 30 if aspect_ratio == "16:9" else 24,
+            "duration": round(duration, 3),
+        },
+    }
+
+
 def prepare_timeline_bundle(
     scheme: str,
     work: Path,
@@ -922,6 +1016,8 @@ def prepare_timeline_bundle(
             else bool(client_preprocess)
         )
         return prepare_lanshu_bundle(work, spec, client_preprocess=use_cp)
+    if norm == "pixel":
+        return prepare_pixel_bundle(work, spec)
     raise ValueError(f"不支持的厚客户端时间轴视频方案: {scheme}")
 
 
@@ -982,71 +1078,117 @@ def build_timeline_dispatch_payload(
         if bundle_info.get("cover_at_sec") is not None:
             cover_cfg["at_sec"] = float(bundle_info["cover_at_sec"])
 
-    step_params: dict[str, Any] = {
-        "engine": engine,
-        "render_tier": eff_tier,
-        "bundle_archive": f"$ASSET:{bundle_asset_id}",
-        "audio_file": f"$ASSET:{audio_asset_id}",
-        "entry_html": str(bundle_info.get("entry_html") or "index.html"),
-        "canvas_width": 1920,
-        "canvas_height": 1080,
-        "width": int(render_spec["width"]),
-        "height": int(render_spec["height"]),
-        "fps": int(render_spec["fps"]),
-        "duration_sec": float(bundle_info.get("duration_sec") or 5.0),
-        "covers": cover_cfg,
-    }
-    if eff_tier == "demo":
-        step_params["encode"] = {
-            "frame_format": "jpeg",
-            "jpeg_quality": 78,
-            "crf": int(render_spec["crf"]),
-            "preset": str(render_spec["ffmpeg_preset"]),
-            "target_bitrate_kbps": int(render_spec["target_bitrate_kbps"]),
-            "audio_bitrate_kbps": int(DEMO_PROFILE_SPEC["video"]["audio_bitrate_kbps"]),
-            "audio_channels": 1,
+    if engine == "pixel":
+        aspect = str(bundle_info.get("aspect_ratio") or "16:9")
+        render_spec = resolve_render_spec(
+            render_tier=eff_tier,
+            modality="video",
+            aspect_ratio=aspect,
+            platform_preset=None if eff_tier == "demo" else ("channels_landscape_1080p" if aspect == "16:9" else "douyin_portrait_1080p"),
+        )
+        step_params = {
+            "engine": "pixel",
+            "render_tier": eff_tier,
+            "bundle_archive": f"$ASSET:{bundle_asset_id}",
+            "audio_file": f"$ASSET:{audio_asset_id}",
+            "aspect_ratio": aspect,
+            "width": int(render_spec["width"]),
+            "height": int(render_spec["height"]),
+            "fps": int(render_spec["fps"]),
+            "duration_sec": float(bundle_info.get("duration_sec") or 5.0),
+            "covers": cover_cfg,
         }
-        if max_duration_sec is not None and max_duration_sec > 0:
-            step_params["max_duration_sec"] = float(max_duration_sec)
-    if parallel_chunks is not None:
-        step_params["parallel_chunks"] = int(parallel_chunks)
+        pack_reqs = {
+            "pack-media-core": "^1.0.0",
+            "pack-pixel-jaycen": "^1.0.0",
+        }
+        optional_packs = ["pack-fonts-cjk"]
+        installed_packs = node_info.get("installed_packs") or {}
+        plan = {
+            "protocol_version": "v2",
+            "job_id": job_id,
+            "skill_id": "copy-pixel-explainer",
+            "pack_requirements": pack_reqs,
+            "optional_packs": optional_packs,
+            "steps": [
+                {
+                    "step_id": "render_video",
+                    "op": "render.pixel_video",
+                    "params": step_params,
+                },
+                {
+                    "step_id": "probe_output",
+                    "op": "media.probe",
+                    "params": {"input_file": "@step:render_video.video_path"},
+                },
+            ],
+        }
+    else:
+        step_params = {
+            "engine": engine,
+            "render_tier": eff_tier,
+            "bundle_archive": f"$ASSET:{bundle_asset_id}",
+            "audio_file": f"$ASSET:{audio_asset_id}",
+            "entry_html": str(bundle_info.get("entry_html") or "index.html"),
+            "canvas_width": 1920,
+            "canvas_height": 1080,
+            "width": int(render_spec["width"]),
+            "height": int(render_spec["height"]),
+            "fps": int(render_spec["fps"]),
+            "duration_sec": float(bundle_info.get("duration_sec") or 5.0),
+            "covers": cover_cfg,
+        }
+        if eff_tier == "demo":
+            step_params["encode"] = {
+                "frame_format": "jpeg",
+                "jpeg_quality": 78,
+                "crf": int(render_spec["crf"]),
+                "preset": str(render_spec["ffmpeg_preset"]),
+                "target_bitrate_kbps": int(render_spec["target_bitrate_kbps"]),
+                "audio_bitrate_kbps": int(DEMO_PROFILE_SPEC["video"]["audio_bitrate_kbps"]),
+                "audio_channels": 1,
+            }
+            if max_duration_sec is not None and max_duration_sec > 0:
+                step_params["max_duration_sec"] = float(max_duration_sec)
+        if parallel_chunks is not None:
+            step_params["parallel_chunks"] = int(parallel_chunks)
 
-    pack_reqs: dict[str, str] = {
-        "pack-media-core": "^1.0.0",
-        "pack-web-render": "^1.0.0",
-    }
-    optional_packs = ["pack-fonts-web", "pack-fonts-cjk"]
-    if engine == "flat" and bundle_info.get("client_preprocess"):
-        optional_packs.append("pack-audio-assets")
-    if engine == "lanshu" and bundle_info.get("client_preprocess"):
-        optional_packs.append("pack-asr-local")
-    has_eligible_browser = any(
-        isinstance(b, dict) and b.get("eligible")
-        for b in (node_info.get("system_browsers") or [])
-    )
-    installed_packs = node_info.get("installed_packs") or {}
-    if not has_eligible_browser and "pack-browser-shell" not in installed_packs:
-        optional_packs.append("pack-browser-shell")
+        pack_reqs = {
+            "pack-media-core": "^1.0.0",
+            "pack-web-render": "^1.0.0",
+        }
+        optional_packs = ["pack-fonts-web", "pack-fonts-cjk"]
+        if engine == "flat" and bundle_info.get("client_preprocess"):
+            optional_packs.append("pack-audio-assets")
+        if engine == "lanshu" and bundle_info.get("client_preprocess"):
+            optional_packs.append("pack-asr-local")
+        has_eligible_browser = any(
+            isinstance(b, dict) and b.get("eligible")
+            for b in (node_info.get("system_browsers") or [])
+        )
+        installed_packs = node_info.get("installed_packs") or {}
+        if not has_eligible_browser and "pack-browser-shell" not in installed_packs:
+            optional_packs.append("pack-browser-shell")
 
-    plan = {
-        "protocol_version": "v2",
-        "job_id": job_id,
-        "skill_id": f"workshop-timeline-video-{engine}",
-        "pack_requirements": pack_reqs,
-        "optional_packs": optional_packs,
-        "steps": [
-            {
-                "step_id": "render_video",
-                "op": "render.timeline_video",
-                "params": step_params,
-            },
-            {
-                "step_id": "probe_output",
-                "op": "media.probe",
-                "params": {"input_file": "@step:render_video.video_path"},
-            },
-        ],
-    }
+        plan = {
+            "protocol_version": "v2",
+            "job_id": job_id,
+            "skill_id": f"workshop-timeline-video-{engine}",
+            "pack_requirements": pack_reqs,
+            "optional_packs": optional_packs,
+            "steps": [
+                {
+                    "step_id": "render_video",
+                    "op": "render.timeline_video",
+                    "params": step_params,
+                },
+                {
+                    "step_id": "probe_output",
+                    "op": "media.probe",
+                    "params": {"input_file": "@step:render_video.video_path"},
+                },
+            ],
+        }
     audit_execution_plan(plan)
 
     # Resolve missing packs for lazy auto-download on the thick client
@@ -1072,6 +1214,13 @@ def build_timeline_dispatch_payload(
                 "download_path": art["download_path"],
                 "required": is_req,
             })
+        elif is_req:
+            from .demo_storage import get_workshop_cos_client
+            if get_workshop_cos_client(data_dir) is not None:
+                raise RuntimeError(
+                    f"必需工具包 {pack_id}（平台 {plat_key or 'unknown'}）尚未预置到 COS，"
+                    "已禁止在用户执行任务时在线现打。请管理员提前构建并上传至 COS 后重试。"
+                )
 
     cloud_upload: dict[str, Any] = {"enabled": False}
     if upload_to_server:
@@ -1181,13 +1330,13 @@ def prepare_workshop_timeline_inputs(
     narration_wav = work / "narration.wav"
     captions_path = work / "captions.json"
 
-    default_variant = {"flat": "vector", "markmap": "mindmap", "lanshu": "editorial"}.get(scheme, "vector")
+    default_variant = {"flat": "vector", "markmap": "mindmap", "lanshu": "editorial", "pixel": "arcade"}.get(scheme, "vector")
     spec: dict[str, Any] = {
         "title": str(title or "").strip()[:60],
         "body": str(source_text or "").strip(),
         "scheme": scheme,
         "variant": str(opts.get("variant") or default_variant),
-        "aspect_ratio": "16:9",
+        "aspect_ratio": str(opts.get("aspect_ratio") or "16:9"),
         "prompt": str(opts.get("prompt") or ""),
         "voice": str(opts.get("voice") or "minimax"),
     }
@@ -1196,6 +1345,8 @@ def prepare_workshop_timeline_inputs(
 
     spec["quality"] = "refined" if opts.get("quality") == "refined" else "ai"
     spec["markmap_style"] = opts.get("markmap_style") or "clean"
+    if "markmap_badge_enabled" in opts:
+        spec["markmap_badge_enabled"] = bool(opts.get("markmap_badge_enabled"))
     require_video_director(app, spec)
     # Use the supplied narration or synthesize it before requesting a storyboard.
     if audio_source_path is not None and Path(audio_source_path).is_file():

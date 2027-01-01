@@ -610,9 +610,9 @@ def _generate_preset_demos_for_skill(data_dir: Path, skill: dict[str, Any]) -> l
                     }
                 ]
 
-        if ck in ("pixel_video", "lanshu_html_video", "framevideo_polish"):
-            v_theme = "arcade" if ck == "pixel_video" else ("console" if ck == "framevideo_polish" else "editorial")
-            v_ratio = "16:9" if ck == "lanshu_html_video" else "9:16"
+        if ck in ("pixel_jaycen", "pixel_video", "timeline_flat", "timeline_markmap", "timeline_lanshu", "framevideo_polish"):
+            v_theme = "arcade" if ck in ("pixel_jaycen", "pixel_video") else ("console" if ck == "framevideo_polish" else "editorial")
+            v_ratio = "16:9" if ck in ("pixel_jaycen", "timeline_flat", "timeline_markmap", "timeline_lanshu") else "9:16"
             plan = compile_media_video_plan(
                 job_id=f"demo-{_safe_segment(sid)}",
                 title="养老规划早知道：35岁与45岁起步差距有多大",

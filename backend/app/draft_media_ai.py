@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from .db import Record, live_record, now, uid
+from .db import Record, User, live_record, now, uid
 from .integrations import video_covers, web_images
 from .integrations.common import IntegrationError
 from .security import can_record, require_record
@@ -243,6 +243,82 @@ def _run_social_card_job(
         )
 
 
+def _dispatch_legacy_social_cards_to_client(
+    app,
+    *,
+    job_id: str,
+    work: Path,
+    title: str,
+    body: str,
+    style: str,
+    palette: str,
+    page_count: int,
+    client_info: dict,
+    set_progress,
+) -> list[dict]:
+    """B3: Route legacy `/social-cards` rendering to the user's online thick client (`image.render_social_cards`)."""
+    import time as _time
+    from .db import AgentCommand
+    from .local_workshop.skills import compile_social_card_plan
+    from .local_workshop.service import enqueue_agent_workshop_command
+
+    node_id = client_info['node_id']
+    node_name = str(client_info.get('node_name') or node_id)
+    action_id = f'sc-client-{job_id}-{uid()[:6]}'
+    plan = compile_social_card_plan(
+        job_id=job_id,
+        title=title,
+        source_text=body,
+        options={'style': style, 'palette': palette, 'card_count': max(1, min(9, int(page_count or 4)))},
+    )
+    set_progress(25, f'已派发本机【{node_name}】排版渲染图文卡片…')
+    with app.state.Session() as db:
+        cmd = enqueue_agent_workshop_command(
+            app,
+            db,
+            node_id=node_id,
+            action_id=action_id,
+            tool_name='skill_plan_run',
+            arguments={
+                'job_id': job_id,
+                'plan': plan,
+                'ensure_packs': [],
+                'cloud_upload': {
+                    'job_id': job_id,
+                    'upload_base': f'/internal/agents/social-cards/{job_id}/artifact',
+                    'upload_by_filename': True,
+                },
+            },
+            media_refs=[],
+        )
+        cmd_id = cmd.id
+
+    t0 = _time.monotonic()
+    while _time.monotonic() - t0 < 120.0:
+        with app.state.Session() as db:
+            cmd_row = db.get(AgentCommand, cmd_id)
+            if not cmd_row:
+                return []
+            st = str(cmd_row.status or '')
+            res = dict(cmd_row.result_json or {})
+        if st == 'succeeded':
+            previews: list[dict] = []
+            for idx, p in enumerate(sorted(work.glob('*.png'))):
+                previews.append({
+                    'filename': p.name,
+                    'role': 'cover' if idx == 0 else 'slide',
+                    'ratio': '3:4',
+                    'dimensions': [1080, 1440],
+                    'label': '封面卡片' if idx == 0 else f'内容卡片 {idx}',
+                    'preview_url': f'/api/assets/cards/{job_id}/preview/{p.name}',
+                })
+            return previews
+        if st in ('failed', 'cancelled', 'expired'):
+            return []
+        _time.sleep(0.5)
+    return []
+
+
 def _execute_social_card_job(
     app,
     job_id: str,
@@ -273,32 +349,59 @@ def _execute_social_card_job(
 
     try:
         set_progress(10, '正在拆解文案结构与版式规划')
-        rendered = social_cards.generate_social_cards(
-            mode=mode,
-            title=title,
-            body=body,
-            style=style,
-            palette_id=palette,
-            page_count=page_count,
-            info_count=info_count,
-            info_ratio=info_ratio,
-            cover_title=cover_title,
-            short_title=short_title,
-            cover_photo=cover_photo,
-            on_progress=set_progress,
-        )
         previews: list[dict] = []
-        for item in rendered:
-            fname = Path(item['filename']).name
-            (work / fname).write_bytes(item['bytes'])
-            previews.append({
-                'filename': fname,
-                'role': item['role'],
-                'ratio': item['ratio'],
-                'dimensions': list(item['dimensions']),
-                'label': item['label'],
-                'preview_url': f'/api/assets/cards/{job_id}/preview/{fname}',
-            })
+        rendered_on_client = False
+        client_node_name = ''
+        with app.state.Session() as db:
+            job_row = db.get(Record, job_id)
+            req_uid = (job_row.payload or {}).get('requested_by') if job_row else None
+            req_user = db.get(User, req_uid) if req_uid else None
+        if req_user is not None:
+            from .pixel_media import _find_online_timeline_client_info
+            with app.state.Session() as db:
+                card_client = _find_online_timeline_client_info(db, req_user, required_op='image.render_social_cards')
+            if card_client:
+                previews = _dispatch_legacy_social_cards_to_client(
+                    app,
+                    job_id=job_id,
+                    work=work,
+                    title=cover_title or title,
+                    body=body,
+                    style=style,
+                    palette=palette,
+                    page_count=page_count,
+                    client_info=card_client,
+                    set_progress=set_progress,
+                )
+                if previews:
+                    rendered_on_client = True
+                    client_node_name = str(card_client.get('node_name') or '')
+        if not previews:
+            rendered = social_cards.generate_social_cards(
+                mode=mode,
+                title=title,
+                body=body,
+                style=style,
+                palette_id=palette,
+                page_count=page_count,
+                info_count=info_count,
+                info_ratio=info_ratio,
+                cover_title=cover_title,
+                short_title=short_title,
+                cover_photo=cover_photo,
+                on_progress=set_progress,
+            )
+            for item in rendered:
+                fname = Path(item['filename']).name
+                (work / fname).write_bytes(item['bytes'])
+                previews.append({
+                    'filename': fname,
+                    'role': item['role'],
+                    'ratio': item['ratio'],
+                    'dimensions': list(item['dimensions']),
+                    'label': item['label'],
+                    'preview_url': f'/api/assets/cards/{job_id}/preview/{fname}',
+                })
         with app.state.Session() as db:
             db.connection().exec_driver_sql('BEGIN IMMEDIATE')
             job = db.get(Record, job_id)
@@ -308,7 +411,13 @@ def _execute_social_card_job(
                 **job.payload,
                 'status': 'ready',
                 'progress': 100,
-                'stage': f'已排版完成 {len(previews)} 张卡片，勾选需要关联的图片即可使用',
+                'stage': (
+                    f'本机【{client_node_name}】已排版完成 {len(previews)} 张卡片，勾选需要关联的图片即可使用'
+                    if rendered_on_client
+                    else f'已排版完成 {len(previews)} 张卡片，勾选需要关联的图片即可使用'
+                ),
+                'rendered_on': 'thick_client' if rendered_on_client else 'server',
+                'render_node_name': client_node_name or None,
                 'previews': previews,
                 'error': None,
             }

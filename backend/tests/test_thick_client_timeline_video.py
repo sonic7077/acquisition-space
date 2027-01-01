@@ -162,7 +162,7 @@ def test_pixel_media_client_lane_routing():
     assert job_lane({"scheme": "flat", "prefer_client_lane": True}) == "cloud"
     assert job_lane({"scheme": "markmap", "prefer_client_lane": True}) == "cloud"
     assert job_lane({"scheme": "lanshu", "prefer_client_lane": True}) == "cloud"
-    assert job_lane({"scheme": "pixel", "prefer_client_lane": True}) == "local"
+    assert job_lane({"scheme": "pixel", "prefer_client_lane": True}) == "cloud"
 
 
 def test_cdp_render_timeline_video_smoke_if_browser_available(tmp_path: Path):
@@ -903,7 +903,7 @@ def test_pack_audio_assets_and_web_render_v12_build(tmp_path: Path):
     assert "pack-audio-assets" in STANDARD_PACK_SPECS
     assert STANDARD_PACK_SPECS["pack-audio-assets"]["arch_scoped"] is False
     assert STANDARD_PACK_SPECS["pack-audio-assets"]["buildable"] is True
-    assert STANDARD_PACK_SPECS["pack-web-render"]["default_version"] == "1.2.0"
+    assert STANDARD_PACK_SPECS["pack-web-render"]["default_version"] == "1.3.0"
     assert STANDARD_PACK_SPECS["pack-asr-local"]["buildable"] is True
 
     browser_js = build_markmap_timeline_browser_js()
@@ -930,7 +930,7 @@ def test_pack_audio_assets_and_web_render_v12_build(tmp_path: Path):
     st_wr, _ = _build_web_render(data_dir, catalog, force=True)
     assert st_wr == "built"
     wr_art = catalog["packs"]["pack-web-render"]["artifacts"]["noarch"]
-    assert wr_art["version"] == "1.2.0"
+    assert wr_art["version"] == "1.3.0"
     wr_archive = data_dir / "plugin-packs" / wr_art["relative_path"]
     with tarfile.open(wr_archive, "r:gz") as tf:
         names = set(tf.getnames())

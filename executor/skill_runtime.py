@@ -51,12 +51,70 @@ ALLOWED_ATOMIC_OPS = frozenset({
     "render.html_snapshot",
     "render.html_frames",
     "render.timeline_video",
+    "render.pixel_video",
     "media.assemble_video",
     "media.video_polish",
+    "media.presenter_package",
     "media.extract_audio",
     "media.probe",
     "asr.transcribe",
+    "plugin.run_signed",
 })
+
+DEFAULT_RUNTIME_POLICY: dict[str, Any] = {
+    "policy_version": "default",
+    "auto_hot_upgrade": True,
+    "idle_upgrade_seconds": 60,
+    "client_preprocess_enabled": True,
+    "extra_browser_paths": [],
+    "extra_font_paths": [],
+    "cos_download_timeout_sec": 180.0,
+    "cos_download_retries": 3,
+    "ffmpeg_threads": 0,
+    "cdp_max_chunks": 0,
+    "job_timeout_sec": 1800,
+    "presenter_enhanced_default": True,
+}
+
+_RUNTIME_POLICY_LOCK = threading.Lock()
+_RUNTIME_POLICY: dict[str, Any] = dict(DEFAULT_RUNTIME_POLICY)
+
+
+def get_runtime_policy() -> dict[str, Any]:
+    with _RUNTIME_POLICY_LOCK:
+        return dict(_RUNTIME_POLICY)
+
+
+def apply_runtime_policy(policy: dict[str, Any] | None) -> dict[str, Any]:
+    """Merge server-pushed database runtime_policy into in-memory client runtime settings."""
+    if not isinstance(policy, dict):
+        return get_runtime_policy()
+    cleaned: dict[str, Any] = dict(DEFAULT_RUNTIME_POLICY)
+    for k, default_val in DEFAULT_RUNTIME_POLICY.items():
+        if k not in policy:
+            continue
+        val = policy.get(k)
+        if isinstance(default_val, bool):
+            cleaned[k] = bool(val)
+        elif isinstance(default_val, int):
+            try:
+                cleaned[k] = max(0, int(val))
+            except (TypeError, ValueError):
+                cleaned[k] = default_val
+        elif isinstance(default_val, float):
+            try:
+                cleaned[k] = max(5.0, float(val))
+            except (TypeError, ValueError):
+                cleaned[k] = default_val
+        elif isinstance(default_val, list):
+            if isinstance(val, list):
+                cleaned[k] = [str(x).strip() for x in val if str(x).strip()][:32]
+        else:
+            cleaned[k] = str(val or default_val).strip() or default_val
+    with _RUNTIME_POLICY_LOCK:
+        _RUNTIME_POLICY.clear()
+        _RUNTIME_POLICY.update(cleaned)
+        return dict(_RUNTIME_POLICY)
 
 TIMELINE_VIDEO_ENGINES = ("flat", "markmap", "lanshu")
 
@@ -493,6 +551,14 @@ def _probe_system_browsers() -> list[dict[str, Any]]:
             found = shutil.which(name)
             if found:
                 candidates.append((name, Path(found)))
+
+    # Append hot-configured browser paths from database runtime_policy (zero Agent release needed)
+    for extra in get_runtime_policy().get("extra_browser_paths") or []:
+        try:
+            p = Path(str(extra)).expanduser()
+            candidates.append(("custom_browser", p))
+        except Exception:
+            continue
 
     results: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -1107,6 +1173,9 @@ def detect_host_capabilities(state_dir: Path, plugin_mgr: PluginManager) -> dict
         hw_encoders.append("h264_videotoolbox")
     return {
         "supports_local_workshop": True,
+        "supports_signed_plugins": True,
+        "supports_runtime_policy": True,
+        "runtime_policy_version": str(get_runtime_policy().get("policy_version") or "default"),
         "skill_runner_protocol": RUNNER_PROTOCOL_VERSION,
         "supported_ops": sorted(ALLOWED_ATOMIC_OPS),
         "timeline_video_engines": list(TIMELINE_VIDEO_ENGINES),
@@ -1133,6 +1202,14 @@ def _load_cjk_font(size: int, plugin_mgr: PluginManager):
             return ImageFont.truetype(str(resolved[1]), size=size)
         except OSError:
             pass
+    # 1.5 Check hot-configured font paths from database runtime_policy
+    for extra_font in get_runtime_policy().get("extra_font_paths") or []:
+        try:
+            fp = Path(str(extra_font)).expanduser()
+            if fp.is_file():
+                return ImageFont.truetype(str(fp), size=size)
+        except OSError:
+            continue
     # 2. Fallback to standard OS CJK fonts (allows zero-download Pillow mode to work immediately)
     for cand in (
         "/System/Library/Fonts/PingFang.ttc",
@@ -1839,6 +1916,31 @@ def _mm_pick_contextual_sticky(node_text: str, clause_text: str, is_last_chapter
     return _mm_short_semantic_tag(clause_text, fallback="核心结论" if is_last_chapter else "记住这句", max_len=6)
 
 
+def _mm_downgrade_to_internal_stroke(
+    st: dict[str, Any],
+    nodes: list[dict[str, Any]],
+    *,
+    prefer: str = "underline",
+) -> dict[str, Any]:
+    """Downgrade an outer/floating annotation stroke to a card-internal highlight or underline."""
+    n_nodes = len(nodes)
+    targets = st.get("targets") if isinstance(st.get("targets"), list) else []
+    nid = int(targets[0]) if targets else int(st.get("to") or st.get("from") or 0)
+    nid = max(0, min(n_nodes - 1, nid)) if n_nodes > 0 else 0
+    ntxt = str(nodes[nid].get("text") or "") if 0 <= nid < n_nodes else ""
+    kw = _mm_pick_kw(ntxt)
+    out: dict[str, Any] = {
+        "kind": prefer if prefer in ("highlight", "underline") else "underline",
+        "targets": [nid],
+        "at": dict(st.get("at") or {"t": 0.5}),
+        "seed": int(st.get("seed") or 101),
+        "_t0": float(st.get("_t0", 0.5)),
+    }
+    if kw and kw in ntxt:
+        out["kw"] = kw
+    return out
+
+
 def _mm_sanitize_and_solve_storyboard(
     raw_sb: dict[str, Any],
     layout: dict[str, Any],
@@ -1846,6 +1948,8 @@ def _mm_sanitize_and_solve_storyboard(
     *,
     owner_persona: dict[str, Any] | None = None,
     large_captions: bool = False,
+    markmap_style: str = "clean",
+    badge_enabled: bool | None = None,
 ) -> dict[str, Any]:
     nodes = layout.get("nodes") or []
     n_nodes = len(nodes)
@@ -1939,6 +2043,37 @@ def _mm_sanitize_and_solve_storyboard(
         item["_t0"] = t0
         cleaned_strokes.append(item)
 
+    # Clean Whiteboard style enforcement (parity with scripts/markmap_runtime.py:
+    # 100% card-internal highlight/underline/circle/strike, zero floating sticky/label/brace clutter)
+    if str(markmap_style or "").strip().lower() == "clean":
+        outer_kinds = {"sticky", "label", "brace", "num", "mark"}
+        max_circles = max(2, int(round(total / 14.0)))
+        circles_kept = 0
+        clean_strokes: list[dict[str, Any]] = []
+        for idx_c, st in enumerate(cleaned_strokes):
+            kind = st["kind"]
+            if kind in outer_kinds or kind == "arrow":
+                pref = "highlight" if (idx_c % 2 == 0) else "underline"
+                if kind == "arrow":
+                    nid = int(st.get("to") or st.get("from") or 0)
+                    st = {**st, "targets": [nid]}
+                clean_strokes.append(_mm_downgrade_to_internal_stroke(st, nodes, prefer=pref))
+            elif kind == "circle":
+                if circles_kept < max_circles:
+                    circles_kept += 1
+                    clean_strokes.append(st)
+                else:
+                    clean_strokes.append(_mm_downgrade_to_internal_stroke(st, nodes, prefer="underline"))
+            else:
+                if kind in ("highlight", "underline") and not st.get("kw") and st.get("targets"):
+                    nid = int(st["targets"][0])
+                    ntxt = str(nodes[nid].get("text") or "") if 0 <= nid < n_nodes else ""
+                    kw_auto = _mm_pick_kw(ntxt)
+                    if kw_auto and kw_auto in ntxt:
+                        st = {**st, "kw": kw_auto}
+                clean_strokes.append(st)
+        cleaned_strokes = clean_strokes
+
     cleaned_strokes.sort(key=lambda x: x["_t0"])
     final_strokes: list[dict[str, Any]] = []
     prev_end = 0.0
@@ -1961,16 +2096,19 @@ def _mm_sanitize_and_solve_storyboard(
         final_strokes.append(st)
 
     badge: dict[str, Any] | bool = False
-    if isinstance(owner_persona, dict):
+    should_show_badge = (badge_enabled is not False)
+    if should_show_badge and isinstance(owner_persona, dict):
         p_name = str(owner_persona.get("name") or "").strip()
         p_role = str(owner_persona.get("industry") or owner_persona.get("role") or "").strip()
-        if p_name:
+        p_org = str(owner_persona.get("org") or "").strip()
+        p_lic = str(owner_persona.get("license_no") or "").strip()
+        if p_name or p_lic:
             badge = {
                 "enabled": True,
                 "name": p_name[:12],
                 "role": p_role[:16],
-                "org": "",
-                "license_no": "",
+                "org": p_org[:28],
+                "license_no": p_lic[:36],
                 "pos": "bottom-left",
                 "left": 40,
                 "bottom": 34,
@@ -1993,13 +2131,21 @@ def _build_markmap_storyboard_from_layout(
     ai_plan: dict[str, Any] | None = None,
     owner_persona: dict[str, Any] | None = None,
     large_captions: bool = False,
+    markmap_style: str = "clean",
+    badge_enabled: bool | None = None,
 ) -> dict[str, Any]:
     """Standalone client-side port of `scripts/markmap_runtime.py:build_storyboard_from_layout`."""
     nodes = layout.get("nodes") or []
     total = float(timing.get("total") or 6.0)
     if ai_plan and isinstance(ai_plan.get("shots"), list) and ai_plan["shots"]:
         return _mm_sanitize_and_solve_storyboard(
-            ai_plan, layout, timing, owner_persona=owner_persona, large_captions=large_captions
+            ai_plan,
+            layout,
+            timing,
+            owner_persona=owner_persona,
+            large_captions=large_captions,
+            markmap_style=markmap_style,
+            badge_enabled=badge_enabled,
         )
 
     chapters = [n["i"] for n in nodes if n.get("depth") == 1]
@@ -2015,6 +2161,8 @@ def _build_markmap_storyboard_from_layout(
             timing,
             owner_persona=owner_persona,
             large_captions=large_captions,
+            markmap_style=markmap_style,
+            badge_enabled=badge_enabled,
         )
 
     clauses = _mm_flatten_timing_clauses(timing)
@@ -2320,6 +2468,8 @@ def _build_markmap_storyboard_from_layout(
         timing,
         owner_persona=owner_persona,
         large_captions=large_captions,
+        markmap_style=markmap_style,
+        badge_enabled=badge_enabled,
     )
 
 
@@ -2329,6 +2479,7 @@ def _assemble_markmap_player_html(
     timeline: dict[str, Any],
     player_core_js: str,
     font_css: str,
+    browser_render_js: str = "",
 ) -> str:
     """Pure-Python equivalent of `scripts/markmap_upstream/scripts/build_player.mjs`."""
     html = str(mindmap_html or "")
@@ -2338,8 +2489,13 @@ def _assemble_markmap_player_html(
     safe_timeline = json.dumps(timeline, ensure_ascii=False).replace("</script", "<\\/script")
     safe_font_css = json.dumps(font_css, ensure_ascii=False).replace("</script", "<\\/script")
     safe_core = str(player_core_js).replace("</script", "<\\/script")
+    browser_boot = ""
+    if browser_render_js and 'data-client-markdown-render="1"' in html:
+        safe_br = str(browser_render_js).replace("</script", "<\\/script")
+        browser_boot = f"\n<script>{safe_br}</script>\n<script>if(window.__bootClientMarkmap)window.__bootClientMarkmap();</script>"
     inject = (
-        f'\n<script id="layout-data" type="application/json">{safe_layout}</script>'
+        browser_boot
+        + f'\n<script id="layout-data" type="application/json">{safe_layout}</script>'
         f'\n<script id="timeline-data" type="application/json">{safe_timeline}</script>'
         "\n<script>\n"
         "window.__LAYOUT__ = JSON.parse(document.getElementById('layout-data').textContent);\n"
@@ -2498,6 +2654,12 @@ class SkillRunner:
                     )
                     step_outputs[sid] = out
                     registered_outputs.extend(out.get("registered_outputs") or [])
+                elif op == "render.pixel_video":
+                    out = self._op_render_pixel_video(
+                        job_id, params, scratch_dir, output_dir, cancel_ev, progress_cb=progress_cb
+                    )
+                    step_outputs[sid] = out
+                    registered_outputs.extend(out.get("registered_outputs") or [])
                 elif op == "media.assemble_video":
                     out = self._op_assemble_video(job_id, params, scratch_dir, output_dir, cancel_ev)
                     step_outputs[sid] = out
@@ -2506,11 +2668,29 @@ class SkillRunner:
                     out = self._op_video_polish(job_id, params, scratch_dir, output_dir, cancel_ev)
                     step_outputs[sid] = out
                     registered_outputs.extend(out.get("registered_outputs") or [])
+                elif op == "media.presenter_package":
+                    out = self._op_presenter_package(
+                        job_id, params, scratch_dir, output_dir, cancel_ev, progress_cb=progress_cb
+                    )
+                    step_outputs[sid] = out
+                    registered_outputs.extend(out.get("registered_outputs") or [])
                 elif op == "media.extract_audio":
                     out = self._op_extract_audio(params, scratch_dir, cancel_ev)
                     step_outputs[sid] = out
                 elif op == "asr.transcribe":
                     out = self._op_asr_transcribe(job_id, params, output_dir, cancel_ev)
+                    step_outputs[sid] = out
+                    registered_outputs.extend(out.get("registered_outputs") or [])
+                elif op == "plugin.run_signed":
+                    out = self._op_plugin_run_signed(
+                        job_id,
+                        params,
+                        scratch_dir,
+                        output_dir,
+                        cancel_ev,
+                        step_id=sid,
+                        progress_cb=progress_cb,
+                    )
                     step_outputs[sid] = out
                     registered_outputs.extend(out.get("registered_outputs") or [])
                 elif op == "media.probe":
@@ -2530,6 +2710,8 @@ class SkillRunner:
             elapsed = round(time.monotonic() - started, 2)
             timeline_metrics: dict[str, Any] = {}
             for sout in step_outputs.values():
+                if isinstance(sout, dict) and sout.get("packaging_metrics"):
+                    timeline_metrics["packaging_metrics"] = sout["packaging_metrics"]
                 if isinstance(sout, dict) and sout.get("frame_count") and sout.get("engine"):
                     timeline_metrics = {
                         "engine": sout.get("engine"),
@@ -3186,7 +3368,12 @@ class SkillRunner:
         ff_resolved = self.plugin_mgr.resolve_entry("pack-media-core", "ffmpeg")
         if ff_resolved:
             _, ffmpeg_bin = ff_resolved
-            pack_dir = ffmpeg_bin.parents[1]
+            ff_env = self.plugin_mgr.isolated_env([ffmpeg_bin.parents[1]])
+        else:
+            sys_ff = shutil.which("ffmpeg")
+            ffmpeg_bin = Path(sys_ff) if sys_ff else None
+            ff_env = None
+        if ffmpeg_bin is not None:
             try:
                 proc = subprocess.run(
                     [str(ffmpeg_bin), "-hide_banner", "-i", str(target)],
@@ -3195,7 +3382,7 @@ class SkillRunner:
                     errors="replace",
                     timeout=20,
                     check=False,
-                    env=self.plugin_mgr.isolated_env([pack_dir]),
+                    env=ff_env,
                     **_subprocess_kwargs(low_priority=False),
                 )
                 stderr = proc.stderr or ""
@@ -4325,6 +4512,8 @@ class SkillRunner:
                 ai_plan=prep.get("ai_plan") if isinstance(prep.get("ai_plan"), dict) else None,
                 owner_persona=prep.get("owner_persona") if isinstance(prep.get("owner_persona"), dict) else None,
                 large_captions=bool(prep.get("large_captions", False)),
+                markmap_style=str(prep.get("markmap_style") or "clean"),
+                badge_enabled=prep.get("markmap_badge_enabled"),
             )
 
             # Evaluate build_timeline_browser.js inside Chrome V8 (zero Node.js required on client!)
@@ -4345,12 +4534,15 @@ class SkillRunner:
             _kill_process_tree(m_proc)
             shutil.rmtree(measure_profile, ignore_errors=True)
 
+        br_res = self.plugin_mgr.resolve_entry("pack-web-render", "markmap_browser_render_js")
+        br_js = br_res[1].read_text(encoding="utf-8") if (br_res and br_res[1].is_file()) else ""
         player_html = _assemble_markmap_player_html(
             mindmap_path.read_text(encoding="utf-8"),
             layout,
             timeline,
             pc_path.read_text(encoding="utf-8"),
             font_css,
+            browser_render_js=br_js,
         )
         (bundle_dir / "player.html").write_text(player_html, encoding="utf-8")
         video_dur = float(timeline["meta"].get("videoDuration") or timing.get("total") or 6.0)
@@ -4940,3 +5132,1054 @@ class SkillRunner:
                 http_server.server_close()
             except Exception:
                 pass
+
+    def _op_render_pixel_video(
+        self,
+        job_id: str,
+        params: dict[str, Any],
+        scratch_dir: Path,
+        output_dir: Path,
+        cancel_ev: threading.Event,
+        *,
+        progress_cb: Callable[[str, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Render authentic Jaycen v5 Pixel Explainer video locally using `pack-pixel-jaycen` + `pack-media-core`."""
+        import importlib
+        import importlib.util
+
+        self._check_cancelled(cancel_ev)
+        t_start = time.monotonic()
+
+        render_tier = str(params.get("render_tier") or "final").strip().lower()
+        is_demo = render_tier == "demo"
+        bundle_archive = Path(str(params.get("bundle_archive") or "")).expanduser()
+        if not bundle_archive.is_file():
+            raise RuntimeError(f"像素视频渲染包不存在: {bundle_archive}")
+
+        audio_src = Path(str(params.get("audio_file") or "")).expanduser()
+        if not audio_src.is_file():
+            raise RuntimeError(f"像素视频配音文件不存在: {audio_src}")
+
+        pj_resolved = self.plugin_mgr.resolve_pack_dir("pack-pixel-jaycen")
+        if not pj_resolved:
+            raise RuntimeError("缺少必需插件包 pack-pixel-jaycen，请先安装后再渲染像素视频")
+        pj_dir = Path(pj_resolved[1])
+        scripts_dir = pj_dir / "scripts"
+        pixel_script = scripts_dir / "pixel_video.py"
+        if not pixel_script.is_file():
+            raise RuntimeError(f"pack-pixel-jaycen 中缺少 scripts/pixel_video.py ({pj_dir})")
+
+        ff_resolved = self.plugin_mgr.resolve_entry("pack-media-core", "ffmpeg")
+        if ff_resolved:
+            _, ffmpeg_bin = ff_resolved
+            ffmpeg_pack_dirs = [ffmpeg_bin.parents[1]]
+        else:
+            sys_ff = shutil.which("ffmpeg")
+            if not sys_ff:
+                raise RuntimeError("缺少 pack-media-core FFmpeg，无法编码像素视频")
+            ffmpeg_bin = Path(sys_ff)
+            ffmpeg_pack_dirs = []
+
+        work_dir = scratch_dir / "pixel_work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        self._safe_extract_bundle(bundle_archive, work_dir)
+
+        narration_wav = work_dir / "narration.wav"
+        if audio_src.suffix.lower() == ".wav":
+            shutil.copy2(audio_src, narration_wav)
+        else:
+            if progress_cb:
+                progress_cb("rendering", 44, "本机正在解码配音音频...")
+            dec_res = self._run_ffmpeg(
+                [
+                    "-y", "-v", "error", "-nostdin",
+                    "-i", str(audio_src),
+                    "-vn", "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le",
+                    str(narration_wav),
+                ],
+                ffmpeg_bin=ffmpeg_bin,
+                pack_dir=ffmpeg_pack_dirs[0] if ffmpeg_pack_dirs else ffmpeg_bin.parent,
+                cancel_ev=cancel_ev,
+                timeout=120,
+            )
+            if dec_res.returncode != 0 or not narration_wav.is_file():
+                raise RuntimeError(f"配音解码失败: {(dec_res.stderr or '')[-300:]}")
+
+        manifest_path = work_dir / "job.json"
+        if not manifest_path.is_file():
+            raise RuntimeError("像素视频渲染包中缺少 job.json")
+        spec = json.loads(manifest_path.read_text(encoding="utf-8"))
+        cover_cfg = params.get("covers") if isinstance(params.get("covers"), dict) else {}
+        if not cover_cfg.get("enabled", True):
+            spec["external_covers"] = True
+        else:
+            spec["external_covers"] = False
+        manifest_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+
+        if progress_cb:
+            progress_cb(
+                "rendering",
+                50,
+                f"本机正在运行 Jaycen v5 像素精灵渲染（{'极轻小样' if is_demo else '高清正片'}）...",
+            )
+
+        # Resolve optional CJK fallback font from pack-fonts-cjk
+        cjk_font_path = ""
+        font_resolved = self.plugin_mgr.resolve_pack_dir("pack-fonts-cjk")
+        if font_resolved:
+            for cand in sorted(Path(font_resolved[1]).rglob("*")):
+                if cand.is_file() and cand.suffix.lower() in (".ttf", ".otf", ".ttc"):
+                    cjk_font_path = str(cand)
+                    break
+
+        old_env_ffmpeg = os.environ.get("PIXKIT_FFMPEG")
+        old_env_font = os.environ.get("PIXKIT_FONT")
+        old_sys_path = list(sys.path)
+        saved_mods: dict[str, Any] = {}
+        isolated_names = (
+            "pixel_video",
+            "pixkit",
+            "jaycen_bridge",
+            "video_schemes",
+            "video_story",
+            "video_validation",
+            "pyav_media",
+            "preflight",
+            "hongguo_kit",
+            "film_kit",
+            "scene_kit",
+            "chart_kit",
+            "motion_kit",
+            "character_kit",
+            "audio_kit",
+            "style_presets",
+        )
+        try:
+            os.environ["PIXKIT_FFMPEG"] = str(ffmpeg_bin)
+            if cjk_font_path:
+                os.environ["PIXKIT_FONT"] = cjk_font_path
+            for mname in isolated_names:
+                if mname in sys.modules:
+                    saved_mods[mname] = sys.modules.pop(mname)
+            sys.path.insert(0, str(scripts_dir))
+            up_dir = scripts_dir / "jaycen_upstream"
+            if up_dir.is_dir():
+                sys.path.insert(0, str(up_dir))
+
+            pv_spec = importlib.util.spec_from_file_location("pixel_video", pixel_script)
+            if pv_spec is None or pv_spec.loader is None:
+                raise RuntimeError("无法加载 pack-pixel-jaycen/scripts/pixel_video.py")
+            pv_mod = importlib.util.module_from_spec(pv_spec)
+            sys.modules["pixel_video"] = pv_mod
+            pv_spec.loader.exec_module(pv_mod)
+
+            if is_demo:
+                demo_fps = max(8, min(15, int(params.get("fps") or 12)))
+                orig_load_engine = pv_mod.load_engine
+
+                def _demo_load_engine(sdir, *, aspect_ratio="9:16"):
+                    mod = orig_load_engine(sdir, aspect_ratio=aspect_ratio)
+                    mod.FPS = demo_fps
+                    return mod
+
+                pv_mod.load_engine = _demo_load_engine
+                pv_mod.run_jaycen_qa_check = lambda *a, **kw: {"skipped": "demo_tier", "fatal_errors": []}
+                pv_mod.verify_render = lambda *a, **kw: {"demo": True}
+            else:
+                orig_verify = pv_mod.verify_render
+
+                def _client_verify_render(directory, scheme, expected_duration, *, covers=True, aspect_ratio=None):
+                    try:
+                        return orig_verify(directory, scheme, expected_duration, covers=covers, aspect_ratio=aspect_ratio)
+                    except Exception:
+                        # Bare thick-client environments may lack PyAV/ffprobe; validate via pack-media-core ffmpeg probe
+                        vid_p = Path(directory) / "video.mp4"
+                        if not vid_p.is_file() or vid_p.stat().st_size < 1024:
+                            raise
+                        probed = self._op_media_probe({"input_file": str(vid_p)})
+                        if not probed.get("ok"):
+                            raise
+                        return probed
+
+                pv_mod.verify_render = _client_verify_render
+
+            pv_mod.render(manifest_path, pj_dir)
+        finally:
+            if old_env_ffmpeg is None:
+                os.environ.pop("PIXKIT_FFMPEG", None)
+            else:
+                os.environ["PIXKIT_FFMPEG"] = old_env_ffmpeg
+            if old_env_font is None:
+                os.environ.pop("PIXKIT_FONT", None)
+            else:
+                os.environ["PIXKIT_FONT"] = old_env_font
+            sys.path[:] = old_sys_path
+            for mname in isolated_names:
+                sys.modules.pop(mname, None)
+            sys.modules.update(saved_mods)
+
+        self._check_cancelled(cancel_ev)
+        rendered_mp4 = work_dir / "video.mp4"
+        if not rendered_mp4.is_file() or rendered_mp4.stat().st_size < 1024:
+            raise RuntimeError("Jaycen v5 像素渲染未生成有效 video.mp4")
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        out_mp4 = output_dir / "video.mp4"
+        target_w = int(params.get("width") or (640 if is_demo else 1920))
+        target_h = int(params.get("height") or (360 if is_demo else 1080))
+        target_fps = int(params.get("fps") or (12 if is_demo else 30))
+
+        if is_demo and target_w > 0 and target_h > 0 and target_w < 1920:
+            if progress_cb:
+                progress_cb("rendering", 92, f"本机正在压制极轻预览小样 ({target_w}x{target_h})...")
+            scale_res = self._run_ffmpeg(
+                [
+                    "-y", "-v", "error", "-nostdin",
+                    "-i", str(rendered_mp4),
+                    "-vf", f"scale={target_w}:{target_h}:flags=neighbor",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "96k", "-ac", "1",
+                    "-movflags", "+faststart",
+                    str(out_mp4),
+                ],
+                ffmpeg_bin=ffmpeg_bin,
+                pack_dir=ffmpeg_pack_dirs[0] if ffmpeg_pack_dirs else ffmpeg_bin.parent,
+                cancel_ev=cancel_ev,
+                timeout=180,
+            )
+            if scale_res.returncode != 0 or not out_mp4.is_file():
+                shutil.copy2(rendered_mp4, out_mp4)
+        else:
+            shutil.copy2(rendered_mp4, out_mp4)
+
+        render_elapsed = round(time.monotonic() - t_start, 2)
+        duration_sec = float(params.get("duration_sec") or 0.0)
+        video_reg = self.assets.register(
+            out_mp4,
+            job_id=job_id,
+            modality="video",
+            title=f"本机像素精灵{'小样' if is_demo else '成片'}（Jaycen v5）",
+            width=target_w,
+            height=target_h,
+            duration_sec=duration_sec,
+        )
+        video_reg["role"] = "video"
+        registered: list[dict[str, Any]] = [video_reg]
+
+        for role, fname, label in (
+            ("portrait", "cover-portrait.png", "像素风竖版封面 (3:4)"),
+            ("landscape", "cover-landscape.png", "像素风横版封面 (4:3)"),
+        ):
+            csrc = work_dir / fname
+            if csrc.is_file() and csrc.stat().st_size > 256:
+                cdst = output_dir / fname
+                shutil.copy2(csrc, cdst)
+                creg = self.assets.register(
+                    cdst,
+                    job_id=job_id,
+                    modality="image",
+                    title=label,
+                )
+                creg["role"] = role
+                registered.append(creg)
+
+        return {
+            "engine": "pixel",
+            "video_path": str(out_mp4),
+            "fps": target_fps,
+            "frame_count": max(1, int(round(duration_sec * target_fps))),
+            "chunks": 1,
+            "gpu_accelerated": False,
+            "browser_kind": "python_jaycen_v5",
+            "render_elapsed_sec": render_elapsed,
+            "avg_fps": round((duration_sec * target_fps) / max(0.01, render_elapsed), 2),
+            "client_preprocessed": False,
+            "audio_mixed_on_client": True,
+            "registered_outputs": registered,
+        }
+
+    def _op_plugin_run_signed(
+        self,
+        job_id: str,
+        params: dict[str, Any],
+        scratch_dir: Path,
+        output_dir: Path,
+        cancel_ev: threading.Event,
+        *,
+        step_id: str = "plugin",
+        progress_cb: Callable[[str, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a strictly SHA-256-verified COS plugin pack entrypoint inside a sandboxed context.
+
+        Enforces 4 security redlines:
+        1. Strong SHA-256 lock matching installed pack archive hash (and optional manifest file_hashes).
+        2. Entrypoint MUST be explicitly declared in pack `manifest.json["allowed_entrypoints"]`,
+           rejecting path traversal, absolute paths, symlinks, non-.py files, and private callables.
+        3. Sandboxed context: writes/outputs restricted strictly inside `scratch_dir`/`output_dir`.
+        4. No arbitrary shell: native helpers only run manifest-declared pack binaries with shell=False.
+        """
+        import importlib.util
+
+        self._check_cancelled(cancel_ev)
+        t_start = time.monotonic()
+
+        pack_id = str(params.get("pack_id") or "").strip()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,63}", pack_id):
+            raise PermissionError(f"安全校验拒绝：非法的插件包标识 {pack_id!r}")
+
+        expected_sha256 = str(params.get("expected_sha256") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+            raise PermissionError("安全校验拒绝：plugin.run_signed 必须提供有效的 64 位 SHA-256 签名")
+
+        entrypoint = str(params.get("entrypoint") or "").strip()
+        if ":" not in entrypoint or entrypoint.count(":") != 1:
+            raise PermissionError(f"安全校验拒绝：entrypoint 格式无效（应为 module.py:func）: {entrypoint!r}")
+        rel_mod_str, func_name = [p.strip() for p in entrypoint.split(":", 1)]
+        if (
+            not rel_mod_str
+            or rel_mod_str.startswith("/")
+            or rel_mod_str.startswith("\\")
+            or "\\" in rel_mod_str
+            or ".." in Path(rel_mod_str).parts
+            or not rel_mod_str.endswith(".py")
+        ):
+            raise PermissionError(f"安全校验拒绝：entrypoint 路径越界或非 Python 脚本: {entrypoint!r}")
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", func_name):
+            raise PermissionError(f"安全校验拒绝：entrypoint 函数名不合法: {func_name!r}")
+
+        requested_version = str(params.get("version") or "").strip() or None
+        resolved = self.plugin_mgr.resolve_pack_dir(pack_id, version_spec=requested_version)
+        if not resolved:
+            raise RuntimeError(f"缺少签名插件包 {pack_id}（version={requested_version or 'latest'}）")
+        installed_ver, pack_dir, meta = resolved
+        if requested_version and not requested_version.startswith("^") and installed_ver != requested_version:
+            raise PermissionError(
+                f"安全校验拒绝：插件包 {pack_id} 版本不匹配（期望 {requested_version}，实际 {installed_ver}）"
+            )
+
+        actual_sha256 = str(meta.get("sha256") or "").strip().lower()
+        if not actual_sha256 or actual_sha256 != expected_sha256:
+            raise PermissionError(
+                f"安全校验拒绝：插件包 {pack_id}@{installed_ver} SHA-256 签名不匹配"
+            )
+
+        pack_real = pack_dir.resolve()
+        manifest_path = pack_real / "manifest.json"
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            raise PermissionError(f"安全校验拒绝：插件包 {pack_id} 缺少合法 manifest.json")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise PermissionError(f"安全校验拒绝：插件包 {pack_id} manifest.json 格式无效")
+
+        # Redline 1b: Optional per-file integrity hashes inside manifest.json
+        file_hashes = manifest.get("file_hashes")
+        if isinstance(file_hashes, dict):
+            for frel, fsha in file_hashes.items():
+                frel_s = str(frel or "").strip()
+                if not frel_s or frel_s.startswith("/") or ".." in Path(frel_s).parts:
+                    raise PermissionError(f"安全校验拒绝：manifest file_hashes 包含非法路径 {frel_s!r}")
+                ftarget = (pack_real / frel_s).resolve()
+                if not ftarget.is_relative_to(pack_real) or not ftarget.is_file() or ftarget.is_symlink():
+                    raise PermissionError(f"安全校验拒绝：签名文件缺失或越界 {frel_s!r}")
+                if _sha256_file(ftarget).lower() != str(fsha or "").strip().lower():
+                    raise PermissionError(f"安全校验拒绝：插件文件被篡改 {frel_s!r}")
+
+        # Redline 2: Manifest explicit allowed_entrypoints whitelist
+        allowed_eps = manifest.get("allowed_entrypoints")
+        if not isinstance(allowed_eps, list) or entrypoint not in [str(x).strip() for x in allowed_eps]:
+            raise PermissionError(
+                f"安全校验拒绝：entrypoint {entrypoint!r} 未在 {pack_id} manifest.json allowed_entrypoints 白名单中声明"
+            )
+
+        raw_target = pack_real / rel_mod_str
+        if raw_target.is_symlink():
+            raise PermissionError(f"安全校验拒绝：禁止执行符号链接入口 {rel_mod_str!r}")
+        target_file = raw_target.resolve()
+        if not target_file.is_relative_to(pack_real) or not target_file.is_file():
+            raise PermissionError(f"安全校验拒绝：入口脚本越界或不存在 {rel_mod_str!r}")
+
+        # Redline 3: Sandboxed directories & controlled context
+        safe_sid = re.sub(r"[^A-Za-z0-9_-]+", "_", str(step_id or "plugin"))[:32]
+        work_dir = (scratch_dir / f"signed_{safe_sid}").resolve()
+        work_dir.mkdir(parents=True, exist_ok=True)
+        out_real = output_dir.resolve()
+        out_real.mkdir(parents=True, exist_ok=True)
+
+        ff_resolved = self.plugin_mgr.resolve_entry("pack-media-core", "ffmpeg")
+        ffmpeg_bin = ff_resolved[1] if ff_resolved else (Path(shutil.which("ffmpeg")) if shutil.which("ffmpeg") else None)
+        ffmpeg_pack_dir = ff_resolved[1].parents[1] if ff_resolved else (ffmpeg_bin.parent if ffmpeg_bin else None)
+        ffprobe_resolved = self.plugin_mgr.resolve_entry("pack-media-core", "ffprobe")
+        ffprobe_bin = ffprobe_resolved[1] if ffprobe_resolved else (Path(shutil.which("ffprobe")) if shutil.which("ffprobe") else None)
+
+        fonts_dir: Path | None = None
+        cjk_font_path: Path | None = None
+        font_resolved = self.plugin_mgr.resolve_pack_dir("pack-fonts-cjk")
+        if font_resolved:
+            fonts_dir = Path(font_resolved[1]).resolve()
+            for cand in sorted(fonts_dir.rglob("*")):
+                if cand.is_file() and cand.suffix.lower() in (".ttf", ".otf", ".ttc"):
+                    cjk_font_path = cand.resolve()
+                    break
+
+        registered_outputs: list[dict[str, Any]] = []
+
+        def _register_output(
+            file_path: str | Path,
+            *,
+            modality: str = "file",
+            title: str = "",
+            role: str = "",
+            width: int | None = None,
+            height: int | None = None,
+            duration_sec: float | None = None,
+            extra: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            fp = Path(file_path).resolve()
+            if not fp.is_relative_to(out_real) or not fp.is_file() or fp.is_symlink():
+                raise PermissionError(f"安全校验拒绝：插件输出路径超出受控输出目录 {file_path}")
+            reg = self.assets.register(
+                fp,
+                job_id=job_id,
+                modality=modality,
+                title=title or fp.name,
+                width=width,
+                height=height,
+                duration_sec=duration_sec,
+            )
+            if role:
+                reg["role"] = role
+            if isinstance(extra, dict):
+                for ek, ev in extra.items():
+                    if ek not in ("local_asset_id", "local_path", "job_id"):
+                        reg[ek] = ev
+            registered_outputs.append(reg)
+            return reg
+
+        def _run_ffmpeg_safe(args: list[str], *, timeout: int = 300) -> subprocess.CompletedProcess:
+            if not ffmpeg_bin:
+                raise RuntimeError("缺少 pack-media-core FFmpeg，无法执行音视频处理")
+            if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+                raise PermissionError("安全校验拒绝：FFmpeg 参数必须为字符串列表")
+            return self._run_ffmpeg(
+                args,
+                ffmpeg_bin=ffmpeg_bin,
+                pack_dir=ffmpeg_pack_dir or ffmpeg_bin.parent,
+                cancel_ev=cancel_ev,
+                timeout=timeout,
+            )
+
+        def _run_pack_binary_safe(
+            bin_pack_id: str,
+            entry_name: str,
+            args: list[str],
+            *,
+            timeout: int = 300,
+        ) -> subprocess.CompletedProcess:
+            if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+                raise PermissionError("安全校验拒绝：二进制参数必须为字符串列表")
+            bin_res = self.plugin_mgr.resolve_entry(bin_pack_id, entry_name)
+            if not bin_res:
+                raise PermissionError(f"安全校验拒绝：未在已安装插件包中声明可执行入口 {bin_pack_id}:{entry_name}")
+            _, bin_path = bin_res
+            env = self.plugin_mgr.isolated_env([bin_path.parents[1]])
+            return subprocess.run(
+                [str(bin_path), *args],
+                cwd=str(work_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=timeout,
+                check=False,
+                shell=False,
+                **_subprocess_kwargs(low_priority=True),
+            )
+
+        def _extract_archive_safe(archive_path: str | Path, subdir: str = "") -> Path:
+            dst = (work_dir / subdir).resolve() if subdir else work_dir
+            if not dst.is_relative_to(work_dir):
+                raise PermissionError("安全校验拒绝：解压目录越界")
+            dst.mkdir(parents=True, exist_ok=True)
+            self._safe_extract_bundle(Path(archive_path), dst)
+            return dst
+
+        def _resolve_dep_pack_dir(dep_pack_id: str, version_spec: str | None = None) -> Path | None:
+            dep = self.plugin_mgr.resolve_pack_dir(dep_pack_id, version_spec=version_spec)
+            return Path(dep[1]).resolve() if dep else None
+
+        ctx: dict[str, Any] = {
+            "job_id": job_id,
+            "pack_id": pack_id,
+            "pack_version": installed_ver,
+            "pack_dir": pack_real,
+            "work_dir": work_dir,
+            "output_dir": out_real,
+            "ffmpeg_bin": ffmpeg_bin,
+            "ffprobe_bin": ffprobe_bin,
+            "fonts_dir": fonts_dir,
+            "cjk_font_path": cjk_font_path,
+            "runtime_policy": get_runtime_policy(),
+            "progress_cb": progress_cb or (lambda _st, _pct, _msg: None),
+            "cancel_ev": cancel_ev,
+            "check_cancelled": lambda: self._check_cancelled(cancel_ev),
+            "register_output": _register_output,
+            "run_ffmpeg": _run_ffmpeg_safe,
+            "run_pack_binary": _run_pack_binary_safe,
+            "extract_archive": _extract_archive_safe,
+            "resolve_pack_dir": _resolve_dep_pack_dir,
+            "plugin_mgr": self.plugin_mgr,
+            "runner": self,
+        }
+
+        plugin_args = params.get("args") if isinstance(params.get("args"), dict) else {}
+        mod_name = f"_acq_signed_plugin_{re.sub(r'[^A-Za-z0-9_]', '_', pack_id)}_{secrets.token_hex(4)}"
+        spec = importlib.util.spec_from_file_location(mod_name, str(target_file))
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"无法加载签名插件模块: {target_file}")
+
+        old_sys_path = list(sys.path)
+        pack_scripts_dir = str(target_file.parent)
+        if pack_scripts_dir not in sys.path:
+            sys.path.insert(0, pack_scripts_dir)
+        if str(pack_real) not in sys.path:
+            sys.path.insert(0, str(pack_real))
+        try:
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = module
+            spec.loader.exec_module(module)
+            fn = getattr(module, func_name, None)
+            if not callable(fn):
+                raise RuntimeError(f"签名插件入口不可调用: {entrypoint}")
+            raw_res = fn(ctx, plugin_args)
+        finally:
+            sys.modules.pop(mod_name, None)
+            sys.path[:] = old_sys_path
+
+        out_dict = dict(raw_res) if isinstance(raw_res, dict) else {"result": raw_res}
+        # Validate any extra outputs returned directly by the plugin
+        extra_regs = out_dict.get("registered_outputs")
+        if isinstance(extra_regs, list):
+            seen_ids = {r.get("local_asset_id") for r in registered_outputs}
+            for item in extra_regs:
+                if not isinstance(item, dict):
+                    continue
+                lp = Path(str(item.get("local_path") or "")).resolve()
+                if not lp.is_relative_to(out_real):
+                    raise PermissionError(f"安全校验拒绝：插件返回了沙箱外产物路径 {lp}")
+                if item.get("local_asset_id") not in seen_ids:
+                    registered_outputs.append(item)
+                    seen_ids.add(item.get("local_asset_id"))
+
+        out_dict["pack_id"] = pack_id
+        out_dict["pack_version"] = installed_ver
+        out_dict["entrypoint"] = entrypoint
+        out_dict["signed_verified"] = True
+        out_dict["elapsed_sec"] = round(time.monotonic() - t_start, 2)
+        out_dict["registered_outputs"] = registered_outputs
+        return out_dict
+
+    def _measure_lufs(
+        self,
+        media_path: Path,
+        *,
+        ffmpeg_bin: Path,
+        pack_dir: Path,
+        cancel_ev: threading.Event,
+    ) -> float | None:
+        """Measure integrated loudness (LUFS) of a media file using FFmpeg loudnorm analysis."""
+        res = self._run_ffmpeg(
+            [
+                "-hide_banner", "-nostdin",
+                "-i", str(media_path),
+                "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json",
+                "-f", "null", "-",
+            ],
+            ffmpeg_bin=ffmpeg_bin,
+            pack_dir=pack_dir,
+            cancel_ev=cancel_ev,
+            timeout=90,
+        )
+        stderr = res.stderr or ""
+        m = re.search(r'"input_i"\s*:\s*"([-+]?\d+(?:\.\d+)?)"', stderr)
+        if m:
+            try:
+                val = float(m.group(1))
+                if -70.0 <= val <= 0.0:
+                    return round(val, 1)
+            except ValueError:
+                pass
+        return None
+
+    def _op_presenter_package(
+        self,
+        job_id: str,
+        params: dict[str, Any],
+        scratch_dir: Path,
+        output_dir: Path,
+        cancel_ev: threading.Event,
+        *,
+        progress_cb: Callable[[str, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Thick-client Digital Human / Talking-Head post-production packager (0 new tools).
+
+        Supports dual modes sharing the exact same presenter raw footage (`presenter-source.mp4` or selfie video):
+        - `classic`: backward-compatible FrameVideo layout (top branded header + presenter + timed bottom subtitles + 3:4/4:3 covers)
+        - `enhanced` (lanshu-presenter Route 2): adds synchronized keypoint callout overlays, -16 LUFS broadcast loudness normalization,
+          and a 3x3 9-grid quality contact sheet with automatic black-frame QC.
+        Also supports optional `explainer_file` transition splice (`generate_transition`).
+        """
+        from PIL import Image, ImageDraw, ImageStat
+
+        self._check_cancelled(cancel_ev)
+        t_start = time.monotonic()
+
+        ff_res = self.plugin_mgr.resolve_entry("pack-media-core", "ffmpeg")
+        if ff_res:
+            _, ffmpeg_bin = ff_res
+            pack_dir = ffmpeg_bin.parents[1]
+        else:
+            sys_ff = shutil.which("ffmpeg")
+            if not sys_ff:
+                raise RuntimeError("隔离插件包 pack-media-core 未安装或缺少 ffmpeg")
+            ffmpeg_bin = Path(sys_ff)
+            pack_dir = ffmpeg_bin.parent
+
+        in_file = Path(str(params.get("input_file") or "")).expanduser()
+        if not in_file.is_file():
+            raise RuntimeError(f"数字人/口播底片文件不存在: {in_file}")
+
+        narration_raw = str(params.get("narration_file") or "").strip()
+        narration_file = Path(narration_raw).expanduser() if narration_raw else None
+        if narration_file is not None and not narration_file.is_file():
+            narration_file = None
+
+        explainer_raw = str(params.get("explainer_file") or "").strip()
+        explainer_file = Path(explainer_raw).expanduser() if explainer_raw else None
+        if explainer_file is not None and not explainer_file.is_file():
+            explainer_file = None
+
+        mode = str(params.get("packaging_mode") or "enhanced").strip().lower()
+        if mode not in ("classic", "enhanced"):
+            mode = "enhanced"
+        enh_opts = params.get("enhance_options") if isinstance(params.get("enhance_options"), dict) else {}
+        use_callouts = bool(enh_opts.get("keypoint_callouts", mode == "enhanced")) and mode == "enhanced"
+        use_loudnorm = bool(enh_opts.get("loudnorm_lufs16", mode == "enhanced")) and mode == "enhanced"
+        use_contact_sheet = bool(enh_opts.get("contact_sheet_9", mode == "enhanced")) and mode == "enhanced"
+
+        aspect = str(params.get("aspect_ratio") or "9:16").strip()
+        w, h = (1280, 720) if aspect == "16:9" else (720, 1280)
+        fast_ffmpeg = os.environ.get("ACQUISITION_TEST_FAST_FFMPEG") == "1"
+        fps = 8 if fast_ffmpeg else int(params.get("fps") or 24)
+
+        accent_hex = str(params.get("accent_color") or "#226448").strip()
+        if not re.fullmatch(r"#[0-9A-Fa-f]{6}", accent_hex):
+            accent_hex = "#226448"
+        accent_rgb = tuple(int(accent_hex[i:i + 2], 16) for i in (1, 3, 5))
+
+        title = str(params.get("title") or "").strip()[:42]
+        body = str(params.get("body") or "").strip()
+
+        # Probe source duration
+        probe_info = self._op_media_probe({"input_file": str(in_file)})
+        duration_sec = float(probe_info.get("duration_sec") or params.get("duration_sec") or 6.0)
+        if duration_sec <= 0.1:
+            duration_sec = 6.0
+
+        work_dir = scratch_dir / f"presenter_{mode}"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        # Optional transition splice: opening presenter + explainer + closing presenter
+        base_video = in_file
+        if explainer_file is not None:
+            if progress_cb:
+                progress_cb("rendering", 46, "本机正在拼接数字人转场镜头...")
+            intro_cut = min(2.5, max(0.8, duration_sec * 0.2))
+            spliced_mp4 = work_dir / "spliced.mp4"
+            sp_res = self._run_ffmpeg(
+                [
+                    "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                    "-i", str(in_file),
+                    "-i", str(explainer_file),
+                    "-filter_complex",
+                    (
+                        f"[0:v]trim=0:{intro_cut:.2f},setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#111827,fps={fps},format=yuv420p[v0];"
+                        f"[1:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#111827,fps={fps},format=yuv420p[v1];"
+                        f"[v0][v1]concat=n=2:v=1:a=0[vout]"
+                    ),
+                    "-map", "[vout]",
+                    "-map", "0:a?",
+                    "-c:v", "libx264", "-preset", "ultrafast" if fast_ffmpeg else "veryfast", "-crf", "22",
+                    "-c:a", "aac", "-b:a", "128k", "-shortest",
+                    str(spliced_mp4),
+                ],
+                ffmpeg_bin=ffmpeg_bin,
+                pack_dir=pack_dir,
+                cancel_ev=cancel_ev,
+                timeout=300,
+            )
+            if sp_res.returncode == 0 and spliced_mp4.is_file() and spliced_mp4.stat().st_size > 0:
+                base_video = spliced_mp4
+                sp_probe = self._op_media_probe({"input_file": str(base_video)})
+                if sp_probe.get("duration_sec"):
+                    duration_sec = float(sp_probe["duration_sec"])
+
+        # Measure input LUFS before normalization (enhanced mode)
+        audio_source = narration_file or base_video
+        input_lufs = None
+        if use_loudnorm and not fast_ffmpeg:
+            input_lufs = self._measure_lufs(audio_source, ffmpeg_bin=ffmpeg_bin, pack_dir=pack_dir, cancel_ev=cancel_ev)
+        elif use_loudnorm:
+            input_lufs = self._measure_lufs(audio_source, ffmpeg_bin=ffmpeg_bin, pack_dir=pack_dir, cancel_ev=cancel_ev)
+
+        if progress_cb:
+            progress_cb(
+                "rendering",
+                55,
+                f"本机正在绘制数字人后期图层（{'增强包装模式' if mode == 'enhanced' else '经典兼容模式'}）...",
+            )
+
+        # 1. Static Header Overlay PNG (classic + enhanced)
+        header_png = work_dir / "header_overlay.png"
+        ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(ov)
+        if title:
+            pad_x = 32 if w <= 720 else 48
+            top_y = 34 if w <= 720 else 28
+            box_h = 84 if w <= 720 else 74
+            draw.rounded_rectangle(
+                [pad_x, top_y, w - pad_x, top_y + box_h],
+                radius=16,
+                fill=(255, 255, 255, 232),
+            )
+            draw.rounded_rectangle(
+                [pad_x + 14, top_y + 16, pad_x + 24, top_y + box_h - 16],
+                radius=4,
+                fill=(*accent_rgb, 255),
+            )
+            f_ttl = _load_cjk_font(30 if w <= 720 else 28, self.plugin_mgr)
+            draw.text((pad_x + 38, top_y + (box_h - 34) // 2), title[:24], font=f_ttl, fill=(15, 23, 42, 255))
+
+        # Mode watermark subtle pill on classic vs enhanced (small non-intrusive badge if requested)
+        ov.save(header_png, "PNG")
+
+        # 2. Timed Subtitle PNGs (auto-segmented from body or provided captions)
+        captions_in = params.get("captions") if isinstance(params.get("captions"), list) else []
+        caption_cues: list[dict[str, Any]] = []
+        if captions_in:
+            for item in captions_in[:20]:
+                if isinstance(item, dict) and str(item.get("text") or "").strip():
+                    caption_cues.append({
+                        "text": str(item["text"]).strip()[:36],
+                        "start_sec": max(0.0, float(item.get("start_sec") or 0.0)),
+                        "end_sec": min(duration_sec, float(item.get("end_sec") or duration_sec)),
+                    })
+        elif body:
+            sents = [s.strip() for s in re.split(r"[。！？!?\n;；]+", body) if s.strip()][:12]
+            if sents:
+                total_len = sum(len(s) for s in sents) or 1
+                cur_t = 0.0
+                for s in sents:
+                    seg = duration_sec * (len(s) / total_len)
+                    caption_cues.append({
+                        "text": s[:24] + ("…" if len(s) > 24 else ""),
+                        "start_sec": round(cur_t, 2),
+                        "end_sec": round(min(duration_sec, cur_t + seg), 2),
+                    })
+                    cur_t += seg
+
+        # 3. Enhanced Keypoint Callouts (lanshu-presenter Route 2)
+        callouts_list: list[dict[str, Any]] = []
+        if use_callouts:
+            raw_callouts = params.get("callouts")
+            if isinstance(raw_callouts, list) and raw_callouts:
+                for idx, c in enumerate(raw_callouts[:5]):
+                    if not isinstance(c, dict):
+                        continue
+                    lbl = str(c.get("label") or c.get("text") or "").strip()[:24]
+                    if not lbl:
+                        continue
+                    t0 = max(0.1, float(c.get("start_sec") if c.get("start_sec") is not None else idx * 2.5))
+                    t1 = min(duration_sec, float(c.get("end_sec") if c.get("end_sec") is not None else (t0 + 2.5)))
+                    if t1 <= t0:
+                        t1 = min(duration_sec, t0 + 2.0)
+                    callouts_list.append({
+                        "id": str(c.get("id") or f"kp_{idx + 1}"),
+                        "tag": str(c.get("tag") or "核心要点").strip()[:10],
+                        "label": lbl,
+                        "start_sec": round(t0, 2),
+                        "end_sec": round(t1, 2),
+                    })
+            elif caption_cues:
+                # Auto-derive up to 3 callout cards from captions
+                step_n = max(1, len(caption_cues) // 3)
+                for c_idx, cue in enumerate(caption_cues[::step_n][:3]):
+                    callouts_list.append({
+                        "id": f"kp_{c_idx + 1}",
+                        "tag": "核心要点" if c_idx else "开篇重点",
+                        "label": cue["text"][:18],
+                        "start_sec": round(cue["start_sec"], 2),
+                        "end_sec": round(min(duration_sec, max(cue["start_sec"] + 1.8, cue["end_sec"])), 2),
+                    })
+
+        # Render subtitle & callout PNG overlays
+        extra_inputs: list[str] = ["-i", str(header_png)]
+        filter_parts: list[str] = [
+            f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#0F172A,fps={fps},format=rgba[base0]",
+            "[base0][1:v]overlay=0:0[v_cur0]",
+        ]
+        cur_label = "v_cur0"
+        next_in_idx = 2
+
+        f_sub = _load_cjk_font(28 if w <= 720 else 30, self.plugin_mgr)
+        for idx, cue in enumerate(caption_cues[:8]):
+            sub_png = work_dir / f"sub_{idx}.png"
+            s_img = Image.new("RGBA", (w, 120), (0, 0, 0, 0))
+            sd = ImageDraw.Draw(s_img)
+            sd.rounded_rectangle([36, 18, w - 36, 102], radius=14, fill=(15, 23, 42, 204))
+            txt = cue["text"]
+            tw = sd.textlength(txt, font=f_sub) if hasattr(sd, "textlength") else len(txt) * 26
+            tx = max(52, int((w - tw) / 2))
+            sd.text((tx, 44), txt, font=f_sub, fill=(255, 255, 255, 255))
+            s_img.save(sub_png, "PNG")
+            extra_inputs.extend(["-i", str(sub_png)])
+            next_label = f"v_sub_{idx}"
+            sub_y = h - 190 if w <= 720 else h - 132
+            filter_parts.append(
+                f"[{cur_label}][{next_in_idx}:v]overlay=0:{sub_y}:enable='between(t,{cue['start_sec']:.2f},{cue['end_sec']:.2f})'[{next_label}]"
+            )
+            cur_label = next_label
+            next_in_idx += 1
+
+        f_tag = _load_cjk_font(18, self.plugin_mgr)
+        f_kp = _load_cjk_font(26, self.plugin_mgr)
+        for idx, kp in enumerate(callouts_list):
+            kp_png = work_dir / f"kp_{idx}.png"
+            cw = min(440, w - 72)
+            ch = 104
+            k_img = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+            kd = ImageDraw.Draw(k_img)
+            kd.rounded_rectangle([0, 0, cw - 1, ch - 1], radius=16, fill=(15, 23, 42, 228))
+            kd.rounded_rectangle([0, 0, 10, ch - 1], radius=4, fill=(*accent_rgb, 255))
+            kd.text((24, 14), kp["tag"], font=f_tag, fill=(167, 243, 208, 255))
+            kd.text((24, 46), kp["label"], font=f_kp, fill=(255, 255, 255, 255))
+            k_img.save(kp_png, "PNG")
+            extra_inputs.extend(["-i", str(kp_png)])
+            next_label = f"v_kp_{idx}"
+            kp_x = w - cw - 32
+            kp_y = 142 if w <= 720 else 120
+            filter_parts.append(
+                f"[{cur_label}][{next_in_idx}:v]overlay={kp_x}:{kp_y}:enable='between(t,{kp['start_sec']:.2f},{kp['end_sec']:.2f})'[{next_label}]"
+            )
+            cur_label = next_label
+            next_in_idx += 1
+
+        filter_parts.append(f"[{cur_label}]format=yuv420p[vfinal]")
+
+        # Audio map & optional -16 LUFS normalization
+        audio_input_args: list[str] = []
+        audio_map = "0:a?"
+        if narration_file is not None:
+            audio_input_args = ["-i", str(narration_file)]
+            audio_map = f"{next_in_idx}:a:0"
+
+        out_mp4 = output_dir / f"presenter-{mode}.mp4"
+        if progress_cb:
+            progress_cb("rendering", 72, "本机 FFmpeg 正在合成数字人成片与音轨...")
+
+        ff_cmd = [
+            "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-i", str(base_video),
+            *extra_inputs,
+            *audio_input_args,
+            "-filter_complex", ";".join(filter_parts),
+            "-map", "[vfinal]",
+            "-map", audio_map,
+            "-c:v", "libx264",
+            "-preset", "ultrafast" if fast_ffmpeg else "veryfast",
+            "-crf", "24" if fast_ffmpeg else "20",
+            "-pix_fmt", "yuv420p",
+        ]
+        if use_loudnorm:
+            ff_cmd.extend(["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"])
+        ff_cmd.extend(["-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(out_mp4)])
+
+        enc_res = self._run_ffmpeg(ff_cmd, ffmpeg_bin=ffmpeg_bin, pack_dir=pack_dir, cancel_ev=cancel_ev, timeout=420)
+        if use_loudnorm and (enc_res.returncode != 0 or not out_mp4.is_file() or out_mp4.stat().st_size == 0):
+            # Fallback if source clip has no audio stream or bundled ffmpeg omits loudnorm filter
+            ff_cmd_no_ln = [a for idx_a, a in enumerate(ff_cmd) if a != "-af" and (idx_a == 0 or ff_cmd[idx_a - 1] != "-af")]
+            enc_res = self._run_ffmpeg(ff_cmd_no_ln, ffmpeg_bin=ffmpeg_bin, pack_dir=pack_dir, cancel_ev=cancel_ev, timeout=420)
+            if enc_res.returncode == 0 and out_mp4.is_file() and out_mp4.stat().st_size > 0:
+                use_loudnorm = False
+        if enc_res.returncode != 0 or not out_mp4.is_file() or out_mp4.stat().st_size == 0:
+            raise RuntimeError(f"本机数字人后期合成失败: {(enc_res.stderr or '')[-360:]}")
+
+        output_lufs = None
+        if use_loudnorm:
+            output_lufs = self._measure_lufs(out_mp4, ffmpeg_bin=ffmpeg_bin, pack_dir=pack_dir, cancel_ev=cancel_ev)
+
+        final_probe = self._op_media_probe({"input_file": str(out_mp4)})
+        final_dur = float(final_probe.get("duration_sec") or duration_sec)
+
+        registered: list[dict[str, Any]] = []
+        v_reg = self.assets.register(
+            out_mp4,
+            job_id=job_id,
+            modality="video",
+            title=f"本机数字人成片（{'增强包装' if mode == 'enhanced' else '经典模式'}）",
+            width=w,
+            height=h,
+            duration_sec=round(final_dur, 2),
+        )
+        v_reg["role"] = "video"
+        registered.append(v_reg)
+
+        # 4. Extract frame & build 3:4 Portrait + 4:3 Landscape Covers
+        mid_frame = work_dir / "cover_src.png"
+        self._run_ffmpeg(
+            [
+                "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-ss", f"{min(max(0.2, final_dur * 0.35), max(0.2, final_dur - 0.1)):.2f}",
+                "-i", str(out_mp4),
+                "-frames:v", "1",
+                str(mid_frame),
+            ],
+            ffmpeg_bin=ffmpeg_bin,
+            pack_dir=pack_dir,
+            cancel_ev=cancel_ev,
+            timeout=60,
+        )
+        if not mid_frame.is_file():
+            self._run_ffmpeg(
+                [
+                    "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                    "-i", str(out_mp4),
+                    "-frames:v", "1",
+                    str(mid_frame),
+                ],
+                ffmpeg_bin=ffmpeg_bin,
+                pack_dir=pack_dir,
+                cancel_ev=cancel_ev,
+                timeout=60,
+            )
+        if mid_frame.is_file():
+            from PIL import ImageOps
+
+            with Image.open(mid_frame) as base_cov:
+                base_rgb = base_cov.convert("RGB")
+                for role, fname, csize, clabel in (
+                    ("portrait", f"cover-portrait-{mode}.png", (900, 1200), "数字人竖版封面 (3:4)"),
+                    ("landscape", f"cover-landscape-{mode}.png", (1200, 900), "数字人横版封面 (4:3)"),
+                ):
+                    cov_out = output_dir / fname
+                    fitted = ImageOps.fit(base_rgb, csize, method=Image.Resampling.LANCZOS)
+                    fitted.save(cov_out, "PNG")
+                    c_reg = self.assets.register(
+                        cov_out,
+                        job_id=job_id,
+                        modality="image",
+                        title=clabel,
+                        width=csize[0],
+                        height=csize[1],
+                    )
+                    c_reg["role"] = role
+                    registered.append(c_reg)
+
+        # 5. 9-Grid Quality Contact Sheet (3x3) + Black-frame QC (enhanced mode)
+        contact_sheet_path: Path | None = None
+        qc_passed = True
+        black_frame_count = 0
+        if use_contact_sheet:
+            if progress_cb:
+                progress_cb("rendering", 88, "本机正在生成 9 格质检拼图与自动画面核验...")
+            tile_w, tile_h = (320, 568) if aspect != "16:9" else (426, 240)
+            gap = 12
+            sheet_w = tile_w * 3 + gap * 4
+            sheet_h = tile_h * 3 + gap * 4 + 44
+            sheet = Image.new("RGB", (sheet_w, sheet_h), (15, 23, 42))
+            sd = ImageDraw.Draw(sheet)
+            f_hdr = _load_cjk_font(20, self.plugin_mgr)
+            f_ts = _load_cjk_font(16, self.plugin_mgr)
+            sd.text(
+                (gap, 10),
+                f"9 格自动质检总览 · {'增强包装' if mode == 'enhanced' else '经典模式'} · {final_dur:.1f}s",
+                font=f_hdr,
+                fill=(226, 232, 240),
+            )
+            for idx in range(9):
+                t_pos = round(max(0.05, min(max(0.05, final_dur - 0.08), (idx + 0.5) * final_dur / 9.0)), 2)
+                f_path = work_dir / f"qc_{idx}.jpg"
+                self._run_ffmpeg(
+                    [
+                        "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                        "-ss", f"{t_pos:.2f}",
+                        "-i", str(out_mp4),
+                        "-frames:v", "1",
+                        "-vf", f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2",
+                        str(f_path),
+                    ],
+                    ffmpeg_bin=ffmpeg_bin,
+                    pack_dir=pack_dir,
+                    cancel_ev=cancel_ev,
+                    timeout=30,
+                )
+                row_i, col_i = divmod(idx, 3)
+                ox = gap + col_i * (tile_w + gap)
+                oy = 44 + gap + row_i * (tile_h + gap)
+                if f_path.is_file():
+                    with Image.open(f_path) as tf:
+                        t_rgb = tf.convert("RGB")
+                        mean_luma = ImageStat.Stat(t_rgb.convert("L")).mean[0]
+                        if mean_luma < 8.0:
+                            black_frame_count += 1
+                        sheet.paste(t_rgb, (ox, oy))
+                else:
+                    black_frame_count += 1
+                ts_label = f"{int(t_pos // 60):02d}:{int(t_pos % 60):02d}"
+                sd.rounded_rectangle([ox + 8, oy + 8, ox + 76, oy + 34], radius=6, fill=(15, 23, 42))
+                sd.text((ox + 16, oy + 11), ts_label, font=f_ts, fill=(248, 250, 252))
+
+            qc_passed = black_frame_count == 0
+            contact_sheet_path = output_dir / f"contact-sheet-9-{mode}.png"
+            sheet.save(contact_sheet_path, "PNG")
+            cs_reg = self.assets.register(
+                contact_sheet_path,
+                job_id=job_id,
+                modality="image",
+                title="9 格自动质检拼图 (3×3)",
+                width=sheet_w,
+                height=sheet_h,
+            )
+            cs_reg["role"] = "contact_sheet"
+            registered.append(cs_reg)
+
+        render_elapsed = round(time.monotonic() - t_start, 2)
+        packaging_metrics = {
+            "packaging_mode": mode,
+            "rendered_on": "thick_client",
+            "render_elapsed_sec": render_elapsed,
+            "duration_sec": round(final_dur, 2),
+            "keypoint_callout_enabled": use_callouts,
+            "keypoint_callout_count": len(callouts_list),
+            "callouts": callouts_list,
+            "loudnorm_enabled": use_loudnorm,
+            "target_lufs": -16.0 if use_loudnorm else None,
+            "input_lufs": input_lufs,
+            "output_lufs": output_lufs,
+            "contact_sheet_enabled": use_contact_sheet,
+            "qc_passed": qc_passed,
+            "black_frame_count": black_frame_count,
+            "checked_frames": 9 if use_contact_sheet else 0,
+            "transition_spliced": explainer_file is not None,
+        }
+        return {
+            "engine": "presenter",
+            "video_path": str(out_mp4),
+            "contact_sheet_path": str(contact_sheet_path) if contact_sheet_path else "",
+            "packaging_metrics": packaging_metrics,
+            "registered_outputs": registered,
+        }

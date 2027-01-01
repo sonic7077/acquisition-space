@@ -311,7 +311,7 @@ def resolve_render_spec(
 
 def infer_plan_primary_modality(plan: dict[str, Any]) -> str:
     ops = [str(s.get("op") or "") for s in (plan.get("steps") or [])]
-    if any(op in ("media.assemble_video", "media.video_polish", "image.render_storyboard_frames", "render.timeline_video") for op in ops):
+    if any(op in ("media.assemble_video", "media.video_polish", "media.presenter_package", "image.render_storyboard_frames", "render.timeline_video", "render.pixel_video") for op in ops):
         return "video"
     return "image"
 
@@ -375,6 +375,12 @@ def retarget_master_plan(
                 enc["audio_channels"] = 2
             params["encode"] = enc
 
+        elif op == "render.pixel_video":
+            params["width"] = int(render_spec["width"])
+            params["height"] = int(render_spec["height"])
+            params["fps"] = int(render_spec.get("fps") or 30)
+            params["render_tier"] = str(render_spec.get("render_tier") or "final")
+
         elif op == "media.assemble_video":
             params["width"] = int(render_spec["width"])
             params["height"] = int(render_spec["height"])
@@ -394,6 +400,11 @@ def retarget_master_plan(
             params["target_bitrate_kbps"] = int(render_spec.get("target_bitrate_kbps") or 6000)
             params["max_file_mb"] = float(render_spec.get("max_file_mb") or 200.0)
             params["safe_area"] = str(render_spec.get("safe_area") or "none")
+            params["render_tier"] = str(render_spec.get("render_tier") or "final")
+
+        elif op == "media.presenter_package":
+            params["aspect_ratio"] = "16:9" if int(render_spec["width"]) > int(render_spec["height"]) else "9:16"
+            params["fps"] = int(render_spec.get("fps") or 24)
             params["render_tier"] = str(render_spec.get("render_tier") or "final")
 
     return plan

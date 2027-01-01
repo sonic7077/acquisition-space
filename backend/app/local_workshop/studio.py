@@ -259,17 +259,17 @@ LEGACY_SKILL_CATALOG: list[dict[str, Any]] = [
     {
         "legacy_id": "pixel-explainer-video",
         "skill_id": "copy-pixel-explainer",
-        "name": "像素风讲解视频（副本 · 本机执行）",
+        "name": "像素科普动画（Jaycen v5 · 本机真引擎）",
         "family": "video",
-        "source_files": ["scripts/video_schemes.py", "scripts/pixel_video.py", "scripts/pixel_narration.py"],
+        "source_files": ["scripts/video_schemes.py", "scripts/pixel_video.py", "scripts/jaycen_bridge.py"],
         "execution_mode": "client_hybrid",
-        "compiler_kind": "pixel_video",
-        "required_packs": ["pack-media-core", "pack-fonts-cjk"],
+        "compiler_kind": "pixel_jaycen",
+        "required_packs": ["pack-media-core", "pack-pixel-jaycen", "pack-fonts-cjk"],
         "knowledge_policy": {"enabled": False, "mode": "none", "preferred_categories": [], "verified_only": True},
         "default_tags": {
             "input_modalities": ["text", "image"],
-            "output_modalities": ["video_portrait", "video_landscape", "cover_image"],
-            "target_channels": ["douyin", "channels", "xiaohongshu"],
+            "output_modalities": ["video_landscape", "video_portrait", "cover_image"],
+            "target_channels": ["channels", "douyin", "xiaohongshu"],
             "content_scenarios": ["knowledge_explainer"],
         },
     },
@@ -377,6 +377,125 @@ LEGACY_SKILL_CATALOG: list[dict[str, Any]] = [
             "output_modalities": ["copywriting"],
             "target_channels": ["universal", "douyin", "xiaohongshu"],
             "content_scenarios": ["case_review"],
+        },
+    },
+    {
+        "legacy_id": "baoyu-xhs-images",
+        "skill_id": "copy-baoyu-xhs-images",
+        "name": "宝玉小红书系列图文（云端 AI 生图 · 零本地依赖）",
+        "family": "image",
+        "source_files": ["skills_upstream/baoyu-xhs-images/SKILL.md", "backend/app/baoyu_skill.py"],
+        "execution_mode": "cloud_only",
+        "compiler_kind": "baoyu_xhs",
+        "required_packs": [],
+        "knowledge_policy": {"enabled": False, "mode": "none", "preferred_categories": [], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text"],
+            "output_modalities": ["card_images", "cover_image"],
+            "target_channels": ["xiaohongshu"],
+            "content_scenarios": ["knowledge_explainer", "comparison"],
+        },
+    },
+    {
+        "legacy_id": "baoyu-infographic",
+        "skill_id": "copy-baoyu-infographic",
+        "name": "宝玉专业信息图（21 布局 × 20 风格 · 云端直出）",
+        "family": "image",
+        "source_files": ["skills_upstream/baoyu-infographic/SKILL.md", "backend/app/baoyu_skill.py"],
+        "execution_mode": "cloud_only",
+        "compiler_kind": "baoyu_infographic",
+        "required_packs": [],
+        "knowledge_policy": {"enabled": False, "mode": "none", "preferred_categories": [], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text"],
+            "output_modalities": ["card_images"],
+            "target_channels": ["xiaohongshu", "wechat_mp"],
+            "content_scenarios": ["knowledge_explainer", "comparison"],
+        },
+    },
+    {
+        "legacy_id": "baoyu-cover-image",
+        "skill_id": "copy-baoyu-cover-image",
+        "name": "宝玉文章封面图（5 维封面定制 · 云端直出）",
+        "family": "image",
+        "source_files": ["skills_upstream/baoyu-cover-image/SKILL.md", "backend/app/baoyu_skill.py"],
+        "execution_mode": "cloud_only",
+        "compiler_kind": "baoyu_cover",
+        "required_packs": [],
+        "knowledge_policy": {"enabled": False, "mode": "none", "preferred_categories": [], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text"],
+            "output_modalities": ["cover_image"],
+            "target_channels": ["wechat_mp", "xiaohongshu", "channels"],
+            "content_scenarios": ["knowledge_explainer"],
+        },
+    },
+    {
+        "legacy_id": "42-mofang",
+        "skill_id": "copy-42-mofang",
+        "name": "42魔方公众号精排版（云端主题编译 · 零本地依赖）",
+        "family": "text",
+        "source_files": ["skills_upstream/42-mofang/SKILL.md", "backend/app/mofang_skill.py"],
+        "execution_mode": "cloud_only",
+        "compiler_kind": "mofang_wechat",
+        "required_packs": [],
+        "knowledge_policy": {"enabled": False, "mode": "none", "preferred_categories": [], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text"],
+            "output_modalities": ["copywriting"],
+            "target_channels": ["wechat_mp"],
+            "content_scenarios": ["knowledge_explainer", "case_review"],
+        },
+    },
+    {
+        "legacy_id": "gameworld-science-koubo",
+        "skill_id": "copy-gameworld-science-koubo",
+        "name": "游戏世界观科普口播写手（云端写作）",
+        "family": "text",
+        "source_files": ["skills/gameworld-science-koubo/SKILL.md", "backend/app/integrations/writing_skills.py"],
+        "execution_mode": "cloud_only",
+        "compiler_kind": "cloud_writer",
+        "required_packs": [],
+        "knowledge_policy": {"enabled": True, "mode": "auto_prefetch", "preferred_categories": ["product", "methods", "owner"], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text"],
+            "output_modalities": ["copywriting"],
+            "target_channels": ["douyin", "channels"],
+            "content_scenarios": ["knowledge_explainer", "storytelling"],
+        },
+    },
+    {
+        "legacy_id": "kepu-caption-formula",
+        "skill_id": "copy-kepu-caption-formula",
+        "name": "科普信息图解说文案（云端写作）",
+        "family": "text",
+        "source_files": ["skills/kepu-caption-formula/SKILL.md", "backend/app/integrations/writing_skills.py"],
+        "execution_mode": "cloud_only",
+        "compiler_kind": "cloud_writer",
+        "required_packs": [],
+        "knowledge_policy": {"enabled": True, "mode": "auto_prefetch", "preferred_categories": ["product", "methods", "owner"], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text"],
+            "output_modalities": ["copywriting"],
+            "target_channels": ["douyin", "channels", "xiaohongshu"],
+            "content_scenarios": ["knowledge_explainer"],
+        },
+    },
+    {
+        "legacy_id": "writing-agent-pro",
+        "skill_id": "copy-writing-agent-pro",
+        "name": "爆款公众号写作专家（Writing Agent Pro · 云端写作）",
+        "family": "text",
+        "source_files": ["skills/writing-agent-pro/SKILL.md", "backend/app/integrations/writing_skills.py"],
+        "execution_mode": "cloud_only",
+        "compiler_kind": "cloud_writer",
+        "required_packs": [],
+        "knowledge_policy": {"enabled": True, "mode": "auto_prefetch", "preferred_categories": ["product", "methods", "owner"], "verified_only": True},
+        "default_tags": {
+            "input_modalities": ["text"],
+            "output_modalities": ["copywriting"],
+            "target_channels": ["wechat_mp"],
+            "content_scenarios": ["knowledge_explainer", "case_review"],
         },
     },
 ]
@@ -751,112 +870,104 @@ def compile_guizang_html_card_plan(
     source_text: str,
     options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Cloud-side compilation for Guizang high-fidelity HTML/CSS cards (zero Skill source shipped)."""
+    """Cloud-side compilation for Guizang multi-page 3:4 high-fidelity HTML/CSS carousel cards."""
     opts = options or {}
     theme = resolve_effective_card_theme(opts)
+    render_tier = str(opts.get("render_tier") or "final").strip().lower()
+    is_demo = render_tier == "demo"
+    width = int(opts.get("width") or (540 if is_demo else 1080))
+    height = int(opts.get("height") or (720 if is_demo else 1440))
+    scale = round(width / 1080.0, 3)
+
     raw_lines = [ln.strip() for ln in str(source_text or "").splitlines() if ln.strip()]
     heading = (title or (raw_lines[0] if raw_lines else "杂志图文卡片"))[:36]
-    bullets = raw_lines[1:5] if len(raw_lines) > 1 else (raw_lines or [heading])
-    li_html = "".join(f"<li>{_escape_html(b)}</li>" for b in bullets)
+    # Split body into cover + 2..5 content pages (multi-page Xiaohongshu carousel)
+    body_units: list[str] = []
+    for ln in (raw_lines[1:] if len(raw_lines) > 1 and raw_lines[0] == heading else raw_lines):
+        if len(ln) <= 68:
+            body_units.append(ln)
+        else:
+            segs = [s.strip() for s in re.split(r"(?<=[。！？!?；;])", ln) if s.strip()]
+            body_units.extend(segs or [ln])
+    if not body_units:
+        body_units = [heading]
 
-    html_doc = f"""<!doctype html>
+    pages: list[dict[str, Any]] = [
+        {
+            "kind": "cover",
+            "eyebrow": "EDITORIAL · 深度拆解",
+            "heading": heading,
+            "bullets": body_units[:2],
+        }
+    ]
+    chunk_size = 2 if len(body_units) <= 6 else 3
+    for i in range(0, len(body_units), chunk_size):
+        chunk = body_units[i : i + chunk_size]
+        if not chunk:
+            continue
+        p_idx = len(pages)
+        if p_idx >= 6:
+            break
+        pages.append(
+            {
+                "kind": "detail",
+                "eyebrow": f"PART {p_idx:02d} · 核心要点",
+                "heading": chunk[0][:24] if len(chunk) > 1 else heading,
+                "bullets": chunk,
+            }
+        )
+    if len(pages) == 1:
+        pages.append(
+            {
+                "kind": "detail",
+                "eyebrow": "PART 01 · 核心结论",
+                "heading": heading,
+                "bullets": body_units[:3],
+            }
+        )
+
+    total_pages = len(pages)
+    steps: list[dict[str, Any]] = []
+    for idx, pg in enumerate(pages, start=1):
+        li_html = "".join(f"<li>{_escape_html(b)}</li>" for b in pg["bullets"])
+        is_cover = pg["kind"] == "cover"
+        h1_size = int(round((72 if is_cover else 56) * scale))
+        li_size = int(round((38 if is_cover else 34) * scale))
+        pad = int(round(64 * scale))
+        card_pad = int(round(72 * scale))
+        tag_size = int(round(26 * scale))
+        foot_size = int(round(24 * scale))
+        html_doc = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><style>
 *{{box-sizing:border-box;margin:0;padding:0}}
-body{{width:1080px;height:1440px;background:{theme['bg']};color:{theme['ink']};font-family:"PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;display:flex;align-items:center;justify-content:center;padding:64px}}
-.card{{width:100%;height:100%;background:{theme['surface']};border:3px solid {theme['line']};border-radius:32px;padding:72px;display:flex;flex-direction:column;justify-content:space-between;box-shadow:0 24px 60px rgba(0,0,0,0.08)}}
-.tag{{display:inline-block;background:{theme['accent']};color:#fff;font-size:28px;font-weight:700;padding:12px 28px;border-radius:999px;letter-spacing:2px;margin-bottom:40px}}
-h1{{font-size:64px;line-height:1.28;font-weight:800;margin-bottom:44px;border-left:10px solid {theme['accent']};padding-left:28px}}
-ul{{list-style:none;display:grid;gap:28px}}
-li{{font-size:36px;line-height:1.55;padding:24px 28px;background:{theme['bg']};border-radius:20px;border-left:6px solid {theme['accent']}}}
-footer{{border-top:2px solid {theme['line']};padding-top:28px;display:flex;justify-content:space-between;color:{theme['muted']};font-size:26px}}
-</style></head><body><div class="card"><div><div class="tag">EDITORIAL · 杂志卡片</div><h1>{_escape_html(heading)}</h1><ul>{li_html}</ul></div><footer><span>获客空间 · 本机高保真渲染</span><span>01 / 01</span></footer></div></body></html>"""
+body{{width:{width}px;height:{height}px;background:{theme['bg']};color:{theme['ink']};font-family:"PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;display:flex;align-items:center;justify-content:center;padding:{pad}px}}
+.card{{width:100%;height:100%;background:{theme['surface']};border:3px solid {theme['line']};border-radius:{int(round(32*scale))}px;padding:{card_pad}px;display:flex;flex-direction:column;justify-content:space-between;box-shadow:0 20px 48px rgba(0,0,0,0.08)}}
+.tag{{display:inline-block;background:{theme['accent']};color:#fff;font-size:{tag_size}px;font-weight:700;padding:{int(round(10*scale))}px {int(round(24*scale))}px;border-radius:999px;letter-spacing:2px;margin-bottom:{int(round(36*scale))}px}}
+h1{{font-size:{h1_size}px;line-height:1.28;font-weight:800;margin-bottom:{int(round(36*scale))}px;border-left:{int(round(10*scale))}px solid {theme['accent']};padding-left:{int(round(24*scale))}px}}
+ul{{list-style:none;display:grid;gap:{int(round(24*scale))}px}}
+li{{font-size:{li_size}px;line-height:1.55;padding:{int(round(22*scale))}px {int(round(26*scale))}px;background:{theme['bg']};border-radius:{int(round(18*scale))}px;border-left:{int(round(6*scale))}px solid {theme['accent']}}}
+footer{{border-top:2px solid {theme['line']};padding-top:{int(round(24*scale))}px;display:flex;justify-content:space-between;color:{theme['muted']};font-size:{foot_size}px}}
+</style></head><body><div class="card"><div><div class="tag">{_escape_html(pg['eyebrow'])}</div><h1>{_escape_html(pg['heading'])}</h1><ul>{li_html}</ul></div><footer><span>获客空间 · 歸藏多页卡片</span><span>{idx:02d} / {total_pages:02d}</span></footer></div></body></html>"""
+        steps.append(
+            {
+                "step_id": f"render_editorial_html_{idx:02d}",
+                "op": "render.html_snapshot",
+                "params": {
+                    "html": html_doc,
+                    "width": width,
+                    "height": height,
+                    "output_name": f"guizang-card-{idx:02d}.png",
+                    "title": f"{heading}（杂志卡片 {idx}/{total_pages}）",
+                },
+            }
+        )
 
     plan = {
         "protocol_version": "v1",
         "job_id": job_id,
         "skill_id": skill_id,
         "pack_requirements": {"pack-web-render": "^1.0.0", "pack-fonts-cjk": "^1.0.0"},
-        "steps": [
-            {
-                "step_id": "render_editorial_html",
-                "op": "render.html_snapshot",
-                "params": {
-                    "html": html_doc,
-                    "width": 1080,
-                    "height": 1440,
-                    "output_name": "guizang-card-01.png",
-                    "title": f"{heading}（杂志高保真卡）",
-                },
-            }
-        ],
-    }
-    audit_execution_plan(plan)
-    return plan
-
-
-def compile_lanshu_html_video_plan(
-    *,
-    job_id: str,
-    skill_id: str,
-    title: str,
-    source_text: str,
-    options: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Cloud-side compilation for Lanshu 16:9 HTML explainer slides -> local Headless Chrome + FFmpeg."""
-    opts = options or {}
-    theme = resolve_effective_video_theme(opts)
-    sec_per_slide = max(1.5, min(6.0, float(opts.get("seconds_per_slide") or 2.5)))
-    raw_lines = [ln.strip() for ln in str(source_text or "").splitlines() if ln.strip()]
-    heading = (title or (raw_lines[0] if raw_lines else "蓝书图解讲解"))[:32]
-    chunks = raw_lines if raw_lines else [heading]
-    slides_html: list[dict[str, Any]] = []
-    for idx, line in enumerate(chunks[:3], start=1):
-        h_doc = f"""<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><style>
-*{{box-sizing:border-box;margin:0;padding:0}}
-body{{width:1280px;height:720px;background:{theme['bg']};color:{theme['ink']};font-family:"PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;padding:56px;display:flex;flex-direction:column;justify-content:space-between}}
-.top{{display:flex;justify-content:space-between;align-items:center}}
-.pill{{background:{theme['accent']};color:#fff;padding:10px 24px;border-radius:999px;font-size:24px;font-weight:700}}
-.box{{background:{theme['panel']};border:3px solid {theme['accent']};border-radius:28px;padding:52px;margin:28px 0;flex:1;display:flex;flex-direction:column;justify-content:center;gap:24px}}
-h1{{font-size:48px;color:{theme['accent']};line-height:1.25}}
-p{{font-size:34px;line-height:1.55}}
-.cap{{text-align:center;font-size:28px;opacity:0.9}}
-</style></head><body><div class="top"><span class="pill">蓝书图解 · 分镜 {idx:02d}</span><span>{idx:02d} / {min(3, len(chunks)):02d}</span></div><div class="box"><h1>{_escape_html(heading)}</h1><p>{_escape_html(line)}</p></div><div class="cap">{_escape_html(line[:42])}</div></body></html>"""
-        slides_html.append({"html": h_doc, "duration_sec": sec_per_slide})
-
-    plan = {
-        "protocol_version": "v1",
-        "job_id": job_id,
-        "skill_id": skill_id,
-        "pack_requirements": {
-            "pack-web-render": "^1.0.0",
-            "pack-media-core": "^1.0.0",
-            "pack-fonts-cjk": "^1.0.0",
-        },
-        "steps": [
-            {
-                "step_id": "render_html_frames",
-                "op": "render.html_frames",
-                "params": {"width": 1280, "height": 720, "slides": slides_html},
-            },
-            {
-                "step_id": "assemble_mp4",
-                "op": "media.assemble_video",
-                "params": {
-                    "frames_manifest": "@step:render_html_frames.frames_manifest",
-                    "width": 1280,
-                    "height": 720,
-                    "fps": 24,
-                    "prefer_hw_encode": True,
-                    "extract_cover": True,
-                },
-            },
-            {
-                "step_id": "probe_output",
-                "op": "media.probe",
-                "params": {"input_file": "@step:assemble_mp4.video_path"},
-            },
-        ],
+        "steps": steps,
     }
     audit_execution_plan(plan)
     return plan
@@ -909,18 +1020,67 @@ def compile_studio_skill_plan(
     """Dispatch plan compilation for any refactored Studio Skill copy."""
     sid = str(skill_payload.get("id") or "")
     ck = str(skill_payload.get("compiler_kind") or "")
-    if ck == "pixel_video":
-        return compile_media_video_plan(
-            job_id=job_id, title=title, source_text=source_text, image_token=image_token, video_token=None, options=options
+    if ck in ("pixel_jaycen", "pixel_video"):
+        raise HTTPException(
+            422,
+            "像素科普动画需通过 Jaycen v5 时间轴打包通道编译（render.pixel_video），严禁降级为静态滑块视频",
         )
     if ck == "framevideo_polish":
-        return compile_media_video_plan(
-            job_id=job_id, title=title, source_text=source_text, video_token=video_token, image_token=image_token, options=options
+        if not video_token:
+            raise HTTPException(
+                422,
+                "数字人成片二次加工（FrameVideo）需要先选择或生成一段数字人视频底片，严禁无视频时降级为静态文字 PPT",
+            )
+        from .presenter_pipeline import normalize_enhance_options, normalize_packaging_mode
+        from .signed_plugins.web_engine_rules import extract_keypoint_callouts
+
+        opts_in = dict(options or {})
+        pmode = normalize_packaging_mode(opts_in.get("packaging_mode"), default="enhanced")
+        enh_opts = normalize_enhance_options(
+            pmode,
+            keypoint_callouts=opts_in.get("enable_keypoint_callouts"),
+            loudnorm_lufs16=opts_in.get("enable_loudnorm_lufs16"),
+            contact_sheet_9=opts_in.get("enable_contact_sheet_9"),
         )
-    if ck == "lanshu_html_video":
-        return compile_lanshu_html_video_plan(
-            job_id=job_id, skill_id=sid, title=title, source_text=source_text, options=options
-        )
+        accent = str(opts_in.get("brand_color") or opts_in.get("accent_color") or "#226448").strip() or "#226448"
+        aspect = str(opts_in.get("aspect_ratio") or "9:16").strip()
+        dur_est = max(6.0, min(180.0, len(str(source_text or "")) / 4.2))
+        callouts = extract_keypoint_callouts(source_text, dur_est) if enh_opts.get("keypoint_callouts") else []
+        plan = {
+            "protocol_version": "v1",
+            "plan_version": "v2",
+            "job_id": job_id,
+            "skill_id": sid or "copy-framevideo-compositor",
+            "packaging_mode": pmode,
+            "pack_requirements": {
+                "pack-media-core": "^1.0.0",
+                "pack-fonts-cjk": "^1.0.0",
+            },
+            "steps": [
+                {
+                    "step_id": "presenter_pkg",
+                    "op": "media.presenter_package",
+                    "params": {
+                        "input_file": video_token,
+                        "packaging_mode": pmode,
+                        "enhance_options": enh_opts,
+                        "title": str(title or "").strip()[:42],
+                        "body": str(source_text or "").strip(),
+                        "aspect_ratio": aspect,
+                        "accent_color": accent,
+                        "duration_sec": round(dur_est, 2),
+                        "callouts": callouts,
+                    },
+                },
+                {
+                    "step_id": "probe_output",
+                    "op": "media.probe",
+                    "params": {"input_file": "@step:presenter_pkg.video_path"},
+                },
+            ],
+        }
+        audit_execution_plan(plan)
+        return plan
     if ck == "guizang_html_card":
         return compile_guizang_html_card_plan(
             job_id=job_id, skill_id=sid, title=title, source_text=source_text, options=options

@@ -35,15 +35,31 @@ from .studio import (
 
 MAX_AUTO_ESCORT_ROUNDS = 3
 
-ALLOWED_PACKS = {"pack-media-core", "pack-fonts-cjk", "pack-web-render", "pack-browser-shell", "pack-asr-local"}
-REQUIRED_ALLOWED_PACKS = {"pack-media-core", "pack-fonts-cjk", "pack-web-render"}
+ALLOWED_PACKS = {
+    "pack-media-core",
+    "pack-fonts-cjk",
+    "pack-fonts-web",
+    "pack-audio-assets",
+    "pack-web-render",
+    "pack-browser-shell",
+    "pack-asr-local",
+    "pack-pixel-jaycen",
+}
+REQUIRED_ALLOWED_PACKS = {"pack-media-core", "pack-fonts-cjk", "pack-web-render", "pack-pixel-jaycen"}
 ALLOWED_MODES = {"cloud_only", "client_hybrid"}
 ALLOWED_COMPILERS = {
     "cloud_writer",
+    "baoyu_xhs",
+    "baoyu_infographic",
+    "baoyu_cover",
+    "mofang_wechat",
     "social_card",
+    "pixel_jaycen",
     "pixel_video",
+    "timeline_flat",
+    "timeline_markmap",
+    "timeline_lanshu",
     "framevideo_polish",
-    "lanshu_html_video",
     "guizang_html_card",
     "local_media_transcribe",
 }
@@ -610,17 +626,17 @@ def ai_normalize_studio_skill(
     elif re.search(r"ffmpeg|ffprobe|framevideo|像素.*视频|蓝书|转写|抽轨|whisper|合成视频|mp4", low):
         inferred_mode = "client_hybrid"
         if re.search(r"html|蓝书|slides|幻灯片|chromium|playwright", low):
-            inferred_compiler = "lanshu_html_video"
+            inferred_compiler = "timeline_lanshu"
             inferred_packs = list(dict.fromkeys([*inferred_packs, "pack-web-render", "pack-media-core", "pack-fonts-cjk"]))
-            notes.append("识别为 HTML 幻灯片转视频型 Skill，映射至 lanshu_html_video 并声明渲染+音视频+字体插件包")
+            notes.append("识别为信息图时间轴视频型 Skill，映射至 timeline_lanshu 并声明渲染+音视频+字体插件包")
         elif re.search(r"转写|字幕提取|whisper|抽轨|音频转文字", low):
             inferred_compiler = "local_media_transcribe"
             inferred_packs = list(dict.fromkeys([*inferred_packs, "pack-media-core"]))
             notes.append("识别为本机音视频抽轨转写型 Skill，映射至 local_media_transcribe（零视频上传）")
         else:
-            inferred_compiler = "pixel_video"
-            inferred_packs = list(dict.fromkeys([*inferred_packs, "pack-media-core", "pack-fonts-cjk"]))
-            notes.append("识别为视频合成型 Skill，映射至 pixel_video 并归一至 pack-media-core + pack-fonts-cjk")
+            inferred_compiler = "pixel_jaycen"
+            inferred_packs = list(dict.fromkeys([*inferred_packs, "pack-media-core", "pack-pixel-jaycen", "pack-fonts-cjk"]))
+            notes.append("识别为像素视频合成型 Skill，映射至 pixel_jaycen 并声明 pack-media-core + pack-pixel-jaycen + pack-fonts-cjk")
     elif re.search(r"卡片|海报|封面|小红书图|html/css|杂志|pillow|canvas|网页截图|png|jpg", low):
         inferred_mode = "client_hybrid"
         if re.search(r"html|css|杂志|chromium|playwright|网页截图", low):

@@ -474,6 +474,10 @@ def register_agent_routes(app):
                         synced_accounts += 1
             db.commit()
             pkg_meta = get_current_agent_package_meta()
+            from ..local_workshop.tool_landscape import get_runtime_policy
+
+            rt_policy = get_runtime_policy(db)
+            agent_policy_ver = str(incoming_caps.get("runtime_policy_version") or "").strip()
             res_body = {
                 "ok": True,
                 "node_id": row.id,
@@ -486,7 +490,10 @@ def register_agent_routes(app):
                 "accounts_changed": status_changed,
                 "expected_agent_version": pkg_meta["version"],
                 "package_sha256": pkg_meta["sha256"],
+                "runtime_policy_version": rt_policy["policy_version"],
             }
+            if agent_policy_ver != rt_policy["policy_version"]:
+                res_body["runtime_policy"] = rt_policy
         for rid in merged_ids:
             relay_bus.notify_command(rid)
         return res_body
@@ -703,12 +710,32 @@ def register_agent_routes(app):
             allowed_ids = {m.get("asset_id") for m in (cmd.media_refs_json or []) if isinstance(m, dict)}
             if asset_id not in allowed_ids:
                 raise HTTPException(403, "资产未在指令白名单内")
+            if asset_id.startswith("asr_staging:"):
+                parts = asset_id.split(":")
+                if len(parts) != 3:
+                    raise HTTPException(404, "ASR 临时音频路径无效")
+                _, token, fname = parts
+                if not re.match(r"^[A-Za-z0-9_-]{6,64}$", token) or not re.match(r"^media\.[a-z0-9]{2,5}$", fname):
+                    raise HTTPException(403, "非法的 ASR 临时音频路径")
+                path = (app.state.data_dir / "asr-staging" / token / fname).resolve()
+                if not path.is_file():
+                    raise HTTPException(404, "ASR 临时音频已清理或不存在")
+                return FileResponse(path, filename=fname)
             if asset_id.startswith("timeline_bundle:"):
                 parts = asset_id.split(":")
                 if len(parts) != 3:
                     raise HTTPException(404, "时间轴舞台包路径无效")
                 _, pm_id, bname = parts
-                if not re.match(r"^[A-Za-z0-9_-]{4,80}$", pm_id) or bname not in ("timeline-bundle.tar.gz", "mix.m4a", "narration.wav"):
+                if not re.match(r"^[A-Za-z0-9_-]{4,80}$", pm_id) or bname not in (
+                    "timeline-bundle.tar.gz",
+                    "pixel-bundle.tar.gz",
+                    "mix.m4a",
+                    "narration.m4a",
+                    "narration.mp3",
+                    "narration.wav",
+                    "presenter-source.mp4",
+                    "explainer-source.mp4",
+                ):
                     raise HTTPException(403, "非法的时间轴舞台包文件名")
                 path = (app.state.data_dir / "pixel-media" / pm_id / bname).resolve()
                 if not path.is_file():
@@ -765,6 +792,7 @@ def register_agent_routes(app):
             "video": "video.mp4",
             "portrait": "cover-portrait.png",
             "landscape": "cover-landscape.png",
+            "contact_sheet": "contact-sheet-9.png",
         }
         if not re.match(r"^[A-Za-z0-9_-]{4,80}$", job_id) or kind not in kind_map:
             raise HTTPException(422, "非法的任务 ID 或产物类型")
@@ -821,6 +849,57 @@ def register_agent_routes(app):
             "size_bytes": written,
             "sha256": actual_sha,
         }
+
+    @app.put("/internal/agents/social-cards/{job_id}/artifact/{filename}")
+    async def upload_social_card_artifact(
+        job_id: str,
+        filename: str,
+        request: Request,
+        node: ExecutorNode = Depends(agent_auth),
+    ):
+        """Allow thick client to upload rendered legacy social-card PNGs directly into data_dir/social-cards/{job_id}/."""
+        import hashlib as _hl
+
+        if not re.match(r"^[A-Za-z0-9_-]{4,80}$", job_id) or not re.match(r"^[A-Za-z0-9_.-]{3,80}\.(png|jpg|jpeg|webp)$", filename):
+            raise HTTPException(422, "非法的卡片任务 ID 或文件名")
+        action_id = (request.headers.get("x-action-id") or "").strip()
+        if not action_id:
+            raise HTTPException(403, "缺少 X-Action-Id 指令标识")
+        with app.state.Session() as db:
+            cmd = db.scalar(
+                select(AgentCommand).where(
+                    AgentCommand.action_id == action_id,
+                    AgentCommand.node_id == node.id,
+                    AgentCommand.status.in_(("queued", "leased")),
+                )
+            )
+            if not cmd:
+                raise HTTPException(403, "节点无权回传该卡片产物")
+        work_dir = (app.state.data_dir / "social-cards" / job_id).resolve()
+        work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        dest_path = (work_dir / filename).resolve()
+        if not dest_path.is_relative_to(work_dir):
+            raise HTTPException(403, "卡片回传路径越界")
+        tmp_path = work_dir / f".{filename}.{node.id[:8]}.tmp"
+        hasher = _hl.sha256()
+        written = 0
+        try:
+            with tmp_path.open("wb") as fh:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    written += len(chunk)
+                    if written > 25 * 1024 * 1024:
+                        raise HTTPException(413, "单张卡片超过 25 MB 上限")
+                    hasher.update(chunk)
+                    fh.write(chunk)
+            if written <= 0:
+                raise HTTPException(422, "上传卡片为空")
+            tmp_path.replace(dest_path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        return {"ok": True, "filename": filename, "size_bytes": written, "sha256": hasher.hexdigest()}
 
     @app.post("/internal/agents/commands/{action_id}/result")
     def submit_result(action_id: str, data: AgentResultInput, node: ExecutorNode = Depends(agent_auth)):

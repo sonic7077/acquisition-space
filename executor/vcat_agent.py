@@ -41,7 +41,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.9.1"
+AGENT_VERSION = "3.11.0"
 
 _VCAT_READONLY_TOOL_PREFIXES = (
     "vcat_list_",
@@ -2094,6 +2094,11 @@ class VcatAgentRunner:
         self._server_pool_lock = threading.Lock()
         self._active_skill_jobs: int = 0
         self._active_skill_jobs_lock = threading.Lock()
+        self._idle_since_mono: float = time.monotonic()
+        self._idle_upgrade_attempted_sha: str = ""
+        self._idle_upgrade_in_progress: bool = False
+        self.runtime_policy: dict[str, Any] = {}
+        self.last_runtime_policy_version: str = ""
         self._last_heartbeat_mono: float = 0.0
         self._server_client = server_http_client
         self._mcp_client = mcp_http_client
@@ -2397,6 +2402,7 @@ class VcatAgentRunner:
         if tool_name == "skill_plan_run":
             with self._active_skill_jobs_lock:
                 self._active_skill_jobs += 1
+                self._idle_since_mono = time.monotonic()
             stop_keepalive = threading.Event()
             last_prog_lock = threading.Lock()
             last_prog_state: dict[str, Any] = {
@@ -2468,6 +2474,8 @@ class VcatAgentRunner:
                 keepalive_t.join(timeout=1.5)
                 with self._active_skill_jobs_lock:
                     self._active_skill_jobs = max(0, self._active_skill_jobs - 1)
+                    if self._active_skill_jobs == 0:
+                        self._idle_since_mono = time.monotonic()
         raise RuntimeError(f"未识别的本机工坊工具: {tool_name}")
 
     def _upload_workshop_artifacts(
@@ -3075,9 +3083,103 @@ class VcatAgentRunner:
                 self.last_expected_agent_version = srv_exp_ver
             if srv_pkg_sha:
                 self.last_expected_package_sha256 = srv_pkg_sha
+            srv_policy = data.get("runtime_policy")
+            srv_policy_ver = str(data.get("runtime_policy_version") or "").strip()
+            if isinstance(srv_policy, dict):
+                prev_browsers = list(self.runtime_policy.get("extra_browser_paths") or [])
+                prev_fonts = list(self.runtime_policy.get("extra_font_paths") or [])
+                self.runtime_policy = dict(srv_policy)
+                self.last_runtime_policy_version = str(srv_policy.get("policy_version") or srv_policy_ver)
+                sr_mod = _load_skill_runtime()
+                if sr_mod is not None and hasattr(sr_mod, "apply_runtime_policy"):
+                    sr_mod.apply_runtime_policy(srv_policy)
+                if (
+                    list(srv_policy.get("extra_browser_paths") or []) != prev_browsers
+                    or list(srv_policy.get("extra_font_paths") or []) != prev_fonts
+                ):
+                    self._cached_host_caps = None
+            elif srv_policy_ver:
+                self.last_runtime_policy_version = srv_policy_ver
             if changed and self.node_secret:
                 self._save_credentials()
         return data
+
+    def maybe_trigger_idle_hot_upgrade(
+        self,
+        *,
+        now_mono: float | None = None,
+        async_run: bool = True,
+    ) -> dict[str, Any]:
+        """Silently hot-upgrade L1 Python runtime when node has been completely idle for >= idle_upgrade_seconds."""
+        policy = self.runtime_policy or {}
+        if not bool(policy.get("auto_hot_upgrade", True)):
+            return {"triggered": False, "reason": "disabled_by_policy"}
+        expected_ver = str(self.last_expected_agent_version or "").strip()
+        expected_sha = str(self.last_expected_package_sha256 or "").strip().lower()
+        if not expected_ver or not expected_sha:
+            return {"triggered": False, "reason": "no_server_target"}
+
+        def _ver_tuple(v: str) -> tuple[int, ...]:
+            nums = [int(x) for x in re.findall(r"\d+", str(v or ""))[:4]]
+            return tuple(nums or [0])
+
+        if _ver_tuple(expected_ver) <= _ver_tuple(AGENT_VERSION):
+            return {"triggered": False, "reason": "already_up_to_date"}
+
+        gui_hot_ok = (
+            self.install_kind != "gui_app"
+            or os.environ.get("ACQ_VCAT_HOT_UPGRADE_ENABLED") == "1"
+            or callable(self._shell_upgrade_callback)
+            or self.upgrade_target_path is not None
+        )
+        if not gui_hot_ok:
+            return {"triggered": False, "reason": "gui_hot_upgrade_disabled"}
+
+        with self._active_skill_jobs_lock:
+            active_jobs = int(self._active_skill_jobs)
+            idle_since = float(self._idle_since_mono)
+        if active_jobs > 0:
+            return {"triggered": False, "reason": "busy_running_jobs", "active_jobs": active_jobs}
+
+        idle_threshold = max(10, int(policy.get("idle_upgrade_seconds", 60) or 60))
+        cur_mono = time.monotonic() if now_mono is None else float(now_mono)
+        idle_elapsed = cur_mono - idle_since
+        if idle_elapsed < idle_threshold:
+            return {
+                "triggered": False,
+                "reason": "idle_window_not_reached",
+                "idle_elapsed_sec": round(idle_elapsed, 1),
+                "idle_threshold_sec": idle_threshold,
+            }
+
+        with self._state_lock:
+            if self._idle_upgrade_in_progress or self._idle_upgrade_attempted_sha == expected_sha:
+                return {"triggered": False, "reason": "already_attempted_or_running"}
+            self._idle_upgrade_in_progress = True
+            self._idle_upgrade_attempted_sha = expected_sha
+
+        def _do_upgrade() -> dict[str, Any]:
+            try:
+                return self._handle_internal_self_upgrade(
+                    {
+                        "target_version": expected_ver,
+                        "expected_sha256": expected_sha,
+                        "package_path": "/internal/agents/package",
+                        "restart": True,
+                    }
+                )
+            except Exception as exc:
+                return {"upgraded": False, "error": str(exc)}
+            finally:
+                with self._state_lock:
+                    self._idle_upgrade_in_progress = False
+
+        if async_run:
+            t = threading.Thread(target=_do_upgrade, daemon=True, name="idle-silent-hot-upgrade")
+            t.start()
+            return {"triggered": True, "async": True, "target_version": expected_ver, "sha256": expected_sha}
+        res = _do_upgrade()
+        return {"triggered": True, "async": False, "target_version": expected_ver, "result": res}
 
     def _maybe_sync_mcp_port(self) -> None:
         """If default MCP port is closed while ~/.vcat/local.config reports an active shifted port, adapt automatically."""
@@ -5158,6 +5260,8 @@ def start_background_heartbeat_thread(
                         or (runner._last_heartbeat_mono > 0 and (time.monotonic() - runner._last_heartbeat_mono) >= 25.0)
                     )
                     runner.heartbeat_once(fast_keepalive=fast_mode)
+                    if not fast_mode:
+                        runner.maybe_trigger_idle_hot_upgrade()
                 except Exception as exc:
                     logger.warning("心跳上报异常: %s", exc)
             else:

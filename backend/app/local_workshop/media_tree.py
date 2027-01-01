@@ -581,7 +581,7 @@ def _compile_plan_from_manifest(
 
 
 def _resolve_timeline_scheme_for_skill(db, skill_id: str) -> str | None:
-    """Return 'flat' | 'markmap' | 'lanshu' when skill_id maps to a browser timeline video engine."""
+    """Return 'flat' | 'markmap' | 'lanshu' | 'pixel' when skill_id maps to a client-bundled video engine."""
     sid = str(skill_id or "").strip().lower()
     if sid in ("workshop-timeline-flat", "copy-flat-vector-video"):
         return "flat"
@@ -589,6 +589,8 @@ def _resolve_timeline_scheme_for_skill(db, skill_id: str) -> str | None:
         return "markmap"
     if sid in ("workshop-timeline-lanshu", "copy-lanshu-explainer"):
         return "lanshu"
+    if sid in ("copy-pixel-explainer", "pixel-explainer-video"):
+        return "pixel"
     resolved = resolve_any_workshop_skill(db, skill_id) if sid else None
     if not isinstance(resolved, dict):
         return None
@@ -597,6 +599,8 @@ def _resolve_timeline_scheme_for_skill(db, skill_id: str) -> str | None:
         cand = ck.removeprefix("timeline_")
         if cand in ("flat", "markmap", "lanshu"):
             return cand
+    if ck in ("pixel_jaycen", "pixel_video"):
+        return "pixel"
     parent_id = str(resolved.get("parent_skill_id") or "").strip().lower()
     if parent_id and parent_id != sid:
         return _resolve_timeline_scheme_for_skill(db, parent_id)
@@ -723,6 +727,17 @@ def _prepare_media_tree_timeline_plan(
     return plan, list(dispatch["media_refs"]), saved_bundle
 
 
+_NO_ONLINE_AGENT_MSG = (
+    "当前未检测到在线本机执行端（已关闭自动回落服务器渲染以保护线上稳定）。"
+    "请先启动或配对本机执行端后重试；如需临时过渡请显式开启服务器渲染。"
+)
+
+
+def _require_agent_or_explicit_fallback(best_agent: Any, *, force_server_fallback: bool) -> None:
+    if best_agent is None and not force_server_fallback:
+        raise HTTPException(409, _NO_ONLINE_AGENT_MSG)
+
+
 def _execute_plan_server_fallback(
     data_dir: Path,
     *,
@@ -731,7 +746,7 @@ def _execute_plan_server_fallback(
     plan: dict[str, Any],
     media_refs: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Execute the exact same atomic Execution Plan on the server as graceful offline fallback."""
+    """Execute the exact same atomic Execution Plan on the server ONLY when explicitly requested via force_server_fallback=True."""
     t0 = time.monotonic()
     sr = _get_server_skill_runtime()
     tree_root = Path(data_dir) / "media-studio-tree"
@@ -1118,7 +1133,24 @@ def _start_async_timeline_node_prep(
                         disp_db.commit()
                         return
 
-                # Server fallback runs outside DB session so SQLite is never locked during render
+                if not force_server_fallback:
+                    _update_tree_node_fields(
+                        app,
+                        node_id,
+                        {
+                            "timeline_bundle": saved_tl_bundle,
+                            "content_manifest": eff_manifest,
+                            "execution_mode": "local_agent",
+                            "demo_status": "failed",
+                            "demo_stage": "failed",
+                            "demo_stage_label": "本机执行端离线",
+                            "demo_percent": 0,
+                            "demo_error": _NO_ONLINE_AGENT_MSG,
+                        },
+                    )
+                    return
+
+                # Explicit server transition fallback runs outside DB session so SQLite is never locked during render
                 _update_tree_node_fields(
                     app,
                     node_id,
@@ -1128,7 +1160,7 @@ def _start_async_timeline_node_prep(
                         "execution_mode": "server_fallback",
                         "demo_status": "preparing",
                         "demo_stage": "rendering",
-                        "demo_stage_label": "本机端离线，正在云端兜底渲染小样…",
+                        "demo_stage_label": "已手动启用服务器过渡渲染，正在云端生成小样…",
                         "demo_percent": 90,
                     },
                 )
@@ -1659,6 +1691,7 @@ def register_media_tree_routes(app, get_db, current, audit):
         )
         relay_bus = getattr(app.state, "relay_bus", None)
         best_agent = None if req.force_server_fallback else _pick_best_online_agent(db, user, relay_bus=relay_bus)
+        _require_agent_or_explicit_fallback(best_agent, force_server_fallback=bool(req.force_server_fallback))
         palette = derive_semantic_palette(
             str(overlay.get("brand_primary_color") or "#226448"),
             tone_mode=str(overlay.get("brand_surface_mode") or "light"),
@@ -1862,6 +1895,7 @@ def register_media_tree_routes(app, get_db, current, audit):
         )
         relay_bus = getattr(app.state, "relay_bus", None)
         best_agent = None if force_server_fallback else _pick_best_online_agent(db, user, relay_bus=relay_bus)
+        _require_agent_or_explicit_fallback(best_agent, force_server_fallback=bool(force_server_fallback))
         palette = derive_semantic_palette(
             str(new_overlay.get("brand_primary_color") or "#226448"),
             tone_mode=str(new_overlay.get("brand_surface_mode") or "light"),
@@ -2265,6 +2299,7 @@ def register_media_tree_routes(app, get_db, current, audit):
         exports = list(p.get("final_exports") or [])
         relay_bus = getattr(app.state, "relay_bus", None)
         best_agent = None if req.force_server_fallback else _pick_best_online_agent(db, user, relay_bus=relay_bus)
+        _require_agent_or_explicit_fallback(best_agent, force_server_fallback=bool(req.force_server_fallback))
         created_exports: list[dict[str, Any]] = []
         ts = now()
 
