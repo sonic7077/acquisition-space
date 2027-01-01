@@ -421,7 +421,7 @@ def run_smoke_test(report_path: str = "") -> int:
                     "owner_user_id": "smoke-user",
                     "node_id": "smoke-node-1",
                     "node_name": "SmokeHost",
-                    "pinned_version": str(getattr(vcat_agent, "AGENT_VERSION", "3.9.1")),
+                    "pinned_version": str(getattr(vcat_agent, "AGENT_VERSION", "3.10.0")),
                     "pinned_sha256": "",
                     "runtime_key": "",
                 }

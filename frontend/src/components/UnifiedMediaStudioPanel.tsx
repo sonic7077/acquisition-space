@@ -65,12 +65,41 @@ const TIMELINE_VIDEO_SKILL_HINTS = [
   "copy-flat-vector-video",
   "copy-markmap-mindmap-video",
   "copy-lanshu-explainer",
+  "copy-pixel-explainer",
 ];
+
+const LANSHU_VARIANTS: Array<{ id: string; label: string }> = [
+  { id: "editorial", label: "杂志社论" },
+  { id: "notebook", label: "手账笔记" },
+  { id: "casefile", label: "档案调查" },
+  { id: "poster", label: "海报宣言" },
+  { id: "broadcast", label: "新闻播报" },
+  { id: "drafting", label: "工程制图" },
+  { id: "ledger", label: "账本清单" },
+  { id: "museum", label: "博物展陈" },
+  { id: "classroom", label: "黑板课堂" },
+  { id: "sitcom", label: "轻喜剧场" },
+];
+
+const PIXEL_VARIANTS: Array<{ id: string; label: string }> = [
+  { id: "arcade", label: "红果街机剧场" },
+  { id: "console", label: "数据控制台" },
+  { id: "quest", label: "夜市冒险剧场" },
+];
+
+function inferSelectedEngine(skillId: string): "flat" | "markmap" | "lanshu" | "pixel" | "" {
+  const sid = String(skillId || "").trim().toLowerCase();
+  if (sid === "workshop-timeline-flat" || sid === "copy-flat-vector-video") return "flat";
+  if (sid === "workshop-timeline-markmap" || sid === "copy-markmap-mindmap-video") return "markmap";
+  if (sid === "workshop-timeline-lanshu" || sid === "copy-lanshu-explainer") return "lanshu";
+  if (sid === "copy-pixel-explainer" || sid === "pixel-explainer-video") return "pixel";
+  return "";
+}
 
 function isTimelineVideoNode(node: TreeNode | null): boolean {
   if (!node || node.modality !== "video") return false;
   const scheme = String(node.timeline_scheme || "").trim().toLowerCase();
-  if (scheme === "flat" || scheme === "markmap" || scheme === "lanshu") return true;
+  if (scheme === "flat" || scheme === "markmap" || scheme === "lanshu" || scheme === "pixel") return true;
   const sid = String(node.effective_skill_id || node.skill_id || "").trim().toLowerCase();
   return TIMELINE_VIDEO_SKILL_HINTS.includes(sid) || sid.includes("timeline-");
 }
@@ -146,6 +175,13 @@ export default function UnifiedMediaStudioPanel({
   const [initInstruction, setInitInstruction] = useState("");
   const [refineText, setRefineText] = useState("");
   const [customColor, setCustomColor] = useState("#226448");
+  // Engine-specific video controls (aligned with legacy Skill capabilities)
+  const [markmapStyle, setMarkmapStyle] = useState<"clean" | "rich">("clean");
+  const [markmapBadgeEnabled, setMarkmapBadgeEnabled] = useState<boolean>(true);
+  const [engineQuality, setEngineQuality] = useState<"ai" | "refined">("ai");
+  const [lanshuVariant, setLanshuVariant] = useState<string>("editorial");
+  const [pixelVariant, setPixelVariant] = useState<string>("arcade");
+  const [pixelAspect, setPixelAspect] = useState<"16:9" | "9:16">("16:9");
 
   // Multi-size export selection
   const [checkedPresets, setCheckedPresets] = useState<string[]>([]);
@@ -508,10 +544,25 @@ export default function UnifiedMediaStudioPanel({
     setError("");
     setNotice("");
     try {
+      const engineKind = modality === "video" ? inferSelectedEngine(selectedSkillId) : "";
+      const engineOverlay: Record<string, unknown> = {};
+      if (engineKind === "markmap") {
+        engineOverlay.markmap_style = markmapStyle;
+        engineOverlay.markmap_badge_enabled = markmapBadgeEnabled;
+      } else if (engineKind === "flat") {
+        engineOverlay.quality = engineQuality;
+      } else if (engineKind === "lanshu") {
+        engineOverlay.variant = lanshuVariant;
+        engineOverlay.quality = engineQuality;
+      } else if (engineKind === "pixel") {
+        engineOverlay.variant = pixelVariant;
+        engineOverlay.aspect_ratio = pixelAspect;
+      }
       const res = await post(`/media-studio/drafts/${encodeURIComponent(draftId)}/nodes`, {
         modality,
         draft_version: version,
         skill_id: selectedSkillId || undefined,
+        style_overlay: engineOverlay,
         custom_instructions: initInstruction.trim(),
       });
       if (Array.isArray(res?.nodes)) setNodes(res.nodes);
@@ -759,7 +810,7 @@ export default function UnifiedMediaStudioPanel({
             <Zap size={12} />
             {activeAgent?.workshop_ready
               ? `本机极速算力 · ${activeAgent.name}`
-              : "本机端离线 · 已平滑回退云端渲染"}
+              : "本机端离线 · 请先启动本机执行端"}
           </span>
         </div>
         <div className="ums-topbar-right">
@@ -776,6 +827,118 @@ export default function UnifiedMediaStudioPanel({
           )}
         </div>
       </div>
+
+      {/* Engine-specific controls (Markmap / Flat / Lanshu / Pixel Jaycen v5) */}
+      {modality === "video" && inferSelectedEngine(selectedSkillId) && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 12,
+            flexWrap: "wrap",
+            padding: "8px 12px",
+            borderRadius: 10,
+            background: "#f8fafc",
+            border: "1px solid #e2e8f0",
+            fontSize: 12,
+          }}
+        >
+          {inferSelectedEngine(selectedSkillId) === "markmap" && (
+            <>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <span className="muted">导图风格</span>
+                <select
+                  value={markmapStyle}
+                  onChange={(e) => setMarkmapStyle(e.target.value === "rich" ? "rich" : "clean")}
+                  style={{ fontSize: 12, padding: "2px 8px" }}
+                >
+                  <option value="clean">白板极简（推荐）</option>
+                  <option value="rich">丰富手绘标注</option>
+                </select>
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={markmapBadgeEnabled}
+                  onChange={(e) => setMarkmapBadgeEnabled(e.target.checked)}
+                />
+                <span>显示左下角三行专业名牌</span>
+              </label>
+            </>
+          )}
+          {inferSelectedEngine(selectedSkillId) === "flat" && (
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <span className="muted">平涂画质档</span>
+              <select
+                value={engineQuality}
+                onChange={(e) => setEngineQuality(e.target.value === "refined" ? "refined" : "ai")}
+                style={{ fontSize: 12, padding: "2px 8px" }}
+              >
+                <option value="ai">标准 AI 分镜（快速）</option>
+                <option value="refined">Canvas 2D 精修动画</option>
+              </select>
+            </label>
+          )}
+          {inferSelectedEngine(selectedSkillId) === "lanshu" && (
+            <>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <span className="muted">蓝书风格</span>
+                <select
+                  value={lanshuVariant}
+                  onChange={(e) => setLanshuVariant(e.target.value)}
+                  style={{ fontSize: 12, padding: "2px 8px" }}
+                >
+                  {LANSHU_VARIANTS.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label} ({v.id})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <span className="muted">动效档位</span>
+                <select
+                  value={engineQuality}
+                  onChange={(e) => setEngineQuality(e.target.value === "refined" ? "refined" : "ai")}
+                  style={{ fontSize: 12, padding: "2px 8px" }}
+                >
+                  <option value="ai">标准信息图分镜</option>
+                  <option value="refined">精修专属动效</option>
+                </select>
+              </label>
+            </>
+          )}
+          {inferSelectedEngine(selectedSkillId) === "pixel" && (
+            <>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <span className="muted">Jaycen v5 像素舞台</span>
+                <select
+                  value={pixelVariant}
+                  onChange={(e) => setPixelVariant(e.target.value)}
+                  style={{ fontSize: 12, padding: "2px 8px" }}
+                >
+                  {PIXEL_VARIANTS.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label} ({v.id})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <span className="muted">画幅比例</span>
+                <select
+                  value={pixelAspect}
+                  onChange={(e) => setPixelAspect(e.target.value === "9:16" ? "9:16" : "16:9")}
+                  style={{ fontSize: 12, padding: "2px 8px" }}
+                >
+                  <option value="16:9">16:9 横屏（Jaycen v5 完整剧场）</option>
+                  <option value="9:16">9:16 竖屏（短视频）</option>
+                </select>
+              </label>
+            </>
+          )}
+        </div>
+      )}
 
       {error && <p role="alert" className="error-text" style={{ margin: 0 }}>{error}</p>}
       {notice && <p className="ums-pill is-zero-ai" style={{ justifyContent: "flex-start", borderRadius: 8 }}>{notice}</p>}

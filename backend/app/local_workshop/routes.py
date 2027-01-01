@@ -98,6 +98,60 @@ from .studio import (
     refactor_studio_skill,
     scan_copy_directory,
 )
+from .tool_landscape import (
+    get_runtime_policy,
+    get_tool_landscape_snapshot,
+    sync_tool_cos_artifacts_from_catalog,
+    update_runtime_policy,
+    upsert_client_tool,
+    upsert_skill_tool_demand,
+    upsert_tool_cos_artifact,
+)
+
+
+class UpsertClientToolInput(BaseModel):
+    name: str | None = Field(default=None, max_length=120)
+    domain: str | None = Field(default=None, max_length=64)
+    pack_id: str | None = Field(default=None, max_length=64)
+    size_mb_estimate: float | None = None
+    supported_os: list[str] | None = None
+    min_agent_version: str | None = Field(default=None, max_length=32)
+    replaces_aliases: list[str] | None = None
+    invocation_contract: str | None = Field(default=None, max_length=240)
+    status: str | None = Field(default=None, max_length=32)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class UpsertSkillToolDemandInput(BaseModel):
+    skill_name: str | None = Field(default=None, max_length=120)
+    source_path: str | None = Field(default=None, max_length=240)
+    execution_mode: str | None = Field(default=None, max_length=32)
+    modality: str | None = Field(default=None, max_length=32)
+    required_tools: list[dict[str, Any]] | None = None
+    optional_tools: list[dict[str, Any]] | None = None
+    decision_record: dict[str, Any] | None = None
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class UpsertToolCosArtifactInput(BaseModel):
+    tool_id: str | None = Field(default=None, max_length=64)
+    pack_id: str | None = Field(default=None, max_length=64)
+    pack_name: str | None = Field(default=None, max_length=120)
+    expected_version: str | None = Field(default=None, max_length=32)
+    version: str | None = Field(default=None, max_length=32)
+    platform: str | None = Field(default=None, max_length=32)
+    optional_only: bool | None = None
+    storage_mode: str | None = Field(default=None, max_length=32)
+    bucket: str | None = Field(default=None, max_length=128)
+    region: str | None = Field(default=None, max_length=64)
+    cos_object_key: str | None = Field(default=None, max_length=300)
+    cos_url: str | None = Field(default=None, max_length=400)
+    sha256: str | None = Field(default=None, max_length=128)
+    size_bytes: int | None = None
+    status: str | None = Field(default=None, max_length=32)
+    source_mirror: str | None = Field(default=None, max_length=240)
+    uploaded_at: str | None = Field(default=None, max_length=64)
+    verified_at: str | None = Field(default=None, max_length=64)
 
 
 class BootstrapPacksInput(BaseModel):
@@ -1805,6 +1859,112 @@ def register_local_workshop(app, get_db, current, audit):
         audit(db, user, f"workshop.studio.{data.action}", skill_id)
         db.commit()
         return p
+
+    @app.get("/api/admin/local-workshop/tool-landscape")
+    def get_workshop_tool_landscape(user: User = Depends(require_admin), db=Depends(get_db)):
+        return get_tool_landscape_snapshot(db, data_dir=app.state.data_dir)
+
+    @app.put("/api/admin/local-workshop/tool-landscape/tools/{tool_id}")
+    def put_workshop_client_tool(
+        tool_id: str,
+        data: UpsertClientToolInput,
+        user: User = Depends(require_admin),
+        db=Depends(get_db),
+    ):
+        try:
+            item = upsert_client_tool(db, user, tool_id, data.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        audit(db, user, "workshop.tool_landscape.tool.upsert", tool_id)
+        return item
+
+    @app.put("/api/admin/local-workshop/tool-landscape/skills/{skill_id}")
+    def put_workshop_skill_tool_demand(
+        skill_id: str,
+        data: UpsertSkillToolDemandInput,
+        user: User = Depends(require_admin),
+        db=Depends(get_db),
+    ):
+        try:
+            item = upsert_skill_tool_demand(db, user, skill_id, data.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        audit(db, user, "workshop.tool_landscape.skill.upsert", skill_id)
+        return item
+
+    @app.put("/api/admin/local-workshop/tool-landscape/cos-artifacts/{artifact_key:path}")
+    def put_workshop_tool_cos_artifact(
+        artifact_key: str,
+        data: UpsertToolCosArtifactInput,
+        user: User = Depends(require_admin),
+        db=Depends(get_db),
+    ):
+        try:
+            item = upsert_tool_cos_artifact(db, user, artifact_key, data.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        audit(db, user, "workshop.tool_landscape.cos_artifact.upsert", artifact_key)
+        return item
+
+    @app.post("/api/admin/local-workshop/tool-landscape/cos-artifacts/sync")
+    def sync_workshop_tool_cos_artifacts(
+        user: User = Depends(require_admin),
+        db=Depends(get_db),
+    ):
+        res = sync_tool_cos_artifacts_from_catalog(db, user, app.state.data_dir, hydrate_cos=True)
+        audit(db, user, "workshop.tool_landscape.cos_artifact.sync", f"ready={res['ready_count']}")
+        return res
+
+    @app.get("/api/admin/local-workshop/runtime-policy")
+    def get_workshop_runtime_policy(
+        user: User = Depends(require_admin),
+        db=Depends(get_db),
+    ):
+        return get_runtime_policy(db)
+
+    @app.put("/api/admin/local-workshop/runtime-policy")
+    def put_workshop_runtime_policy(
+        payload: dict[str, Any],
+        user: User = Depends(require_admin),
+        db=Depends(get_db),
+    ):
+        res = update_runtime_policy(db, user, payload or {})
+        audit(db, user, "workshop.runtime_policy.update", f"version={res.get('policy_version')}")
+        return res
+
+    @app.post("/api/local-workshop/asr/transcribe-plan")
+    def create_local_asr_transcribe_plan(
+        payload: dict[str, Any],
+        user: User = Depends(current),
+        db=Depends(get_db),
+    ):
+        """B2: Compile a zero-upload thick-client Whisper ASR plan for a local media file."""
+        from .client_asr import build_local_asr_transcribe_plan, find_online_asr_client
+
+        client_info = find_online_asr_client(db, user)
+        if not client_info and not bool(payload.get("force_cloud_fallback", False)):
+            raise HTTPException(
+                409,
+                "未检测到在线本机执行端，已禁止自动回落服务器 Whisper（避免打满服务器 CPU）；请启动本机执行端或显式勾选临时云端转写。",
+            )
+        local_ref = str(payload.get("input_file") or "@local:selected_media").strip()
+        language = str(payload.get("language") or "zh").strip() or "zh"
+        is_video = bool(payload.get("is_video", False))
+        job_id = f"asr-{uid()[:12]}"
+        plan = build_local_asr_transcribe_plan(
+            data_dir=app.state.data_dir,
+            job_id=job_id,
+            input_file_ref=local_ref,
+            language=language,
+            is_video=is_video,
+            platform_key=(client_info or {}).get("platform_key") or "macos_arm64",
+        )
+        return {
+            "ok": True,
+            "mode": "thick_client" if client_info else "cloud_explicit",
+            "node": client_info,
+            "plan": plan,
+        }
 
     from .media_tree import register_media_tree_routes
     register_media_tree_routes(app, get_db, current, audit)

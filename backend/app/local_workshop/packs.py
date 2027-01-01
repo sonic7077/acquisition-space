@@ -140,13 +140,13 @@ STANDARD_PACK_SPECS: dict[str, dict[str, Any]] = {
     "pack-web-render": {
         "pack_id": "pack-web-render",
         "name": "统一网页动效渲染包（阶段二）",
-        "description": "统一无头渲染驱动配置与 Markmap 浏览器端时间轴脚本（跨平台 noarch，优先复用本机 Chrome/Edge >= 120；缺失时自动按需拉取便携浏览器内核）。",
-        "default_version": "1.2.0",
+        "description": "统一无头渲染驱动配置、Markmap 纯浏览器端渲染脚本与签名引擎规则插件（跨平台 noarch，支持 plugin.run_signed 热更新与零 Node 导图渲染）。",
+        "default_version": "1.3.0",
         "arch_scoped": False,
         "buildable": True,
         "optional_only": False,
         "estimated_mb": 1,
-        "tools": ["render.html_snapshot", "render.html_frames", "render.timeline_video", "markmap.client_measure"],
+        "tools": ["render.html_snapshot", "render.html_frames", "render.timeline_video", "markmap.client_measure", "plugin.run_signed"],
     },
     "pack-browser-shell": {
         "pack_id": "pack-browser-shell",
@@ -170,6 +170,17 @@ STANDARD_PACK_SPECS: dict[str, dict[str, Any]] = {
         "optional_only": True,
         "estimated_mb": 145,
         "tools": ["asr.transcribe", "asr.word_align"],
+    },
+    "pack-pixel-jaycen": {
+        "pack_id": "pack-pixel-jaycen",
+        "name": "Jaycen v5 像素精灵渲染灵魂包（noarch）",
+        "description": "跨平台 noarch 纯 Python 像素动画引擎签名包，完整打包 scripts/jaycen_upstream 及 pixel_jaycen_entry 签名入口，支持 plugin.run_signed 热更新与原版画质本地渲染。",
+        "default_version": "1.1.0",
+        "arch_scoped": False,
+        "buildable": True,
+        "optional_only": False,
+        "estimated_mb": 9,
+        "tools": ["render.pixel_video", "plugin.run_signed"],
     },
 }
 
@@ -274,25 +285,56 @@ def _parse_uv_lock_imageio_ffmpeg_wheels() -> dict[str, dict[str, str]]:
     return wheels
 
 
-def _rewrite_wheel_url_for_mirror(url: str) -> str:
-    mirror = str(os.getenv("WORKSHOP_PYPI_WHEEL_MIRROR") or "").strip().rstrip("/")
-    if not mirror:
-        return url
+DEFAULT_PYPI_PACKAGE_MIRRORS: tuple[str, ...] = (
+    "https://mirrors.cloud.tencent.com/pypi",
+    "https://mirrors.aliyun.com/pypi",
+)
+
+
+def _candidate_wheel_urls(url: str) -> list[str]:
+    """Build ordered mirror URLs (explicit override -> fast domestic mirrors -> original PyPI URL)."""
     parsed = urlparse(url)
-    if parsed.scheme in ("http", "https") and parsed.path:
-        return f"{mirror}{parsed.path}"
-    return url
+    path = parsed.path or ""
+    urls: list[str] = []
+    explicit_mirror = str(os.getenv("WORKSHOP_PYPI_WHEEL_MIRROR") or "").strip().rstrip("/")
+    if explicit_mirror and path:
+        urls.append(f"{explicit_mirror}{path}")
+    if parsed.scheme in ("http", "https") and path.startswith("/packages/"):
+        for m in DEFAULT_PYPI_PACKAGE_MIRRORS:
+            cand = f"{m.rstrip('/')}{path}"
+            if cand not in urls:
+                urls.append(cand)
+    if url not in urls:
+        urls.append(url)
+    return urls
+
+
+def _rewrite_wheel_url_for_mirror(url: str) -> str:
+    return _candidate_wheel_urls(url)[0]
 
 
 def _download_wheel_to_path(url: str, dest: Path, *, timeout: int = 180) -> None:
-    eff_url = _rewrite_wheel_url_for_mirror(url)
-    req = urllib.request.Request(eff_url, headers={"User-Agent": "acquisition-space-pack-builder/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as fh:
-        while True:
-            chunk = resp.read(256 * 1024)
-            if not chunk:
-                break
-            fh.write(chunk)
+    last_err: Exception | None = None
+    candidates = _candidate_wheel_urls(url)
+    per_try_timeout = max(25, min(int(timeout), 90)) if len(candidates) > 1 else int(timeout)
+    for idx, eff_url in enumerate(candidates):
+        try:
+            req = urllib.request.Request(eff_url, headers={"User-Agent": "acquisition-space-pack-builder/1.0"})
+            with urllib.request.urlopen(req, timeout=per_try_timeout) as resp, dest.open("wb") as fh:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+            if dest.is_file() and dest.stat().st_size > 0:
+                return
+        except Exception as exc:
+            last_err = exc
+            dest.unlink(missing_ok=True)
+            LOG.warning("Wheel mirror attempt %d/%d failed (%s): %s", idx + 1, len(candidates), eff_url, exc)
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError(f"下载 wheel 失败: {url}")
 
 
 def _extract_ffmpeg_from_wheel(wheel_path: Path, target_dir: Path, *, plat_key: str) -> Path:
@@ -325,6 +367,11 @@ def _extract_ffmpeg_from_wheel(wheel_path: Path, target_dir: Path, *, plat_key: 
         if not ext:
             out_bin.chmod(0o755)
         return out_bin
+
+
+def _semver_tuple(ver: str) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(ver or "0"))]
+    return tuple(nums) if nums else (0,)
 
 
 def load_pack_catalog(data_dir: Path) -> dict[str, Any]:
@@ -366,9 +413,12 @@ def load_pack_catalog(data_dir: Path) -> dict[str, Any]:
                 "download_path": f"/internal/agents/plugin-packs/{pack_id}/{ver}/{plat_key}",
                 "storage_mode": "oss" if (cos_client is not None and cos_key) else "local_server",
             }
+        saved_ver = str(saved.get("latest_version") or "").strip()
+        default_ver = str(spec["default_version"])
+        eff_latest = saved_ver if (saved_ver and _semver_tuple(saved_ver) >= _semver_tuple(default_ver)) else default_ver
         packs_map[pack_id] = {
             **spec,
-            "latest_version": str(saved.get("latest_version") or spec["default_version"]),
+            "latest_version": eff_latest,
             "artifacts": verified_artifacts,
             "ready": bool(verified_artifacts),
         }
@@ -480,25 +530,27 @@ def hydrate_catalog_from_cos(
             obj_key = f"{_cos_pack_prefix()}/{pack_id}/{ver}/{eff_plat}/{fname}"
             head = cos.head_object(obj_key)
             if head and int(head.get("size_bytes") or 0) > 0:
-                local_dest = packs_root(data_dir) / rel
-                if cos.download_to_file(obj_key, local_dest):
-                    digest = _sha256_file(local_dest)
-                    size_bytes = local_dest.stat().st_size
-                    pack_entry.setdefault("artifacts", {})[eff_plat] = {
-                        "version": ver,
-                        "platform": eff_plat,
-                        "filename": fname,
-                        "relative_path": rel,
-                        "sha256": digest,
-                        "size_bytes": size_bytes,
-                        "download_path": f"/internal/agents/plugin-packs/{pack_id}/{ver}/{eff_plat}",
-                        "cos_object_key": obj_key,
-                        "storage_mode": "oss",
-                        "cos_synced_at": datetime.now(timezone.utc).isoformat(),
-                        "hydrated_from_cos": True,
-                    }
-                    pack_entry["ready"] = True
-                    changed = True
+                # Hash inside temporary dir and immediately discard so server disk never retains tarballs
+                with tempfile.TemporaryDirectory(prefix="cos-probe-") as td:
+                    tmp_dest = Path(td) / fname
+                    if cos.download_to_file(obj_key, tmp_dest):
+                        digest = _sha256_file(tmp_dest)
+                        size_bytes = tmp_dest.stat().st_size
+                        pack_entry.setdefault("artifacts", {})[eff_plat] = {
+                            "version": ver,
+                            "platform": eff_plat,
+                            "filename": fname,
+                            "relative_path": rel,
+                            "sha256": digest,
+                            "size_bytes": size_bytes,
+                            "download_path": f"/internal/agents/plugin-packs/{pack_id}/{ver}/{eff_plat}",
+                            "cos_object_key": obj_key,
+                            "storage_mode": "oss",
+                            "cos_synced_at": datetime.now(timezone.utc).isoformat(),
+                            "hydrated_from_cos": True,
+                        }
+                        pack_entry["ready"] = True
+                        changed = True
 
     if changed:
         save_pack_catalog(data_dir, catalog)
@@ -1301,18 +1353,40 @@ def _build_web_render(
     web_rel = f"pack-web-render/{web_ver}/pack-web-render-{web_ver}-noarch.tar.gz"
     web_archive = root / web_rel
     existing_art = (web_pack.get("artifacts") or {}).get("noarch")
-    if not force and existing_art and (web_archive.is_file() or existing_art.get("cos_object_key")):
+    if (
+        not force
+        and existing_art
+        and str(existing_art.get("version") or "") == str(web_ver)
+        and (web_archive.is_file() or existing_art.get("cos_object_key"))
+    ):
         return "skipped", f"pack-web-render@{web_ver} (noarch)"
 
     web_archive.parent.mkdir(parents=True, exist_ok=True)
     repo_root = Path(__file__).resolve().parents[3]
+    signed_dir = Path(__file__).resolve().parent / "signed_plugins"
     mm_tl_js = build_markmap_timeline_browser_js()
     mm_player_core = repo_root / "scripts" / "markmap_upstream" / "scripts" / "player_core.js"
+    mm_browser_render = signed_dir / "markmap_browser_render.js"
+    web_rules_py = signed_dir / "web_engine_rules.py"
     entries: dict[str, str] = {"driver_spec": "driver.json"}
+    file_hashes: dict[str, str] = {}
+    allowed_entrypoints: list[str] = []
     if mm_tl_js:
         entries["markmap_build_timeline_js"] = "markmap/build_timeline_browser.js"
+        file_hashes["markmap/build_timeline_browser.js"] = hashlib.sha256(mm_tl_js.encode("utf-8")).hexdigest()
     if mm_player_core.is_file():
         entries["markmap_player_core_js"] = "markmap/player_core.js"
+        file_hashes["markmap/player_core.js"] = _sha256_file(mm_player_core)
+    if mm_browser_render.is_file():
+        entries["markmap_browser_render_js"] = "markmap/markmap_browser_render.js"
+        file_hashes["markmap/markmap_browser_render.js"] = _sha256_file(mm_browser_render)
+    if web_rules_py.is_file():
+        entries["web_engine_rules_py"] = "rules/web_engine_rules.py"
+        file_hashes["rules/web_engine_rules.py"] = _sha256_file(web_rules_py)
+        allowed_entrypoints.extend([
+            "rules/web_engine_rules.py:solve_markmap",
+            "rules/web_engine_rules.py:build_presenter_overlay_html",
+        ])
 
     manifest = {
         "pack_id": "pack-web-render",
@@ -1321,6 +1395,8 @@ def _build_web_render(
         "min_browser_major": 120,
         "driver": "headless_chrome_cdp",
         "entries": entries,
+        "allowed_entrypoints": allowed_entrypoints,
+        "file_hashes": file_hashes,
         "requires": ["pack-fonts-cjk"],
         "conflicts": [],
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -1343,8 +1419,7 @@ def _build_web_render(
         "version": web_ver,
         "platform": "noarch",
         "driver_cfg": driver_cfg,
-        "mm_tl_sha": hashlib.sha256(mm_tl_js.encode("utf-8")).hexdigest() if mm_tl_js else "",
-        "mm_core_sha": _sha256_file(mm_player_core) if mm_player_core.is_file() else "",
+        "file_hashes": file_hashes,
     }
 
     def _write_web_tar(tar: tarfile.TarFile) -> None:
@@ -1358,6 +1433,10 @@ def _build_web_render(
             tar.addfile(ti, io.BytesIO(raw_tl))
         if mm_player_core.is_file():
             tar.add(str(mm_player_core), arcname="markmap/player_core.js")
+        if mm_browser_render.is_file():
+            tar.add(str(mm_browser_render), arcname="markmap/markmap_browser_render.js")
+        if web_rules_py.is_file():
+            tar.add(str(web_rules_py), arcname="rules/web_engine_rules.py")
 
     digest, size_bytes = _materialize_tar_gz(
         cache_identity=cache_identity,
@@ -1379,6 +1458,130 @@ def _build_web_render(
         "pack_id": "pack-web-render",
         "version": web_ver,
         "platform": "noarch",
+        "size_bytes": size_bytes,
+        "sha256": digest,
+    }
+
+
+def _build_pixel_jaycen(
+    data_dir: Path,
+    catalog: dict[str, Any],
+    *,
+    force: bool = False,
+) -> tuple[str, dict[str, Any] | str]:
+    """Build cross-platform noarch `pack-pixel-jaycen` bundling Jaycen v5 upstream + pixel_video engine."""
+    root = packs_root(data_dir)
+    pj_pack = catalog["packs"]["pack-pixel-jaycen"]
+    pj_ver = pj_pack["latest_version"]
+    pj_rel = f"pack-pixel-jaycen/{pj_ver}/pack-pixel-jaycen-{pj_ver}-noarch.tar.gz"
+    pj_archive = root / pj_rel
+
+    repo_root = Path(__file__).resolve().parents[3]
+    scripts_dir = repo_root / "scripts"
+    core_files = [
+        "pixel_video.py",
+        "pixkit.py",
+        "jaycen_bridge.py",
+        "video_schemes.py",
+        "video_story.py",
+        "video_validation.py",
+        "pyav_media.py",
+    ]
+    files_to_pack: list[tuple[Path, str]] = []
+    for fname in core_files:
+        fp = scripts_dir / fname
+        if fp.is_file():
+            files_to_pack.append((fp, f"scripts/{fname}"))
+
+    upstream_dir = scripts_dir / "jaycen_upstream"
+    if upstream_dir.is_dir():
+        for fp in sorted(upstream_dir.rglob("*")):
+            if fp.is_symlink() or not fp.is_file():
+                continue
+            if "__pycache__" in fp.parts or fp.name in (".DS_Store",) or fp.suffix == ".pyc":
+                continue
+            rel_up = fp.relative_to(scripts_dir).as_posix()
+            files_to_pack.append((fp, f"scripts/{rel_up}"))
+
+    if not any(arc == "scripts/pixel_video.py" for _, arc in files_to_pack):
+        return "warning", "未找到 scripts/pixel_video.py，跳过构建 pack-pixel-jaycen"
+
+    signed_entry = Path(__file__).resolve().parent / "signed_plugins" / "pixel_jaycen_entry.py"
+    if signed_entry.is_file():
+        files_to_pack.append((signed_entry, "scripts/pixel_jaycen_entry.py"))
+
+    file_hashes = {arc: _sha256_file(fp) for fp, arc in files_to_pack}
+    source_sig = hashlib.sha256(json.dumps(file_hashes, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+    existing_art = (pj_pack.get("artifacts") or {}).get("noarch")
+    if (
+        not force
+        and existing_art
+        and str(existing_art.get("version") or "") == str(pj_ver)
+        and existing_art.get("source_sig") == source_sig
+        and (pj_archive.is_file() or existing_art.get("cos_object_key"))
+    ):
+        return "skipped", f"pack-pixel-jaycen@{pj_ver} (noarch)"
+
+    pj_archive.parent.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "pack_id": "pack-pixel-jaycen",
+        "version": pj_ver,
+        "platform": "noarch",
+        "source_sig": source_sig,
+        "entries": {
+            "pixel_video_script": "scripts/pixel_video.py",
+            "pixkit_script": "scripts/pixkit.py",
+            "signed_entry": "scripts/pixel_jaycen_entry.py",
+            "scripts_dir": "scripts",
+            "skill_root": ".",
+        },
+        "allowed_entrypoints": ["scripts/pixel_jaycen_entry.py:render"] if signed_entry.is_file() else [],
+        "file_hashes": file_hashes,
+        "requires": ["pack-media-core"],
+        "conflicts": [],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    cache_identity = {
+        "pack_id": "pack-pixel-jaycen",
+        "version": pj_ver,
+        "platform": "noarch",
+        "source_sig": source_sig,
+    }
+
+    def _write_pixel_tar(tar: tarfile.TarFile) -> None:
+        _add_json_to_tar(tar, "manifest.json", manifest)
+        # Ensure `scripts/__init__.py` exists inside pack so relative imports work cleanly
+        init_bytes = b""
+        ti = tarfile.TarInfo(name="scripts/__init__.py")
+        ti.size = len(init_bytes)
+        ti.mtime = 0
+        tar.addfile(ti, io.BytesIO(init_bytes))
+        for fp, arc in files_to_pack:
+            tar.add(str(fp), arcname=arc)
+
+    digest, size_bytes = _materialize_tar_gz(
+        cache_identity=cache_identity,
+        target_archive=pj_archive,
+        write_tar=_write_pixel_tar,
+    )
+    art = {
+        "version": pj_ver,
+        "platform": "noarch",
+        "source_sig": source_sig,
+        "filename": pj_archive.name,
+        "relative_path": pj_rel,
+        "sha256": digest,
+        "size_bytes": size_bytes,
+        "download_path": f"/internal/agents/plugin-packs/pack-pixel-jaycen/{pj_ver}/noarch",
+    }
+    pj_pack.setdefault("artifacts", {})["noarch"] = art
+    pj_pack["ready"] = True
+    return "built", {
+        "pack_id": "pack-pixel-jaycen",
+        "version": pj_ver,
+        "platform": "noarch",
+        "source_sig": source_sig,
         "size_bytes": size_bytes,
         "sha256": digest,
     }
@@ -1563,6 +1766,19 @@ def _build_browser_shell_for_platform(
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def _allow_runtime_pack_build(data_dir: Path, explicit: bool | None) -> bool:
+    """When COS is active in production, NEVER build/download tool packs on-demand during user requests."""
+    if explicit is not None:
+        return bool(explicit)
+    raw = os.getenv("WORKSHOP_ALLOW_RUNTIME_PACK_BUILD")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() not in ("0", "false", "no", "off")
+    # Production with COS enabled: strictly require pre-uploaded COS packs (zero runtime downloads)
+    if get_workshop_cos_client(data_dir) is not None:
+        return False
+    return True
+
+
 def ensure_pack_artifact(
     data_dir: Path,
     pack_id: str,
@@ -1570,8 +1786,13 @@ def ensure_pack_artifact(
     *,
     allow_remote_fetch: bool | None = None,
     wheel_fetcher: Callable[[str, Path], None] | None = None,
+    allow_runtime_build: bool | None = None,
 ) -> dict[str, Any] | None:
-    """Ensure a pack artifact exists for `(pack_id, platform_key)` via local catalog, COS hydration, or on-demand build."""
+    """Ensure a pack artifact descriptor exists for `(pack_id, platform_key)`.
+
+    When COS is configured, resolves ONLY from local catalog metadata or COS `catalog.json` hydration
+    and NEVER downloads/builds tool packs on the fly during user requests unless `allow_runtime_build=True`.
+    """
     spec = STANDARD_PACK_SPECS.get(pack_id)
     if not spec:
         return None
@@ -1596,14 +1817,23 @@ def ensure_pack_artifact(
         if found:
             return found
 
-        # 3. Try hydrating from COS (zero rebuild if COS already hosts it)
+        # 3. Try hydrating metadata from COS (zero large-file downloads to server disk)
         catalog = hydrate_catalog_from_cos(data_dir, pack_id=pack_id, platform_key=eff_plat)
         arts = (catalog.get("packs") or {}).get(pack_id, {}).get("artifacts") or {}
         found = arts.get(eff_plat) or arts.get("noarch")
         if found:
             return found
 
-        # 4. On-demand build for this single pack & platform
+        # 4. Guardrail: refuse runtime download/build when COS is active unless explicitly requested
+        if not _allow_runtime_pack_build(data_dir, allow_runtime_build):
+            LOG.warning(
+                "Refusing runtime pack build for %s (%s): COS is active; pre-upload pack via prebuild_cos_packs CLI.",
+                pack_id,
+                eff_plat,
+            )
+            return None
+
+        # 5. Offline dev/test or explicit admin prebuild
         if pack_id == "pack-media-core":
             status, _ = _build_media_core_for_platform(
                 data_dir,
@@ -1630,6 +1860,8 @@ def ensure_pack_artifact(
             status, _ = _build_audio_assets(data_dir, catalog, force=False)
         elif pack_id == "pack-web-render":
             status, _ = _build_web_render(data_dir, catalog, force=False)
+        elif pack_id == "pack-pixel-jaycen":
+            status, _ = _build_pixel_jaycen(data_dir, catalog, force=False)
         elif pack_id == "pack-asr-local":
             status, _ = _build_asr_local_for_platform(data_dir, catalog, eff_plat, force=False)
         else:
@@ -1638,9 +1870,9 @@ def ensure_pack_artifact(
         if status == "built":
             save_pack_catalog(data_dir, catalog)
             try:
-                sync_packs_to_cos(data_dir, force=False)
+                sync_packs_to_cos(data_dir, force=False, prune_local_after_upload=True)
             except Exception as exc:
-                LOG.warning("Auto-sync to COS after on-demand pack build failed (%s/%s): %s", pack_id, eff_plat, exc)
+                LOG.warning("Auto-sync to COS after pack build failed (%s/%s): %s", pack_id, eff_plat, exc)
             catalog = load_pack_catalog(data_dir)
             arts = (catalog.get("packs") or {}).get(pack_id, {}).get("artifacts") or {}
             return arts.get(eff_plat) or arts.get("noarch")
@@ -1727,6 +1959,15 @@ def bootstrap_host_packs(
     elif st_w == "warning" and isinstance(info_w, str):
         warnings.append(info_w)
 
+    # 3a. pack-pixel-jaycen (noarch, authentic Jaycen v5 pixel video soul pack)
+    st_pj, info_pj = _build_pixel_jaycen(data_dir, catalog, force=force)
+    if st_pj == "built" and isinstance(info_pj, dict):
+        built.append(info_pj)
+    elif st_pj == "skipped" and isinstance(info_pj, str):
+        skipped.append(info_pj)
+    elif st_pj == "warning" and isinstance(info_pj, str):
+        warnings.append(info_pj)
+
     # 3b. Optional pack-asr-local (whisper.cpp + GGML model on host if present; non-blocking)
     st_asr, info_asr = _build_asr_local_for_platform(data_dir, catalog, host_plat, force=force)
     if st_asr == "built" and isinstance(info_asr, dict):
@@ -1771,15 +2012,25 @@ def _upload_catalog_json_to_cos(cos, catalog: dict[str, Any]) -> None:
     cos.put_object(_cos_pack_catalog_key(), payload, content_type="application/json")
 
 
-def sync_packs_to_cos(data_dir: Path, *, force: bool = False) -> dict[str, Any]:
-    """Upload built plugin-pack archives + catalog.json to Tencent COS (`workshop-plugin-packs/`) for zero-bandwidth downloads."""
+def sync_packs_to_cos(
+    data_dir: Path,
+    *,
+    force: bool = False,
+    prune_local_after_upload: bool = True,
+) -> dict[str, Any]:
+    """Upload built plugin-pack archives + catalog.json to Tencent COS (`workshop-plugin-packs/`).
+
+    When `prune_local_after_upload=True` (default), deletes each server-local `.tar.gz` once verified on COS
+    so the server retains ONLY the lightweight `catalog.json` metadata cache.
+    """
     cos = get_workshop_cos_client(data_dir)
     if cos is None:
-        return {"ok": False, "cos_enabled": False, "uploaded": [], "skipped": []}
+        return {"ok": False, "cos_enabled": False, "uploaded": [], "skipped": [], "pruned_local": []}
     catalog = load_pack_catalog(data_dir)
     root = packs_root(data_dir)
     uploaded: list[str] = []
     skipped: list[str] = []
+    pruned_local: list[str] = []
     changed = False
     for pack_id, pack in (catalog.get("packs") or {}).items():
         for plat_key, art in (pack.get("artifacts") or {}).items():
@@ -1803,13 +2054,32 @@ def sync_packs_to_cos(data_dir: Path, *, force: bool = False) -> dict[str, Any]:
                 art["storage_mode"] = "oss"
                 art["cos_synced_at"] = datetime.now(timezone.utc).isoformat()
                 changed = True
-    if changed:
+            if prune_local_after_upload:
+                try:
+                    fpath.unlink(missing_ok=True)
+                    pruned_local.append(rel)
+                    # Clean up empty parent directories up to root
+                    cur_dir = fpath.parent
+                    while cur_dir != root and str(cur_dir).startswith(str(root)):
+                        if any(cur_dir.iterdir()):
+                            break
+                        cur_dir.rmdir()
+                        cur_dir = cur_dir.parent
+                except OSError:
+                    pass
+    if changed or pruned_local:
         save_pack_catalog(data_dir, catalog)
     try:
         _upload_catalog_json_to_cos(cos, load_pack_catalog(data_dir))
     except Exception as exc:
         LOG.warning("Failed to upload catalog.json to COS: %s", exc)
-    return {"ok": True, "cos_enabled": True, "uploaded": uploaded, "skipped": skipped}
+    return {
+        "ok": True,
+        "cos_enabled": True,
+        "uploaded": uploaded,
+        "skipped": skipped,
+        "pruned_local": pruned_local,
+    }
 
 
 def _agent_installer_cos_meta_path(data_dir: Path) -> Path:

@@ -504,6 +504,7 @@ def test_interrupted_video_job_auto_resumes_from_narration_checkpoint_without_re
                 'progress': 65,
                 'scheme': 'lanshu',
                 'variant': 'drafting',
+                'render_mode': 'cloud_only',
                 'aspect_ratio': '16:9',
                 'quality': 'ai',
                 'voice': 'male',

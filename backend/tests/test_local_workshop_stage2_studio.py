@@ -144,8 +144,9 @@ def test_stage2_all_13_legacy_skills_copy_audit_refactor_verify_tag_publish(tmp_
         raw_caps = data.get("captions") or [
             {"start": 0.0, "end": 4.0, "text": data.get("body") or data.get("title") or "要点"}
         ]
+        skins = ("hongguo_night", "interior", "desk", "city")
         beats = []
-        for c in raw_caps:
+        for idx, c in enumerate(raw_caps):
             if isinstance(c, dict):
                 start, end, text = float(c["start"]), float(c["end"]), str(c["text"])
             else:
@@ -157,6 +158,9 @@ def test_stage2_all_13_legacy_skills_copy_audit_refactor_verify_tag_publish(tmp_
                     "text": text,
                     "headline": text[:18],
                     "layout": "hero",
+                    "stage_skin": skins[idx % len(skins)],
+                    "action": "flip_card",
+                    "actor_mood": "nod",
                 }
             )
         return json.dumps(
@@ -205,11 +209,11 @@ def test_stage2_all_13_legacy_skills_copy_audit_refactor_verify_tag_publish(tmp_
         assert "pack-media-core" in pack_ids_built
         assert "pack-web-render" in pack_ids_built
 
-        # 1. Batch read-only copy import of ALL existing legacy Skills (13 original + flat + markmap = 15)
+        # 1. Batch read-only copy import of ALL existing legacy Skills (13 original + flat + markmap + 7 newly onboarded = 22)
         imp = client.post("/api/admin/local-workshop/studio/import/legacy", json={"import_all": True})
         assert imp.status_code == 200, imp.text
         imported = imp.json()["imported"]
-        assert len(imported) == 15
+        assert len(imported) == 22
 
         # Verify static tool audit detected legacy conflicts on media skills
         by_id = {s["id"]: s for s in imported}

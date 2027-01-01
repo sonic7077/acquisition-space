@@ -664,6 +664,7 @@ def test_chanjing_audio_settings_catalog_and_video_generation(env, monkeypatch):
         'version': str(draft['version']),
         'scheme': 'pixel',
         'variant': 'arcade',
+        'render_mode': 'cloud_only',
         'voice': 'chanjing',
         'prompt': '第二段用柱状图，重点突出等待期',
         'cover_ratios': 'none',

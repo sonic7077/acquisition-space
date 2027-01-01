@@ -827,19 +827,24 @@ def create_hybrid_workshop_job(
         "copy-flat-vector-video",
         "copy-markmap-mindmap-video",
         "copy-lanshu-explainer",
+        "copy-pixel-explainer",
     ) or str(skill.get("compiler_kind") or "") in (
         "timeline_flat",
         "timeline_markmap",
         "timeline_lanshu",
+        "pixel_jaycen",
+        "pixel_video",
     ):
         if not (eff_text or "").strip():
-            raise HTTPException(422, "请先输入口播文案或正文作为矢量/信息图视频生成入参")
+            raise HTTPException(422, "请先输入口播文案或正文作为视频生成入参")
         from .render_profiles import DEMO_PROFILE_SPEC
         from ..pixel_media import RenderError
         from .timeline_bundler import build_timeline_dispatch_payload, prepare_workshop_timeline_inputs
 
         ck = str(skill.get("compiler_kind") or "")
-        if ck.startswith("timeline_"):
+        if ck in ("pixel_jaycen", "pixel_video") or "pixel" in compiler_skill_id:
+            tl_scheme = "pixel"
+        elif ck.startswith("timeline_"):
             tl_scheme = ck.removeprefix("timeline_")
         elif "markmap" in compiler_skill_id:
             tl_scheme = "markmap"
@@ -959,13 +964,13 @@ def create_hybrid_workshop_job(
         elif is_required:
             if user.role == "admin":
                 msg = (
-                    f"服务端尚未构建适配目标平台 ({plat_key or 'unknown'}) 的插件包 {pack_id}，"
-                    "请前往「Skill 准入中心 → 节点、插件包与 COS 分发」点击「准备服务端插件包」"
+                    f"工具包 {pack_id}（目标平台 {plat_key or 'unknown'}）尚未预置到 COS（已禁止用户执行时在线现打），"
+                    "请先运行预构建脚本上传至 COS 或在「工具 COS 台账」完成同步后重试"
                 )
             else:
                 msg = (
-                    f"服务端暂未就绪适配当前设备 ({plat_key or 'unknown'}) 的运行组件 {pack_id}，"
-                    "请联系管理员在「Skill 准入中心」准备多平台插件包后重试"
+                    f"当前设备（{plat_key or 'unknown'}）所需的运行工具包 {pack_id} 尚未预置到 COS，"
+                    "请联系管理员提前上传至 COS 后重试"
                 )
             raise HTTPException(409, msg)
 
@@ -1422,7 +1427,7 @@ def render_final_from_job(
     if not isinstance(master_plan, dict) or not master_plan.get("steps"):
         raise HTTPException(409, "该历史任务缺少可复用的母版执行计划，请重新生成一次后再导出正片")
 
-    if any(step.get("op") == "render.timeline_video" for step in master_plan["steps"]):
+    if any(step.get("op") in ("render.timeline_video", "render.pixel_video") for step in master_plan["steps"]):
         from .timeline_bundler import _sha256_file
         if src.get("directed_timeline") is not True or src.get("status") != "succeeded":
             raise HTTPException(409, "缺少已通过的导演小样，请先重新生成并确认预览")
@@ -1511,13 +1516,13 @@ def render_final_from_job(
         elif is_required:
             if user.role == "admin":
                 msg = (
-                    f"服务端尚未构建适配目标平台 ({plat_key or 'unknown'}) 的插件包 {pack_id}，"
-                    "请前往「Skill 准入中心 → 节点、插件包与 COS 分发」点击「准备服务端插件包」"
+                    f"工具包 {pack_id}（目标平台 {plat_key or 'unknown'}）尚未预置到 COS（已禁止用户执行时在线现打），"
+                    "请先运行预构建脚本上传至 COS 或在「工具 COS 台账」完成同步后重试"
                 )
             else:
                 msg = (
-                    f"服务端暂未就绪适配当前设备 ({plat_key or 'unknown'}) 的运行组件 {pack_id}，"
-                    "请联系管理员在「Skill 准入中心」准备多平台插件包后重试"
+                    f"当前设备（{plat_key or 'unknown'}）所需的运行工具包 {pack_id} 尚未预置到 COS，"
+                    "请联系管理员提前上传至 COS 后重试"
                 )
             raise HTTPException(409, msg)
 
