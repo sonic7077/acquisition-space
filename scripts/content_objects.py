@@ -108,7 +108,10 @@ def validate_and_sync_beat_objects(
             raise ValueError(f"第{idx}物件：{exc}") from None
 
         if "track" in item:
-            check_motion_track(item["track"])
+            try:
+                check_motion_track(item["track"])
+            except ValueError as exc:
+                raise ValueError(f"第{idx}物件：{exc}") from None
 
         if "link_to" in item:
             target = item["link_to"]

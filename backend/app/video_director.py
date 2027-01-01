@@ -15,6 +15,7 @@ import inspect
 import io
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import random
@@ -257,7 +258,7 @@ def orchestrate_video_script(
         '1. 【杜绝错乱句】理顺语序颠倒、缺主语、断句别扭、重复啰嗦、口误残句与错误标点，使每句话自然顺畅、适合自然紧凑的科普口播朗读。\n'
         '2. 【消除有异议表达】修正前后逻辑矛盾、歧义指代，将绝对化/夸大/易引发争议的说法（如“百分百赔”“稳赚”“绝对没问题”“一定能买”）调整为客观、准确、严谨、经得起核查的口播表达。\n'
         '3. 【整体结构编排】保持「开场切入 → 核心要点/对比/步骤 → 清晰收尾」的流畅节奏，合理分段分句（每句 10–28 字为宜），方便后续配音断句与分镜呈现。\n'
-        '4. 【严守事实底线】必须保留原文全部真实数字、年龄、金额、险种逻辑与核心观点，严禁编造原文未出现的产品、价格、案例、政策或承诺；总字数控制在原文的 85%–115% 之间（且不超过 3000 字），严禁大幅删减或概括压缩原稿要点。\n'
+        '4. 【严守事实底线】必须保留原文全部真实数字、年龄、金额、险种逻辑与核心观点，严禁编造原文未出现的产品、价格、案例、政策或承诺；总字数控制在原文的 85%–115% 之间（且不超过 12000 字），严禁大幅删减或概括压缩原稿要点。\n'
         '5. 【纯口播格式】仅输出纯口播正文，禁止 Markdown 符号（#、*、-）、破折号、括号舞台指示（如（笑）[镜头]）及导流词（评论区、私信、加微信等）。\n'
         '6. 【老板说明书固定身份】如提供了 owner_persona（来自当前账号《老板说明书》的固定名称与所属行业身份），请让口播口吻自然贴合其身份，严禁擅自更改、替换或杜撰左上角名片中的人物名称与所属行业身份。\n'
         '7. 【遵循导演要求】如 `user_prompt` 指定了重点词（如“重点突出等待期和免赔额”）或节奏要求（如“节奏紧凑”），校对时必须原样保留这些重点词不被改写替换，并按要求优化断句节奏。\n'
@@ -288,9 +289,9 @@ def orchestrate_video_script(
         app,
         system_prompt=sys_prompt,
         user_payload=user_payload,
-        max_tokens=max(2800, min(6000, int(len(raw_body) * 2.2) + 1000)),
+        max_tokens=max(2800, min(14000, int(len(raw_body) * 2.2) + 1000)),
         temperature=0.2,
-        timeout=85,
+        timeout=120 if len(raw_body) > 2500 else 85,
     )
     if not raw:
         return fallback
@@ -305,8 +306,8 @@ def orchestrate_video_script(
     pol_len = len(polished)
     if (
         not polished
-        or pol_len > 3000
-        or (orig_len >= 30 and not (orig_len * 0.72 <= pol_len <= max(3000, orig_len * 1.35)))
+        or pol_len > 12000
+        or (orig_len >= 30 and not (orig_len * 0.72 <= pol_len <= max(12000, orig_len * 1.35)))
         or _REFUSAL_RE.search(polished)
     ):
         LOG.warning('Video script orchestration failed guardrails (orig=%d, polished=%d); keeping original body', orig_len, pol_len)
@@ -791,10 +792,233 @@ def _repair_layers(app, parsed):
     return True
 
 
+def _is_finite_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+
+
+def _normalize_motion_track_safe(raw_track: Any) -> list[list[int]] | None | Any:
+    """Non-destructively clamp/round valid numeric keyframes into check_motion_track bounds.
+
+    Returns:
+      - normalized `list[list[int]]` when numeric frames exist and produce >=2 valid animated frames;
+      - `None` when empty or stationary (caller drops the no-op track instead of crashing);
+      - original `raw_track` untouched when malformed (e.g. non-numeric/string injection) so strict validation catches it.
+    """
+    if not isinstance(raw_track, list):
+        return raw_track
+    if not raw_track:
+        return None
+    parsed_frames: list[list[int]] = []
+    for frame in raw_track:
+        if not isinstance(frame, (list, tuple)) or len(frame) != 4 or not all(_is_finite_num(v) for v in frame):
+            return raw_track
+        ms = max(0, min(4000, int(round(float(frame[0])))))
+        dx = max(-15, min(15, int(round(float(frame[1])))))
+        dy = max(-15, min(15, int(round(float(frame[2])))))
+        rot = max(-35, min(35, int(round(float(frame[3])))))
+        parsed_frames.append([ms, dx, dy, rot])
+    parsed_frames.sort(key=lambda f: f[0])
+    # Guarantee frame 0 is [0, 0, 0, 0]
+    if parsed_frames[0] != [0, 0, 0, 0]:
+        first_ms = parsed_frames[0][0]
+        if first_ms == 0:
+            shift = 200
+            parsed_frames = [[min(4000, f[0] + shift), f[1], f[2], f[3]] for f in parsed_frames]
+        elif first_ms < 100:
+            shift = 100 - first_ms
+            parsed_frames = [[min(4000, f[0] + shift), f[1], f[2], f[3]] for f in parsed_frames]
+        parsed_frames.insert(0, [0, 0, 0, 0])
+    # Enforce >= 100ms monotonic spacing between consecutive frames
+    spaced: list[list[int]] = [parsed_frames[0]]
+    for f in parsed_frames[1:]:
+        prev_ms = spaced[-1][0]
+        if f[0] - prev_ms >= 100:
+            spaced.append(f)
+        elif prev_ms + 100 <= 4000 and len(spaced) < 6:
+            spaced.append([prev_ms + 100, f[1], f[2], f[3]])
+        elif len(spaced) > 1:
+            spaced[-1] = [prev_ms, f[1], f[2], f[3]]
+    # Downsample gracefully if model emitted > 6 keyframes, preserving start and end poses
+    if len(spaced) > 6:
+        idxs = sorted({0, len(spaced) - 1, *(round(i * (len(spaced) - 1) / 5) for i in range(1, 5))})
+        spaced = [spaced[i] for i in idxs[:6]]
+        # Re-verify >=100ms spacing after downsampling
+        clean_spaced = [spaced[0]]
+        for f in spaced[1:]:
+            if f[0] - clean_spaced[-1][0] >= 100:
+                clean_spaced.append(f)
+        spaced = clean_spaced
+    if len(spaced) < 2 or not any(any(k[1:]) for k in spaced):
+        return None
+    return spaced
+
+
+def _spread_flat_positions(items: list[dict[str, Any]]) -> None:
+    """Resolve minor horizontal overlap among explicit Flat object positions without dropping items."""
+    explicit = [
+        (i, it['position']) for i, it in enumerate(items)
+        if isinstance(it, dict) and isinstance(it.get('position'), list) and len(it['position']) == 3
+        and all(type(v) is int for v in it['position'])
+    ]
+    if len(explicit) < 2:
+        return
+    explicit.sort(key=lambda pair: pair[1][0])
+    has_collision = any(
+        abs(b[0] - a[0]) < (a[2] + b[2]) / 2 + 24
+        for (_, a), (_, b) in zip(explicit, explicit[1:])
+    )
+    if not has_collision:
+        return
+    # Spread cleanly across [280, 1640] preserving original left-to-right order
+    n = len(explicit)
+    # Cap sizes if sum of sizes + gaps exceeds available width (1440px)
+    max_size = max(160, min(340, int((1440 - 28 * (n - 1)) / max(1, n))))
+    for _, pos in explicit:
+        pos[2] = min(pos[2], max_size)
+    lo, hi = 260, 1660
+    if n == 2:
+        xs = [560, 1360]
+    else:
+        step = (hi - lo) / max(1, n - 1)
+        xs = [int(round(lo + idx * step)) for idx in range(n)]
+    for (_, pos), new_x in zip(explicit, xs):
+        pos[0] = max(240, min(1680, new_x))
+
+
+def _sanitize_object_item(item: dict[str, Any], *, item_idx: int, total_items: int, is_flat: bool) -> None:
+    if not isinstance(item, dict):
+        return
+    # Normalize motion whitespace/casing
+    if isinstance(item.get('motion'), str):
+        item['motion'] = item['motion'].strip().lower()
+    # Trim slight overlong label (11-16 chars) or badge (>12 chars) without breaking core meaning
+    if isinstance(item.get('label'), str):
+        lbl = item['label'].strip()
+        if len(lbl) > 10:
+            lbl_stripped = lbl.rstrip('。，！？、；：.!?,;:')
+            lbl = lbl_stripped[:10] if len(lbl_stripped) >= 2 else lbl[:10]
+        item['label'] = lbl
+    if isinstance(item.get('badge'), str):
+        bdg = item['badge'].strip()
+        if len(bdg) > 12:
+            bdg = bdg[:12]
+        item['badge'] = bdg
+    # Normalize numeric link_to and drop broken self/out-of-range links
+    if 'link_to' in item:
+        raw_link = item.get('link_to')
+        if _is_finite_num(raw_link):
+            li = int(round(float(raw_link)))
+            if 1 <= li <= total_items and li != item_idx:
+                item['link_to'] = li
+            else:
+                item.pop('link_to', None)
+        elif raw_link is None:
+            item.pop('link_to', None)
+    # Normalize Flat meter total/filled & explicit position floats -> ints
+    if is_flat:
+        kind = str(item.get('kind') or 'drawn').strip()
+        if kind == 'meter':
+            if _is_finite_num(item.get('total')):
+                item['total'] = max(2, min(10, int(round(float(item['total'])))))
+            if _is_finite_num(item.get('filled')):
+                max_t = item['total'] if isinstance(item.get('total'), int) else 10
+                item['filled'] = max(0, min(max_t, int(round(float(item['filled'])))))
+        if 'position' in item:
+            pos = item.get('position')
+            if isinstance(pos, (list, tuple)) and len(pos) == 3 and all(_is_finite_num(v) for v in pos):
+                item['position'] = [
+                    max(240, min(1680, int(round(float(pos[0]))))),
+                    max(440, min(640, int(round(float(pos[1]))))),
+                    max(160, min(340, int(round(float(pos[2]))))),
+                ]
+    # Normalize parts / track mutual exclusion & keyframe bounds
+    if 'parts' in item and (item['parts'] is None or item['parts'] == []):
+        item.pop('parts', None)
+    if 'track' in item and (item['track'] is None or item['track'] == []):
+        item.pop('track', None)
+    if 'parts' in item and 'track' in item:
+        # Both present: keep articulated parts (richer), drop redundant top-level track
+        item.pop('track', None)
+    layers_list = item.get('layers')
+    n_layers = len(layers_list) if isinstance(layers_list, list) else 0
+    if isinstance(item.get('parts'), list):
+        used_ids: set[int] = set()
+        clean_parts: list[dict[str, Any]] = []
+        for part in item['parts'][:4]:
+            if not isinstance(part, dict):
+                continue
+            raw_ids = part.get('layers')
+            raw_pivot = part.get('pivot')
+            raw_tr = part.get('track')
+            if not isinstance(raw_ids, list) or not isinstance(raw_pivot, (list, tuple)) or len(raw_pivot) != 2:
+                clean_parts.append(part)
+                continue
+            if not all(_is_finite_num(v) for v in raw_pivot):
+                clean_parts.append(part)
+                continue
+            norm_ids: list[int] = []
+            for j in raw_ids:
+                if _is_finite_num(j):
+                    ji = int(round(float(j)))
+                    if (n_layers == 0 or 1 <= ji <= n_layers) and ji not in used_ids and ji not in norm_ids:
+                        norm_ids.append(ji)
+            if not norm_ids:
+                continue
+            norm_tr = _normalize_motion_track_safe(raw_tr)
+            if norm_tr is None:
+                continue
+            used_ids.update(norm_ids)
+            clean_parts.append({
+                'layers': norm_ids,
+                'pivot': [
+                    max(0, min(100, int(round(float(raw_pivot[0]))))),
+                    max(0, min(100, int(round(float(raw_pivot[1]))))),
+                ],
+                'track': norm_tr,
+            })
+        if clean_parts:
+            item['parts'] = clean_parts
+        else:
+            item.pop('parts', None)
+    if 'track' in item:
+        norm_tr = _normalize_motion_track_safe(item['track'])
+        if norm_tr is None:
+            item.pop('track', None)
+        else:
+            item['track'] = norm_tr
+
+
+def _sanitize_storyboard_llm_output(parsed: dict[str, Any]) -> None:
+    """Non-destructively normalize common LLM numeric/keyframe/layout quirks before strict validation."""
+    if not isinstance(parsed, dict):
+        return
+    acts = parsed.get('acts')
+    if isinstance(acts, list):
+        for act in acts:
+            if not isinstance(act, dict) or act.get('stage') != 'object_scene':
+                continue
+            props = act.get('props')
+            items = props.get('items') if isinstance(props, dict) else None
+            if isinstance(items, list):
+                for idx, item in enumerate(items, 1):
+                    _sanitize_object_item(item, item_idx=idx, total_items=len(items), is_flat=True)
+                _spread_flat_positions(items)
+    beats = parsed.get('beats')
+    if isinstance(beats, list):
+        for beat in beats:
+            if not isinstance(beat, dict) or str(beat.get('layout') or '').strip().lower() != 'object_scene':
+                continue
+            objs = beat.get('objects')
+            if isinstance(objs, list):
+                for idx, item in enumerate(objs, 1):
+                    _sanitize_object_item(item, item_idx=idx, total_items=len(objs), is_flat=False)
+
+
 def _request_validated_plan(app, *, validate, system_prompt, repair_layers=False, repair_brief=None, **request):
     """Only malformed model content gets a correction. Transport retries belong to the HTTP client."""
     instruction = system_prompt
     brief_repaired = False
+    layers_repaired = False
     try:
         sig_params = list(inspect.signature(validate).parameters.values())
         pass_attempt = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig_params) or sum(
@@ -819,6 +1043,7 @@ def _request_validated_plan(app, *, validate, system_prompt, repair_layers=False
                 parsed = _recover_flat_boundaries(raw)
             if not parsed:
                 raise ValueError('分镜 JSON 无效或被截断，请精简字段并覆盖完整时间轴')
+            _sanitize_storyboard_llm_output(parsed)
             has_items = bool(
                 (isinstance(parsed.get('acts'), list) and parsed['acts'])
                 or (isinstance(parsed.get('beats'), list) and parsed['beats'])
@@ -838,11 +1063,10 @@ def _request_validated_plan(app, *, validate, system_prompt, repair_layers=False
                 if not _has_valid_brief(parsed):
                     # Fail before spending the retry budget on _repair_layers so the model gets a real retry to add brief.
                     raise ValueError('请在分镜顶层补全 brief 中的 question、point 和 thread')
-            if repair_layers and not attempt:
-                # Count a targeted correction against the same two-call budget.
-                attempt = 1
-                if not _repair_layers(app, parsed):
-                    attempt = 0
+            if repair_layers and not layers_repaired:
+                # Targeted SVG layer repair must NOT consume the full-plan correction retry if another check fails.
+                if _repair_layers(app, parsed):
+                    layers_repaired = True
             return validate(parsed, attempt) if pass_attempt else validate(parsed)
         except ValueError as exc:
             if attempt:
@@ -871,6 +1095,177 @@ def _check_spoken_metric(metric, speech, display_key):
         raise ValueError('图表数值与当前口播不符，请按原句填写或选择其他画面')
 
 
+def _split_caption_windows(
+    captions: list[list],
+    total_duration: float,
+    *,
+    window_trigger_sec: float = 260.0,
+    target_window_sec: float = 180.0,
+) -> list[tuple[float, float, list[list]]]:
+    """Split long video timelines (>260s, e.g. 5–20 min) at exact caption boundaries into balanced windows."""
+    dur = max(1.0, float(total_duration))
+    norm_caps = [
+        [float(c[0]), float(c[1]), str(c[2])]
+        for c in captions
+        if len(c) >= 3 and float(c[1]) > float(c[0]) and str(c[2]).strip()
+    ]
+    if dur <= window_trigger_sec or len(norm_caps) < 6:
+        return [(0.0, round(dur, 3), norm_caps or captions)]
+    n_win = max(2, math.ceil(dur / target_window_sec))
+    ideal = dur / n_win
+    splits = [0.0]
+    for k in range(1, n_win):
+        target = ideal * k
+        lo_bound = splits[-1] + 45.0
+        hi_bound = dur - 45.0 * (n_win - k)
+        if hi_bound <= lo_bound:
+            break
+        candidates = [c[1] for c in norm_caps if lo_bound <= c[1] <= hi_bound]
+        cut = min(candidates, key=lambda t: abs(t - target)) if candidates else round(max(lo_bound, min(hi_bound, target)), 3)
+        splits.append(round(float(cut), 3))
+    splits.append(round(dur, 3))
+    windows: list[tuple[float, float, list[list]]] = []
+    for w_start, w_end in zip(splits, splits[1:]):
+        w_dur = round(w_end - w_start, 3)
+        w_caps: list[list] = []
+        for a, b, txt in norm_caps:
+            if b <= w_start + 0.02 or a >= w_end - 0.02:
+                continue
+            la = round(max(0.0, a - w_start), 3)
+            lb = round(min(w_dur, b - w_start), 3)
+            if lb > la + 0.02:
+                w_caps.append([la, lb, txt])
+        if not w_caps:
+            nearest = min(norm_caps, key=lambda c: abs((c[0] + c[1]) * 0.5 - (w_start + w_end) * 0.5))
+            w_caps = [[0.0, w_dur, nearest[2]]]
+        windows.append((w_start, w_end, w_caps))
+    return windows
+
+
+def _direct_storyboard_windowed(
+    app: Any,
+    *,
+    title: str,
+    body: str,
+    captions: list[list],
+    scheme: str,
+    variant: str,
+    aspect_ratio: str,
+    prompt: str,
+    quality: str,
+    owner_persona: dict[str, str] | None,
+    generic_title: str,
+    calibration_context: dict[str, Any] | None,
+    total_dur_sec: float,
+    requester: str | None,
+    draft_id: str | None,
+) -> dict[str, Any]:
+    """Direct arbitrarily long (5–20+ min) Pixel/Lanshu videos in balanced sentence-aligned windows."""
+    is_pixel = scheme == 'pixel'
+    windows = _split_caption_windows(captions, total_dur_sec)
+    all_beats: list[dict[str, Any]] = []
+    all_chapters: list[dict[str, Any]] = []
+    all_recaps: list[dict[str, Any]] = []
+    shared_brief: dict[str, str] = {}
+    total_refs = 0
+    total_reused = 0
+    direction_rules: list[str] = []
+    source_tag = 'ai_refined_storyboard' if quality == 'refined' else 'ai_storyboard'
+
+    for w_idx, (w_start, w_end, w_caps) in enumerate(windows, 1):
+        w_dur = round(w_end - w_start, 3)
+        w_body = ''.join(c[2] for c in w_caps)
+        seg_hint = (
+            f'【长片分段编排 第 {w_idx}/{len(windows)} 段（全片 {total_dur_sec:.0f} 秒，本段 {w_dur:.0f} 秒）】'
+            + (
+                f'请沿用全片统一主线 brief={json.dumps(shared_brief, ensure_ascii=False)}，保持视觉连贯，覆盖本段 0 到 {w_dur:.1f} 秒。'
+                if shared_brief else
+                f'请为全片确立 brief 主线，并专注编排本段 0 到 {w_dur:.1f} 秒。'
+            )
+        )
+        w_prompt = f'{prompt.strip()}\n{seg_hint}'.strip() if prompt and prompt.strip() else seg_hint
+        sub = direct_storyboard(
+            app,
+            title=title,
+            body=w_body,
+            captions=w_caps,
+            scheme=scheme,
+            variant=variant,
+            aspect_ratio=aspect_ratio,
+            prompt=w_prompt,
+            quality=quality,
+            owner_persona=owner_persona,
+            generic_title=generic_title,
+            calibration_context=calibration_context,
+            audio_duration=w_dur,
+            requester=requester,
+            draft_id=draft_id,
+            _skip_windowing=True,
+        )
+        if not shared_brief and isinstance(sub.get('brief'), dict) and sub['brief']:
+            shared_brief = dict(sub['brief'])
+        if not direction_rules and isinstance(sub.get('direction_rules'), list):
+            direction_rules = list(sub['direction_rules'])
+        source_tag = str(sub.get('source') or source_tag)
+        lstats = sub.get('learning_stats') if isinstance(sub.get('learning_stats'), dict) else {}
+        total_refs = max(total_refs, int(lstats.get('references') or 0))
+        total_reused += int(lstats.get('reused') or 0)
+        for beat in sub.get('beats') or []:
+            nb = dict(beat)
+            nb['start'] = round(float(nb['start']) + w_start, 3)
+            nb['end'] = round(float(nb['end']) + w_start, 3)
+            if isinstance(nb.get('cue_at'), (int, float)):
+                nb['cue_at'] = round(float(nb['cue_at']) + w_start, 3)
+            if isinstance(nb.get('steps'), list):
+                shifted_steps = []
+                for st in nb['steps']:
+                    if isinstance(st, dict) and isinstance(st.get('at'), (int, float)):
+                        shifted_steps.append({**st, 'at': round(float(st['at']) + w_start, 3)})
+                    else:
+                        shifted_steps.append(st)
+                nb['steps'] = shifted_steps
+            all_beats.append(nb)
+        for ch in sub.get('chapters') or []:
+            if isinstance(ch, dict) and ch.get('title'):
+                all_chapters.append({**ch, 'start': round(float(ch.get('start') or 0.0) + w_start, 3)})
+        for rp in sub.get('recap_points') or []:
+            if isinstance(rp, dict) and len(all_recaps) < 6:
+                all_recaps.append(rp)
+
+    if all_beats:
+        all_beats[0]['start'] = 0.0
+        for prev_b, cur_b in zip(all_beats, all_beats[1:]):
+            if abs(cur_b['start'] - prev_b['end']) <= 0.15:
+                cur_b['start'] = prev_b['end']
+        all_beats[-1]['end'] = round(total_dur_sec, 3)
+
+    stitched = {
+        'brief': shared_brief,
+        'chapters': all_chapters[:12],
+        'recap_points': all_recaps,
+        'beats': all_beats,
+        'source': source_tag,
+    }
+    enriched = enrich_storyboard(
+        stitched, title, body, captions, duration=total_dur_sec, prompt=prompt,
+        pixel_v5=is_pixel, preserve_direction=True,
+    )
+    enriched['brief'] = shared_brief
+    enriched['source'] = source_tag
+    enriched['direction_rules'] = direction_rules
+    enriched['learning_stats'] = {'references': total_refs, 'reused': total_reused}
+    if is_pixel:
+        from scripts.jaycen_bridge import preflight_pixel_storyboard
+        enriched = preflight_pixel_storyboard(
+            enriched, captions, float(enriched.get('duration') or total_dur_sec),
+            variant=variant, title=title, body=body, prompt=prompt,
+        )
+    validate_directed_timing(enriched.get('beats'), total_dur_sec)
+    if owner_persona:
+        enriched['persona'] = dict(owner_persona)
+    return enriched
+
+
 def direct_storyboard(
     app: Any,
     *,
@@ -888,11 +1283,31 @@ def direct_storyboard(
     audio_duration: float | None = None,
     requester: str | None = None,
     draft_id: str | None = None,
+    _skip_windowing: bool = False,
 ) -> dict[str, Any]:
     """Use only the supplied script and speech timeline to direct the selected renderer."""
     is_pixel = scheme == 'pixel'
     if not llm_director_ready(app):
         raise ValueError('AI 导演尚未配置文字模型')
+    raw_dur = audio_duration or (max((float(c[1]) for c in captions if len(c) >= 2), default=0.0))
+    if not _skip_windowing and raw_dur > 260.0 and len(captions) >= 6:
+        return _direct_storyboard_windowed(
+            app,
+            title=title,
+            body=body,
+            captions=captions,
+            scheme=scheme,
+            variant=variant,
+            aspect_ratio=aspect_ratio,
+            prompt=prompt,
+            quality=quality,
+            owner_persona=owner_persona,
+            generic_title=generic_title,
+            calibration_context=calibration_context,
+            total_dur_sec=float(raw_dur),
+            requester=requester,
+            draft_id=draft_id,
+        )
 
     from .video_learning import count_reused_in_storyboard, recall_storyboard_lessons
     from scripts.content_objects import validate_and_sync_beat_objects
@@ -982,7 +1397,7 @@ def direct_storyboard(
         if total_dur_sec <= 15.0:
             target_beats = max(2, min(4, int(round(total_dur_sec / 4.2))))
         else:
-            target_beats = max(6, min(56, int(round(total_dur_sec / 5.5))))
+            target_beats = max(6, int(round(total_dur_sec / 5.5)))
         pacing_rule = (
             f'2. 【Jaycen v5 表演密度铁律 — 严禁降配成 PPT】：\n'
             f'   - 全片总时长 {total_dur_sec:.1f} 秒，`beats` 必须完整覆盖 0 到 {total_dur_sec:.1f} 秒，并拆分为约 {target_beats} 镜（平均 **4.5–6.2 秒/镜**，单镜硬上限 **≤8.5 秒**）！\n'
@@ -1047,7 +1462,9 @@ def direct_storyboard(
         '   - object_scene: 【按文案现场绘制专属物件与机制演示 — 杜绝固化 Demo 模板】\n'
         '     objects: [{label(<=10字短标签), anchor(本镜口播中按顺序逐字摘取的原文锚点), motion("rise"|"slide"|"swing"|"pulse"), '
         'layers:[[颜色名, 0至100边界内仅含M/L/H/V/Q/C/Z的闭合或线段路径], ...（2-12层）], '
-        'parts?:[{layers:[从1起图层序号], pivot:[x,y], track:[[0,0,0,0], [ms,dx,dy,角度], ...]}], track?:[[0,0,0,0], [ms,dx,dy,角度], ...](首帧必为[0,0,0,0], ms<=4000), link_to?:本镜另一物件序号(从1起)}]，'
+        'parts?:最多4组[{layers:[从1起不重复的整数图层序号], pivot:[0至100整数x,0至100整数y], track:[同下方局部动作规则]}], '
+        'track?:局部动作2至6帧[[0,0,0,0],[ms,dx,dy,角度],...]（全部必须为整数；首帧必为[0,0,0,0]；相邻间隔≥100ms、总长≤4000ms且本镜内结束；位移dx/dy∈[-15,15]、旋转角度∈[-35,35]、至少1帧非零；parts与track二选一互斥，不可同时填写）, '
+        'link_to?:本镜另一物件序号(从1起)}]，'
         '每镜 2–3 个物件；颜色名仅用 ink/teal/gold/coral/white/sky。'
         '超过 24 秒的完整文稿至少安排 1–2 镜 object_scene，直接把文稿里最具体的实物、场景或机制画出来，绝不套用与文案无关的固定图标！'
         '若 component_library / motion_library 含历史高分复用组件且语义契合，可直接复用其结构或动作轨迹。\n'
@@ -1099,11 +1516,14 @@ def direct_storyboard(
         validate_directed_timing(parsed.get('beats'), total_dur_sec, max_span=8.5 if is_pixel else 16.0)
 
         for pos, b in enumerate(parsed['beats'], 1):
-            if is_pixel and b.get('stage_skin') not in _VARIANT_SKIN_POOLS.get(variant, ()):
-                raise ValueError(f'第 {pos} 镜场景不属于所选像素风格，请用允许的场景')
-            if is_pixel and not all(isinstance(b.get(k), str) and b[k].strip()
-                                    for k in ('stage_skin', 'action', 'actor_mood')):
-                raise ValueError('像素分镜缺少场景、人物动作或表情，请重新编排')
+            if is_pixel:
+                if not all(isinstance(b.get(k), str) and b[k].strip()
+                           for k in ('stage_skin', 'action', 'actor_mood')):
+                    raise ValueError('像素分镜缺少场景、人物动作或表情，请重新编排')
+                allowed_skins = _VARIANT_SKIN_POOLS.get(variant, ())
+                if allowed_skins and b.get('stage_skin') not in allowed_skins:
+                    # Smoothly map cross-variant skin slips (e.g. quest's night_street on arcade) into this variant's pool
+                    b['stage_skin'] = allowed_skins[(pos - 1) % len(allowed_skins)]
             if not isinstance(b.get('keywords', []), list):
                 raise ValueError('分镜关键词必须是数组')
             matching = [c for c in caption_rows if c['end'] > b['start'] and c['start'] < b['end']]
@@ -1126,7 +1546,14 @@ def direct_storyboard(
             spoken = re.sub(r'\W', '', speech)
             quoted = re.sub(r'\W', '', b_txt)
             if not quoted or quoted not in spoken:
-                raise ValueError('分镜原句与该时间段口播无关，请重新编排')
+                # Allow 0.35s boundary tolerance if beat edge rounded slightly off a caption timestamp
+                wide_speech = ''.join(
+                    c['text'] for c in caption_rows
+                    if c['end'] > b['start'] - 0.35 and c['start'] < b['end'] + 0.35
+                )
+                wide_spoken = re.sub(r'\W', '', wide_speech)
+                if not quoted or quoted not in wide_spoken:
+                    raise ValueError('分镜原句与该时间段口播无关，请重新编排')
             if b_ly == 'bars':
                 bars = b.get('bars')
                 if not isinstance(bars, list) or not 2 <= len(bars) <= 4 or not all(
@@ -1685,6 +2112,111 @@ def validate_flat_creation(plan, body):
         raise ValueError('完整稿件至少一半时长需由object_scene绘制实物，不能整片换成流程图')
 
 
+def _direct_flat_storyboard_windowed(
+    app: Any,
+    *,
+    requester=None,
+    draft_id=None,
+    title: str,
+    body: str,
+    captions: list[list],
+    duration: float,
+    prompt: str = '',
+    owner_persona: dict[str, str] | None = None,
+    calibration_context: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Direct arbitrarily long (5–20+ min) Flat Vector videos in sentence-aligned windows."""
+    from scripts.flat_runtime import require_flat_plan
+
+    dur = max(2.0, float(duration))
+    windows = _split_caption_windows(captions, dur)
+    all_shots: list[dict[str, Any]] = []
+    all_actions: list[dict[str, Any]] = []
+    all_chapters: list[dict[str, Any]] = []
+    shared_brief: dict[str, str] = {}
+    shared_theme = ''
+    total_refs = 0
+    total_reused = 0
+    direction_rules: list[str] = []
+    base_plan: dict[str, Any] | None = None
+
+    for w_idx, (w_start, w_end, w_caps) in enumerate(windows, 1):
+        w_dur = round(w_end - w_start, 3)
+        w_body = ''.join(c[2] for c in w_caps)
+        seg_hint = (
+            f'【长片分段编排 第 {w_idx}/{len(windows)} 段（全片 {dur:.0f} 秒，本段 {w_dur:.0f} 秒）】'
+            + (
+                f'请沿用全片统一 theme="{shared_theme}" 与 brief={json.dumps(shared_brief, ensure_ascii=False)}，覆盖本段 0 到 {w_dur:.1f} 秒。'
+                if shared_brief else
+                f'请为全片确立 theme 与 brief 主线，并专注编排本段 0 到 {w_dur:.1f} 秒。'
+            )
+        )
+        w_prompt = f'{prompt.strip()}\n{seg_hint}'.strip() if prompt and prompt.strip() else seg_hint
+        sub = direct_flat_storyboard(
+            app,
+            requester=requester,
+            draft_id=draft_id,
+            title=title,
+            body=w_body,
+            captions=w_caps,
+            duration=w_dur,
+            prompt=w_prompt,
+            owner_persona=owner_persona,
+            calibration_context=calibration_context,
+            _skip_windowing=True,
+        )
+        if not sub:
+            return None
+        if base_plan is None:
+            base_plan = dict(sub)
+        if not shared_brief and isinstance(sub.get('brief'), dict) and sub['brief']:
+            shared_brief = dict(sub['brief'])
+        if not shared_theme and isinstance(sub.get('theme'), str) and sub['theme']:
+            shared_theme = sub['theme']
+        if not direction_rules and isinstance(sub.get('direction_rules'), list):
+            direction_rules = list(sub['direction_rules'])
+        lstats = sub.get('learning_stats') if isinstance(sub.get('learning_stats'), dict) else {}
+        total_refs = max(total_refs, int(lstats.get('references') or 0))
+        total_reused += int(lstats.get('reused') or 0)
+        for sh in sub.get('shots') or []:
+            ns = dict(sh)
+            ns['from'] = round(float(ns['from']) + w_start, 3)
+            ns['to'] = round(float(ns['to']) + w_start, 3)
+            all_shots.append(ns)
+        for act_ev in sub.get('actions') or []:
+            if isinstance(act_ev, dict):
+                na = dict(act_ev)
+                if isinstance(na.get('at'), (int, float)):
+                    na['at'] = round(float(na['at']) + w_start, 3)
+                all_actions.append(na)
+        for ch in sub.get('chapters') or []:
+            if isinstance(ch, dict) and ch.get('title'):
+                all_chapters.append({**ch, 'from': round(float(ch.get('from') or 0.0) + w_start, 3)})
+
+    if not base_plan or not all_shots:
+        return None
+    all_shots[0]['from'] = 0.0
+    for prev_s, cur_s in zip(all_shots, all_shots[1:]):
+        if abs(cur_s['from'] - prev_s['to']) <= 0.15:
+            cur_s['from'] = prev_s['to']
+    all_shots[-1]['to'] = round(dur, 3)
+    norm_subtitles = [[float(a), float(b), str(line)] for a, b, line, *_ in captions if float(b) > float(a) and str(line).strip()]
+    stitched = {
+        **base_plan,
+        'title': title,
+        'duration': round(dur, 3),
+        'theme': shared_theme or base_plan.get('theme') or 'warm_study',
+        'brief': shared_brief,
+        'shots': all_shots,
+        'actions': all_actions,
+        'chapters': all_chapters[:12],
+        'subtitles': norm_subtitles,
+        'direction_rules': direction_rules,
+        'learning_stats': {'references': total_refs, 'reused': total_reused},
+    }
+    return require_flat_plan(stitched, dur)
+
+
 def direct_flat_storyboard(
     app: Any,
     *,
@@ -1696,6 +2228,7 @@ def direct_flat_storyboard(
     prompt: str = '',
     owner_persona: dict[str, str] | None = None,
     calibration_context: dict[str, Any] | None = None,
+    _skip_windowing: bool = False,
 ) -> dict[str, Any] | None:
     """Use the system LLM director to plan a semantic Act-based Flat Vector (stagekit-texture) storyboard."""
     if not llm_director_ready(app):
@@ -1703,6 +2236,19 @@ def direct_flat_storyboard(
     from scripts.flat_runtime import sanitize_flat_plan
 
     dur = max(2.0, float(duration))
+    if not _skip_windowing and dur > 260.0 and len(captions) >= 6:
+        return _direct_flat_storyboard_windowed(
+            app,
+            requester=requester,
+            draft_id=draft_id,
+            title=title,
+            body=body,
+            captions=captions,
+            duration=dur,
+            prompt=prompt,
+            owner_persona=owner_persona,
+            calibration_context=calibration_context,
+        )
     target_acts = max(3, int(round(dur / 8.5)))
     if dur <= 12.0:
         target_acts = max(1, min(3, int(round(dur / 4.0))))
@@ -2244,18 +2790,19 @@ def parse_feedback_timestamps(feedback: str, duration: float = 0.0, *, extra_tim
         if secs < 60:
             raw.append(float(mins * 60 + secs))
     cleaned = _TIMECODE_COLON_RE.sub(' ', cleaned)
+    max_sec_cap = max(3600, int(math.ceil(float(duration or 0.0))))
     for m in _TIMECODE_MIN_SEC_RE.finditer(cleaned):
         mins = int(m.group(1))
         secs = int(m.group(2)) if m.group(2) else 0
-        if mins <= 20 and secs < 60:
+        if mins <= max(60, max_sec_cap // 60) and secs < 60:
             raw.append(float(mins * 60 + secs))
     cleaned = _TIMECODE_MIN_SEC_RE.sub(' ', cleaned)
     for m in _TIMECODE_SEC_RE.finditer(cleaned):
         sec_val = int(m.group(1))
-        if 0 <= sec_val <= 900:
+        if 0 <= sec_val <= max_sec_cap:
             raw.append(float(sec_val))
 
-    upper = max(0.5, float(duration) - 0.25) if duration and duration > 0.5 else 900.0
+    upper = max(0.5, float(duration) - 0.25) if duration and duration > 0.5 else float(max_sec_cap)
     deduped: list[float] = []
     for t in sorted(raw):
         clamped = round(max(0.25, min(upper, float(t))), 2)

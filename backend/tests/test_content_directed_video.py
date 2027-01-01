@@ -507,3 +507,276 @@ def test_storyboard_prompts_include_brief_in_final_schema_and_accept_top_level_f
         )
         assert res["brief"]["thread"] == "三步核对清单"
     assert all('{"brief":{"question":' in p for p in seen_prompts)
+
+
+def test_pixel_object_scene_normalizes_fall_track_parts_and_prompt_rules(monkeypatch):
+    """Regression for 《爸妈摔一跤，哪张保单能赔》 failing on track bounds/floats/parts+track overlap."""
+    from scripts.flat_runtime import check_motion_track
+
+    monkeypatch.setattr(director, "llm_director_ready", lambda _: True)
+    caps = [
+        [0.0, 6.0, "爸妈在家摔一跤住院了，到底哪张保单能赔？"],
+        [6.0, 13.0, "先看意外险报不报门诊急诊，再核对百万医疗险免赔额。"],
+        [13.0, 20.0, "两张保单责任分开算，理赔材料提前留好。"],
+    ]
+    body = "".join(c[2] for c in caps)
+    seen_prompts = []
+
+    def respond(*_, system_prompt, user_payload, **kw):
+        seen_prompts.append(system_prompt)
+        if "仅修复以下错误图层" in system_prompt:
+            probs = json.loads(user_payload)
+            return json.dumps({p["id"]: ["gold", "M20 20 L80 20 L80 80 L20 80 Z"] for p in probs}, ensure_ascii=False)
+        return json.dumps({
+            "brief": {
+                "question": "爸妈摔倒后哪张保单能理赔",
+                "point": "意外险保门急诊，百万医疗险覆盖大额住院",
+                "thread": "摔倒理赔核对两张保单",
+            },
+            "chapters": [{"title": "摔倒赔哪张", "start": 0.0}],
+            "beats": [
+                {
+                    "start": 0.0, "end": 6.0, "layout": "hero",
+                    "stage_skin": "night_street",  # cross-variant slip on arcade -> auto-mapped into arcade pool
+                    "action": "wave", "actor_mood": "wave",
+                    "headline": "爸妈摔一跤赔哪张", "subline": "先分清两张保单",
+                    "keywords": ["摔一跤", "保单"], "cue": "摔一跤",
+                    "text": caps[0][2],
+                },
+                {
+                    "start": 6.0, "end": 13.0, "layout": "object_scene",
+                    "stage_skin": "desk", "action": "present_object", "actor_mood": "point",
+                    "headline": "意外险与医疗险分工", "subline": "门诊看意外住院看医疗",
+                    "keywords": ["意外险", "百万医疗险"], "cue": "意外险",
+                    "text": caps[1][2],
+                    "objects": [
+                        {
+                            "label": "老人摔倒意外险保单",  # 9 chars
+                            "anchor": "意外险",
+                            "motion": "Swing ",
+                            "layers": [
+                                ["ink", "M20 20 L80 20 L80 80 L20 80 Z"],
+                                ["gold", "M20 20 L999 20 Z"],  # triggers _repair_layers
+                            ],
+                            # Float values, missing [0,0,0,0], >15 dx/dy, >35° rotation, >6 frames, <100ms step
+                            "track": [
+                                [50.0, 22.4, -19.8, 65.0],
+                                [90, 25, -20, 72],
+                                [300, 18, -10, 45],
+                                [600, 10, -5, 25],
+                                [900, 5, -2, 12],
+                                [1200, 2, 0, 5],
+                                [1500, 0, 0, 0],
+                            ],
+                        },
+                        {
+                            "label": "百万医疗险免赔额超长标签",  # >10 chars -> cleanly trimmed
+                            "anchor": "百万医疗险",
+                            "motion": "rise",
+                            "layers": [
+                                ["teal", "M15 25 L85 25 L85 85 L15 85 Z"],
+                                ["white", "M25 40 L75 40 Z"],
+                            ],
+                            # Both parts (with extra "name" key & float pivot) and redundant track present
+                            "parts": [
+                                {
+                                    "name": "lid",
+                                    "layers": [2.0],
+                                    "pivot": [50.0, 40.4],
+                                    "track": [[0, 0, 0, 0], [800.0, 0, -24.0, -50.0]],
+                                }
+                            ],
+                            "track": [[0, 0, 0, 0], [700, 5, 5, 10]],
+                            "link_to": 2,  # invalid self-link -> cleanly dropped
+                        },
+                    ],
+                },
+                {
+                    "start": 13.0, "end": 20.0, "layout": "summary",
+                    "stage_skin": "city", "action": "seal_policy", "actor_mood": "nod",
+                    "headline": "留好材料分开理赔", "subline": "两张保单互补",
+                    "keywords": ["理赔材料"], "cue": "理赔材料",
+                    "takeaways": ["急诊先看意外险", "大额住院看医疗险"],
+                    "text": caps[2][2],
+                },
+            ],
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(director, "_call_director_llm", respond)
+    res = director.direct_storyboard(
+        object(), title="爸妈摔一跤，哪张保单能赔", body=body, captions=caps,
+        scheme="pixel", variant="arcade", audio_duration=20.0,
+    )
+    # Prompt now explicitly carries full track & mutual-exclusion bounds
+    assert "[-15,15]" in seen_prompts[0] and "[-35,35]" in seen_prompts[0] and "互斥" in seen_prompts[0]
+    assert res["beats"][0]["stage_skin"] != "night_street"
+    obj_beat = next(b for b in res["beats"] if b["layout"] == "object_scene")
+    o1, o2 = obj_beat["objects"]
+    assert check_motion_track(o1["track"]) == o1["track"]
+    assert o1["track"][0] == [0, 0, 0, 0]
+    assert len(o1["track"]) <= 6
+    assert "parts" in o2 and "track" not in o2
+    assert check_motion_track(o2["parts"][0]["track"]) == o2["parts"][0]["track"]
+    assert len(o2["label"]) <= 10
+    assert "link_to" not in o2
+
+    # Malicious non-numeric track values MUST still be rejected by strict validation
+    bad_track = [[0, 0, 0, 0], [500, "js", 0, 0]]
+    assert director._normalize_motion_track_safe(bad_track) is bad_track
+
+
+def test_repair_layers_does_not_burn_full_plan_retry_budget(monkeypatch):
+    """When _repair_layers fixes an SVG path on attempt 0 and another check fails, attempt 1 MUST still run."""
+    calls = []
+    bad_obj = {"label": "保单", "layers": [["ink", "M10 10 L90 10 Z"], ["gold", "M0 0 L999 0 Z"]]}
+    good_obj = {"label": "清单", "layers": [["teal", "M10 10 L90 10 Z"], ["white", "M20 20 L80 20 Z"]]}
+
+    def mock_llm(_, *, system_prompt, user_payload='', **kw):
+        calls.append(system_prompt[:30])
+        if "仅修复以下错误图层" in system_prompt:
+            probs = json.loads(user_payload)
+            return json.dumps({p["id"]: ["gold", "M10 20 L80 20 Z"] for p in probs}, ensure_ascii=False)
+        if len(calls) == 1:
+            return json.dumps({"acts": [{"stage": "object_scene", "props": {"items": [bad_obj, good_obj]}}], "flag": "bad"})
+        return json.dumps({"acts": [{"stage": "object_scene", "props": {"items": [good_obj, good_obj]}}], "flag": "ok"})
+
+    def validate(parsed, attempt=0):
+        if parsed.get("flag") != "ok":
+            raise ValueError("需要补全其他字段")
+        return parsed
+
+    monkeypatch.setattr(director, "_call_director_llm", mock_llm)
+    out = director._request_validated_plan(None, validate=validate, system_prompt="sys", repair_layers=True)
+    assert out["flag"] == "ok"
+    assert len(calls) == 3  # attempt 0 plan + targeted layer repair + real attempt 1 retry
+
+
+def test_flat_normalizes_colliding_positions_and_fits_long_top_level_track(monkeypatch):
+    monkeypatch.setattr(director, "llm_director_ready", lambda _: True)
+    caps = [[0.0, 4.0, "先看医疗险额度，"], [4.0, 6.0, "再看免赔额比例。"]]
+    raw = {
+        "brief": {"question": "怎么看免赔额", "point": "看额度和比例", "thread": "医疗险保单"},
+        "acts": [{
+            "from": 0.0, "to": 6.0, "stage": "object_scene",
+            "props": {
+                "title": "看清免赔额",
+                "items": [
+                    {
+                        "label": "医疗保单", "anchor": "医疗险", "motion": "rise",
+                        "position": [500.0, 520.0, 280.0],
+                        "layers": [["ink", "M15 15 L85 15 L85 85 L15 85 Z"], ["gold", "M25 35 L75 35 Z"]],
+                        "track": [[0, 0, 0, 0], [3800, 10, -8, 20]],
+                    },
+                    {
+                        "label": "免赔比例", "anchor": "免赔额", "motion": "pulse",
+                        "kind": "meter", "total": 5.0, "filled": 3.0,
+                        "position": [515.0, 520.0, 280.0],  # overlaps item 1 horizontally -> auto-spread
+                    },
+                ],
+            },
+        }],
+    }
+    monkeypatch.setattr(director, "_call_director_llm", lambda *a, **k: json.dumps(raw, ensure_ascii=False))
+    plan = director.direct_flat_storyboard(
+        object(), title="医疗险免赔额", body="先看医疗险额度，再看免赔额比例。", captions=caps, duration=6.0,
+    )
+    items = plan["shots"][0]["props"]["items"]
+    assert abs(items[1]["position"][0] - items[0]["position"][0]) >= (items[0]["position"][2] + items[1]["position"][2]) / 2 + 24
+    assert items[0]["track"][-1][0] <= 6000
+
+
+def test_long_12_minute_video_auto_windows_for_pixel_and_flat(monkeypatch):
+    """Videos of arbitrary length (e.g. 12 min = 720s) auto-window cleanly without 56-beat wall or truncation."""
+    monkeypatch.setattr(director, "llm_director_ready", lambda _: True)
+    # 144 captions x 5s = 720s (12 minutes)
+    caps = [[float(i * 5), float((i + 1) * 5), f"第{i + 1}段讲解保单核心要点。"] for i in range(144)]
+    body = "".join(c[2] for c in caps)
+
+    # 1) Pixel 12-min windowed direction
+    pixel_windows = []
+
+    def respond_pixel(*_, user_payload, **kw):
+        req = json.loads(user_payload)
+        pixel_windows.append(round(float(req["total_duration"]), 1))
+        w_caps = req["captions"]
+        beats = []
+        for idx, c in enumerate(w_caps):
+            if idx == 1:
+                beats.append({
+                    "start": c["start"], "end": c["end"], "layout": "object_scene",
+                    "stage_skin": "desk", "action": "present_object", "actor_mood": "point",
+                    "headline": f"核心拆解{idx}", "subline": "按原句绘制",
+                    "keywords": ["保单"], "cue": "保单", "text": c["text"],
+                    "objects": [
+                        {"label": "保单要点", "anchor": "讲解", "motion": "rise",
+                         "layers": [["ink", "M20 20 L80 20 L80 80 L20 80 Z"], ["gold", "M30 40 L70 40 Z"]]},
+                        {"label": "核心条款", "anchor": "要点", "motion": "pulse",
+                         "layers": [["teal", "M25 25 L75 25 L75 75 L25 75 Z"], ["white", "M35 45 L65 45 Z"]]},
+                    ],
+                })
+            else:
+                beats.append({
+                    "start": c["start"], "end": c["end"], "layout": "hero" if idx == 0 else "chalk",
+                    "stage_skin": "hongguo_night" if idx % 2 == 0 else "interior",
+                    "action": "flip_card", "actor_mood": "nod",
+                    "headline": f"第{idx + 1}段要点", "subline": "条理清晰",
+                    "flow": ["保单", "核心", "要点"],
+                    "keywords": ["保单"], "cue": "保单", "text": c["text"],
+                })
+        return json.dumps({
+            "brief": {"question": "12分钟深度拆解", "point": "逐段核对保单条款", "thread": "一份保单清单"},
+            "chapters": [{"title": "条款拆解", "start": 0.0}],
+            "beats": beats,
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(director, "_call_director_llm", respond_pixel)
+    pixel_plan = director.direct_storyboard(
+        object(), title="12分钟保单深度拆解", body=body, captions=caps,
+        scheme="pixel", variant="arcade", audio_duration=720.0,
+    )
+    assert len(pixel_windows) == 4  # 720s split cleanly into 4 x 180s windows
+    assert pixel_plan["beats"][0]["start"] == 0.0
+    assert abs(pixel_plan["beats"][-1]["end"] - 720.0) <= 0.1
+    assert len(pixel_plan["beats"]) == 144  # far above old 56-beat cap!
+    assert sum(1 for b in pixel_plan["beats"] if b["layout"] == "object_scene") == 4
+
+    # 2) Flat 12-min windowed direction
+    flat_windows = []
+
+    def respond_flat(*_, user_payload, **kw):
+        req = json.loads(user_payload)
+        flat_windows.append(round(float(req["total_duration"]), 1))
+        tl = req["timeline"]
+        acts = []
+        for idx in range(0, len(tl), 2):
+            chunk = tl[idx:idx + 2]
+            acts.append({
+                "from": chunk[0]["from"], "to": chunk[-1]["to"], "stage": "object_scene",
+                "props": {
+                    "title": "条款核对",
+                    "items": [
+                        {"label": "保单条款", "anchor": "讲解", "motion": "rise",
+                         "layers": [["ink", "M20 20 L80 20 L80 80 L20 80 Z"], ["gold", "M30 40 L70 40 Z"]]},
+                        {"label": "核心要点", "anchor": "要点", "motion": "pulse",
+                         "layers": [["teal", "M25 25 L75 25 L75 75 L25 75 Z"], ["white", "M35 45 L65 45 Z"]]},
+                    ],
+                },
+            })
+        return json.dumps({
+            "brief": {"question": "12分钟平涂拆解", "point": "逐段核对条款", "thread": "保单清单"},
+            "theme": "warm_study",
+            "chapters": [{"from": 0.0, "title": "条款核对"}],
+            "acts": acts,
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(director, "_call_director_llm", respond_flat)
+    flat_plan = director.direct_flat_storyboard(
+        object(), title="12分钟平涂深度拆解", body=body, captions=caps, duration=720.0,
+    )
+    assert len(flat_windows) == 4
+    assert flat_plan["shots"][0]["from"] == 0.0
+    assert abs(flat_plan["shots"][-1]["to"] - 720.0) <= 0.1
+    assert flat_plan["duration"] == 720.0
+
+    # 3) Feedback timestamp parser supports >15-minute timestamps without 900s cap
+    assert 1095.0 in director.parse_feedback_timestamps("18:15 处把字体放大", duration=1200.0)

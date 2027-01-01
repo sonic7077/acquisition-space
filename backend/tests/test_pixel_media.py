@@ -491,8 +491,24 @@ def test_long_spoken_short_video_body_up_to_3000_chars_is_accepted(env, monkeypa
     assert queued.is_success, queued.text
     assert queued.json()['status'] == 'queued'
 
-    # Above 3000 chars still fails cleanly with the updated 3000-char error message
-    too_long = '测' * 3005
+    # Long 10–15 minute spoken scripts (e.g. 5000 chars) are also accepted seamlessly up to MAX_SHORT_VIDEO_BODY_CHARS (12000)
+    fifteen_min_body = ('先算住院缺口，再看家庭保单配置逻辑与报销免赔额。' * 200).strip()
+    assert 4500 < len(fifteen_min_body) < pixel_media.MAX_SHORT_VIDEO_BODY_CHARS
+    with app.state.Session.begin() as db:
+        row = db.get(Record, draft['id'])
+        row.payload = {**row.payload, 'body': fifteen_min_body}
+        job_row = db.get(Record, queued.json()['id'])
+        job_row.payload = {**job_row.payload, 'status': 'failed'}
+    queued_long = client.post('/api/assets/pixel', data={
+        'draft_id': draft['id'],
+        'version': str(draft['version']),
+        'voice': 'male',
+        'replace_job_id': queued.json()['id'],
+    })
+    assert queued_long.is_success, queued_long.text
+
+    # Above 12000 chars still fails cleanly with the updated char-limit error message
+    too_long = '测' * (pixel_media.MAX_SHORT_VIDEO_BODY_CHARS + 5)
     with app.state.Session.begin() as db:
         row = db.get(Record, draft['id'])
         row.payload = {**row.payload, 'body': too_long}
@@ -500,10 +516,10 @@ def test_long_spoken_short_video_body_up_to_3000_chars_is_accepted(env, monkeypa
         'draft_id': draft['id'],
         'version': str(draft['version']),
         'voice': 'male',
-        'replace_job_id': queued.json()['id'],
+        'replace_job_id': queued_long.json()['id'],
     })
     assert rejected.status_code == 422
-    assert '3000' in rejected.text
+    assert str(pixel_media.MAX_SHORT_VIDEO_BODY_CHARS) in rejected.text
 
 
 def test_narration_synthesis_and_inspect_have_no_5min_or_10min_duration_cap(tmp_path, monkeypatch):

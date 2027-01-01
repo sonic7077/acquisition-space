@@ -1324,19 +1324,16 @@ def _sync_process(
 
         if "track" in item:
             check_motion_track(item["track"])
-            if item["track"][-1][0] > remaining:
-                if not fallback_pacing:
-                    raise ValueError("局部动作超出本幕剩余时间，请缩短动作")
-                fitted_tr = _fit_track_to_remaining(
-                    item["track"],
-                    remaining,
-                    allow_compact=True,
-                    too_short_error="局部动作超出本幕剩余时间，请缩短动作",
-                )
-                if fitted_tr:
-                    item = {**item, "track": fitted_tr}
-                else:
-                    item = {k: v for k, v in item.items() if k != "track"}
+            fitted_tr = _fit_track_to_remaining(
+                item["track"],
+                remaining,
+                allow_compact=fallback_pacing,
+                too_short_error="局部动作超出本幕剩余时间，请缩短动作",
+            )
+            if fitted_tr:
+                item = {**item, "track": fitted_tr}
+            else:
+                item = {k: v for k, v in item.items() if k != "track"}
         if item.get("parts"):
             parts = []
             for number, part in enumerate(item["parts"], 1):

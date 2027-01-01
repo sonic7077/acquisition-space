@@ -78,7 +78,7 @@ from scripts.video_schemes import (
 
 ROOT = Path(__file__).resolve().parents[2]
 KIND = 'pixel_media_jobs'
-MAX_SHORT_VIDEO_BODY_CHARS = 3000
+MAX_SHORT_VIDEO_BODY_CHARS = 12000
 SHORT_SKILLS = {'original-video-writer', 'viral-rewrite-writer'}
 RUNNING = {'calibrating', 'narrating', 'presenting', 'rendering', 'covering'}
 VOICE_DIR = Path.home() / '.local/share/acquisition-space/pixel-tts'
