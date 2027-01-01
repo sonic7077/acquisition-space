@@ -387,7 +387,7 @@ export default function DefaultWriters(c: Ctx) {
                   <input
                     aria-label="发言人标识"
                     maxLength={80}
-                    placeholder="单人口播可留空，多人录音可填如：张总 / 说话人1"
+                    placeholder="单人口播可留空，多人录音可填如：某某 / 说话人1"
                     disabled={oralParsing}
                     value={oralSpeaker}
                     onChange={e => setOralSpeaker(e.target.value)}

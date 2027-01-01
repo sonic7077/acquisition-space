@@ -3932,7 +3932,7 @@ export default function CrmCustomers(
             <div className="crm-entry-grid-2">
               <Field label="客户名">
                 <input
-                  placeholder="如：张女士"
+                  placeholder="如：某某"
                   value={custModal.data.name || ""}
                   onChange={(e) => {
                     setCustDupConflict(null);

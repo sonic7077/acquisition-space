@@ -18,7 +18,7 @@ const TOUR_STEPS: TourStep[] = [
     page: 'writers',
     selector: '[data-tour="boss-name-input"]',
     title: '填写老板名称',
-    body: '欢迎首次进入获客空间！先在这里输入你的老板名称（如「张总」「小林」），后续生成的《老板说明书》与视频左上角名片都会使用这个名称。',
+    body: '欢迎首次进入获客空间！先在这里输入你的老板名称（如「某某」），后续生成的《老板说明书》与视频左上角名片都会使用这个名称。',
     hint: '可直接在此框内填写后再点「下一步」，或先点「下一步」快速浏览全流程。',
     preferredPlacement: 'bottom',
   },

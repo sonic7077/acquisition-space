@@ -761,7 +761,7 @@ export default function PersonalSettingsPage(c: Ctx) {
                         maxLength={80}
                         autoComplete="off"
                         defaultValue={pCfg.voice_name || ""}
-                        placeholder={`例如：${c.me.name}口播声音`}
+                        placeholder="例如：某某口播声音"
                       />
                     </Field>
                     <label className="check-row">
@@ -973,7 +973,7 @@ export default function PersonalSettingsPage(c: Ctx) {
                         value={voiceName}
                         maxLength={80}
                         disabled={voiceCloning || !voiceState.service_ready}
-                        placeholder={`例如：${c.me.name}口播声音`}
+                        placeholder="例如：某某口播声音"
                         onChange={(e) => setVoiceName(e.target.value)}
                       />
                     </Field>

@@ -1507,7 +1507,7 @@ export default function CrmWechatSync(c: Ctx & { onOpenDeploy?: () => void }) {
                   </strong>
                   <div className="crm-form-row-3">
                     <input
-                      placeholder="客户微信名称（必填，如：张敏）"
+                      placeholder="客户微信名称（必填，如：某某）"
                       value={pasteName}
                       onChange={(e) => setPasteName(e.target.value)}
                     />

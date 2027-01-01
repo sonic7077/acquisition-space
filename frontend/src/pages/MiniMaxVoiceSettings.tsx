@@ -267,7 +267,7 @@ export default function MiniMaxVoiceSettings({
             <input
               value={voiceName}
               maxLength={80}
-              placeholder="例如：张总口播声音"
+              placeholder="例如：某某口播声音"
               disabled={cloning}
               onChange={event => setVoiceName(event.target.value)}
             />
