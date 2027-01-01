@@ -504,3 +504,37 @@ def test_long_spoken_short_video_body_up_to_3000_chars_is_accepted(env, monkeypa
     })
     assert rejected.status_code == 422
     assert '3000' in rejected.text
+
+
+def test_narration_synthesis_and_inspect_have_no_5min_or_10min_duration_cap(tmp_path, monkeypatch):
+    from backend.app import pixel_media
+    from backend.app.integrations import minimax_tts
+    from scripts import pixel_narration
+
+    # 1. MiniMax TTS > 5 minutes (360s) must succeed without raising "配音成品超出 5 分钟"
+    mm_dir = tmp_path / 'mm'
+    mm_dir.mkdir()
+    client = minimax_tts.MiniMaxTTSClient('sk-test', 'https://api.minimaxi.com/v1')
+    # 2 chunks × 180s @ 24kHz = 360s (> 300s)
+    pcm_180s = (b'\x10\x00\xf0\xff') * (minimax_tts.SAMPLE_RATE * 90)
+    monkeypatch.setattr(client, 'synthesize_audio_bytes', lambda *_a, **_kw: b'fake-mp3')
+    monkeypatch.setattr(minimax_tts, '_decode_audio_to_pcm', lambda *_a, **_kw: pcm_180s)
+    dur = client.synthesize_narration(mm_dir, '第一段长文内容。' * 15 + '第二段长文内容。' * 15, 'voice_1', speed=1.0)
+    assert dur > 300.0
+    assert (mm_dir / 'narration.wav').is_file()
+
+    # 2. Local write_narration > 5 minutes (320s) must also succeed
+    local_dir = tmp_path / 'local'
+    local_dir.mkdir()
+    pcm_160s = (b'\x20\x00\xe0\xff') * (8000 * 80)
+    pixel_narration.write_narration(local_dir, ['第一句', '第二句'], 8000, lambda _s: pcm_160s, speed=1.0)
+    assert (local_dir / 'narration.wav').is_file()
+
+    # 3. _inspect_narration > 10 minutes (660s) must succeed without artificial 600s cap
+    long_wav = tmp_path / 'long_11min.wav'
+    with wave.open(str(long_wav), 'wb') as wf:
+        wf.setparams((1, 2, 1000, 0, 'NONE', 'not compressed'))
+        wf.writeframes((b'\x10\x00\xf0\xff') * (1000 * 330))  # 660 seconds at 1000 Hz
+    inspected_dur, digest = pixel_media._inspect_narration(long_wav)
+    assert inspected_dur == pytest.approx(660.0, abs=0.1)
+    assert len(digest) == 64

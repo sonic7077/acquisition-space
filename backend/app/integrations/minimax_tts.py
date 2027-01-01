@@ -19,7 +19,7 @@ import httpx
 
 from .common import IntegrationError
 from .transcript import ffmpeg_executable
-from scripts.pixel_narration import MAX_AUDIO_SECONDS, split_narration
+from scripts.pixel_narration import split_narration
 from scripts.video_schemes import NARRATION_SPEED
 
 
@@ -459,8 +459,6 @@ class MiniMaxTTSClient:
                         cursor += pause
                     chunk_samples = len(pcm) // 2
                     end = cursor + chunk_samples
-                    if end > SAMPLE_RATE * MAX_AUDIO_SECONDS:
-                        raise IntegrationError('配音成品超出 5 分钟，请缩短正文')
                     output.writeframes(pcm)
                     if len(group) == 1:
                         captions.append([round(cursor / SAMPLE_RATE, 4), round(end / SAMPLE_RATE, 4), group[0]])

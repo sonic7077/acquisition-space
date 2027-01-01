@@ -82,10 +82,10 @@ SHORT_SKILLS = {'original-video-writer', 'viral-rewrite-writer'}
 RUNNING = {'calibrating', 'narrating', 'presenting', 'rendering', 'covering'}
 VOICE_DIR = Path.home() / '.local/share/acquisition-space/pixel-tts'
 REFERENCE_LIMIT = 10 * 1024 * 1024
-CUSTOM_AUDIO_LIMIT = 50 * 1024 * 1024
+CUSTOM_AUDIO_LIMIT = 200 * 1024 * 1024
 CUSTOM_SRT_LIMIT = 2 * 1024 * 1024
 CUSTOM_AUDIO_EXTS = {'.mp3', '.wav', '.m4a', '.aac', '.flac'}
-MEDIA_LIMIT = 100 * 1024 * 1024
+MEDIA_LIMIT = 500 * 1024 * 1024
 OUTPUTS = {
     'video': ('video.mp4', 'video/mp4'),
     'portrait': ('cover-portrait.png', 'image/png'),
@@ -1449,7 +1449,7 @@ def register(app, get_db, current, audit):
                 raise HTTPException(422, '自录配音支持 MP3、WAV、M4A、AAC、FLAC 格式')
             custom_audio_bytes = custom_audio.file.read(CUSTOM_AUDIO_LIMIT + 1)
             if not 0 < len(custom_audio_bytes) <= CUSTOM_AUDIO_LIMIT:
-                raise HTTPException(422, '自录配音文件须大于 0 且不超过 50 MB')
+                raise HTTPException(422, '自录配音文件须大于 0 且不超过 200 MB')
             payload['custom_audio_file'] = 'custom-audio' + ca_ext
             payload['custom_audio_name'] = Path(custom_audio.filename or ('custom-audio' + ca_ext)).name[:80]
             if custom_srt is not None and (custom_srt.filename or ''):
@@ -3011,7 +3011,7 @@ def _inspect_narration(path):
         with wave.open(str(path), 'rb') as wf:
             rate, frames = wf.getframerate(), wf.getnframes()
             stride = wf.getsampwidth() * wf.getnchannels()
-            if not rate or not 0 < frames <= 600 * rate:
+            if not rate or frames <= 0:
                 raise RenderError('配音时长无效，请检查音频文件')
             first_frame, varying = None, False
             remaining = frames
@@ -3645,25 +3645,36 @@ def generate(work, payload, stage, *, minimax_config=None, chanjing_audio_creds=
             return
 
     def _run_server_renderer():
+        narration_sec = 0.0
+        try:
+            with wave.open(str(work / 'narration.wav'), 'rb') as wf:
+                if wf.getframerate() > 0:
+                    narration_sec = wf.getnframes() / float(wf.getframerate())
+        except (OSError, EOFError, wave.Error):
+            narration_sec = 0.0
         if payload.get('scheme') == 'lanshu':
             stage('rendering', 45)
             run_command([sys.executable, str(ROOT / 'scripts/lanshu_video.py'), '--manifest', str(manifest)],
-                        work, LANSHU_RENDER_TIMEOUT, '蓝书完整渲染失败，请联系管理员检查 HyperFrames 运行环境',
+                        work, max(LANSHU_RENDER_TIMEOUT, int(narration_sec * 12) + 300),
+                        '蓝书完整渲染失败，请联系管理员检查 HyperFrames 运行环境',
                         progress=lambda percent: stage('rendering', percent))
         elif payload.get('scheme') == 'markmap':
             stage('rendering', 45)
             run_command([sys.executable, str(ROOT / 'scripts/markmap_video.py'), '--manifest', str(manifest)],
-                        work, MARKMAP_RENDER_TIMEOUT, '思维导图视频渲染失败，请联系管理员检查 Markmap 运行环境',
+                        work, max(MARKMAP_RENDER_TIMEOUT, int(narration_sec * 12) + 300),
+                        '思维导图视频渲染失败，请联系管理员检查 Markmap 运行环境',
                         progress=lambda percent: stage('rendering', percent))
         elif payload.get('scheme') == 'flat':
             stage('rendering', 45)
             run_command([sys.executable, str(ROOT / 'scripts/flat_video.py'), '--manifest', str(manifest)],
-                        work, FLAT_RENDER_TIMEOUT, '平涂矢量视频渲染失败，请联系管理员检查平涂渲染环境',
+                        work, max(FLAT_RENDER_TIMEOUT, int(narration_sec * 15) + 300),
+                        '平涂矢量视频渲染失败，请联系管理员检查平涂渲染环境',
                         progress=lambda percent: stage('rendering', percent))
         else:
             stage('rendering', 45)
             run_command([render_python(), str(ROOT / 'scripts/pixel_video.py'), '--manifest', str(manifest),
-                         '--skill-dir', str(skill_dir())], work, 1800, '视频渲染失败，请联系管理员',
+                         '--skill-dir', str(skill_dir())], work, max(1800, int(narration_sec * 10) + 300),
+                        '视频渲染失败，请联系管理员',
                         progress=lambda percent: stage('rendering', percent))
 
     if payload.get('prefer_client_lane') and app is not None:

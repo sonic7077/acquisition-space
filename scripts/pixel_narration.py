@@ -28,8 +28,8 @@ def default_kokoro_python():
         return Path(configured).expanduser().resolve() / "bin/python"
     return DEFAULT_KOKORO_PYTHON
 MAX_JOB_BYTES = 64 * 1024
-MAX_SCRIPT_CHARS = 2500
-MAX_AUDIO_SECONDS = 300
+MAX_SCRIPT_CHARS = 3000
+MAX_AUDIO_SECONDS = None  # 不再硬性限制配音时长
 MAX_REFERENCE_BYTES = 10 * 1024 * 1024
 QWEN_SAMPLE_RATE = 24000
 SUBTITLE_LENGTH = 48
@@ -147,8 +147,6 @@ def write_narration(output, sentences, sample_rate, synthesize, *, speed=NARRATI
                 audio.writeframes(b"\0\0" * pause)
                 cursor += pause
             end = cursor + len(pcm) // 2
-            if end > sample_rate * MAX_AUDIO_SECONDS:
-                raise ValueError("配音成品超出 5 分钟，请缩短正文")
             audio.writeframes(pcm)
             captions.append([round(cursor / sample_rate, 4), round(end / sample_rate, 4), sentence])
             cursor = end
