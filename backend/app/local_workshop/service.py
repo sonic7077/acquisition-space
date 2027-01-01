@@ -634,8 +634,9 @@ def _resolve_media_input(
             }
         ]
 
-    if ref.startswith("pixel_media:"):
-        parts = ref.split(":")
+    if ref.startswith("pixel_media:") or ref.startswith("pixel_media__"):
+        sep = ":" if ref.startswith("pixel_media:") else "__"
+        parts = ref.split(sep, 2)
         if len(parts) != 3:
             raise HTTPException(422, "pixel_media 引用格式无效")
         _, pm_id, kind = parts
@@ -648,9 +649,11 @@ def _resolve_media_input(
             raise HTTPException(404, "所选历史生成媒体文件未就绪")
         fpath = Path(data_dir) / "pixel_media" / pm_id / str(fname)
         if not fpath.is_file():
+            fpath = Path(data_dir) / "pixel-media" / pm_id / str(fname)
+        if not fpath.is_file():
             raise HTTPException(404, "所选历史生成媒体文件已丢失")
         mod = "video" if kind == "video" else "image"
-        virtual_id = f"pixel_media:{pm_id}:{kind}"
+        virtual_id = f"pixel_media__{pm_id}__{kind}"
         token = f"$ASSET:{virtual_id}"
         sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
         return token, mod, [
@@ -1091,6 +1094,18 @@ def sync_workshop_job(db, job_row: Record) -> dict[str, Any]:
         return p
     cmd = db.scalar(select(AgentCommand).where(AgentCommand.action_id == action_id))
     if not cmd:
+        # Auto-close stale jobs whose AgentCommand was purged or missing after > 30 min
+        stale_age = _iso_age_seconds(p.get("updated_at") or job_row.updated_at or job_row.created_at)
+        if stale_age is not None and stale_age > 1800:
+            p["status"] = "expired"
+            p["stage"] = "failed"
+            p["error_message"] = "任务超时无响应（执行指令已过期），已自动收口"
+            p["detail"] = p["error_message"]
+            p["finished_at"] = now()
+            job_row.payload = p
+            flag_modified(job_row, "payload")
+            job_row.updated_at = now()
+            db.commit()
         return p
 
     changed = False
@@ -1119,12 +1134,26 @@ def sync_workshop_job(db, job_row: Record) -> dict[str, Any]:
                 changed = True
 
     if cmd.status == "leased":
-        if p.get("status") == "queued":
-            p["status"] = "running"
+        last_hb_ts = (
+            (cmd.progress_json or {}).get("updated_at")
+            if isinstance(cmd.progress_json, dict)
+            else None
+        ) or cmd.updated_at or job_row.updated_at
+        stale_age = _iso_age_seconds(last_hb_ts)
+        if stale_age is not None and stale_age > 1800:
+            p["status"] = "expired"
+            p["stage"] = "failed"
+            p["error_message"] = "本机执行超过 30 分钟无进度心跳，已自动超时收口"
+            p["detail"] = p["error_message"]
+            p["finished_at"] = now()
             changed = True
-        if not p.get("started_at"):
-            p["started_at"] = cmd.updated_at or now()
-            changed = True
+        else:
+            if p.get("status") == "queued":
+                p["status"] = "running"
+                changed = True
+            if not p.get("started_at"):
+                p["started_at"] = cmd.updated_at or now()
+                changed = True
     elif cmd.status in ("succeeded", "failed", "unknown", "expired"):
         res = cmd.result_json if isinstance(cmd.result_json, dict) else {}
         if cmd.status == "succeeded" and res.get("ok"):
@@ -1973,25 +2002,32 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
 
         raw_pm_status = str(pp.get("status") or "").lower()
         cmd_status = str(cmd_obj.status or "").lower() if cmd_obj is not None else ""
-        if raw_pm_status in ("completed", "succeeded"):
+        if raw_pm_status in ("completed", "succeeded", "ready", "attached"):
             st = "succeeded"
         elif raw_pm_status in ("cancelled", "canceled"):
             st = "cancelled"
         elif raw_pm_status == "failed":
             st = "failed"
-        elif cmd_status == "leased" or raw_pm_status in ("running", "rendering", "preparing"):
+        elif cmd_status == "succeeded":
+            st = "succeeded"
+        elif cmd_status in ("failed", "expired", "cancelled"):
+            st = cmd_status
+        elif cmd_status == "leased" or raw_pm_status in ("running", "rendering", "preparing", "narrating", "calibrating", "presenting", "covering"):
             st = "running"
         elif cmd_status == "queued" or raw_pm_status == "queued":
             st = "queued"
-        elif cmd_status == "succeeded":
-            st = "succeeded"
-        elif cmd_status in ("failed", "expired"):
-            st = cmd_status
         else:
             st = "running" if raw_pm_status else "queued"
 
         c_prog = (cmd_obj.progress_json if (cmd_obj and isinstance(cmd_obj.progress_json, dict)) else {}) or {}
         c_res = (cmd_obj.result_json if (cmd_obj and isinstance(cmd_obj.result_json, dict)) else {}) or {}
+        # Stale zombie auto-closure: if still running/queued > 30 min with no recent heartbeat/update, mark expired
+        if st in ("running", "queued"):
+            last_act = c_prog.get("updated_at") or (cmd_obj.updated_at if cmd_obj is not None else None) or pm_row.updated_at or pm_row.created_at
+            stale_sec = _iso_age_seconds(last_act)
+            if stale_sec is not None and stale_sec > 1800:
+                st = "expired"
+                c_res = {**c_res, "error_message": "任务超过 30 分钟无进展，已自动超时收口"}
         pct = int(c_prog.get("percent") or pp.get("progress") or (100 if st == "succeeded" else 0))
         detail_msg = str(c_prog.get("message") or pp.get("render_detail") or pp.get("stage") or "").strip()
         scheme = str(pp.get("scheme") or "").lower()

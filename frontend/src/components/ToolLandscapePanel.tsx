@@ -96,6 +96,8 @@ export default function ToolLandscapePanel({ notify }: Props) {
   const [autoHotUpgrade, setAutoHotUpgrade] = useState(true);
   const [idleUpgradeSeconds, setIdleUpgradeSeconds] = useState(60);
   const [presenterEnhancedDefault, setPresenterEnhancedDefault] = useState(true);
+  const [segmentedDirectorEnabled, setSegmentedDirectorEnabled] = useState(true);
+  const [segmentedDirectorMaxWorkers, setSegmentedDirectorMaxWorkers] = useState(3);
   const [extraBrowserPathsText, setExtraBrowserPathsText] = useState("");
 
   const loadData = useCallback(async () => {
@@ -108,6 +110,8 @@ export default function ToolLandscapePanel({ notify }: Props) {
       if (typeof rp.auto_hot_upgrade === "boolean") setAutoHotUpgrade(rp.auto_hot_upgrade);
       if (typeof rp.idle_upgrade_seconds === "number") setIdleUpgradeSeconds(rp.idle_upgrade_seconds);
       if (typeof rp.presenter_enhanced_default === "boolean") setPresenterEnhancedDefault(rp.presenter_enhanced_default);
+      if (typeof rp.segmented_director_enabled === "boolean") setSegmentedDirectorEnabled(rp.segmented_director_enabled);
+      if (typeof rp.segmented_director_max_workers === "number") setSegmentedDirectorMaxWorkers(rp.segmented_director_max_workers);
       if (Array.isArray(rp.extra_browser_paths)) setExtraBrowserPathsText(rp.extra_browser_paths.join("\n"));
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "加载 Skills 与工具台账失败");
@@ -128,6 +132,8 @@ export default function ToolLandscapePanel({ notify }: Props) {
         auto_hot_upgrade: autoHotUpgrade,
         idle_upgrade_seconds: Math.max(10, Number(idleUpgradeSeconds) || 60),
         presenter_enhanced_default: presenterEnhancedDefault,
+        segmented_director_enabled: segmentedDirectorEnabled,
+        segmented_director_max_workers: Math.max(1, Math.min(5, Number(segmentedDirectorMaxWorkers) || 3)),
         extra_browser_paths: paths,
       })) as Row;
       notify(`客户端热配置已生效（版本 ${String(saved?.policy_version || "")}），在线节点将在下次心跳自动同步`);
@@ -827,6 +833,28 @@ export default function ToolLandscapePanel({ notify }: Props) {
             <span>
               <strong>数字人默认开启增强包装模式</strong>
               <span style={{ display: "block", fontSize: 11.5, color: "#64748b" }}>默认启用重点贴片动效、-16 LUFS 响度归一与 9 格质检拼图</span>
+            </span>
+          </label>
+
+          <label style={{ display: "flex", alignItems: "center", gap: 8, padding: "10px 12px", borderRadius: 10, border: "1px solid #e2e8f0", background: "#f8fafc" }}>
+            <input
+              type="checkbox"
+              checked={segmentedDirectorEnabled}
+              onChange={(e) => setSegmentedDirectorEnabled(e.target.checked)}
+            />
+            <span>
+              <strong>长稿分段并发 AI 导演（&gt;60s 自动提速）</strong>
+              <span style={{ display: "block", fontSize: 11.5, color: "#64748b" }}>
+                最大并发窗口：
+                <input
+                  type="number"
+                  min={1}
+                  max={5}
+                  value={segmentedDirectorMaxWorkers}
+                  onChange={(e) => setSegmentedDirectorMaxWorkers(Number(e.target.value) || 3)}
+                  style={{ padding: "2px 6px", borderRadius: 6, border: "1px solid #cbd5e1", width: 54, marginLeft: 4 }}
+                />
+              </span>
             </span>
           </label>
         </div>

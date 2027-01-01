@@ -41,7 +41,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.11.0"
+AGENT_VERSION = "3.11.1"
 
 _VCAT_READONLY_TOOL_PREFIXES = (
     "vcat_list_",
@@ -3704,12 +3704,27 @@ class VcatAgentRunner:
             tmp_path.write_text(json.dumps(receipts, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(tmp_path, self.receipts_path)
 
+    @staticmethod
+    def _safe_cache_stem(asset_id: str) -> str:
+        """Sanitize asset_id into a cross-platform (Windows NTFS / POSIX) safe filename stem."""
+        cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(asset_id or "asset")).strip(" ._")
+        if not cleaned:
+            cleaned = "asset"
+        if len(cleaned) > 72:
+            digest = hashlib.sha256(str(asset_id).encode("utf-8")).hexdigest()[:12]
+            cleaned = f"{cleaned[:56]}_{digest}"
+        return cleaned
+
     def _stream_download_asset(self, action_id: str, ref: dict[str, Any]) -> str:
         asset_id = str(ref["asset_id"])
         expected = str(ref.get("sha256") or "")
         ext = Path(str(ref.get("filename") or "")).suffix.lower() or ".bin"
+        ext = re.sub(r'[^a-z0-9.]+', "", ext) or ".bin"
+        if not ext.startswith("."):
+            ext = f".{ext}"
         tag = expected[:12] if expected else "raw"
-        target = (self.cache_dir / f"{asset_id}_{tag}{ext}").resolve()
+        safe_stem = self._safe_cache_stem(asset_id)
+        target = (self.cache_dir / f"{safe_stem}_{tag}{ext}").resolve()
         if target.is_file() and expected:
             if _sha256_file(target) == expected:
                 return str(target)

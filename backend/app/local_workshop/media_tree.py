@@ -782,8 +782,9 @@ def _execute_plan_server_fallback(
         for ref in media_refs:
             aid = str(ref.get("asset_id") or "")
             tok = f"$ASSET:{aid}"
-            if aid.startswith("timeline_bundle:"):
-                parts = aid.split(":", 2)
+            if aid.startswith("timeline_bundle:") or aid.startswith("timeline_bundle__"):
+                sep = ":" if aid.startswith("timeline_bundle:") else "__"
+                parts = aid.split(sep, 2)
                 if len(parts) == 3:
                     cand = Path(data_dir) / "pixel-media" / parts[1] / parts[2]
                     if cand.is_file():
@@ -1013,6 +1014,7 @@ def _start_async_timeline_node_prep(
 
     def _worker() -> None:
         with _PREP_SEMAPHORE:
+            t_prep_start = time.monotonic()
             last_prog_ts = [0.0]
             last_prog_pct = [-1]
 
@@ -1103,6 +1105,7 @@ def _start_async_timeline_node_prep(
                             tree_node_id=node_id,
                             media_refs=media_refs,
                         )
+                        prepare_elapsed_ms = max(1, int((time.monotonic() - t_prep_start) * 1000))
                         patch: dict[str, Any] = {
                             "timeline_bundle": saved_tl_bundle,
                             "content_manifest": eff_manifest,
@@ -1115,6 +1118,7 @@ def _start_async_timeline_node_prep(
                             "demo_stage": "queued",
                             "demo_stage_label": f"已派发本机【{best_agent.name}】排队渲染",
                             "demo_percent": 12,
+                            "prepare_elapsed_ms": prepare_elapsed_ms,
                             "demo_error": None,
                         }
                         if eff_change_summary is not None:
@@ -1237,6 +1241,25 @@ def _sync_tree_node_state(db, row: Record) -> dict[str, Any]:
                 p["demo_status"] = st
                 p["demo_percent"] = 100 if st == "succeeded" else pct
                 p["demo_error"] = synced.get("error_message")
+                # Persist accurate client execution duration onto the tree node (fixes 0.00s display)
+                rm = synced.get("runner_metrics") if isinstance(synced.get("runner_metrics"), dict) else {}
+                elapsed_ms = 0
+                if isinstance(rm.get("elapsed_sec"), (int, float)) and float(rm["elapsed_sec"]) > 0:
+                    elapsed_ms = max(1, int(round(float(rm["elapsed_sec"]) * 1000)))
+                elif isinstance(rm.get("elapsed_ms"), (int, float)) and float(rm["elapsed_ms"]) > 0:
+                    elapsed_ms = max(1, int(round(float(rm["elapsed_ms"]))))
+                elif synced.get("started_at") and synced.get("finished_at"):
+                    try:
+                        from datetime import datetime
+                        dt0 = datetime.fromisoformat(str(synced["started_at"]).replace("Z", "+00:00"))
+                        dt1 = datetime.fromisoformat(str(synced["finished_at"]).replace("Z", "+00:00"))
+                        diff_ms = int(round((dt1 - dt0).total_seconds() * 1000))
+                        if diff_ms > 0:
+                            elapsed_ms = diff_ms
+                    except ValueError:
+                        pass
+                if elapsed_ms > 0:
+                    p["demo_elapsed_ms"] = elapsed_ms
                 if synced.get("outputs"):
                     p["demo_outputs"] = [
                         {
@@ -1319,9 +1342,78 @@ def _list_draft_tree_nodes(db, draft_id: str, draft_version: int, modality: str)
     return matched
 
 
+def _build_effect_input_schema(
+    *,
+    kind: str,
+    supported_aspects: list[str] | None = None,
+) -> dict[str, Any]:
+    """Declarative input contract matching legacy PixelMediaPanel / SocialCardPanel 1-to-1."""
+    if kind in ("pixel", "lanshu", "flat", "markmap"):
+        badges = ["需选配音", "支持自录MP3"]
+        if kind == "markmap":
+            badges.append("名牌/大纲")
+        elif kind in ("flat", "lanshu"):
+            badges.append("双画质档")
+        return {
+            "requires_audio": True,
+            "allow_custom_audio": True,
+            "allow_chanjing_main_voice": False,
+            "digital_human_mode": "transition_optional",
+            "allow_quality_tier": kind in ("flat", "lanshu"),
+            "allow_markmap_options": kind == "markmap",
+            "allow_cover_ratios": True,
+            "allow_director_prompt": True,
+            "supported_aspects": supported_aspects or ["16:9"],
+            "required_badges": badges,
+        }
+    if kind == "framevideo":
+        return {
+            "requires_audio": True,
+            "allow_custom_audio": False,
+            "allow_chanjing_main_voice": True,
+            "digital_human_mode": "presenter",
+            "allow_quality_tier": False,
+            "allow_markmap_options": False,
+            "allow_cover_ratios": True,
+            "allow_director_prompt": True,
+            "supported_aspects": ["16:9"],
+            "required_badges": ["需选数字人形象", "需选配音", "增强包装 0蝉豆"],
+        }
+    if kind == "ffmpeg_local":
+        return {
+            "requires_audio": False,
+            "allow_custom_audio": False,
+            "allow_chanjing_main_voice": False,
+            "digital_human_mode": "none",
+            "allow_quality_tier": False,
+            "allow_markmap_options": False,
+            "allow_cover_ratios": False,
+            "allow_director_prompt": False,
+            "supported_aspects": ["9:16", "16:9", "3:4"],
+            "required_badges": ["0 AI · 本机合片"],
+        }
+    # Card schemas
+    return {
+        "requires_audio": False,
+        "allow_custom_audio": False,
+        "digital_human_mode": "none",
+        "allow_card_count": kind in ("editorial", "grid", "moments_card", "wechat_full"),
+        "allow_wechat_titles": kind == "wechat_full",
+        "allow_moments_mode": kind == "moments_card",
+        "allow_existing_photo": True,
+        "required_badges": ["0 AI · 本机出图"],
+    }
+
+
 def _list_unified_templates(app, db, user: User, modality: str) -> list[dict[str, Any]]:
     """Aggregate platform published templates + user's personal templates for Unified Media Studio.
-    Strictly excludes `workshop-style-clone-local` per user decision."""
+
+    Expands multi-style skills into exact 1-to-1 legacy effect template cards (17 video + 4 card)
+    while keeping underlying converged `base_skill_id` and tool packs unified.
+    Strictly excludes `workshop-style-clone-local` per user decision.
+    """
+    from scripts.video_schemes import FLAT_STYLES, FRAMEVIDEO_STYLES, LANSHU_STYLES, MARKMAP_STYLES, PIXEL_STYLES
+
     published_studio = list_studio_skills(db, only_published=True)
     # Deduplicate timeline pilot templates when the corresponding Skill Studio copy is already published
     published_tl_schemes: set[str] = set()
@@ -1366,10 +1458,165 @@ def _list_unified_templates(app, db, user: User, modality: str) -> list[dict[str
     for s in all_platform:
         if not _matches_modality(s):
             continue
-        demos = demo_map.get(s["id"], [])
+        sid = str(s["id"])
+        sid_l = sid.lower()
+        ck = str(s.get("compiler_kind") or "").lower()
+        demos = demo_map.get(sid, [])
         default_demo = next((d for d in demos if d.get("is_default")), demos[0] if demos else None)
+
+        if modality == "video":
+            if sid_l == "copy-pixel-explainer" or ck == "pixel_jaycen":
+                for var_key, (var_name, var_desc) in PIXEL_STYLES.items():
+                    out.append({
+                        **s,
+                        "id": f"{sid}:{var_key}",
+                        "base_skill_id": sid,
+                        "template_group": "像素风",
+                        "default_variant": var_key,
+                        "engine_scheme": "pixel",
+                        "name": f"像素风 · {var_name}",
+                        "summary": var_desc,
+                        "input_schema": _build_effect_input_schema(kind="pixel"),
+                        "is_customer_skill": False,
+                        "demos": demos,
+                        "default_demo": default_demo,
+                        "demo_count": len(demos),
+                    })
+                continue
+            if sid_l in ("copy-lanshu-explainer", "workshop-timeline-lanshu") or ck == "timeline_lanshu":
+                for var_key, (var_name, var_desc) in LANSHU_STYLES.items():
+                    out.append({
+                        **s,
+                        "id": f"{sid}:{var_key}",
+                        "base_skill_id": sid,
+                        "template_group": "信息图",
+                        "default_variant": var_key,
+                        "engine_scheme": "lanshu",
+                        "name": f"信息图 · {var_name}",
+                        "summary": var_desc,
+                        "input_schema": _build_effect_input_schema(kind="lanshu"),
+                        "is_customer_skill": False,
+                        "demos": demos,
+                        "default_demo": default_demo,
+                        "demo_count": len(demos),
+                    })
+                continue
+            if sid_l in ("workshop-timeline-flat", "copy-flat-vector-video") or ck == "timeline_flat":
+                var_name, var_desc = FLAT_STYLES["vector"]
+                out.append({
+                    **s,
+                    "id": sid,
+                    "base_skill_id": sid,
+                    "template_group": "平涂矢量",
+                    "default_variant": "vector",
+                    "engine_scheme": "flat",
+                    "name": var_name,
+                    "summary": var_desc,
+                    "input_schema": _build_effect_input_schema(kind="flat"),
+                    "is_customer_skill": False,
+                    "demos": demos,
+                    "default_demo": default_demo,
+                    "demo_count": len(demos),
+                })
+                continue
+            if sid_l in ("workshop-timeline-markmap", "copy-markmap-mindmap-video") or ck == "timeline_markmap":
+                var_name, var_desc = MARKMAP_STYLES["mindmap"]
+                out.append({
+                    **s,
+                    "id": sid,
+                    "base_skill_id": sid,
+                    "template_group": "思维导图",
+                    "default_variant": "mindmap",
+                    "engine_scheme": "markmap",
+                    "name": var_name,
+                    "summary": var_desc,
+                    "input_schema": _build_effect_input_schema(kind="markmap"),
+                    "is_customer_skill": False,
+                    "demos": demos,
+                    "default_demo": default_demo,
+                    "demo_count": len(demos),
+                })
+                continue
+            if sid_l == "copy-framevideo-compositor" or ck == "framevideo_polish":
+                var_name, var_desc = FRAMEVIDEO_STYLES["presenter"]
+                out.append({
+                    **s,
+                    "id": sid,
+                    "base_skill_id": sid,
+                    "template_group": "数字人口播",
+                    "default_variant": "presenter",
+                    "engine_scheme": "framevideo",
+                    "name": var_name,
+                    "summary": f"{var_desc}（支持默认增强包装模式：字幕/重点贴片/-16 LUFS 响度归一，额外 0 蝉豆）",
+                    "input_schema": _build_effect_input_schema(kind="framevideo"),
+                    "is_customer_skill": False,
+                    "demos": demos,
+                    "default_demo": default_demo,
+                    "demo_count": len(demos),
+                })
+                continue
+            if sid_l == "workshop-media-video-local":
+                out.append({
+                    **s,
+                    "id": sid,
+                    "base_skill_id": sid,
+                    "template_group": "本机快速合片",
+                    "default_variant": "default",
+                    "engine_scheme": "",
+                    "name": "短视频合成与二次加工 · 本机 FFmpeg",
+                    "input_schema": _build_effect_input_schema(kind="ffmpeg_local"),
+                    "is_customer_skill": False,
+                    "demos": demos,
+                    "default_demo": default_demo,
+                    "demo_count": len(demos),
+                })
+                continue
+        else:
+            if sid_l == "copy-guizang-social-card" or ck == "guizang_html_card":
+                out.append({
+                    **s,
+                    "id": f"{sid}:editorial",
+                    "base_skill_id": sid,
+                    "template_group": "杂志留白",
+                    "default_variant": "editorial",
+                    "name": "杂志留白 · 3:4 竖版组图",
+                    "summary": "克制留白、纤细分割线与社论级字距，适合观点、故事与专业顾问小红书/图文贴组图",
+                    "input_schema": _build_effect_input_schema(kind="editorial"),
+                    "is_customer_skill": False,
+                    "demos": demos,
+                    "default_demo": default_demo,
+                    "demo_count": len(demos),
+                })
+                continue
+            if sid_l == "workshop-social-card-local":
+                card_variants = [
+                    ("grid", "商务网格", "商务网格 · 结构化干货卡", "结构网格、强对比大字与清晰模块卡，适合干货拆解、对比清单与方法论"),
+                    ("moments_card", "朋友圈", "朋友圈 · 单图金句卡", "适合朋友圈高频发布的精炼金句单图或轻量组图，支持一键切换单卡/组图"),
+                    ("wechat_full", "公众号", "公众号 · 双比例封面对 + 正文信息卡", "同步生成 2.35:1 主封面、1:1 方图封面与正文结构化信息卡"),
+                ]
+                for cv_key, cv_grp, cv_name, cv_desc in card_variants:
+                    out.append({
+                        **s,
+                        "id": f"{sid}:{cv_key}",
+                        "base_skill_id": sid,
+                        "template_group": cv_grp,
+                        "default_variant": cv_key,
+                        "name": cv_name,
+                        "summary": cv_desc,
+                        "input_schema": _build_effect_input_schema(kind=cv_key),
+                        "is_customer_skill": False,
+                        "demos": demos,
+                        "default_demo": default_demo,
+                        "demo_count": len(demos),
+                    })
+                continue
+
         out.append({
             **s,
+            "base_skill_id": sid,
+            "template_group": "其他模板",
+            "default_variant": "",
+            "input_schema": _build_effect_input_schema(kind="ffmpeg_local" if modality == "video" else "editorial"),
             "is_customer_skill": False,
             "demos": demos,
             "default_demo": default_demo,
@@ -1386,6 +1633,8 @@ def _list_unified_templates(app, db, user: User, modality: str) -> list[dict[str
         default_demo = next((d for d in demos if d.get("is_default")), demos[0] if demos else None)
         out.insert(0, {
             **cs,
+            "base_skill_id": str(cs.get("parent_skill_id") or cs["id"]),
+            "template_group": "我的常用",
             "is_customer_skill": True,
             "demos": demos,
             "default_demo": default_demo,
@@ -1525,6 +1774,43 @@ def register_media_tree_routes(app, get_db, current, audit):
         audit(db, user, "删除我的常用模板", template_id)
         return {"ok": True, "deleted": template_id}
 
+    @app.post("/api/media-studio/custom-audio")
+    async def upload_media_studio_custom_audio(
+        audio: UploadFile = File(...),
+        srt: UploadFile | None = File(default=None),
+        user: User = Depends(current),
+    ):
+        """Upload custom narration audio (MP3/WAV/M4A/AAC/FLAC <=200MB) and optional .srt subtitle (<=2MB)."""
+        allowed_exts = {".mp3", ".wav", ".m4a", ".aac", ".flac"}
+        a_name = Path(str(audio.filename or "narration.mp3")).name
+        a_ext = Path(a_name).suffix.lower()
+        if a_ext not in allowed_exts:
+            raise HTTPException(422, f"不支持的自录音频格式（{a_ext or '未知'}），仅支持 MP3 / WAV / M4A / AAC / FLAC")
+        raw_audio = await audio.read()
+        if not raw_audio or len(raw_audio) > 200 * 1024 * 1024:
+            raise HTTPException(422, "自录音频文件为空或超过 200 MB 上限")
+        assets_dir = Path(app.state.data_dir) / "assets"
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        audio_asset_id = f"caud-{uid()[:14]}{a_ext}"
+        (assets_dir / audio_asset_id).write_bytes(raw_audio)
+
+        srt_asset_id = ""
+        srt_name = ""
+        if srt is not None and srt.filename:
+            raw_srt = await srt.read()
+            if len(raw_srt) > 2 * 1024 * 1024:
+                raise HTTPException(422, "配套字幕 .srt 文件超过 2 MB 上限")
+            if raw_srt:
+                srt_name = Path(str(srt.filename)).name
+                srt_asset_id = f"csrt-{uid()[:14]}.srt"
+                (assets_dir / srt_asset_id).write_bytes(raw_srt)
+        return {
+            "audio_asset_id": audio_asset_id,
+            "audio_name": a_name,
+            "srt_asset_id": srt_asset_id,
+            "srt_name": srt_name,
+        }
+
     @app.post("/api/media-studio/style-reference")
     async def upload_media_studio_style_ref(
         file: UploadFile = File(...),
@@ -1618,11 +1904,29 @@ def register_media_tree_routes(app, get_db, current, audit):
             overlay.setdefault("brand_surface_mode", bv["surface_mode"])
             overlay.setdefault("layout_archetype", bv["layout_archetype"])
 
-        # Resolve selected template (supports both platform skills and saved personal templates)
-        chosen_skill_id = str(req.skill_id or "").strip()
+        # Resolve selected template (supports composite `<skill_id>:<variant>` effect IDs + personal templates)
+        raw_chosen_id = str(req.skill_id or "").strip()
+        chosen_skill_id = raw_chosen_id
+        preset_variant = ""
+        if ":" in raw_chosen_id and not raw_chosen_id.startswith("cs-"):
+            base_part, var_part = raw_chosen_id.split(":", 1)
+            if base_part.strip() and var_part.strip():
+                chosen_skill_id = base_part.strip()
+                preset_variant = var_part.strip()
         if chosen_skill_id in EXCLUDED_MAIN_SKILL_IDS:
             raise HTTPException(422, "参考图仿版卡片暂未接入主流程")
-        skill_name = "图文卡片 · 本机极速出图" if mod == "card" else "像素风讲解视频 · 本机渲染"
+        if preset_variant:
+            if mod == "video":
+                overlay.setdefault("variant", preset_variant)
+            else:
+                overlay.setdefault("card_variant", preset_variant)
+                if preset_variant in ("editorial", "grid"):
+                    overlay.setdefault("layout_archetype", "editorial_framed" if preset_variant == "editorial" else "grid_structured")
+                elif preset_variant == "moments_card":
+                    overlay.setdefault("deck_format", "moments_square_1x1")
+                elif preset_variant == "wechat_full":
+                    overlay.setdefault("deck_format", "wechat_mp_cover")
+        skill_name = "图文卡片 · 本机极速出图" if mod == "card" else "像素风 · 街机闯关"
         effective_skill_id = chosen_skill_id or ("workshop-social-card-local" if mod == "card" else "workshop-media-video-local")
         if chosen_skill_id:
             resolved = resolve_any_workshop_skill(db, chosen_skill_id)
@@ -1633,6 +1937,20 @@ def register_media_tree_routes(app, get_db, current, audit):
                     merged_ov.update({k: v for k, v in overlay.items() if v is not None and v != ""})
                     overlay = merged_ov
                     effective_skill_id = str(resolved.get("parent_skill_id") or effective_skill_id)
+
+        # Validate digital-human presenter input contract (matches PixelMediaPanel rules)
+        if effective_skill_id == "copy-framevideo-compositor":
+            req_voice = str(overlay.get("voice") or "").strip().lower()
+            if req_voice == "custom_audio":
+                raise HTTPException(422, "数字人口播暂不支持自录配音，请改选 MiniMax 音频或蝉镜音频")
+            if overlay.get("transition_person"):
+                raise HTTPException(422, "数字人口播不支持叠加数字人转场")
+            overlay.setdefault("packaging_mode", "enhanced")
+
+        # Validate Chanjing main-site voice (source=1) restriction on animation schemes
+        if str(overlay.get("voice") or "").strip().lower() == "chanjing" and int(overlay.get("chanjing_voice_source") or 0) == 1:
+            if effective_skill_id != "copy-framevideo-compositor":
+                raise HTTPException(422, "蝉镜主站个人音色（source=1）仅支持数字人口播，动画方案请改选公共音色或 OpenAPI 定制音色")
 
         # Pull palette from style_reference_id if provided
         if overlay.get("style_reference_id"):
@@ -1680,6 +1998,14 @@ def register_media_tree_routes(app, get_db, current, audit):
                 change_summary = f"首次生成（已按视觉偏好应用：{csum or req.custom_instructions[:24]}）"
 
         existing = _list_draft_tree_nodes(db, draft_id, eff_ver, mod)
+        # Support `reuse_audio` by copying saved narration.wav & captions.json from latest sibling node
+        reuse_bundle_src: dict[str, Any] | None = None
+        if tl_scheme and overlay.get("reuse_audio"):
+            for prev_n in reversed(existing):
+                tb = prev_n.get("timeline_bundle")
+                if isinstance(tb, dict) and tb.get("bundle_job_id"):
+                    reuse_bundle_src = tb
+                    break
         version_label = _next_version_label(existing, "")
         node_id = f"mtn-{uid()[:12]}"
         job_id = f"ws-{uid()[:12]}"
@@ -1759,6 +2085,8 @@ def register_media_tree_routes(app, get_db, current, audit):
                 style_overlay=overlay,
                 demo_spec=demo_spec,
                 force_server_fallback=bool(req.force_server_fallback),
+                existing_timeline_bundle=reuse_bundle_src,
+                rebuild_storyboard=bool(reuse_bundle_src),
                 deferred_semantic_feedback=deferred_semantic_fb,
             )
             return {"node": payload, "nodes": _list_draft_tree_nodes(db, draft_id, eff_ver, mod)}

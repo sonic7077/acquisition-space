@@ -67,7 +67,7 @@ def build_presenter_dispatch_payload(
 
     media_refs: list[dict[str, Any]] = [
         {
-            "asset_id": f"timeline_bundle:{pm_id}:presenter-source.mp4",
+            "asset_id": f"timeline_bundle__{pm_id}__presenter-source.mp4",
             "filename": "presenter-source.mp4",
             "placeholder": "@media:presenter_source",
         }
@@ -91,7 +91,7 @@ def build_presenter_dispatch_payload(
         if (work_dir / audio_name).is_file():
             media_refs.append(
                 {
-                    "asset_id": f"timeline_bundle:{pm_id}:{audio_name}",
+                    "asset_id": f"timeline_bundle__{pm_id}__{audio_name}",
                     "filename": audio_name,
                     "placeholder": "@media:narration_audio",
                 }
@@ -102,7 +102,7 @@ def build_presenter_dispatch_payload(
     if has_explainer_transition and (work_dir / "explainer-source.mp4").is_file():
         media_refs.append(
             {
-                "asset_id": f"timeline_bundle:{pm_id}:explainer-source.mp4",
+                "asset_id": f"timeline_bundle__{pm_id}__explainer-source.mp4",
                 "filename": "explainer-source.mp4",
                 "placeholder": "@media:explainer_source",
             }

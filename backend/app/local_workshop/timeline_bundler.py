@@ -1047,8 +1047,8 @@ def build_timeline_dispatch_payload(
         platform_preset=None if eff_tier == "demo" else "channels_landscape_1080p",
     )
 
-    bundle_asset_id = f"timeline_bundle:{job_id}:{bundle_archive.name}"
-    audio_asset_id = f"timeline_bundle:{job_id}:{audio_file.name}"
+    bundle_asset_id = f"timeline_bundle__{job_id}__{bundle_archive.name}"
+    audio_asset_id = f"timeline_bundle__{job_id}__{audio_file.name}"
     media_refs = [
         {
             "token": f"$ASSET:{bundle_asset_id}",
@@ -1307,15 +1307,23 @@ def prepare_workshop_timeline_inputs(
     progress_cb: Any = None,
     node_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Prepare narration.wav, captions.json, AI storyboard, and lightweight bundle for Local Workshop."""
+    """Prepare narration.wav, captions.json, AI storyboard, and lightweight bundle for Local Workshop.
+
+    Supports all three native audio engines (MiniMax / Chanjing OpenAPI / Custom uploaded MP3+SRT),
+    plus full native director/markmap/transition options for 1-to-1 parity with PixelMediaPanel.
+    """
     from ..db import User
     from ..integrations import minimax_tts
     from ..minimax_voice import default_user_voice, resolve_job_minimax_config
+    from ..chanjing_voice import resolve_chanjing_audio_credentials_for_job
     from ..pixel_media import (
+        CHANJING_AUDIO_VOICES,
         direct_video_inputs,
-        require_video_director,
+        generate_chanjing_narration,
         generate_minimax_narration,
+        require_video_director,
     )
+    from scripts.markmap_runtime import ingest_custom_audio_and_srt
 
     def _emit(stage: str, pct: int, label: str) -> None:
         if callable(progress_cb):
@@ -1336,42 +1344,107 @@ def prepare_workshop_timeline_inputs(
         "body": str(source_text or "").strip(),
         "scheme": scheme,
         "variant": str(opts.get("variant") or default_variant),
-        "aspect_ratio": str(opts.get("aspect_ratio") or "16:9"),
-        "prompt": str(opts.get("prompt") or ""),
+        "aspect_ratio": "16:9",
+        "prompt": str(opts.get("prompt") or opts.get("custom_instructions") or ""),
         "voice": str(opts.get("voice") or "minimax"),
     }
     if opts.get("minimax_voice_id"):
         spec["minimax_voice_id"] = str(opts["minimax_voice_id"]).strip()
+    if opts.get("chanjing_voice_id"):
+        spec["chanjing_voice_id"] = str(opts["chanjing_voice_id"]).strip()
+    if opts.get("chanjing_voice_source") is not None:
+        try:
+            spec["chanjing_voice_source"] = int(opts["chanjing_voice_source"])
+        except (TypeError, ValueError):
+            pass
+    if opts.get("pronunciations"):
+        spec["pronunciations"] = opts["pronunciations"]
+    if opts.get("owner_persona") and isinstance(opts["owner_persona"], dict):
+        spec["owner_persona"] = dict(opts["owner_persona"])
+    if opts.get("cover_ratios") and isinstance(opts["cover_ratios"], list):
+        spec["cover_ratios"] = list(opts["cover_ratios"])
+    if opts.get("transition_person"):
+        spec["transition_person"] = str(opts["transition_person"]).strip()
+    if opts.get("transition_gender"):
+        spec["transition_gender"] = str(opts["transition_gender"]).strip()
+    if opts.get("public_avatar_id"):
+        spec["public_avatar_id"] = str(opts["public_avatar_id"]).strip()
 
     spec["quality"] = "refined" if opts.get("quality") == "refined" else "ai"
-    spec["markmap_style"] = opts.get("markmap_style") or "clean"
+    spec["markmap_style"] = "rich" if opts.get("markmap_style") == "rich" else "clean"
     if "markmap_badge_enabled" in opts:
         spec["markmap_badge_enabled"] = bool(opts.get("markmap_badge_enabled"))
+    if opts.get("markmap_badge_org"):
+        spec["markmap_badge_org"] = str(opts["markmap_badge_org"]).strip()[:40]
+    if opts.get("markmap_badge_license"):
+        spec["markmap_badge_license"] = str(opts["markmap_badge_license"]).strip()[:40]
+    custom_outline_md = str(opts.get("custom_outline_md") or "").strip()
+    if scheme == "markmap" and custom_outline_md:
+        (work / "markmap_outline.md").write_text(custom_outline_md + "\n", encoding="utf-8")
+        spec["custom_outline_provided"] = True
+
     require_video_director(app, spec)
+
+    def _tts_stage(_st: str, pct: int, *_rest: Any) -> None:
+        _emit("narrating", min(44, max(18, int(pct))), "云端正在合成口播配音与字幕时间轴…")
+
+    srt_src: Path | None = None
+    raw_srt = str(opts.get("custom_srt_path") or "").strip()
+    if raw_srt and Path(raw_srt).is_file():
+        srt_src = Path(raw_srt)
+    elif opts.get("custom_srt_asset_id"):
+        cand_srt = Path(app.state.data_dir) / "assets" / str(opts["custom_srt_asset_id"])
+        if cand_srt.is_file():
+            srt_src = cand_srt
+
     # Use the supplied narration or synthesize it before requesting a storyboard.
     if audio_source_path is not None and Path(audio_source_path).is_file():
-        _emit("narrating", 20, "正在处理上传配音与字幕对齐…")
-        ffmpeg_bin = _resolve_ffmpeg_bin()
-        subprocess.run(
-            [
-                ffmpeg_bin, "-y", "-v", "error", "-nostdin",
-                "-i", str(audio_source_path),
-                "-vn", "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le",
-                str(narration_wav),
-            ],
-            check=True,
-            timeout=180,
-        )
-        with wave.open(str(narration_wav), "rb") as wf:
-            dur = wf.getnframes() / float(wf.getframerate())
-        if not captions_path.is_file():
-            _write_proportional_captions(spec["body"], dur, captions_path)
+        _emit("narrating", 20, "正在解析自录配音与字幕时间轴…")
+        try:
+            ingest_custom_audio_and_srt(
+                Path(audio_source_path),
+                srt_path=srt_src,
+                draft_body=spec["body"],
+                use_draft_script=bool(opts.get("use_draft_script", True)),
+                work_dir=work,
+            )
+        except Exception as ingest_exc:
+            LOG.warning("ingest_custom_audio_and_srt fallback to proportional captions: %s", ingest_exc)
+            ffmpeg_bin = _resolve_ffmpeg_bin()
+            subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-v", "error", "-nostdin",
+                    "-i", str(audio_source_path),
+                    "-vn", "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le",
+                    str(narration_wav),
+                ],
+                check=True,
+                timeout=180,
+            )
+            with wave.open(str(narration_wav), "rb") as wf:
+                dur = wf.getnframes() / float(wf.getframerate())
+            if not captions_path.is_file():
+                _write_proportional_captions(spec["body"], dur, captions_path)
     elif not narration_wav.is_file() or not captions_path.is_file():
         _emit("narrating", 18, "云端正在合成口播配音与字幕时间轴…")
         tts_done = False
         try:
             secrets = getattr(app.state, "secrets", None)
-            if secrets is not None:
+            req_voice = str(spec.get("voice") or "minimax").strip().lower()
+            if req_voice in CHANJING_AUDIO_VOICES:
+                if db is None or secrets is None:
+                    raise RuntimeError("蝉镜音频服务未就绪，请检查系统音频配置")
+                if req_voice == "chanjing" and int(spec.get("chanjing_voice_source") or 0) == 1:
+                    raise RuntimeError("蝉镜主站个人音色（source=1）仅支持数字人口播直出，动画方案请改选公共音色或 OpenAPI 定制音色")
+                cj_scope = str(opts.get("chanjing_credential_scope") or "auto").strip() or "auto"
+                cj_creds = resolve_chanjing_audio_credentials_for_job(db, user_id, cj_scope, secrets)
+                if not cj_creds and cj_scope != "system":
+                    cj_creds = resolve_chanjing_audio_credentials_for_job(db, user_id, "system", secrets)
+                if not cj_creds:
+                    raise RuntimeError("缺少可用的蝉镜音频服务凭证，请在「系统设置 → 蝉镜音频」配置并通过测试")
+                generate_chanjing_narration(work, spec, cj_creds, _tts_stage)
+                tts_done = narration_wav.is_file() and captions_path.is_file()
+            elif secrets is not None:
                 credential_scope = str(opts.get("minimax_credential_scope") or "auto").strip() or "auto"
                 resolved_voice_id = str(spec.get("minimax_voice_id") or "").strip()
                 if not resolved_voice_id and db is not None and user_id:
@@ -1401,9 +1474,6 @@ def prepare_workshop_timeline_inputs(
                         gender = raw_voice if raw_voice in ("male", "female") else "female"
                         resolved_voice_id = minimax_tts.default_system_voice(gender)
                     spec["minimax_voice_id"] = resolved_voice_id
-
-                    def _tts_stage(_st: str, pct: int, *_rest: Any) -> None:
-                        _emit("narrating", min(44, max(18, int(pct))), "云端正在合成口播配音与字幕时间轴…")
 
                     generate_minimax_narration(work, spec, mm_cfg, secrets, _tts_stage)
                     tts_done = narration_wav.is_file() and captions_path.is_file()

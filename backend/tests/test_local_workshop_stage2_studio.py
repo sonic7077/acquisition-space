@@ -201,6 +201,13 @@ def test_stage2_all_13_legacy_skills_copy_audit_refactor_verify_tag_publish(tmp_
     with TestClient(app) as client:
         _login(client)
         runner = _create_runner(app, client, admin_id, tmp_path / "agent_state")
+        pre_diff = subprocess.run(
+            ["git", "diff", "--", "docs/", "scripts/", "backend/app/integrations/guizang_social_card.py"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
 
         # 0. Bootstrap all Stage 2 server-hosted packs (pack-media-core, pack-fonts-cjk, pack-web-render)
         boot = client.post("/api/admin/local-workshop/packs/bootstrap", json={"force": True})
@@ -308,12 +315,12 @@ def test_stage2_all_13_legacy_skills_copy_audit_refactor_verify_tag_publish(tmp_
         for sid in ordered_ids:
             assert sid in ov_ids, f"Published skill {sid} missing from overview"
 
-        # 4. Verify ZERO original repo Skill files were modified!
-        diff_proc = subprocess.run(
-            ["git", "diff", "--name-only", "--", "docs/", "scripts/", "backend/app/integrations/guizang_social_card.py"],
+        # 4. Verify ZERO original repo Skill files were modified during copy/audit/refactor/verify/publish!
+        post_diff = subprocess.run(
+            ["git", "diff", "--", "docs/", "scripts/", "backend/app/integrations/guizang_social_card.py"],
             cwd=str(ROOT),
             capture_output=True,
             text=True,
             check=False,
-        )
-        assert diff_proc.stdout.strip() == "", f"Original Skill files were modified! {diff_proc.stdout}"
+        ).stdout
+        assert post_diff == pre_diff, "Original Skill files were modified during Stage 2 studio flow!"

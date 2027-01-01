@@ -710,8 +710,9 @@ def register_agent_routes(app):
             allowed_ids = {m.get("asset_id") for m in (cmd.media_refs_json or []) if isinstance(m, dict)}
             if asset_id not in allowed_ids:
                 raise HTTPException(403, "资产未在指令白名单内")
-            if asset_id.startswith("asr_staging:"):
-                parts = asset_id.split(":")
+            if asset_id.startswith("asr_staging:") or asset_id.startswith("asr_staging__"):
+                sep = ":" if asset_id.startswith("asr_staging:") else "__"
+                parts = asset_id.split(sep, 2)
                 if len(parts) != 3:
                     raise HTTPException(404, "ASR 临时音频路径无效")
                 _, token, fname = parts
@@ -721,8 +722,9 @@ def register_agent_routes(app):
                 if not path.is_file():
                     raise HTTPException(404, "ASR 临时音频已清理或不存在")
                 return FileResponse(path, filename=fname)
-            if asset_id.startswith("timeline_bundle:"):
-                parts = asset_id.split(":")
+            if asset_id.startswith("timeline_bundle:") or asset_id.startswith("timeline_bundle__"):
+                sep = ":" if asset_id.startswith("timeline_bundle:") else "__"
+                parts = asset_id.split(sep, 2)
                 if len(parts) != 3:
                     raise HTTPException(404, "时间轴舞台包路径无效")
                 _, pm_id, bname = parts
@@ -741,8 +743,9 @@ def register_agent_routes(app):
                 if not path.is_file():
                     raise HTTPException(404, "时间轴舞台包文件未就绪")
                 return FileResponse(path, filename=bname)
-            if asset_id.startswith("pixel_media:"):
-                parts = asset_id.split(":")
+            if asset_id.startswith("pixel_media:") or asset_id.startswith("pixel_media__"):
+                sep = ":" if asset_id.startswith("pixel_media:") else "__"
+                parts = asset_id.split(sep, 2)
                 if len(parts) != 3:
                     raise HTTPException(404, "历史媒体资产路径无效")
                 _, pm_id, kind = parts

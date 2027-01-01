@@ -165,7 +165,7 @@ def try_client_transcribe_media(
         )
         media_refs = [
             {
-                "asset_id": f"asr_staging:{token}:{staged_name}",
+                "asset_id": f"asr_staging__{token}__{staged_name}",
                 "filename": staged_name,
                 "placeholder": "@media:asr_input",
             }

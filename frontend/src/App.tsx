@@ -1177,9 +1177,7 @@ export default function App() {
                           ? "本机待配对"
                           : "本机执行端";
               const pillSub = isLocalReady
-                ? matchedViaRelay
-                  ? "在线"
-                  : "本机在线"
+                ? ""
                 : isPortConflict
                   ? "点击启动 / 改端口"
                   : isInstalledStopped
