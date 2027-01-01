@@ -149,12 +149,6 @@ class BackfillFollowersInput(BaseModel):
 
 class PersonaCalibrateInput(BaseModel):
     keywords: str = Field(min_length=1, max_length=300)
-    ip_id: str | None = None
-
-    @field_validator('ip_id')
-    @classmethod
-    def empty_calibrate_ip(cls, value):
-        return value or None
 
 
 def register(app, get_db, current, audit):
@@ -429,10 +423,8 @@ def register(app, get_db, current, audit):
         }
 
     @app.get('/api/collection/persona-context')
-    def collection_persona_context(ip_id: str | None = None, user=Depends(current), db=Depends(get_db)):
-        if ip_id:
-            require_ip(db, user, ip_id)
-        persona = persona_search.resolve_user_persona(db, user, ip_id=ip_id)
+    def collection_persona_context(user=Depends(current), db=Depends(get_db)):
+        persona = persona_search.resolve_user_persona(db, user)
         model_cfg = settings(db, 'model')
         ai_available = bool(
             model_cfg.get('enabled')
@@ -447,10 +439,8 @@ def register(app, get_db, current, audit):
 
     @app.post('/api/collection/persona-calibrate')
     def collection_persona_calibrate(data: PersonaCalibrateInput, user=Depends(current), db=Depends(get_db)):
-        if data.ip_id:
-            require_ip(db, user, data.ip_id)
         return persona_search.calibrate_keywords_with_persona(
-            app, db, user, data.keywords, ip_id=data.ip_id
+            app, db, user, data.keywords
         )
 
     @app.post('/api/collection/search')
@@ -462,7 +452,7 @@ def register(app, get_db, current, audit):
         opts = search_options(data)
         opts['low_fan_rules'] = low_fan_rules_for(settings(db, 'collection'))
         if opts.get('persona_filter_enabled'):
-            persona = persona_search.resolve_user_persona(db, user, ip_id=data.ip_id)
+            persona = persona_search.resolve_user_persona(db, user)
             custom_excludes = [str(x).strip() for x in (opts.get('persona_exclude_terms') or []) if str(x).strip()]
             opts['persona_exclude_terms'] = custom_excludes if custom_excludes else list(persona.get('default_exclude_terms') or [])
             opts['persona_hard_excludes'] = list(persona.get('hard_exclude_terms') or [])

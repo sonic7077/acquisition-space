@@ -1,9 +1,9 @@
 """Persona-aware search keyword calibration and pre-admission candidate filtering.
 
 Reads the current user's 老板说明书 (knowledge/owner-manual), 老板档案 (writers),
-bound IP profile, and industry rubric so keyword searches align with the user's
-real commercial offerings and drop off-business noise BEFORE spending comment,
-author-profile, or transcript quota.
+and industry rubric so keyword searches align with the user's real commercial
+offerings and drop off-business noise BEFORE spending comment, author-profile,
+or transcript quota.
 """
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from sqlalchemy import select
 
 from ..db import Record, User, live_record
 from ..demand_analysis import _latest_owner_manual_context, get_user_eval_rubric
-from ..security import can_ip, can_record
+from ..security import can_record
 from . import platforms
 from .common import client as http_client, config as integration_config
 
@@ -173,23 +173,10 @@ def _latest_boss_writer(db, user: User) -> dict[str, Any] | None:
     return dict(row.payload or {})
 
 
-def _resolve_ip_profile(db, user: User, ip_id: str | None) -> dict[str, Any] | None:
-    if ip_id:
-        row = db.get(Record, ip_id)
-        if row and live_record(row, 'ips') and can_ip(db, user, row.id):
-            return dict(row.payload or {})
-        return None
-    for row in db.scalars(select(Record).where(Record.kind == 'ips')):
-        if live_record(row, 'ips') and not (row.payload or {}).get('archived_at') and can_ip(db, user, row.id):
-            return dict(row.payload or {})
-    return None
-
-
-def resolve_user_persona(db, user: User, ip_id: str | None = None) -> dict[str, Any]:
-    """Assemble the active user's persona profile from 老板说明书, 老板档案, IP, and industry rubric."""
+def resolve_user_persona(db, user: User) -> dict[str, Any]:
+    """Assemble the active user's persona profile from 老板说明书, 老板档案, and industry rubric."""
     owner_title, owner_text = _latest_owner_manual_context(db, user)
     boss_writer = _latest_boss_writer(db, user) or {}
-    ip_profile = _resolve_ip_profile(db, user, ip_id) or {}
     rubric = get_user_eval_rubric(db, user) or {}
 
     raw_answers = boss_writer.get('answers')
@@ -204,8 +191,6 @@ def resolve_user_persona(db, user: User, ip_id: str | None = None) -> dict[str, 
     industry = writer_industry or rubric_industry
 
     boss_name = str(boss_writer.get('name') or '').strip()
-    ip_name = str(ip_profile.get('name') or '').strip()
-    ip_desc = str(ip_profile.get('profile') or '').strip()[:600]
 
     answer_lines = []
     if writer_answers_list:
@@ -228,35 +213,30 @@ def resolve_user_persona(db, user: User, ip_id: str | None = None) -> dict[str, 
                     if len(answer_lines) >= 4:
                         break
 
-    combined_text = '\n'.join(x for x in (industry, boss_name, ip_name, ip_desc, '\n'.join(answer_lines), owner_text) if x)
+    combined_text = '\n'.join(x for x in (industry, boss_name, '\n'.join(answer_lines), owner_text) if x)
     pack = _detect_industry_pack(combined_text)
     if not industry and pack:
         industry = pack['label']
 
     has_owner_manual = bool(owner_text.strip())
     has_boss_writer = bool(boss_writer)
-    has_ip = bool(ip_name or ip_desc)
-    has_persona = has_owner_manual or has_boss_writer or has_ip or bool(industry)
+    has_persona = has_owner_manual or has_boss_writer or bool(industry)
 
     sources = []
     if has_owner_manual:
         sources.append(f'《{owner_title or "老板说明书"}》')
     elif has_boss_writer:
         sources.append(f'老板档案（{boss_name or "已建档"}）')
-    if ip_name:
-        sources.append(f'IP「{ip_name}」')
     if industry and not any(industry in s for s in sources):
         sources.append(industry)
     source_label = ' · '.join(sources) if sources else '通用行业默认规则'
 
-    # Concise summary for UI (keep clean industry / boss / IP labels; full owner_manual_excerpt stays separate for LLM)
+    # Concise summary for UI (keep clean industry & boss labels; full owner_manual_excerpt stays separate for LLM)
     summary_parts = []
     if industry:
         summary_parts.append(f'所属行业：{industry}')
     if boss_name:
         summary_parts.append(f'主理人：{boss_name}')
-    if ip_name:
-        summary_parts.append(f'当前IP：{ip_name}')
     summary = '｜'.join(summary_parts) if summary_parts else '尚未配置老板说明书或老板档案，将按通用行业规则筛选。'
 
     default_excludes: list[str] = []
@@ -283,7 +263,6 @@ def resolve_user_persona(db, user: User, ip_id: str | None = None) -> dict[str, 
         'industry': industry or '通用',
         'industry_key': pack['key'] if pack else 'generic',
         'boss_name': boss_name,
-        'ip_name': ip_name,
         'summary': summary,
         'positive_terms': _clean_terms(positive_terms, limit=30),
         'default_exclude_terms': _clean_terms(default_excludes, limit=28),
@@ -331,11 +310,9 @@ def calibrate_keywords_with_persona(
     db,
     user: User,
     raw_keywords: str,
-    *,
-    ip_id: str | None = None,
 ) -> dict[str, Any]:
     """Use LLM (with deterministic rule fallback) to refine search terms + exclude terms for the user's persona."""
-    persona = resolve_user_persona(db, user, ip_id=ip_id)
+    persona = resolve_user_persona(db, user)
     fallback = _rule_calibrate_keywords(raw_keywords, persona)
 
     model_cfg = integration_config(app, 'model')

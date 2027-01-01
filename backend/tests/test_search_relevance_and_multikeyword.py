@@ -202,6 +202,14 @@ def test_insurance_persona_hard_excludes_car_insurance_even_with_claim_words(tmp
     assert '新生儿医保卡' in cal['exclude_terms']
     assert all(len(kw) <= 10 for kw in cal['suggested_keywords'])
 
+    # Persona context & calibrate MUST NOT surface legacy IP definitions or associations
+    pctx = client.get('/api/collection/persona-context').raise_for_status().json()
+    assert 'ip_name' not in pctx
+    assert 'IP「' not in pctx['source_label']
+    assert '当前IP' not in pctx['summary']
+    assert 'ip_name' not in cal['persona']
+    assert '当前IP' not in cal['persona']['summary']
+
 
 def test_tax_advantaged_and_salaried_keywords_segment_cleanly_without_gibberish():
     from backend.app.integrations import persona_search
