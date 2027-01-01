@@ -139,11 +139,12 @@ async function boot() {
   root.appendChild(sub.node);
 
   // Build unique scene instances per scene_group so continuous multi-angle shots share animation state
+  const planTheme = plan.theme || 'warm_study';
   const shots = (plan.shots || []).map((raw, i) => {
     const stageKey = raw.stage;
     if (!Object.hasOwn(STAGE_MAKERS, stageKey)) throw new Error('未知平涂舞台：' + stageKey);
     const maker = STAGE_MAKERS[stageKey];
-    const obj = maker(raw.props || {});
+    const obj = maker({ ...(raw.props || {}), _planTheme: planTheme });
     const camG = group({ transform: camTransform(raw.cam) });
     camG.appendChild(obj.node);
     const ovList = (raw.overlays || []).map(buildOverlay).filter(Boolean);
@@ -177,6 +178,12 @@ async function boot() {
   window.TOTAL = total;
   window.__duration = total;
   window.__tl = shots;
+
+  const chapters = Array.isArray(plan.chapters) ? plan.chapters : [];
+  const progTrack = roundRect(60, 1058, 1800, 8, 4, 'rgba(16,34,53,0.45)');
+  const progFill = roundRect(60, 1058, 1, 8, 4, '#ffca56');
+  root.appendChild(progTrack);
+  root.appendChild(progFill);
 
   const black = S('rect', { x: 0, y: 0, width: W, height: H, fill: '#0b0c10', opacity: 0 });
   root.appendChild(black);
@@ -217,11 +224,14 @@ async function boot() {
       // Keep production notes and internal shot numbers out of the published picture.
       const directed = plan.source === 'ai_flat_storyboard';
       const owner = plan.badge && (plan.badge.name || plan.badge.role);
-      segHUD.node.setAttribute('visibility', !directed || owner ? 'visible' : 'hidden');
-      potHUD.node.setAttribute('visibility', directed ? 'hidden' : 'visible');
-      segHUD.set(cur.tab);
+      const curChapIdx = chapters.reduce((acc, ch, ci) => (t >= Number(ch.from || 0) - 0.05 ? ci : acc), -1);
+      const chapLabel = curChapIdx >= 0 ? `${String(curChapIdx + 1).padStart(2, '0')} ${String(chapters[curChapIdx].title || '').slice(0, 7)}` : cur.tab;
+      segHUD.node.setAttribute('visibility', !directed || owner || curChapIdx >= 0 ? 'visible' : 'hidden');
+      potHUD.node.setAttribute('visibility', (!directed || cur.pot) ? 'visible' : 'hidden');
+      segHUD.set(owner ? (curChapIdx >= 0 ? `第 ${String(curChapIdx + 1).padStart(2, '0')} 章` : cur.tab) : chapLabel);
       potHUD.set(cur.pot);
     }
+    progFill.setAttribute('width', Math.max(4, Math.min(1800, (t / total) * 1800)).toFixed(1));
 
     const hit = subs.find(([a, b]) => t >= a && t < b);
     if (hit && hit[2]) {

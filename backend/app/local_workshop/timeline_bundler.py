@@ -146,6 +146,7 @@ def prepare_flat_bundle(work: Path, spec: dict[str, Any], *, client_preprocess: 
     from scripts.flat_runtime import (
         ENGINE_DIR,
         STAGEKIT_DIR,
+        _build_badge,
         _mix_flat_audio,
         _render_flat_sfx,
         require_flat_plan,
@@ -167,21 +168,47 @@ def prepare_flat_bundle(work: Path, spec: dict[str, Any], *, client_preprocess: 
     options = render_options(spec.get("prompt", ""))
     enable_bgm = bool(options.get("music", True))
 
-    raw_plan = None
-    plan_file = work / "flat_plan.json"
-    if plan_file.is_file():
-        try:
-            raw_plan = json.loads(plan_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            raw_plan = None
-    plan = require_flat_plan(raw_plan, duration) if spec.get("strict_ai_director") else sanitize_flat_plan(
-        raw_plan,
-        title=title,
-        body=body,
-        captions=captions,
-        duration=duration,
-        owner_persona=owner_persona,
-    )
+    canvas_scene_file = work / "flat_canvas_scene.js"
+    blueprint_file = work / "flat_blueprint.json"
+    use_canvas_mode = False
+    scene_code = ""
+    blueprint: dict[str, Any] = {}
+    if canvas_scene_file.is_file():
+        from scripts.flat_canvas_sandbox import strip_js_fence, validate_flat_canvas_js
+
+        scene_code = strip_js_fence(canvas_scene_file.read_text(encoding="utf-8"))
+        ok_canvas, canvas_reason = validate_flat_canvas_js(scene_code, check_node_syntax=True)
+        if not ok_canvas:
+            raise RuntimeError(f"平涂精修画布脚本校验失败：{canvas_reason}")
+        if blueprint_file.is_file():
+            try:
+                loaded_bp = json.loads(blueprint_file.read_text(encoding="utf-8"))
+                if isinstance(loaded_bp, dict):
+                    blueprint = loaded_bp
+            except (OSError, ValueError):
+                blueprint = {}
+        use_canvas_mode = True
+        plan = {
+            "source": "ai_flat_canvas_refined",
+            "shots": blueprint.get("cuts") or [],
+            "actions": blueprint.get("actions") or [],
+        }
+    else:
+        raw_plan = None
+        plan_file = work / "flat_plan.json"
+        if plan_file.is_file():
+            try:
+                raw_plan = json.loads(plan_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw_plan = None
+        plan = require_flat_plan(raw_plan, duration) if spec.get("strict_ai_director") else sanitize_flat_plan(
+            raw_plan,
+            title=title,
+            body=body,
+            captions=captions,
+            duration=duration,
+            owner_persona=owner_persona,
+        )
 
     ffmpeg_bin = _resolve_ffmpeg_bin()
     sfx_wav: Path | None = None
@@ -200,16 +227,30 @@ def prepare_flat_bundle(work: Path, spec: dict[str, Any], *, client_preprocess: 
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir(parents=True, exist_ok=True)
     try:
-        shutil.copytree(STAGEKIT_DIR, stage / "stagekit")
         eng_dest = stage / "engine"
         eng_dest.mkdir(parents=True, exist_ok=True)
-        for fname in ("flat_player.js", "flat_stages.js"):
-            src = ENGINE_DIR / fname
-            if src.is_file():
-                shutil.copyfile(src, eng_dest / fname)
-        shutil.copyfile(ENGINE_DIR / "index.html", stage / "index.html")
+        if use_canvas_mode:
+            shutil.copyfile(ENGINE_DIR / "flat_canvas_host.js", eng_dest / "flat_canvas_host.js")
+            shutil.copyfile(ENGINE_DIR / "flat_canvas_host.html", stage / "index.html")
+            (stage / "scene.js").write_text(scene_code, encoding="utf-8")
+            canvas_cfg = {
+                "duration": round(duration, 3),
+                "title": str(blueprint.get("title") or title)[:40],
+                "subtitles": captions,
+                "chapters": blueprint.get("chapters") or [],
+                "cuts": blueprint.get("cuts") or [],
+                "persona": _build_badge(owner_persona),
+            }
+            (stage / "canvas_config.json").write_text(json.dumps(canvas_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        else:
+            shutil.copytree(STAGEKIT_DIR, stage / "stagekit")
+            for fname in ("flat_player.js", "flat_stages.js"):
+                src = ENGINE_DIR / fname
+                if src.is_file():
+                    shutil.copyfile(src, eng_dest / fname)
+            shutil.copyfile(ENGINE_DIR / "index.html", stage / "index.html")
+            (stage / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
         (stage / "fonts.css").write_text(_font_import_css(["sans"]), encoding="utf-8")
-        (stage / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
         if client_preprocess:
             audio_spec = {
                 "engine": "flat",
@@ -248,7 +289,7 @@ def prepare_flat_bundle(work: Path, spec: dict[str, Any], *, client_preprocess: 
         "cover_at_sec": None,
         "client_preprocess": bool(client_preprocess),
         "render_meta": {
-            "lanshu_engine": "client_flat_stagekit",
+            "lanshu_engine": "client_flat_canvas_2d" if use_canvas_mode else "client_flat_stagekit",
             "storyboard_source": plan.get("source", "rule_flat_plan"),
             "resolution": "1920x1080",
             "aspect_ratio": "16:9",

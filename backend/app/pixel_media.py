@@ -51,9 +51,12 @@ from .security import admin_only, can_record, require_record
 from .video_director import (
     analyze_video_for_calibration,
     append_owner_outro,
+    audit_flat_canvas_preview_frames,
     audit_markmap_preview_frames,
+    author_flat_canvas_js,
     author_lanshu_beats_js,
     build_owner_outro_line,
+    direct_flat_blueprint,
     direct_flat_storyboard,
     direct_markmap_outline,
     direct_markmap_storyboard,
@@ -100,6 +103,9 @@ CALIBRATION_ARTIFACTS = (
     'whisper_words.json',
     'storyboard.json',
     'flat_plan.json',
+    'flat_blueprint.json',
+    'flat_canvas_scene.js',
+    'flat_canvas_qa_report.json',
     'markmap_outline.md',
     'markmap_storyboard_plan.json',
     'markmap_qa_report.json',
@@ -242,7 +248,7 @@ def _run_db_write_with_retry(fn, *, label: str = 'db write', attempts: int = 6, 
 
 
 def _copy_previous_plan(source_work: Path, target_work: Path) -> None:
-    for fname in ('markmap_storyboard_plan.json', 'flat_plan.json', 'storyboard.json'):
+    for fname in ('markmap_storyboard_plan.json', 'flat_blueprint.json', 'flat_plan.json', 'storyboard.json'):
         src = source_work / fname
         if src.is_file():
             try:
@@ -250,6 +256,12 @@ def _copy_previous_plan(source_work: Path, target_work: Path) -> None:
                 break
             except OSError:
                 pass
+    prev_canvas = source_work / 'flat_canvas_scene.js'
+    if prev_canvas.is_file():
+        try:
+            shutil.copy2(prev_canvas, target_work / 'calibration_prev_canvas.js')
+        except OSError:
+            pass
     # Copy markmap_outline.md independently so calibration can reuse exact node IDs even when storyboard JSON exists!
     prev_outline = source_work / 'markmap_outline.md'
     if prev_outline.is_file():
@@ -653,7 +665,7 @@ def job_view(row, *, db=None, viewer=None, app=None):
               'calibration_of', 'calibration_round', 'calibration_feedback',
               'calibration_diagnosis', 'calibration_history', 'reuse_audio', 'reused_covers',
               'markmap_style', 'markmap_badge_enabled', 'markmap_badge_org', 'markmap_badge_license',
-              'markmap_qa', 'use_draft_script', 'custom_audio_name', 'custom_srt_name')
+              'markmap_qa', 'flat_canvas_qa', 'use_draft_script', 'custom_audio_name', 'custom_srt_name')
     payload = row.payload
     view = {
         'id': row.id,
@@ -3028,6 +3040,8 @@ def _director_outputs(payload):
                 *('markmap-project/video/' + name for name in (
                     'timeline.json', 'player.html', 'storyboard.json', 'stage_meta.json', 'layout.json', 'timing.json'))]
     if scheme == 'flat':
+        if payload.get('quality') == 'refined':
+            return ['flat_blueprint.json', 'flat_canvas_scene.js']
         return ['flat_plan.json']
     if scheme == 'lanshu' and payload.get('quality') == 'refined':
         return ['storyboard.json', 'custom_beats.js']
@@ -3099,7 +3113,7 @@ def direct_video_inputs(app, work, payload, stage):
                 'calibration_focus_times',
             )}
             if payload.get('scheme') == 'flat':
-                inputs['flat_scene_policy'] = 'drawn-scenes-1'
+                inputs['flat_scene_policy'] = 'canvas-2d-v1' if payload.get('quality') == 'refined' else 'drawn-scenes-2'
             signature = hashlib.sha256(json.dumps(
                 [inputs, captions, audio_duration, audio_digest], sort_keys=True, allow_nan=False,
             ).encode()).hexdigest()
@@ -3322,30 +3336,193 @@ def direct_video_inputs(app, work, payload, stage):
                         encoding='utf-8',
                     )
             elif payload.get('scheme') == 'flat':
-                flat_plan_path = work / 'flat_plan.json'
-                from scripts.flat_runtime import require_flat_plan
-                cached_plan = None
-                if resuming and flat_plan_path.is_file():
-                    try:
-                        from .video_director import validate_flat_creation
-                        candidate = require_flat_plan(json.loads(flat_plan_path.read_text(encoding='utf-8')), audio_duration)
-                        validate_flat_creation(candidate, payload.get('body'))
-                        cached_plan = candidate
-                    except (OSError, ValueError, TypeError):
-                        LOG.info('Discarding invalid flat plan for %s', work.name)
-                if not cached_plan:
-                    flat_plan = direct_flat_storyboard(
-                        app, requester=payload.get('requested_by'), draft_id=payload.get('draft_id'),
-                        title=payload.get('title') or '',
-                        body=payload.get('body') or '',
-                        captions=captions,
-                        duration=audio_duration,
-                        prompt=payload.get('prompt', ''),
-                        owner_persona=payload.get('owner_persona'),
-                        calibration_context=calibration_context,
-                    )
-                    require_flat_plan(flat_plan, audio_duration)
-                    flat_plan_path.write_text(json.dumps(flat_plan, ensure_ascii=False), encoding='utf-8')
+                if payload.get('quality') == 'refined':
+                    from scripts.flat_canvas_sandbox import smoke_check_flat_canvas, validate_flat_canvas_js
+
+                    bp_path = work / 'flat_blueprint.json'
+                    scene_path = work / 'flat_canvas_scene.js'
+                    qa_path = work / 'flat_canvas_qa_report.json'
+                    detail_cb = getattr(_JOB_CONTEXT, 'detail', None)
+                    cached_refined = False
+                    if resuming and bp_path.is_file() and scene_path.is_file():
+                        try:
+                            json.loads(bp_path.read_text(encoding='utf-8'))
+                            if validate_flat_canvas_js(scene_path.read_text(encoding='utf-8'))[0]:
+                                cached_refined = True
+                        except (OSError, ValueError):
+                            cached_refined = False
+                    if not cached_refined:
+                        (work / 'flat_plan.json').unlink(missing_ok=True)
+                        if detail_cb:
+                            detail_cb('正在以高推理强度规划全片世界观、统一隐喻与微镜头蓝图…')
+                        blueprint = direct_flat_blueprint(
+                            app,
+                            title=payload.get('title') or '',
+                            body=payload.get('body') or '',
+                            captions=captions,
+                            duration=audio_duration,
+                            prompt=payload.get('prompt', ''),
+                            owner_persona=payload.get('owner_persona'),
+                            calibration_context=calibration_context,
+                        )
+                        bp_path.write_text(json.dumps(blueprint, ensure_ascii=False, indent=2), encoding='utf-8')
+
+                        stage('rendering', 42)
+                        if detail_cb:
+                            detail_cb('正在编写本集专属 Canvas 2D 动效程序（沙箱隔离执行）…')
+                        prev_canvas_file = work / 'calibration_prev_canvas.js'
+                        prev_canvas_code = ''
+                        if calibration_context and prev_canvas_file.is_file():
+                            try:
+                                prev_canvas_code = prev_canvas_file.read_text(encoding='utf-8')
+                            except OSError:
+                                prev_canvas_code = ''
+                        scene_js = author_flat_canvas_js(
+                            app,
+                            title=payload.get('title') or '',
+                            body=payload.get('body') or '',
+                            blueprint=blueprint,
+                            captions=captions,
+                            duration=audio_duration,
+                            prompt=payload.get('prompt', ''),
+                            owner_persona=payload.get('owner_persona'),
+                            calibration_context=calibration_context,
+                            previous_code=prev_canvas_code,
+                        )
+                        preview_dir = work / '_flat_canvas_previews'
+                        shutil.rmtree(preview_dir, ignore_errors=True)
+                        smoke = smoke_check_flat_canvas(
+                            scene_js,
+                            duration=audio_duration,
+                            subtitles=captions,
+                            title=blueprint.get('title') or payload.get('title') or '',
+                            chapters=blueprint.get('chapters') or [],
+                            cuts=blueprint.get('cuts') or [],
+                            owner_persona=payload.get('owner_persona'),
+                            out_dir=preview_dir,
+                        )
+                        auto_repaired = False
+                        if not smoke.get('ok'):
+                            if detail_cb:
+                                detail_cb(f"浏览器预检发现问题（{smoke.get('reason', '脚本异常')}），正在自动定向修复…")
+                            scene_js = author_flat_canvas_js(
+                                app,
+                                title=payload.get('title') or '',
+                                body=payload.get('body') or '',
+                                blueprint=blueprint,
+                                captions=captions,
+                                duration=audio_duration,
+                                prompt=payload.get('prompt', ''),
+                                owner_persona=payload.get('owner_persona'),
+                                calibration_context=calibration_context,
+                                repair_feedback=f"浏览器安全或渲染预检未通过：{smoke.get('reason')}",
+                                previous_code=scene_js,
+                            )
+                            shutil.rmtree(preview_dir, ignore_errors=True)
+                            smoke = smoke_check_flat_canvas(
+                                scene_js,
+                                duration=audio_duration,
+                                subtitles=captions,
+                                title=blueprint.get('title') or payload.get('title') or '',
+                                chapters=blueprint.get('chapters') or [],
+                                cuts=blueprint.get('cuts') or [],
+                                owner_persona=payload.get('owner_persona'),
+                                out_dir=preview_dir,
+                            )
+                            auto_repaired = True
+                        if not smoke.get('ok'):
+                            shutil.rmtree(preview_dir, ignore_errors=True)
+                            raise RenderError(f"平涂深度画布预检未通过：{smoke.get('reason') or '脚本校验失败'}")
+
+                        stage('rendering', 44)
+                        if detail_cb:
+                            detail_cb('正在对 5 张真实渲染关键帧进行视觉构图抽检…')
+                        vlm_qa = audit_flat_canvas_preview_frames(
+                            app,
+                            preview_frames=smoke.get('frames') or [],
+                            blueprint=blueprint,
+                            title=blueprint.get('title') or payload.get('title') or '',
+                            duration=audio_duration,
+                        )
+                        if vlm_qa.get('vision_used') and not vlm_qa.get('passed') and vlm_qa.get('fix_prompt'):
+                            if detail_cb:
+                                detail_cb('视觉抽检发现构图或遮挡问题，正在执行定向修复与复检…')
+                            repaired_js = author_flat_canvas_js(
+                                app,
+                                title=payload.get('title') or '',
+                                body=payload.get('body') or '',
+                                blueprint=blueprint,
+                                captions=captions,
+                                duration=audio_duration,
+                                prompt=payload.get('prompt', ''),
+                                owner_persona=payload.get('owner_persona'),
+                                calibration_context=calibration_context,
+                                repair_feedback=str(vlm_qa['fix_prompt']),
+                                previous_code=scene_js,
+                            )
+                            shutil.rmtree(preview_dir, ignore_errors=True)
+                            repaired_smoke = smoke_check_flat_canvas(
+                                repaired_js,
+                                duration=audio_duration,
+                                subtitles=captions,
+                                title=blueprint.get('title') or payload.get('title') or '',
+                                chapters=blueprint.get('chapters') or [],
+                                cuts=blueprint.get('cuts') or [],
+                                owner_persona=payload.get('owner_persona'),
+                                out_dir=preview_dir,
+                            )
+                            if repaired_smoke.get('ok'):
+                                scene_js = repaired_js
+                                smoke = repaired_smoke
+                                auto_repaired = True
+                                vlm_qa = audit_flat_canvas_preview_frames(
+                                    app,
+                                    preview_frames=smoke.get('frames') or [],
+                                    blueprint=blueprint,
+                                    title=blueprint.get('title') or payload.get('title') or '',
+                                    duration=audio_duration,
+                                )
+                        scene_path.write_text(scene_js, encoding='utf-8')
+                        qa_path.write_text(
+                            json.dumps({
+                                'smoke_ok': True,
+                                'frames': [{'time': f['time'], 'mean_luma': f['mean_luma'], 'std_luma': f['std_luma']} for f in (smoke.get('frames') or [])],
+                                'vlm_qa_used': bool(vlm_qa.get('vision_used')),
+                                'vlm_qa_passed': bool(vlm_qa.get('passed', True)),
+                                'vlm_qa_summary': str(vlm_qa.get('summary') or ''),
+                                'vlm_qa_issues': vlm_qa.get('issues') or [],
+                                'auto_repaired': auto_repaired,
+                            }, ensure_ascii=False, indent=2),
+                            encoding='utf-8',
+                        )
+                        shutil.rmtree(preview_dir, ignore_errors=True)
+                else:
+                    (work / 'flat_canvas_scene.js').unlink(missing_ok=True)
+                    (work / 'flat_blueprint.json').unlink(missing_ok=True)
+                    flat_plan_path = work / 'flat_plan.json'
+                    from scripts.flat_runtime import require_flat_plan
+                    cached_plan = None
+                    if resuming and flat_plan_path.is_file():
+                        try:
+                            from .video_director import validate_flat_creation
+                            candidate = require_flat_plan(json.loads(flat_plan_path.read_text(encoding='utf-8')), audio_duration)
+                            validate_flat_creation(candidate, payload.get('body'))
+                            cached_plan = candidate
+                        except (OSError, ValueError, TypeError):
+                            LOG.info('Discarding invalid flat plan for %s', work.name)
+                    if not cached_plan:
+                        flat_plan = direct_flat_storyboard(
+                            app, requester=payload.get('requested_by'), draft_id=payload.get('draft_id'),
+                            title=payload.get('title') or '',
+                            body=payload.get('body') or '',
+                            captions=captions,
+                            duration=audio_duration,
+                            prompt=payload.get('prompt', ''),
+                            owner_persona=payload.get('owner_persona'),
+                            calibration_context=calibration_context,
+                        )
+                        require_flat_plan(flat_plan, audio_duration)
+                        flat_plan_path.write_text(json.dumps(flat_plan, ensure_ascii=False), encoding='utf-8')
             else:
                 from scripts.video_story import require_directed_storyboard
                 storyboard_path = work / 'storyboard.json'
@@ -4228,11 +4405,15 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                 clean_job_files(work, keep)
                 extra_meta = {}
                 if scheme in ('flat', 'pixel', 'lanshu') and not cover_only:
-                    plan_file = work / ('flat_plan.json' if scheme == 'flat' else 'storyboard.json')
+                    plan_file = (
+                        (work / 'flat_blueprint.json')
+                        if (scheme == 'flat' and (work / 'flat_blueprint.json').is_file())
+                        else (work / ('flat_plan.json' if scheme == 'flat' else 'storyboard.json'))
+                    )
                     if plan_file.is_file():
                         try:
                             plan_data = json.loads(plan_file.read_text(encoding='utf-8'))
-                            if scheme == 'flat' and isinstance(plan_data, dict) and 'learning_stats' in plan_data:
+                            if scheme == 'flat' and plan_file.name == 'flat_plan.json' and isinstance(plan_data, dict) and 'learning_stats' in plan_data:
                                 from .flat_learning import lesson_from_plan
                                 extra_meta['flat_lesson'] = lesson_from_plan(plan_data)
                                 extra_meta['learning_stats'] = plan_data['learning_stats']
@@ -4249,6 +4430,11 @@ def run_locked(app, *, lane: Literal['cloud', 'local'] | None = None, slot: str 
                                 extra_meta['director_brief'] = {k: brief[k][:300] for k in keys}
                         except (OSError, ValueError):
                             LOG.info('Director brief unavailable for %s', work.name)
+                    if scheme == 'flat' and (work / 'flat_canvas_qa_report.json').is_file():
+                        try:
+                            extra_meta['flat_canvas_qa'] = json.loads((work / 'flat_canvas_qa_report.json').read_text(encoding='utf-8'))
+                        except (OSError, ValueError):
+                            pass
                 if render_meta:
                     if render_meta.get('storyboard_source'):
                         extra_meta['director_mode'] = render_meta['storyboard_source']

@@ -469,6 +469,19 @@ def _director_text(response, model):
     return content
 
 
+_VALID_REASONING_EFFORTS = ('low', 'medium', 'high')
+
+
+def _resolve_director_reasoning_effort(app: Any, requested: str | None) -> str | None:
+    """Resolve effective reasoning_effort from admin `model.director_reasoning_effort` ('auto'|'low'|'medium'|'high')."""
+    cfg = integration_config(app, 'model')
+    configured = str(cfg.get('director_reasoning_effort') or 'auto').strip().lower()
+    if configured in _VALID_REASONING_EFFORTS:
+        return configured
+    req = str(requested or '').strip().lower()
+    return req if req in _VALID_REASONING_EFFORTS else None
+
+
 def _call_director_llm(
     app: Any,
     *,
@@ -477,6 +490,7 @@ def _call_director_llm(
     max_tokens: int = 3200,
     temperature: float = 0.35,
     timeout: int = 90,
+    reasoning_effort: str | None = None,
 ) -> str | None:
     cfg = integration_config(app, 'model')
     if not (
@@ -493,16 +507,24 @@ def _call_director_llm(
     base_url = str(cfg['base_url']).strip()
     api_key = app.state.secrets.decrypt(cfg['api_key_encrypted'])
     model_name = str(cfg['model']).strip()
+    eff = _resolve_director_reasoning_effort(app, reasoning_effort)
+    effective_max_tokens = int(max_tokens)
+    if eff == 'high':
+        effective_max_tokens = max(effective_max_tokens, 6400)
     body: dict[str, Any] = {
         'model': model_name,
-        'max_tokens': max_tokens,
+        'max_tokens': effective_max_tokens,
         'temperature': temperature,
         'messages': [
             {'role': 'system', 'content': system_prompt},
             {'role': 'user', 'content': user_payload},
         ],
     }
-    if is_reasoning_model_name(model_name) and urlsplit(base_url).hostname == 'api.apikey.fan':
+    if eff in _VALID_REASONING_EFFORTS:
+        body['reasoning_effort'] = eff
+    if is_reasoning_model_name(model_name) and urlsplit(base_url).hostname == 'api.apikey.fan' and eff != 'high':
+        # DeepSeek-family reasoners on api.apikey.fan burn output budget on standard JSON unless thinking is disabled;
+        # preserve full thinking when high reasoning is requested (refined Canvas / calibration / admin high).
         body['thinking'] = {'type': 'disabled'}
 
     transport = getattr(getattr(app, 'state', None), 'integration_transport', None)
@@ -510,7 +532,8 @@ def _call_director_llm(
     in_pytest = bool(os.environ.get('PYTEST_CURRENT_TEST'))
     delays = (0.0, 0.0) if in_pytest else _DIRECTOR_RETRY_DELAYS
     max_attempts = len(delays) + 1
-    read_timeout = max(float(timeout), 90.0)
+    min_timeout = 180.0 if eff == 'high' else (120.0 if eff == 'medium' else 90.0)
+    read_timeout = max(float(timeout), min_timeout)
 
     for attempt in range(1, max_attempts + 1):
         proxy = detected_proxy if (detected_proxy and attempt % 2 == 1) else None
@@ -1126,6 +1149,7 @@ def direct_storyboard(
         user_payload=json.dumps(user_data, ensure_ascii=False),
         max_tokens=req_max_tokens, temperature=0.35 if quality == 'refined' else 0.25,
         timeout=req_timeout,
+        reasoning_effort='high' if (quality == 'refined' or calibration_context) else 'medium',
     )
 
 
@@ -1215,9 +1239,10 @@ def author_lanshu_beats_js(
         app,
         system_prompt=sys_prompt,
         user_payload=user_payload,
-        max_tokens=4000,
+        max_tokens=6400,
         temperature=0.3,
-        timeout=110,
+        timeout=160,
+        reasoning_effort='high',
     )
     if not raw:
         return None
@@ -1284,7 +1309,8 @@ def direct_markmap_outline(
             user_payload=user_payload,
             max_tokens=2400,
             temperature=0.25 if attempt == 0 else 0.15,
-            timeout=90,
+            timeout=110,
+            reasoning_effort='high' if calibration_context else 'medium',
         )
         if not raw:
             return None
@@ -1448,7 +1474,8 @@ def direct_markmap_storyboard(
             user_payload=user_payload,
             max_tokens=max(5200, min(15000, target_strokes * 180)),
             temperature=0.22 if attempt == 0 else 0.12,
-            timeout=130,
+            timeout=150,
+            reasoning_effort='high' if calibration_context else 'medium',
         )
         if not raw:
             return None
@@ -1658,36 +1685,30 @@ def direct_flat_storyboard(
     calibration_block = _build_calibration_prompt_block(calibration_context)
 
     sys_prompt = (
-        '你是「平涂矢量信息动画（stagekit-texture 质感档）」总导演。请严格遵循“画面拍实景、文字落实物、一幕讲透一件事、绝不出现残句与省略号”的铁律，'
+        '你是「平涂矢量信息动画（stagekit-texture 质感档）」总导演。请严格遵循“统一大气世界观、文字与数据落实物道具、一幕讲透一件事、绝不出现残句与省略号”的铁律，'
         f'按口播时间轴把全片编排为约 {target_acts} 幕（acts）语义分镜（完整覆盖 0 到 total_duration 秒）。\n'
         '按本段的主体、动作、物件与逻辑选择场景，允许同场景连贯推进。不能为了轮换场景改写事实、套用别的行业或添加虚构数字。'
-        '通读全文后，在 brief.thread 里为本稿设计具体的视觉规则：哪个主体保持不变、什么动作改变了什么、如何让观众看到转折。'
+        '通读全文后，先在顶层确定全片统一的氛围世界 `theme`（5 选 1：`night_city` 夜色都市站台、`warm_study` 暖灯书房桌面、`day_city` 晴朗城市街景、`clinic_hall` 明亮诊室大厅、`studio_blue` 深蓝演播室）与纪录片章节 `chapters:[{"from":0,"title":"4-8字章名"}]`（3–6章），'
+        '并在 `brief.thread` 里为本稿设计具体的视觉规则：哪个主体保持不变、什么动作改变了什么、如何让观众看到转折。'
         '结合 direction_rules 中与本段相关的建议，当前明确校准要求优先。每幕落实到形状与动作，不要复述制作指令。'
         '幕间切点使用 timeline 的精确字幕起点。每个 anchor 按先后从本幕单条字幕逐字截取，建议2至5字，不跨句、不重叠、不改写。'
         '可用舞台及 props（所有字段必填，使用完整短语）：\n'
-        'object_scene：有具体事物、现象、位置或动作时，优先直接绘制原文中的实物及其变化，不要只摆文字。'
-        'props={title,items:[{label,anchor,motion,layers}]}，2–4个物件按口播顺序出场，label最多10字，anchor是本幕连续原话。'
-        'motion选rise升起、slide滑入、swing摆动、pulse强调。每件物品在独立100×100画布内绘制，layers自底向上叠放2–12层，'
-        '每层为数组[色名,路径字符串]，色名仅ink/teal/gold/coral/white/sky，路径仅大写M x y、L x y、Q x y x y、Z，'
-        '每层路径建议350字符以内，展开后上限1024字符、128条命令。坐标全为0到100的整数，每次都写命令，禁止代码、外链、标签。用主体轮廓、细节、色块让物品可辨认。'
+        'object_scene：有具体事物、现象、比例、费用、对比或动作时，优先直接构建原文中的实物与精制道具，不要只摆单调线框。'
+        'props={title,backdrop?,actor?,items:[...]}，可选 backdrop 覆盖本幕氛围主题，可选 actor:{"side":"left"|"right","coat":"gold"|"teal"|"coral"|"white"|"sky","mood":"talk"|"point"|"think"|"nod"} 安排侧身平涂主讲人物出镜互动（建议每 2–3 幕安排 1 次人物出镜以增强叙事沉浸感）。\n'
+        'items 包含 2–4 个按口播顺序出场的物件，均须带 label（≤10字）、anchor（本幕连续原话）、motion（rise/slide/swing/pulse），支持 4 种物件类型 `kind`：\n'
+        '  1) `kind:"drawn"`（默认，自绘实物）：在 100×100 画布自底向上叠放 2–12 层 `layers:[[色名,路径]]`（色名仅 ink/teal/gold/coral/white/sky，路径仅绝对 M L Q Z，坐标 0–100 整数，单层建议 ≤350 字符），可附加 `badge:"2027"`（≤12字清晰胶囊角标，严禁用多边形硬拼数字或汉字！），并支持 `track`/`track_id`/`parts`/`save_as`/`use`。\n'
+        '  2) `kind:"meter"`（发光计量格，讲比例/占比/年限/步骤进度时优先用！）：必填 `total`(2–10整数)、`filled`(0–total整数)，可选 `unit_text`(≤14字如"30% 比例")、`caption`(≤14字)、`tone`(gold/teal/coral/sky)。\n'
+        '  3) `kind:"ticket"`（缺口票据卡，讲保费报价/方案对比/清单核对时优先用！）：必填 `head`(≤14字)、`value`(≤14字，须取自原文真实数字或结论)，可选 `foot`(≤14字)、`tone`(teal/coral/gold/ink)。\n'
+        '  4) `kind:"bin"`（投币分配托盘，讲家庭预算分配/资金去向/分类归口时优先用！）：必填 `tag`(≤10字)，可选 `value`(≤12字)、`tone`(teal/coral/gold/sky)。\n'
         'learned_sequences 是本人已采用的同类镜头组合，只参考表达方法，按本稿重新设计，不照搬顺序。'
-        '需要物件局部动作时，将可动部件画在最后一层，先从 motion_library 选合适轨迹并在该物件设置 track_id。'
-        '没有合适轨迹则自行创作物件字段 track，格式为2至6个整数关键帧[相对锚点毫秒,横移,纵移,旋转度]组成的数组。'
-        '首帧[0,0,0,0]，间隔至少100毫秒，总长不超过4000毫秒且须在本幕内结束，位移各±15，绕中心旋转±35度。'
-        'track仅动最后一层。优先按真实动作设计多部件：物件可设置parts数组，最多4组，和track、track_id三选一。'
-        '每组格式{"layers":[1,2],"pivot":[50,50],"track":[[0,0,0,0],[500,2,0,10]]}，'
-        '图层从1编号且不能重复，pivot为旋转中心。按口播自创动作，不照抄示例。'
-        '跨幕同一人物或物件首次画出时设save_as如hero，后续用use代替layers和parts保持造型，可以另传parts改变动作。'
-        'component_library为本人旧稿的可选组件，仅在内容匹配时用use引用ref编号。'
-        '按叙述安排主次和空间，物件可用position:[中心x,中心y,大小]，整数范围240–1680、440–640、160–340，'
-        '同幕横向中心距离至少为两者大小之和的一半加24。表达因果或传递时可用link_to指向另一个物件序号（从1起）。'
-        'process_map：仅在实物难以讲清抽象关系时用于时间演变、因果、步骤或并列比较，props={title,mode:"timeline"|"cause"|"steps"|"compare",items:[{label,anchor}]}，'
-        '2–4 项，label 是不超过 10 个字的要点，anchor 必须按顺序逐字摘自本幕原话，用于同步揭示，比较用两项。\n'
-        '仅允许object_scene和process_map。完整文稿至少一半时长用object_scene现场绘制。'
-        '每幕先判断谁在做什么、哪个物件发生变化。用造型、位置和局部动作演示，不把原句贴到固定布景上。'
-        '跨幕尽量复用同一主体，按语义改变姿态；长稿用简洁轮廓节省路径。'
-        '仅输出 JSON，格式 {"brief":{"question":"本片要解释的具体问题","point":"完整主旨及适用边界","thread":"贯穿全片的具体物件或视觉线索"},"title":"...","topic":"...","acts":[{"from":0,"to":8,"stage":"...","pot":"要点","props":{}}]}。'
-        '幕间无间隔，按字幕时间和语义分段，每幕建议6–12秒，最多16秒。可选 pot、punch、callout 仅限本段口播原词，不得写镜头说明。'
+        'drawn 物件需要局部动作时，可设 track_id（从 motion_library 选）、track（2–6帧 `[毫秒,dx,dy,角度]`，首帧 `[0,0,0,0]`，间隔≥100ms，总长≤4000ms 且本幕内结束，位移±15、旋转±35度）或 parts（最多4组 `{"layers":[1,2],"pivot":[50,50],"track":[...]}`，三选一）。'
+        '跨幕同一 drawn 实物首次画出时设 save_as 如 hero，后续用 use 代替 layers 和 parts 保持造型；component_library 仅在内容匹配时用 use 引用 ref 编号。'
+        '物件可选 position:[中心x 240–1680,中心y 440–640,大小 160–340]（同幕横向间距≥两者大小之和一半+24；若有 actor 请避开其所在侧）及 link_to（指向本幕另一物件序号，从1起）。\n'
+        'process_map：仅在实物难以讲清抽象关系时用于时间演变、因果、步骤或并列比较，props={title,backdrop?,mode:"timeline"|"cause"|"steps"|"compare",items:[{label,anchor}]}，'
+        '2–4 项，label ≤10 字，anchor 按顺序逐字摘自本幕原话，比较用两项。\n'
+        '仅允许 object_scene 和 process_map。完整文稿至少一半时长用 object_scene 呈现实物与精制道具。'
+        '仅输出 JSON，格式 {"brief":{"question":"...","point":"...","thread":"..."},"title":"...","topic":"...","theme":"night_city|warm_study|day_city|clinic_hall|studio_blue","chapters":[{"from":0,"title":"..."}],"acts":[{"from":0,"to":8,"stage":"...","pot":"要点","props":{}}]}。'
+        '幕间无间隔，按字幕时间和语义分段，每幕建议 6–12 秒，最多 16 秒。可选 pot、punch、callout 仅限本段口播原词，不得写镜头说明。'
         f'{calibration_block}'
     )
     user_payload = json.dumps(
@@ -1727,6 +1748,8 @@ def direct_flat_storyboard(
             for item in props['items']:
                 if not isinstance(item, dict):
                     raise ValueError("物件必须是对象")
+                if str(item.get('kind') or 'drawn').strip() != 'drawn':
+                    continue
                 if "use" in item:
                     key = item.pop("use")
                     if not isinstance(key,str) or key not in registry or "layers" in item:
@@ -1759,8 +1782,395 @@ def direct_flat_storyboard(
         app, validate=compile_plan, repair_layers=True,
         repair_brief={'title': title, 'body': body} if dur >= 16 else None,
         system_prompt=_CONTENT_DIRECTION + _BRIEF_SCHEMA + sys_prompt, user_payload=user_payload,
-        max_tokens=max(6000, min(16000, target_acts * 1100)), temperature=0.25, timeout=150,
+        max_tokens=max(6400, min(16000, target_acts * 1200)), temperature=0.25, timeout=160,
+        reasoning_effort='high' if calibration_context else 'medium',
     )
+
+
+# ---------------------------------------------------------------------------
+# Tier-2 Flat Vector Bespoke Canvas 2D Director & Automated Vision QA
+# ---------------------------------------------------------------------------
+
+_FLAT_CANVAS_API_GUIDE = """
+【沙箱 Canvas 2D 宿主 API 规范（逻辑坐标 960×540，引擎自动 2× 渲染到 1920×1080 视网膜画质）】
+安全版面禁区（严禁碰撞）：
+- 顶部左右 HUD 占 `y = 0..64`（左侧 28..270 为章节胶囊，右侧 710..932 为微镜头标签）。
+- 顶部吊牌 `api.sign(480, 96, 480, title, 24)` 居中位于 `y = 68..126`（完美避开左右 HUD）。
+- 核心舞台表演安全区：`x = 40..920`, `y = 136..444`。
+- 底部字幕条由宿主自动绘制于 `y = 466..514`，底端进度条位于 `y = 528`；场景主体、文字、人物脚底最高放至 `y = 448`！
+
+传入 `api` 的全部可用属性与方法（严格只读，零外部依赖）：
+- 配色 `api.C`：`I`('#172e42'深海墨), `D`('#102235'极夜蓝), `B`('#426483'冷钢蓝), `M`('#79b5b0'青荷), `G`('#176c70'孔雀青), `Y`('#ffca56'暖金), `W`('#fff9ec'暖白), `P`('#e8decb'米纸), `R`('#bc5643'砖红), `S`('#efae83'肤色), `L`('#c2dcd5'浅薄荷), `A`('#d5a37c'暖木)
+- 数学与时间：`api.duration`, `api.clamp(v,0,1)`, `api.lerp(a,b,k)`, `api.ease(t,start,dur=0.55)`(三次缓出), `api.easeInOut(t,start,dur=0.55)`, `api.sin`, `api.cos`, `api.PI`, `api.abs`, `api.min`, `api.max`, `api.floor`, `api.ceil`, `api.round`
+- 基础绘图：
+  * `api.rect(x, y, w, h, col, r=0)` / `api.strokeRect(x, y, w, h, col, lw=2, r=0)`
+  * `api.shell(x, y, w, h, col, r=12)`（带柔和投影的扁平立体卡片）
+  * `api.o(x, y, rx, ry, col)`（椭圆/正圆）
+  * `api.path(d, col, strokeCol=null, lw=0)`（SVG Path2D 矢量路径）
+  * `api.line(x1, y1, x2, y2, w, col)` / `api.dashedLine(x1, y1, x2, y2, w, col, dash=[6,5])`
+  * `api.grad(x1, y1, x2, y2, [[0,'#...'],[1,'#...']])`
+  * `api.txt(str, x, y, size, col=C.I, align='center', maxWidth=880)`（高清 Noto Sans SC，自动不溢出）
+  * `api.plus(x, y, size, col)`（医疗/加号符号）
+  * `api.g(x, y, scale, rotRad, () => { ... })`（局部坐标系分组，自动 save/restore）
+  * `api.alpha(a, () => { ... })`（局部透明度）
+- 纪录片级世界观与高精道具组件：
+  * `api.backdrop(theme, t, speed=0)`：5套全屏氛围世界 `'night_city'|'warm_study'|'day_city'|'clinic_hall'|'studio_blue'`（含星空/月亮/城市灯窗/书房台灯/诊室/演播室）
+  * `api.sign(x, y, w, title, size=24)`：双线悬挂式纪录片大标题吊牌（含底部暖金装饰条）
+  * `api.actor(x, y, s, dir, coat, reach, t, tilt=0)`：侧身扁平动画人物（`dir` 为 `1` 朝右或 `-1` 朝左，`coat` 传 `C.Y`/`C.G`/`C.W`/`C.R`，`reach` 0..1 控制抬手指向，自带呼吸晃动与眨眼）
+  * `api.meter(x, y, w, h, total, filled, col=C.Y, label='')`：发光方格计量器（2–12格，直观演示百分比/年限/达标格）
+  * `api.ticket(x, y, w, h, head, value, col=C.G, foot='')`：带两侧圆形撕口与虚线的对比票据/报价卡
+  * `api.tray(x, y, w, h, tag, col=C.G, value='')`：金边分类投币托盘（配合 `api.coin` 演示资金/预算分配）
+  * `api.bill(x, y, s, head, foot)`：齿边明细账单/清单 props
+  * `api.bottle(x, y, s, col=C.G, label='')`：扁平药瓶/实体物件
+  * `api.coin(x, y, r=16, sym='¥')`：金色硬币
+  * `api.vehicle(x, y, s, label, litWindows, totalWindows, t, col=C.G)`：10 扇亮窗的纪录片列车/专车（每扇亮窗可代表 10% 或每一年份）
+  * `api.stamp(x, y, text, col=C.R, rot=-0.12)`：结论印章
+"""
+
+
+def _compile_blueprint_sfx(cuts: list[dict[str, Any]], duration: float) -> list[dict[str, Any]]:
+    actions: list[dict[str, Any]] = []
+    prev_scene = ''
+    for idx, cut in enumerate(cuts):
+        t0 = max(0.05, min(duration - 0.1, float(cut.get('from') or 0.0)))
+        scene = str(cut.get('scene') or '')
+        sfx = str(cut.get('sfx') or '').strip().lower()
+        if idx > 0 and scene != prev_scene:
+            actions.append({
+                't': round(max(0.05, t0 - 0.1), 3),
+                'action': 'whoosh',
+                'direction': 'ltr' if idx % 2 else 'rtl',
+                'duration_sec': 0.44,
+            })
+        elif idx > 0:
+            chosen = sfx if sfx in ('select', 'press', 'soft_click', 'click') else ('select' if idx % 2 == 0 else 'soft_click')
+            actions.append({'t': round(t0, 3), 'action': chosen})
+        prev_scene = scene
+    return actions
+
+
+def direct_flat_blueprint(
+    app: Any,
+    *,
+    title: str,
+    body: str,
+    captions: list[list],
+    duration: float,
+    prompt: str = '',
+    owner_persona: dict[str, str] | None = None,
+    calibration_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Tier-2 Stage 1 (high reasoning): design a unified documentary metaphor, chapters, and micro-beats."""
+    if not llm_director_ready(app):
+        raise ValueError('请先在系统设置中启用文字模型')
+    from scripts.flat_runtime import VALID_FLAT_THEMES
+
+    dur = max(2.0, float(duration))
+    timeline_blocks = [
+        {'idx': i, 'from': round(float(c[0]), 2), 'to': round(float(c[1]), 2), 'text': str(c[2]).strip()}
+        for i, c in enumerate(captions, 1) if len(c) >= 3 and float(c[1]) > float(c[0]) and str(c[2]).strip()
+    ]
+    target_cuts = max(6, min(36, int(round(dur / 3.8))))
+    calibration_block = _build_calibration_prompt_block(calibration_context)
+
+    sys_prompt = (
+        _CONTENT_DIRECTION
+        + '你是高端扁平矢量纪录片级信息动画的「总导演与美术总监」。你将为一个专属 Canvas 2D 动画片制定完整的导演蓝图（JSON）。\n'
+        '核心创作目标（对齐专业级信息动画标杆）：\n'
+        '1. **建立贯穿全片的统一视觉世界与核心隐喻**（如夜色都市站台+10窗比例专车、暖灯书桌+对比票据与预算托盘、明亮诊室窗口+账单清单与检票闸机等），严禁拼凑毫无关联的零碎图标！\n'
+        '2. **高频微节拍紧贴口播**：全片约拆为 ' + str(target_cuts) + ' 个微镜头 `cuts`（每拍约 2.5–6 秒，相邻切点严丝合缝覆盖 `0` 到 `total_duration`），同一大场景 `scene`（全片设计 4–6 个核心场景名，如 `intro`, `ratio`, `window`, `compare`, `budget`, `outro`）内可连续推进多个微拍动作！\n'
+        '3. **全片 3–6 个纪录片章节 `chapters`**：用于左上角章号胶囊，章名 4–8 字。\n'
+        '4. **100% 忠于原文事实**：所有数字、金额、比例、年限与专有名词必须逐字来自原稿与字幕，严禁编造虚构数据。\n'
+        '仅输出纯 JSON 对象（不要 markdown 围栏），结构：\n'
+        '{\n'
+        '  "brief": {"question": "本片核心问题", "point": "完整主旨与边界", "thread": "贯穿全片的统一视觉隐喻与主线物件"},\n'
+        '  "title": "精炼片名(≤18字)",\n'
+        '  "theme": "night_city|warm_study|day_city|clinic_hall|studio_blue",\n'
+        '  "visual_metaphor": "40字内描述统一场景隐喻和核心道具组合",\n'
+        '  "chapters": [{"from": 0.0, "title": "4-8字章名"}],\n'
+        '  "cuts": [\n'
+        '    {"from": 0.0, "to": 3.5, "scene": "intro", "label": "4-8字微拍标签", "visual_beat": "30字内说明画面具体道具变化与数字/动作", "sfx": "whoosh|select|press|soft_click"}\n'
+        '  ]\n'
+        '}\n'
+        + calibration_block
+    )
+    user_payload = json.dumps(
+        {
+            'title': title,
+            'total_duration': round(dur, 2),
+            'target_cuts': target_cuts,
+            'body': body,
+            'timeline': timeline_blocks,
+            'director_prompt': prompt or '构建有电影氛围感与统一视觉隐喻的高密度信息动画，随口播精准推进每个数字、对比与机制演示。',
+            'owner_persona': owner_persona,
+            **(
+                {'video_calibration': _compact_calibration_payload(calibration_context)}
+                if calibration_context else {}
+            ),
+        },
+        ensure_ascii=False,
+    )
+
+    def validate_bp(parsed: dict[str, Any]) -> dict[str, Any]:
+        brief = _content_brief(parsed, dur)
+        raw_cuts = parsed.get('cuts')
+        if not isinstance(raw_cuts, list) or len(raw_cuts) < 2:
+            raise ValueError('蓝图缺少 cuts 微镜头数组（至少 2 条）')
+        cuts: list[dict[str, Any]] = []
+        for idx, row in enumerate(raw_cuts):
+            if not isinstance(row, dict):
+                continue
+            t0 = max(0.0, min(dur, float(row.get('from', 0.0) or 0.0)))
+            t1 = max(t0, min(dur, float(row.get('to', dur) or dur)))
+            scene = re.sub(r'[^a-zA-Z0-9_]', '', str(row.get('scene') or f'scene{idx + 1}'))[:24] or f'scene{idx + 1}'
+            label = str(row.get('label') or '').strip()[:12] or f'要点{idx + 1}'
+            beat = str(row.get('visual_beat') or '').strip()[:90]
+            sfx = str(row.get('sfx') or 'select').strip().lower()
+            if sfx not in ('whoosh', 'select', 'press', 'soft_click', 'click'):
+                sfx = 'select'
+            cuts.append({'from': round(t0, 2), 'to': round(t1, 2), 'scene': scene, 'label': label, 'visual_beat': beat, 'sfx': sfx})
+        if len(cuts) < 2:
+            raise ValueError('蓝图有效 cuts 不足 2 条')
+        cuts.sort(key=lambda c: c['from'])
+        cuts[0]['from'] = 0.0
+        for i in range(len(cuts) - 1):
+            nxt = max(cuts[i]['from'] + 0.4, cuts[i + 1]['from'])
+            cuts[i]['to'] = round(min(dur, nxt), 2)
+            cuts[i + 1]['from'] = cuts[i]['to']
+        cuts[-1]['to'] = round(dur, 2)
+        cuts = [c for c in cuts if c['to'] - c['from'] >= 0.25]
+        if not cuts:
+            raise ValueError('蓝图时间轴无效')
+        cuts[-1]['to'] = round(dur, 2)
+
+        theme = str(parsed.get('theme') or 'night_city').strip()
+        if theme not in VALID_FLAT_THEMES:
+            theme = 'night_city'
+        raw_ch = parsed.get('chapters') if isinstance(parsed.get('chapters'), list) else []
+        chapters: list[dict[str, Any]] = []
+        for ch in raw_ch[:7]:
+            if isinstance(ch, dict) and str(ch.get('title') or '').strip():
+                chapters.append({
+                    'from': round(max(0.0, min(dur, float(ch.get('from', 0.0) or 0.0))), 2),
+                    'title': str(ch['title']).strip()[:10],
+                })
+        chapters.sort(key=lambda c: c['from'])
+        if not chapters:
+            chapters = [{'from': 0.0, 'title': str(parsed.get('title') or title or '核心拆解')[:8]}]
+        chapters[0]['from'] = 0.0
+
+        return {
+            'brief': brief,
+            'title': str(parsed.get('title') or title or '平涂深度动画').strip()[:24],
+            'theme': theme,
+            'visual_metaphor': str(parsed.get('visual_metaphor') or brief.get('thread') or '').strip()[:120],
+            'duration': round(dur, 3),
+            'chapters': chapters,
+            'cuts': cuts,
+            'actions': _compile_blueprint_sfx(cuts, dur),
+            'source': 'ai_flat_canvas_refined',
+        }
+
+    return _request_validated_plan(
+        app,
+        validate=validate_bp,
+        system_prompt=sys_prompt,
+        repair_brief={'title': title, 'body': body} if dur >= 16 else None,
+        user_payload=user_payload,
+        max_tokens=max(4800, min(12000, target_cuts * 240)),
+        temperature=0.3,
+        timeout=180,
+        reasoning_effort='high',
+    )
+
+
+def author_flat_canvas_js(
+    app: Any,
+    *,
+    title: str,
+    body: str,
+    blueprint: dict[str, Any],
+    captions: list[list],
+    duration: float,
+    prompt: str = '',
+    owner_persona: dict[str, str] | None = None,
+    calibration_context: dict[str, Any] | None = None,
+    repair_feedback: str = '',
+    previous_code: str = '',
+) -> str:
+    """Tier-2 Stage 2 (high reasoning): author bespoke deterministic Canvas 2D JavaScript for this episode."""
+    if not llm_director_ready(app):
+        raise ValueError('请先在系统设置中启用文字模型')
+    from scripts.flat_canvas_sandbox import strip_js_fence
+
+    dur = max(2.0, float(duration))
+    calibration_block = _build_calibration_prompt_block(calibration_context)
+    repair_block = (
+        f'\n【定向修复指令（最高优先级）】\n上次生成的画布代码在真实浏览器预检或视觉抽检中发现以下问题，请在保留优秀段落的基础上逐项修复：\n{repair_feedback}\n'
+        if repair_feedback else ''
+    )
+
+    sys_prompt = (
+        '你是顶级扁平矢量信息动画（Flat Vector Canvas 2D）首席视觉动效工程师。请根据总导演蓝图 `blueprint` 与精确口播字幕 `captions`，为本集编写一套专属、流畅、零重叠的 Canvas 2D 动画程序。\n'
+        + _FLAT_CANVAS_API_GUIDE
+        + '\n硬性编码与沙箱红线（违反即拒收）：\n'
+        '1. **仅输出纯 JavaScript 代码**（不要 markdown 代码围栏、不要任何解释文本）。\n'
+        '2. **唯一入口**：必须使用 IIFE 包裹并定义 `window.FlatCanvasScene = function(api) { ... return { render(t), chapters, cuts, dissolves }; };`。\n'
+        '3. **100% 纯时间确定性**：`render(t)` 只依赖参数 `t`（秒），禁止任何跨帧累加状态、禁止 `Math.random`、`Date`、`setTimeout`、`setInterval`、`requestAnimationFrame`。\n'
+        '4. **绝对沙箱隔离**：严禁使用 `document`、`fetch`、`XMLHttpRequest`、`http://`、`https://`、`eval`、`Function`、`import`、`export`、`require`、`localStorage`、`location`、`navigator`、`globalThis`、`__proto__`、`prototype`、`constructor`；`window` 仅允许 `window.FlatCanvasScene = ...`。\n'
+        '5. **电影级视觉密度与构图规范**：\n'
+        '   - 每幕开头必须调用 `api.backdrop(theme, t, speed)` 铺设完整氛围世界，再调用 `api.sign(480, 96, 480, 场景小标题, 24)` 悬挂大标题吊牌。\n'
+        '   - 严格按 `blueprint.cuts` 的时间戳驱动每个微拍的视觉变化（如列车/计量格随口播逐格点亮、票据卡依次滑入揭晓真实金额、硬币从上方落入对应预算托盘、侧身 `api.actor` 指向重点道具、结论 `api.stamp` 盖章等），绝不能长时间静止或只堆文字！\n'
+        '   - 所有文字和道具必须落在 `y = 136..444` 安全舞台区内，绝不能侵入顶部 HUD（`y < 64`）或底部字幕区（`y >= 462`）。\n'
+        '   - 不同元素留足间距（卡片间距 ≥ 24px），大字与副标题清晰易读，数字与结论 100% 取自原文。\n'
+        '   - 将大场景切换时间点放入 `dissolves` 数组（如 `[5.6, 14.2, ...]`），引擎会自动执行 `0.28s` 电影感叠化转场！\n'
+        '   - 代码精练优雅（建议 120–260 行），绝不写死循环或超大数组。\n'
+        + calibration_block
+        + repair_block
+    )
+    user_data: dict[str, Any] = {
+        'title': title,
+        'duration': round(dur, 2),
+        'blueprint': blueprint,
+        'captions': [
+            [round(float(c[0]), 2), round(float(c[1]), 2), str(c[2]).strip()]
+            for c in (captions or [])[:80] if len(c) >= 3
+        ],
+        'body': (body or '')[:2600],
+        'director_prompt': prompt or '电影感氛围世界 + 高精道具组件 + 紧贴口播的微拍动效，零重叠、高对比、易读清晰。',
+        'owner_persona': owner_persona,
+    }
+    if calibration_context:
+        user_data['video_calibration'] = _compact_calibration_payload(calibration_context)
+    if previous_code:
+        user_data['previous_canvas_js'] = previous_code[:18000]
+
+    raw = _call_director_llm(
+        app,
+        system_prompt=sys_prompt,
+        user_payload=json.dumps(user_data, ensure_ascii=False),
+        max_tokens=11000,
+        temperature=0.25 if not repair_feedback else 0.15,
+        timeout=210,
+        reasoning_effort='high',
+    )
+    if not raw:
+        raise ValueError('画布导演未返回动画脚本，请检查模型配置或重试')
+    return strip_js_fence(raw)
+
+
+def audit_flat_canvas_preview_frames(
+    app: Any,
+    *,
+    preview_frames: list[dict[str, Any]],
+    blueprint: dict[str, Any],
+    title: str,
+    duration: float,
+) -> dict[str, Any]:
+    """Tier-2 Stage 3: multimodal Vision QA on real Chromium preview JPEGs BEFORE full 1080p MP4 render."""
+    from PIL import Image
+
+    if not preview_frames:
+        return {
+            'vision_used': False, 'model': '', 'passed': True,
+            'summary': '缺少预览帧，跳过视觉抽检。', 'issues': [], 'fix_prompt': '',
+        }
+    if not _resolve_vision_candidates(app):
+        return {
+            'vision_used': False, 'model': '', 'passed': True,
+            'summary': '未配置视觉模型，已完成浏览器渲染与动态非空预检。', 'issues': [], 'fix_prompt': '',
+        }
+
+    vlm_frames: list[dict[str, Any]] = []
+    for item in preview_frames[:6]:
+        fpath = Path(str(item.get('path') or ''))
+        if not fpath.is_file():
+            continue
+        try:
+            with Image.open(fpath) as im:
+                rgb = im.convert('RGB')
+                if rgb.width > 960:
+                    ratio = 960.0 / float(rgb.width)
+                    rgb = rgb.resize((960, max(1, int(round(rgb.height * ratio)))), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                rgb.save(buf, format='JPEG', quality=76, optimize=True)
+                b64 = base64.b64encode(buf.getvalue()).decode('ascii')
+            t_sec = float(item.get('time') or 0.0)
+            vlm_frames.append({
+                'time': t_sec,
+                'timecode': format_timecode(t_sec),
+                'focused': False,
+                'data_url': f'data:image/jpeg;base64,{b64}',
+            })
+        except Exception:
+            continue
+
+    if not vlm_frames:
+        return {
+            'vision_used': False, 'model': '', 'passed': True,
+            'summary': '预览帧读取失败，跳过视觉抽检。', 'issues': [], 'fix_prompt': '',
+        }
+
+    sys_prompt = (
+        '你是「平涂矢量精修画布视频（1920×1080）」成片前视觉质检官（QA Auditor）。\n'
+        '你在整片渲染前拿到了真实 Chromium 渲染的 5 张关键帧，请重点排查是否存在**影响观看的明显缺陷**：\n'
+        '1. 文字、卡片、票据、人物或道具是否相互重叠、被底部字幕条（底部黑色胶囊）压住、或撞到顶部左右胶囊 HUD；\n'
+        '2. 是否有文字溢出卡片边界、被画布左右裁切、或背景与文字颜色相近导致看不清；\n'
+        '3. 画面是否明显空洞简陋、出现破损图形或连续多帧几乎没有内容推进。\n'
+        '仅输出纯 JSON 对象（不要 markdown 围栏）：\n'
+        '{"passed": true/false, "summary": "35字内中文验收结论", '
+        '"issues": [{"timecode": "00:15", "type": "重叠遮挡/裁切溢出/对比度差/内容单薄", "problem": "25字内", "fix": "40字内具体坐标或排版改法"}], '
+        '"fix_prompt": "若未通过，汇总成一段 120 字内可直接交给前端画布工程师定点修改的指令；通过则留空字符串"}\n'
+        '注意：整体美观清晰、构图协调、无遮挡时请务必将 `passed` 设为 `true`！'
+    )
+    user_payload = json.dumps(
+        {
+            'title': title,
+            'duration': round(float(duration or 0.0), 2),
+            'theme': blueprint.get('theme'),
+            'visual_metaphor': blueprint.get('visual_metaphor'),
+            'sampled_timecodes': [fr['timecode'] for fr in vlm_frames],
+            'cuts_preview': (blueprint.get('cuts') or [])[:24],
+        },
+        ensure_ascii=False,
+    )
+    raw, vision_used, model_name = _call_calibration_vision_llm(
+        app,
+        system_prompt=sys_prompt,
+        user_text=user_payload,
+        frames=vlm_frames,
+        max_tokens=1100,
+        timeout=70,
+        allow_text_fallback=False,
+    )
+    parsed = _extract_json_object(raw) if raw else None
+    if not vision_used or not isinstance(parsed, dict) or type(parsed.get('passed')) is not bool:
+        return {
+            'vision_used': False, 'model': model_name, 'passed': True,
+            'summary': '视觉审片服务暂未返回有效结构，已通过浏览器动态非空预检。', 'issues': [], 'fix_prompt': '',
+        }
+    passed = parsed['passed']
+    issues = [
+        {
+            'timecode': str(it.get('timecode') or '全片')[:16],
+            'type': str(it.get('type') or '视觉排版')[:12],
+            'problem': str(it.get('problem') or '')[:80],
+            'fix': str(it.get('fix') or '')[:120],
+        }
+        for it in (parsed.get('issues') or [])[:6]
+        if isinstance(it, dict) and (it.get('problem') or it.get('fix'))
+    ]
+    fix_prompt = str(parsed.get('fix_prompt') or '').strip()[:300]
+    if not passed and not fix_prompt and issues:
+        fix_prompt = '；'.join(f"{it['timecode']} {it['problem']} -> {it['fix']}" for it in issues)
+    return {
+        'vision_used': True,
+        'model': model_name,
+        'passed': passed,
+        'summary': str(parsed.get('summary') or ('视觉抽帧验收通过，构图清晰无遮挡' if passed else '视觉抽帧发现排版偏差，已自动触发返修'))[:120],
+        'issues': issues,
+        'fix_prompt': fix_prompt,
+    }
 
 
 # ---------------------------------------------------------------------------

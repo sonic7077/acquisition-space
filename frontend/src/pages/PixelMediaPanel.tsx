@@ -64,6 +64,13 @@ type PixelJob = {
   aspect_ratio?: "16:9" | "9:16";
   quality?: "ai" | "refined";
   director_mode?: string;
+  flat_canvas_qa?: {
+    smoke_ok?: boolean;
+    vlm_qa_used?: boolean;
+    vlm_qa_passed?: boolean;
+    vlm_qa_summary?: string;
+    auto_repaired?: boolean;
+  };
   learning?: { references: number; reused: number; tracks: number; components?: number; disabled: boolean };
   director_brief?: { question: string; point: string; thread: string };
   render_engine?: string;
@@ -842,7 +849,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     if (supportsClientTimeline) {
       payload.append("render_mode", cloudOnlyRender ? "cloud_only" : "auto");
     }
-    const supportsRefinedDirector = scheme.id === "lanshu";
+    const supportsRefinedDirector = scheme.id === "lanshu" || scheme.id === "flat";
     if (!isFramevideo) {
       payload.append("quality", supportsRefinedDirector ? quality : "ai");
     }
@@ -1433,23 +1440,29 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
               </p>
             </fieldset>
           )}
-          {scheme.id === "lanshu" && (
+          {(scheme.id === "lanshu" || scheme.id === "flat") && (
             <fieldset className="field" disabled={busy}>
               <legend>导演编排模式</legend>
               <div className="media-mode-options">
                 <label>
                   <input type="radio" name="video-quality" checked={quality === "ai"}
                     onChange={() => setQuality("ai")} />
-                  标准智能编排（推荐 · 省时稳定，适合日常出片）
+                  {scheme.id === "flat"
+                    ? "标准智能编排（推荐 · 5 套氛围世界 + 人物表演 + 计量格/票据/托盘与自绘实物）"
+                    : "标准智能编排（推荐 · 省时稳定，适合日常出片）"}
                 </label>
                 <label>
                   <input type="radio" name="video-quality" checked={quality === "refined"}
                     onChange={() => setQuality("refined")} />
-                  深度定制动效（单集精修 · 多耗时约 1–2 分钟，适合重点爆款）
+                  {scheme.id === "flat"
+                    ? "深度定制画布（单集精修 · 高推理导演编剧 + 专属 Canvas 2D 动画 + 5 帧视觉质检返修）"
+                    : "深度定制动效（单集精修 · 多耗时约 1–2 分钟，适合重点爆款）"}
                 </label>
               </div>
               <p className="muted pixel-scheme-note" style={{ marginTop: 6, marginBottom: 0 }}>
-                说明：两种模式扣除积分相同，均由 AI 自动编排视觉节奏与图表；深度定制会额外编写本集专属动效脚本，若脚本或渲染校验未通过，将停止生成并提示原因。
+                {scheme.id === "flat"
+                  ? "说明：两种模式扣除积分相同；深度定制画布由高推理 AI 导演先规划全片统一视觉隐喻与微镜头，再编写沙箱隔离的 Canvas 2D 专属动画并在真实浏览器中完成 5 帧视觉抽检。"
+                  : "说明：两种模式扣除积分相同，均由 AI 自动编排视觉节奏与图表；深度定制会额外编写本集专属动效脚本，若脚本或渲染校验未通过，将停止生成并提示原因。"}
               </p>
             </fieldset>
           )}
@@ -2101,11 +2114,13 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       {preview.director_mode && (
         <p className="muted" style={{ margin: "0 0 6px", fontSize: 12 }}>
           {preview.director_mode.startsWith("rule_") ? "历史版本 · 规则分镜"
+            : preview.director_mode === "ai_flat_canvas_refined" ? "AI 高推理深度画布编导"
             : preview.director_mode.endsWith("storyboard") && preview.director_mode.startsWith("ai_")
               ? "AI 分镜" : "历史版本 · 分镜来源未确认"}
           {preview.beats_source === "ai_custom_beats" ? " · 专属动效"
             : preview.beats_source === "performed_beats_fallback" ? " · 曾回退标准动效" : ""}
           {preview.render_engine ? " · " + preview.render_engine : ""}
+          {preview.flat_canvas_qa?.vlm_qa_summary ? " · " + preview.flat_canvas_qa.vlm_qa_summary : ""}
         </p>
       )}
       {preview.learning && previewReady && (

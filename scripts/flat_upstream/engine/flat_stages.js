@@ -689,111 +689,584 @@ export function makeMoneyTable(cfg = {}) {
   };
 }
 
+// Atmospheric world themes shared by object_scene and process_map (deterministic pure-time functions).
+const FLAT_THEMES = {
+  night_city: {
+    dark: true,
+    ink: '#172e42',
+    textMain: '#fff9ec',
+    textActive: '#ffca56',
+    link: '#79b5b0',
+    shadow: 'rgba(6,14,28,0.48)',
+    signBg: '#172e42',
+    signAccent: '#ffca56',
+    signText: '#fff9ec',
+  },
+  warm_study: {
+    dark: false,
+    ink: '#183747',
+    textMain: '#183747',
+    textActive: '#007866',
+    link: '#008875',
+    shadow: '#dfd4be',
+    signBg: '#183747',
+    signAccent: '#ffb550',
+    signText: '#fff9ec',
+  },
+  day_city: {
+    dark: false,
+    ink: '#172e42',
+    textMain: '#172e42',
+    textActive: '#007866',
+    link: '#008875',
+    shadow: '#cfdbe3',
+    signBg: '#172e42',
+    signAccent: '#008875',
+    signText: '#fff9ec',
+  },
+  clinic_hall: {
+    dark: false,
+    ink: '#173742',
+    textMain: '#173742',
+    textActive: '#007866',
+    link: '#176c70',
+    shadow: '#cde0da',
+    signBg: '#176c70',
+    signAccent: '#ffca56',
+    signText: '#fff9ec',
+  },
+  studio_blue: {
+    dark: true,
+    ink: '#172e42',
+    textMain: '#f8fafc',
+    textActive: '#ffca56',
+    link: '#79b5b0',
+    shadow: 'rgba(5,12,24,0.52)',
+    signBg: '#102235',
+    signAccent: '#ffca56',
+    signText: '#fff9ec',
+  },
+};
+
+function buildFlatBackdrop(themeKey, title) {
+  const key = Object.hasOwn(FLAT_THEMES, themeKey) ? themeKey : 'warm_study';
+  const theme = FLAT_THEMES[key];
+  const node = group({});
+  const anims = [];
+
+  if (key === 'night_city') {
+    node.append(S('rect', {
+      x: 0, y: 0, width: 1920, height: 1080,
+      fill: grad([[0, '#101b38'], [0.60, '#445786'], [0.88, '#e8a87e'], [1, '#102235']]),
+    }));
+    const stars = [];
+    for (let i = 0; i < 42; i++) {
+      const st = S('circle', {
+        cx: (i * 257 + 70) % 1840 + 40,
+        cy: 36 + (i * 139) % 340,
+        r: 1.8 + (i % 3) * 0.9,
+        fill: '#fff9ec',
+        opacity: 0.75,
+      });
+      node.append(st);
+      stars.push({ el: st, ph: i * 0.73 });
+    }
+    anims.push((local) => {
+      for (const s of stars) s.el.setAttribute('opacity', (0.35 + 0.6 * (0.5 + 0.5 * Math.sin(local * 2.6 + s.ph))).toFixed(2));
+    });
+    node.append(
+      S('circle', { cx: 1650, cy: 220, r: 96, fill: '#fff9ec', opacity: 0.11 }),
+      S('circle', { cx: 1650, cy: 220, r: 62, fill: '#fff9ec', opacity: 0.92 }),
+    );
+    // Layered twilight city skyline with warm lit windows
+    for (let layer = 0; layer < 2; layer++) {
+      const col = layer ? '#172e42' : '#2e4369';
+      for (let i = 0; i < 19; i++) {
+        const bx = i * 112 - 20;
+        const bh = 150 + ((i * 77 + layer * 43) % 210) - layer * 72;
+        const by = 785 - bh;
+        node.append(S('rect', { x: bx, y: by, width: 106, height: bh + 95, fill: col }));
+        for (let wy = by + 22; wy < 760; wy += 42) {
+          for (let wx = 0; wx < 3; wx++) {
+            node.append(S('rect', {
+              x: bx + 16 + wx * 28, y: wy, width: 14, height: 20, rx: 2,
+              fill: (i + wx + Math.floor(wy / 42)) % 5 === 0 ? '#f4d79c' : '#3a5778',
+              opacity: layer ? 0.85 : 0.55,
+            }));
+          }
+        }
+      }
+    }
+    // Platform & glowing rail accent
+    node.append(
+      S('rect', { x: 0, y: 800, width: 1920, height: 280, fill: '#102235' }),
+      S('rect', { x: 0, y: 812, width: 1920, height: 10, fill: '#79b5b0', opacity: 0.75 }),
+      S('rect', { x: 0, y: 842, width: 1920, height: 6, fill: '#426483', opacity: 0.6 }),
+    );
+    for (let i = 0; i < 28; i++) {
+      node.append(S('rect', { x: i * 72 + 12, y: 822, width: 36, height: 20, rx: 3, fill: '#2a4460', opacity: 0.7 }));
+    }
+  } else if (key === 'day_city') {
+    node.append(
+      S('rect', { x: 0, y: 0, width: 1920, height: 820, fill: grad([[0, '#b5d8f4'], [0.62, '#dcedfa'], [1, '#f4efe3']]) }),
+      glow(1580, 140, 360, 260, '#fff7d6', 0.75),
+    );
+    const clouds = [[280, 175, 1.0], [1080, 130, 0.75], [1560, 210, 0.88]].map(([cx, cy, sc]) => {
+      const cl = group({ transform: `translate(${cx} ${cy}) scale(${sc})` }, [
+        S('ellipse', { cx: 0, cy: 0, rx: 104, ry: 30, fill: '#ffffff', opacity: 0.86 }),
+        S('ellipse', { cx: -46, cy: -16, rx: 48, ry: 28, fill: '#ffffff', opacity: 0.9 }),
+        S('ellipse', { cx: 28, cy: -20, rx: 56, ry: 34, fill: '#ffffff', opacity: 0.92 }),
+      ]);
+      node.append(cl);
+      return { cl, cx, cy, sc };
+    });
+    anims.push((local) => {
+      clouds.forEach((c, idx) => c.cl.setAttribute('transform', `translate(${(c.cx + local * (7 + idx * 3)).toFixed(1)} ${c.cy}) scale(${c.sc})`));
+    });
+    for (let i = 0; i < 16; i++) {
+      const bx = i * 130 - 20;
+      const bh = 140 + (i * 67) % 190;
+      node.append(S('rect', { x: bx, y: 790 - bh, width: 112, height: bh + 40, rx: 4, fill: i % 2 ? '#c5d7e6' : '#b2c8dc', opacity: 0.75 }));
+    }
+    node.append(
+      S('rect', { x: 0, y: 790, width: 1920, height: 290, fill: grad([[0, '#ebe2cf'], [1, '#d7cbb4']]) }),
+      S('rect', { x: 0, y: 790, width: 1920, height: 10, fill: '#008875', opacity: 0.45 }),
+    );
+  } else if (key === 'clinic_hall') {
+    node.append(
+      S('rect', { x: 0, y: 0, width: 1920, height: 1080, fill: grad([[0, '#eff8f6'], [0.68, '#e2f1ed'], [1, '#cde3dd']]) }),
+      glow(960, 120, 620, 220, '#ffffff', 0.85),
+    );
+    for (let i = 0; i < 4; i++) {
+      node.append(roundRect(140 + i * 440, 260, 320, 420, 14, '#ffffff', { opacity: 0.42, stroke: '#b5d6ce', 'stroke-width': 3 }));
+    }
+    node.append(
+      S('rect', { x: 0, y: 805, width: 1920, height: 275, fill: grad([[0, '#d8ebe5'], [1, '#bed9d2']]) }),
+      S('rect', { x: 0, y: 805, width: 1920, height: 8, fill: '#176c70', opacity: 0.55 }),
+    );
+  } else if (key === 'studio_blue') {
+    node.append(
+      S('rect', { x: 0, y: 0, width: 1920, height: 1080, fill: grad([[0, '#101d32'], [0.55, '#1b3152'], [1, '#0e192b']]) }),
+      S('path', { d: 'M 420 0 L 1500 0 L 1780 860 L 140 860 Z', fill: grad([[0, '#79b5b0', 0.16], [1, '#79b5b0', 0]]) }),
+    );
+    for (let i = 0; i < 14; i++) {
+      node.append(S('path', { d: `M 0 ${90 + i * 68} H 1920`, stroke: '#325175', opacity: 0.25 }));
+    }
+    node.append(
+      S('rect', { x: 0, y: 815, width: 1920, height: 265, fill: '#0b1424' }),
+      S('rect', { x: 0, y: 815, width: 1920, height: 6, fill: '#ffca56', opacity: 0.65 }),
+    );
+  } else {
+    // warm_study (default enhanced warm desk & study lamp atmosphere)
+    node.append(
+      S('rect', { x: 0, y: 0, width: 1920, height: 1080, fill: grad([[0, '#fdf8ec'], [0.68, '#f4ead4'], [1, '#e6d8bc']]) }),
+      glow(320, 180, 420, 280, '#fff2c2', 0.7),
+    );
+    for (let i = 0; i < 18; i++) {
+      node.append(S('path', { d: `M 0 ${70 + i * 44} H 1920`, stroke: '#e6d9be', opacity: 0.55 }));
+    }
+    node.append(
+      S('rect', { x: 0, y: 825, width: 1920, height: 255, fill: grad([[0, '#d7c3a1'], [1, '#bfa680']]) }),
+      S('rect', { x: 0, y: 820, width: 1920, height: 10, fill: '#8b6a46', opacity: 0.55 }),
+    );
+  }
+
+  // Overhead documentary hanging signplate (centered cleanly between left & right HUDs)
+  const cleanTitle = clipStr(title || '核心拆解', 22);
+  if (cleanTitle) {
+    const signW = Math.min(920, Math.max(540, cleanTitle.length * 52 + 120));
+    const sx = 960 - signW / 2;
+    const sy = 136;
+    const sh = 92;
+    for (const dir of [-1, 1]) {
+      node.append(S('line', {
+        x1: 960 + dir * signW * 0.36, y1: 0,
+        x2: 960 + dir * signW * 0.36, y2: sy + 6,
+        stroke: theme.dark ? '#0b1626' : '#64748b', 'stroke-width': 8, 'stroke-linecap': 'round',
+      }));
+    }
+    node.append(
+      roundRect(sx + 8, sy + 10, signW, sh, 14, theme.dark ? 'rgba(4,10,20,0.45)' : 'rgba(24,55,71,0.18)'),
+      roundRect(sx, sy, signW, sh, 14, theme.signBg),
+      roundRect(sx, sy + sh - 10, signW, 10, 4, theme.signAccent),
+      T(cleanTitle, 960, sy + 52, fitSize(cleanTitle, signW - 64, 46, 26), theme.signText, { weight: 800, letter: 1 }),
+    );
+  }
+
+  return {
+    node,
+    theme,
+    dark: theme.dark,
+    update(local) {
+      for (const fn of anims) fn(local);
+    },
+  };
+}
+
+// High-craft side-profile documentary flat actor (inspired by steady/main.js).
+function buildFlatActor(actorCfg, dark) {
+  if (!actorCfg || typeof actorCfg !== 'object') return null;
+  const side = actorCfg.side === 'right' ? 'right' : 'left';
+  const dir = side === 'left' ? 1 : -1;
+  const coatMap = {
+    gold: ['#ffca56', '#df992e'],
+    teal: ['#008875', '#006356'],
+    coral: ['#e46447', '#ba482f'],
+    white: ['#fff9ec', '#d7cdba'],
+    sky: ['#69b3d1', '#4589a8'],
+  };
+  const [coat, sleeve] = coatMap[actorCfg.coat] || coatMap.gold;
+  const mood = actorCfg.mood || 'talk';
+  const x = side === 'left' ? 196 : 1724;
+  const y = 874;
+  const scale = 1.62;
+  const rootG = group({ transform: `translate(${x} ${y}) scale(${(dir * scale).toFixed(2)} ${scale.toFixed(2)})` });
+
+  // Ground shadow + legs + shoes
+  rootG.append(
+    S('ellipse', { cx: 0, cy: 2, rx: 56, ry: 9, fill: dark ? 'rgba(5,12,24,0.48)' : 'rgba(24,55,71,0.18)' }),
+    S('line', { x1: -10, y1: -112, x2: -15, y2: -10, stroke: '#102235', 'stroke-width': 20, 'stroke-linecap': 'round' }),
+    S('line', { x1: 10, y1: -112, x2: 15, y2: -10, stroke: '#172e42', 'stroke-width': 20, 'stroke-linecap': 'round' }),
+    roundRect(-26, -12, 36, 12, 6, '#102235'),
+    roundRect(4, -12, 36, 12, 6, '#102235'),
+  );
+
+  // Upper body + animated head + gesturing arm
+  const torso = group({ transform: 'translate(0 -111)' });
+  torso.append(
+    roundRect(-13, -115, 24, 37, 6, '#efae83'),
+    S('path', { d: 'M-31 5 L-28 -77 Q-26 -96 -8 -96 L12 -94 Q28 -90 28 -66 L36 6 Z', fill: coat }),
+  );
+  const head = group({ transform: 'translate(0 -113)' });
+  head.append(
+    S('ellipse', { cx: 0, cy: -18, rx: 27, ry: 34, fill: '#efae83' }),
+    S('path', { d: 'M22 -27 L33 -13 L23 -11 Z', fill: '#efae83' }),
+    S('ellipse', { cx: -5, cy: -28, rx: 30, ry: 29, fill: '#102235' }),
+    S('path', { d: 'M-30 -30 Q-32 -62 6 -58 Q30 -57 33 -35 Q9 -40 -3 -14 L-14 2 L-27 -4 Z', fill: '#102235' }),
+  );
+  if (actorCfg.coat === 'gold') {
+    head.append(S('ellipse', { cx: -33, cy: -47, rx: 16, ry: 17, fill: '#172e42' }));
+  }
+  const eye = S('ellipse', { cx: 19, cy: -20, rx: 2.5, ry: 3.1, fill: '#102235' });
+  const mouth = S('ellipse', { cx: 22, cy: -5, rx: 3.2, ry: 1.5, fill: '#bc5643' });
+  head.append(
+    S('ellipse', { cx: -4, cy: -14, rx: 6, ry: 8, fill: '#efae83' }),
+    eye,
+    S('line', { x1: 16, y1: -29, x2: 22, y2: -28, stroke: '#102235', 'stroke-width': 2.2, 'stroke-linecap': 'round' }),
+    mouth,
+  );
+  torso.append(head);
+
+  const upperArm = S('line', { x1: -9, y1: -74, x2: 22, y2: -32, stroke: sleeve, 'stroke-width': 22, 'stroke-linecap': 'round' });
+  const foreArm = S('line', { x1: 22, y1: -32, x2: 56, y2: -18, stroke: sleeve, 'stroke-width': 18, 'stroke-linecap': 'round' });
+  const hand = S('circle', { cx: 56, cy: -18, r: 10, fill: '#efae83' });
+  torso.append(upperArm, foreArm, hand);
+  rootG.append(torso);
+
+  return {
+    node: rootG,
+    side,
+    update(t, local) {
+      const enter = easeOutCubic(clamp(local / 0.45));
+      const baseReach = mood === 'point' ? 0.85 : mood === 'think' ? 0.25 : mood === 'nod' ? 0.45 : 0.55;
+      const reach = clamp(baseReach + 0.22 * Math.sin(local * 2.8) * enter, 0.1, 1);
+      const tiltDeg = (mood === 'nod' ? 2.5 * Math.sin(local * 4.2) : 0.9 * Math.sin(local * 2.4));
+      const headDeg = (-9 * reach + 2.2 * Math.sin(local * 3.1));
+      torso.setAttribute('transform', `translate(0 -111) rotate(${tiltDeg.toFixed(2)})`);
+      head.setAttribute('transform', `translate(0 -113) rotate(${headDeg.toFixed(2)})`);
+      const ax = 12 + 21 * reach, ay = -28 - 10 * reach;
+      const ux = 34 + 43 * reach, uy = 5 - 50 * reach;
+      upperArm.setAttribute('x2', ax.toFixed(1));
+      upperArm.setAttribute('y2', ay.toFixed(1));
+      foreArm.setAttribute('x1', ax.toFixed(1));
+      foreArm.setAttribute('y1', ay.toFixed(1));
+      foreArm.setAttribute('x2', ux.toFixed(1));
+      foreArm.setAttribute('y2', uy.toFixed(1));
+      hand.setAttribute('cx', ux.toFixed(1));
+      hand.setAttribute('cy', uy.toFixed(1));
+      eye.setAttribute('ry', (t % 3.1 < 0.13) ? '0.45' : '3.1');
+      mouth.setAttribute('ry', mood === 'think' ? '1.2' : (1.5 + 1.8 * Math.abs(Math.sin(local * 7.2))).toFixed(2));
+      rootG.setAttribute('opacity', enter.toFixed(3));
+    },
+  };
+}
+
+// Structured high-craft native props: meter (10-window illuminated gauge), ticket (notched voucher), bin (coin-drop tray).
+function buildStructuredProp(item, size, dark, palette) {
+  const kind = item.kind || 'drawn';
+  const toneCol = palette[item.tone] || (kind === 'ticket' ? palette.teal : palette.gold);
+  const propG = group({});
+  const updateFns = [];
+
+  if (kind === 'meter') {
+    const w = Math.max(300, Math.min(460, size * 1.28));
+    const h = 216;
+    const total = Math.max(2, Math.min(10, Number(item.total) || 10));
+    const filled = Math.max(0, Math.min(total, Number(item.filled) || 0));
+    propG.append(
+      roundRect(-w / 2 + 10, -h / 2 + 12, w, h, 22, 'rgba(8,18,34,0.34)'),
+      roundRect(-w / 2, -h / 2, w, h, 22, '#172e42'),
+      roundRect(-w / 2 + 14, -h / 2 + 14, w - 28, h - 28, 14, '#102235'),
+    );
+    const headerTxt = clipStr(item.unit_text || `${filled}/${total}`, 14);
+    propG.append(T(headerTxt, 0, -h / 2 + 54, fitSize(headerTxt, w - 56, 30, 18), '#ffca56', { weight: 800 }));
+    const padX = 28;
+    const gap = 8;
+    const cellW = (w - padX * 2 - gap * (total - 1)) / total;
+    const cellH = 74;
+    const cellY = -22;
+    const cells = [];
+    for (let c = 0; c < total; c++) {
+      const cx = -w / 2 + padX + c * (cellW + gap);
+      const cellBg = roundRect(cx, cellY, cellW, cellH, 7, '#2c4663', { stroke: '#172e42', 'stroke-width': 2 });
+      propG.append(cellBg);
+      cells.push(cellBg);
+    }
+    if (item.caption) {
+      const capTxt = clipStr(item.caption, 14);
+      propG.append(T(capTxt, 0, h / 2 - 26, fitSize(capTxt, w - 52, 22, 16), '#c2dcd5', { weight: 700 }));
+    }
+    updateFns.push((age) => {
+      const prog = easeOutCubic(clamp(age / 0.85));
+      const litCount = Math.round(filled * prog);
+      cells.forEach((el, idx) => {
+        el.setAttribute('fill', idx < litCount ? toneCol : '#2c4663');
+      });
+    });
+    return { node: propG, halfH: h / 2, update: (age) => updateFns.forEach(fn => fn(age)) };
+  }
+
+  if (kind === 'ticket') {
+    const w = Math.max(280, Math.min(390, size * 1.12));
+    const h = 236;
+    const notchCol = dark ? '#102235' : '#dfd4be';
+    propG.append(
+      roundRect(-w / 2 + 9, -h / 2 + 12, w, h, 16, 'rgba(8,18,34,0.32)'),
+      roundRect(-w / 2, -h / 2, w, h, 16, '#fff9ec', { stroke: '#172e42', 'stroke-width': 4 }),
+      roundRect(-w / 2 + 4, -h / 2 + 4, w - 8, 22, 10, toneCol),
+      S('circle', { cx: -w / 2, cy: 18, r: 16, fill: notchCol }),
+      S('circle', { cx: w / 2, cy: 18, r: 16, fill: notchCol }),
+    );
+    for (let dx = -w / 2 + 26; dx < w / 2 - 24; dx += 18) {
+      propG.append(S('rect', { x: dx, y: 16, width: 10, height: 4, rx: 2, fill: '#94b8b2' }));
+    }
+    const headTxt = clipStr(item.head || item.label, 14);
+    const valTxt = clipStr(item.value || '', 14);
+    propG.append(
+      T(headTxt, 0, -34, fitSize(headTxt, w - 44, 30, 19), '#172e42', { weight: 800 }),
+      T(valTxt, 0, 68, fitSize(valTxt, w - 44, 36, 22), toneCol === palette.gold ? '#ba4e28' : toneCol, { weight: 800 }),
+    );
+    if (item.foot) {
+      const footTxt = clipStr(item.foot, 14);
+      propG.append(T(footTxt, 0, h / 2 - 14, fitSize(footTxt, w - 40, 19, 15), '#526b82', { weight: 700 }));
+    }
+    return { node: propG, halfH: h / 2, update: () => {} };
+  }
+
+  if (kind === 'bin') {
+    const w = Math.max(250, Math.min(340, size * 1.02));
+    const h = 152;
+    const coinG = group({ transform: 'translate(0 -116)' });
+    coinG.append(
+      S('circle', { cx: 0, cy: 0, r: 30, fill: '#ffca56', stroke: '#172e42', 'stroke-width': 4 }),
+      T('¥', 0, 11, 34, '#172e42', { weight: 800 }),
+    );
+    propG.append(
+      coinG,
+      roundRect(-w / 2 + 8, -28 + 10, w, h, 16, 'rgba(8,18,34,0.34)'),
+      roundRect(-w / 2, -28, w, h, 16, toneCol === palette.white ? palette.teal : toneCol),
+      roundRect(-w / 2 - 10, -40, w + 20, 26, 10, '#ffca56', { stroke: '#172e42', 'stroke-width': 3 }),
+      roundRect(-64, -18, 128, 12, 6, '#102235'),
+    );
+    const tagTxt = clipStr(item.tag || item.label, 10);
+    propG.append(T(tagTxt, 0, 48, fitSize(tagTxt, w - 36, 34, 20), '#fff9ec', { weight: 800 }));
+    if (item.value) {
+      const valTxt = clipStr(item.value, 12);
+      propG.append(T(valTxt, 0, 92, fitSize(valTxt, w - 36, 24, 17), '#ffca56', { weight: 800 }));
+    }
+    updateFns.push((age) => {
+      const drop = easeOutCubic(clamp(age / 0.65));
+      const cy = -130 + 108 * drop;
+      const op = age < 0 ? 0 : (drop > 0.85 ? clamp((1 - drop) / 0.15) : 1);
+      coinG.setAttribute('transform', `translate(0 ${cy.toFixed(1)})`);
+      coinG.setAttribute('opacity', op.toFixed(3));
+    });
+    return { node: propG, halfH: h / 2 + 34, update: (age) => updateFns.forEach(fn => fn(age)) };
+  }
+
+  return null;
+}
+
 // Each anchor is local to this scene. Recompute state from t so parallel renders can seek.
-function makeProcessMap({ title, mode, items }) {
-  const ink = '#183747', teal = '#007866', paper = '#fff7e8', gold = '#ffb550';
+function makeProcessMap({ title, mode, items, backdrop, _planTheme }) {
+  const bg = buildFlatBackdrop(backdrop || _planTheme || 'warm_study', title);
+  const ink = '#183747', teal = '#007866', gold = '#ffb550';
   const node = group();
   const split = mode === 'compare', stack = mode === 'steps';
-  node.append(roundRect(0, 0, 1920, 1080, 0, paper));
-  for (let i = 0; i < 24; i++) {
-    node.append(S('path', { d: 'M 0 ' + (40 + i * 44) + ' h 1920', stroke: '#ebdfca', opacity: 0.55 }));
-  }
-  node.append(T(title, 960, 233, fitSize(title, 1450, 82), ink));
+  node.append(bg.node);
   const stride = 1560 / items.length;
   const cells = items.map(({ label, at }, i) => {
     const x = stack ? 960 : 180 + stride * (i + 0.5);
-    const y = stack ? 564 + (i - (items.length - 1) / 2) * 132 : 535;
-    const w = stack ? 1080 : stride - 56, h = stack ? 106 : split ? 298 : 164;
+    const y = stack ? 574 + (i - (items.length - 1) / 2) * 124 : 548;
+    const w = stack ? 1080 : stride - 56, h = stack ? 100 : split ? 286 : 168;
     const cell = group();
     const accent = split && i === 1 ? '#ba4e28' : teal;
-    const bg = roundRect(-w / 2, -h / 2, w, h, 26, '#ffffff', { stroke: ink, 'stroke-width': 4 });
-    const word = T(label, stack ? 44 : 0, 18, fitSize(label, w - (stack ? 190 : 36), split ? 67 : 52), ink);
-    cell.append(roundRect(-w / 2 + 7, -h / 2 + 8, w, h, 26, ink), bg, word);
+    const bgRect = roundRect(-w / 2, -h / 2, w, h, 26, '#fffdf7', { stroke: ink, 'stroke-width': 4 });
+    const word = T(label, stack ? 44 : 0, 18, fitSize(label, w - (stack ? 190 : 36), split ? 64 : 50), ink);
+    cell.append(roundRect(-w / 2 + 8, -h / 2 + 10, w, h, 26, bg.dark ? 'rgba(4,10,20,0.48)' : ink), bgRect, word);
     if (stack) {
       cell.append(S('circle', { cx: -452, cy: 0, r: 34, fill: gold }), T(String(i + 1), -452, 14, 40, ink));
     } else if (mode === 'timeline') {
-      cell.append(S('circle', { cx: 0, cy: 168, r: 18, fill: accent, stroke: ink, 'stroke-width': 3 }));
+      cell.append(S('circle', { cx: 0, cy: 162, r: 18, fill: accent, stroke: bg.dark ? '#fff9ec' : ink, 'stroke-width': 3 }));
     } else if (mode === 'cause' && i) {
-      cell.append(S('path', { d: 'M ' + (-w / 2 - 43) + ' -20 l 28 20 l -28 20', fill: 'none', stroke: ink, 'stroke-width': 9 }));
+      cell.append(S('path', { d: 'M ' + (-w / 2 - 43) + ' -20 l 28 20 l -28 20', fill: 'none', stroke: bg.dark ? '#ffca56' : ink, 'stroke-width': 9, 'stroke-linecap': 'round' }));
     }
     const line = mode === 'timeline' && i ? S('path', {
-      d: 'M ' + (x - stride) + ' 703 h ' + stride, stroke: teal, 'stroke-width': 7, 'stroke-dasharray': stride,
+      d: 'M ' + (x - stride) + ' 710 h ' + stride, stroke: bg.dark ? '#79b5b0' : teal, 'stroke-width': 7, 'stroke-dasharray': stride,
     }) : null;
     if (line) node.append(line);
     node.append(cell);
-    return { cell, bg, word, x, y, at, accent, line };
+    return { cell, bg: bgRect, word, x, y, at, accent, line };
   });
-  if (split) node.append(T('／', 960, 558, 68, ink));
+  if (split) node.append(T('／', 960, 568, 68, bg.dark ? '#ffca56' : ink));
   return { node, update(t, local) {
-    cells.forEach(({ cell, bg, word, x, y, at, accent, line }, i) => {
+    bg.update(local);
+    cells.forEach(({ cell, bg: bgRect, word, x, y, at, accent, line }, i) => {
       const k = easeOutCubic(clamp((local - at) / 0.34));
       const active = local >= at && (!cells[i + 1] || local < cells[i + 1].at);
       cell.setAttribute('opacity', k);
       cell.setAttribute('transform', 'translate(' + x + ' ' + (y + 36 * (1 - k)) + ')');
-      bg.setAttribute('fill', active ? accent : '#ffffff');
+      bgRect.setAttribute('fill', active ? accent : '#fffdf7');
       word.setAttribute('fill', active ? '#ffffff' : ink);
       if (line) line.setAttribute('stroke-dashoffset', stride * (1 - k));
     });
   } };
 }
 
-// Model-authored vector shapes, never HTML, CSS, URLs or executable code.
-function makeObjectScene({ title, items }) {
+// Model-authored vector shapes + structured documentary props, never HTML, CSS, URLs or executable code.
+function makeObjectScene({ title, items, backdrop, actor, _planTheme }) {
   const palette = { ink: '#183747', teal: '#008875', gold: '#ffc35b', coral: '#e46447', white: '#ffffff', sky: '#90c9dc' };
+  const bg = buildFlatBackdrop(backdrop || _planTheme || 'warm_study', title);
   const node = group();
-  const stride = 1660 / items.length;
-  node.append(roundRect(0, 0, 1920, 1080, 0, '#fcf5e6'),
-    T(title, 960, 232, fitSize(title, 1500, 75), palette.ink));
-  const boxes = items.map((o,i) => o.position || [130 + stride*(i+.5), 535, Math.min(438,stride-78)]);
+  node.append(bg.node);
+
+  const actorObj = buildFlatActor(actor, bg.dark);
+  const spanLeft = actorObj && actorObj.side === 'left' ? 320 : 130;
+  const spanWidth = actorObj ? 1460 : 1660;
+  const stride = spanWidth / items.length;
+  const boxes = items.map((o, i) => o.position || [spanLeft + stride * (i + 0.5), 552, Math.min(410, stride - 74)]);
+
   const links = [];
-  items.forEach(({link_to,at},i) => {
+  items.forEach(({ link_to, at }, i) => {
     if (!link_to) return;
-    const [x,y,w] = boxes[i], [u,v,h] = boxes[link_to-1];
-    const gap = Math.hypot(u-x,v-y);
-    const line = S('line',{x1:0,y1:0,x2:gap-(w+h)/2,y2:0,stroke:palette.teal,
-      'stroke-width':7,'stroke-linecap':'round',pathLength:1,'stroke-dasharray':'1 1',
-      transform:'translate('+x+' '+y+') rotate('+Math.atan2(v-y,u-x)*180/Math.PI+') translate('+w/2+' 0)'});
+    const [x, y, w] = boxes[i], [u, v, h] = boxes[link_to - 1];
+    const gap = Math.hypot(u - x, v - y);
+    const line = S('line', {
+      x1: 0, y1: 0, x2: Math.max(10, gap - (w + h) / 2), y2: 0,
+      stroke: bg.theme.link, 'stroke-width': 7, 'stroke-linecap': 'round',
+      pathLength: 1, 'stroke-dasharray': '1 1',
+      transform: 'translate(' + x + ' ' + y + ') rotate(' + Math.atan2(v - y, u - x) * 180 / Math.PI + ') translate(' + w / 2 + ' 0)',
+    });
     node.append(line);
-    links.push({line, start:Math.max(at,items[link_to-1].at)});
+    links.push({ line, start: Math.max(at, items[link_to - 1].at) });
   });
-  const objects = items.map(({ label, at, motion, layers, track, parts, position }, i) => {
-    const [x,y,size] = boxes[i];
-    const frame = group({ transform: 'translate(' + x + ' '+y+')' });
+
+  const objects = items.map((item, i) => {
+    const { label, at, motion, layers, track, parts, position, badge } = item;
+    const kind = item.kind || 'drawn';
+    const [x, y, size] = boxes[i];
+    const frame = group({ transform: 'translate(' + x + ' ' + y + ')' });
     const sprite = group();
-    const glyph = group({ transform: 'scale(' + size / 100 + ') translate(-50 -50)' });
-    for (const [color, d] of layers) {
-      glyph.append(S('path', { d, fill: palette[color], stroke: palette.ink,
-        'stroke-width': 1.1, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+    let glyph = null;
+    let structured = null;
+    let shadowY = size / 2 + 16;
+
+    if (kind !== 'drawn') {
+      structured = buildStructuredProp(item, size, bg.dark, palette);
+      if (structured) {
+        sprite.append(structured.node);
+        shadowY = structured.halfH + 18;
+      }
+    } else {
+      // On dark backdrops, mount the 100x100 vector illustration on a crisp stage plaque so ink strokes stay razor-sharp.
+      if (bg.dark) {
+        const cardW = size + 36, cardH = size + 36;
+        sprite.append(
+          roundRect(-cardW / 2 + 8, -cardH / 2 + 10, cardW, cardH, 24, 'rgba(4,10,20,0.44)'),
+          roundRect(-cardW / 2, -cardH / 2, cardW, cardH, 24, '#fff9ec', { stroke: '#79b5b0', 'stroke-width': 3 }),
+          roundRect(-cardW / 2 + 24, -cardH / 2, cardW - 48, 8, 4, '#ffca56'),
+        );
+        shadowY = cardH / 2 + 18;
+      }
+      glyph = group({ transform: 'scale(' + size / 100 + ') translate(-50 -50)' });
+      for (const [color, d] of (layers || [])) {
+        glyph.append(S('path', {
+          d, fill: palette[color], stroke: palette.ink,
+          'stroke-width': 1.15, 'stroke-linejoin': 'round', 'stroke-linecap': 'round',
+        }));
+      }
+      sprite.append(glyph);
     }
-    sprite.append(glyph);
-    const caption = T(label, 0, position ? size/2+64 : 306, fitSize(label, position ? size : stride - 32, 50), palette.ink);
-    frame.append(S('ellipse', { cx: 0, cy: size / 2 + 14, rx: size * .42, ry: 13, fill: '#e1d8c7' }), sprite, caption);
+
+    if (badge && String(badge).trim()) {
+      const bTxt = clipStr(badge, 12);
+      const bW = Math.max(96, Math.min(220, bTxt.length * 24 + 34));
+      const bx = Math.min(size / 2 + 14, 170) - bW / 2;
+      const by = -(shadowY - 8);
+      sprite.append(
+        roundRect(bx - bW / 2 + 4, by - 22 + 5, bW, 44, 22, 'rgba(8,18,34,0.34)'),
+        roundRect(bx - bW / 2, by - 22, bW, 44, 22, '#ffca56', { stroke: '#172e42', 'stroke-width': 3 }),
+        T(bTxt, bx, by + 9, fitSize(bTxt, bW - 22, 24, 16), '#172e42', { weight: 800 }),
+      );
+    }
+
+    const capY = position ? shadowY + 46 : Math.min(292, shadowY + 54);
+    const capSize = fitSize(label, position ? size + 40 : stride - 28, 44, 22);
+    const caption = T(label, 0, capY, capSize, bg.theme.textMain, { weight: 800 });
+    frame.append(S('ellipse', { cx: 0, cy: shadowY, rx: size * 0.42, ry: 12, fill: bg.theme.shadow }), sprite);
+    if (bg.dark) {
+      const capW = Math.min(position ? size + 64 : stride - 16, Math.max(180, String(label || '').length * capSize * 1.05 + 48));
+      frame.append(roundRect(-capW / 2, capY - capSize * 0.92, capW, capSize * 1.38, 16, 'rgba(10,22,38,0.78)'));
+    }
+    frame.append(caption);
     node.append(frame);
-    const moves = track ? [{layers:[layers.length],pivot:[50,50],track}] : (parts || []);
-    return { frame, sprite, caption, motion, at, glyph, moves };
+    const moves = kind === 'drawn'
+      ? (track ? [{ layers: [(layers || []).length], pivot: [50, 50], track }] : (parts || []))
+      : [];
+    return { frame, sprite, caption, motion, at, glyph, moves, structured };
   });
+
+  if (actorObj) node.append(actorObj.node);
+
   return { node, update(t, local) {
-    for (const {line,start} of links) line.setAttribute('stroke-dashoffset',1-clamp((local-start)/.6));
-    objects.forEach(({ frame, sprite, caption, motion, at, glyph, moves }, i) => {
-      const age = local - at, reveal = easeOutCubic(clamp(age / .52));
-      for (const {layers,pivot,track} of moves) {
-        const ms = Math.max(0, age * 1000);
-        let k = 1;
-        while (k < track.length - 1 && track[k][0] < ms) k++;
-        const a = track[k-1], b = track[k];
-        const u = clamp((ms - a[0]) / (b[0] - a[0]));
-        const tween = j => a[j] + (b[j] - a[j]) * u * u * (3 - 2*u);
-        const transform = 'translate(' + tween(1) + ' ' + tween(2) + ') rotate(' + tween(3) + ' '+pivot.join(' ')+')';
-        for (const id of layers) glyph.children[id-1].setAttribute('transform', transform);
+    bg.update(local);
+    if (actorObj) actorObj.update(t, local);
+    for (const { line, start } of links) line.setAttribute('stroke-dashoffset', 1 - clamp((local - start) / 0.6));
+    objects.forEach(({ frame, sprite, caption, motion, at, glyph, moves, structured }, i) => {
+      const age = local - at, reveal = easeOutCubic(clamp(age / 0.52));
+      if (structured) structured.update(age);
+      if (glyph) {
+        for (const { layers, pivot, track } of moves) {
+          const ms = Math.max(0, age * 1000);
+          let k = 1;
+          while (k < track.length - 1 && track[k][0] < ms) k++;
+          const a = track[k - 1], b = track[k];
+          const u = clamp((ms - a[0]) / (b[0] - a[0]));
+          const tween = j => a[j] + (b[j] - a[j]) * u * u * (3 - 2 * u);
+          const transform = 'translate(' + tween(1) + ' ' + tween(2) + ') rotate(' + tween(3) + ' ' + pivot.join(' ') + ')';
+          for (const id of layers) {
+            if (glyph.children[id - 1]) glyph.children[id - 1].setAttribute('transform', transform);
+          }
+        }
       }
       const active = !objects[i + 1] || local < objects[i + 1].at;
       const wave = active ? Math.sin(age * 4) : 0;
       const dx = motion === 'slide' ? (reveal - 1) * 128 : 0;
       const dy = motion === 'rise' ? (1 - reveal) * 110 : -4 * wave;
       const rotate = motion === 'swing' ? wave * 6 : 0;
-      const scale = .79 + .21 * reveal + (motion === 'pulse' ? wave * .048 : 0);
+      const scale = 0.79 + 0.21 * reveal + (motion === 'pulse' ? wave * 0.048 : 0);
       frame.setAttribute('opacity', reveal);
-      caption.setAttribute('fill', active ? palette.teal : palette.ink);
+      caption.setAttribute('fill', active ? bg.theme.textActive : bg.theme.textMain);
       sprite.setAttribute('transform', 'translate(' + dx + ' ' + dy + ') rotate(' + rotate + ') scale(' + scale + ')');
     });
   } };

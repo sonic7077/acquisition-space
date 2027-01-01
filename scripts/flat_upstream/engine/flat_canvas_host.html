@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; object-src 'none'; base-uri 'none';">
+<title>Flat Canvas 2D Documentary Renderer</title>
+<link rel="stylesheet" href="./fonts.css">
+<style>
+  html, body {
+    margin: 0; padding: 0; background: #0b1424; overflow: hidden;
+    font-family: "Noto Sans SC Variable", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  }
+  canvas { display: block; width: 1920px; height: 1080px; }
+</style>
+</head>
+<body>
+<canvas id="root" width="1920" height="1080"></canvas>
+<script src="./scene.js"></script>
+<script type="module" src="./engine/flat_canvas_host.js"></script>
+</body>
+</html>

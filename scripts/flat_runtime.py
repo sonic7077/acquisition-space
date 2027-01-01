@@ -597,11 +597,29 @@ def _expand_act_to_shots(
         })
 
     if stage in ("process_map", "object_scene"):
-        # Keep every node in frame and let the spoken anchors drive the motion.
+        # Keep every node in frame, use smooth dissolve between acts and varied semantic SFX.
+        trans = "cut" if act_idx == 0 else "dissolve"
         shot = {"from": t_from, "to": t_to, "sceneAt": t_from, "stage": stage,
                 "props": props, "cam": {"cx": 960, "cy": 540, "k": 1.0},
-                "trans": "cut", "tab": f"镜 {shot_no + 1:02d}", "pot": clean_pot, "overlays": []}
-        return [shot], [{"t": t_from + item["at"], "action": "click"} for item in props["items"]], shot_no + 1
+                "trans": trans, "tab": f"镜 {shot_no + 1:02d}", "pot": clean_pot, "overlays": []}
+        acts_sfx: list[dict] = []
+        if act_idx > 0:
+            acts_sfx.append({
+                "t": round(max(0.05, t_from - 0.12), 3),
+                "action": "whoosh",
+                "direction": "ltr" if act_idx % 2 else "rtl",
+                "duration_sec": 0.45,
+            })
+        for item in props["items"]:
+            kind = str(item.get("kind") or "drawn")
+            if kind in ("meter", "ticket") or item.get("motion") == "pulse":
+                sfx_kind = "select"
+            elif kind == "bin":
+                sfx_kind = "press"
+            else:
+                sfx_kind = "soft_click"
+            acts_sfx.append({"t": round(t_from + float(item["at"]), 3), "action": sfx_kind})
+        return [shot], acts_sfx, shot_no + 1
 
     if g_span >= 4.4:
         mid = round(t_from + g_span * 0.52, 3)
@@ -853,7 +871,33 @@ def check_component(item):
     return {k:item[k] for k in ("layers","parts") if k in item}
 
 
+VALID_FLAT_THEMES = ("night_city", "warm_study", "day_city", "clinic_hall", "studio_blue")
+VALID_OBJECT_KINDS = ("drawn", "meter", "ticket", "bin")
+VALID_ACTOR_COATS = ("gold", "teal", "coral", "white", "sky")
+VALID_PROP_TONES = ("ink", "teal", "gold", "coral", "white", "sky")
+
+
+def _check_actor(actor):
+    if actor is None:
+        return
+    if not isinstance(actor, dict):
+        raise ValueError("人物表演参数必须是对象")
+    side = actor.get("side")
+    coat = actor.get("coat", "gold")
+    mood = actor.get("mood", "talk")
+    if side not in ("left", "right"):
+        raise ValueError("人物位置 side 须为 left 或 right")
+    if coat not in VALID_ACTOR_COATS:
+        raise ValueError("人物服装色名仅允许 gold/teal/coral/white/sky")
+    if mood not in ("talk", "point", "think", "nod"):
+        raise ValueError("人物姿态 mood 仅允许 talk/point/think/nod")
+
+
 def _check_objects(props):
+    if "backdrop" in props and props["backdrop"] not in VALID_FLAT_THEMES:
+        raise ValueError("场景氛围 backdrop 仅允许 night_city/warm_study/day_city/clinic_hall/studio_blue")
+    if "actor" in props:
+        _check_actor(props["actor"])
     items = props.get("items")
     if not isinstance(items, list) or not 2 <= len(items) <= 4:
         raise ValueError("实物动画需要2至4个有原文依据的物件")
@@ -862,12 +906,45 @@ def _check_objects(props):
                 or not all(isinstance(item.get(k), str) and item[k].strip() for k in ("label", "anchor"))
                 or len(item["label"]) > 10):
             raise ValueError("实物动画缺少短标签、原文锚点或受支持的动作")
-        try:
-            check_component(item)
-        except ValueError as exc:
-            raise ValueError(f"第{index}物件：{exc}") from None
-        if "track" in item:
-            check_motion_track(item["track"])
+        kind = str(item.get("kind") or "drawn").strip()
+        if kind not in VALID_OBJECT_KINDS:
+            raise ValueError(f"第{index}物件类型 kind 仅允许 drawn/meter/ticket/bin")
+        if "badge" in item and item["badge"] is not None:
+            if not isinstance(item["badge"], str) or len(item["badge"].strip()) > 12:
+                raise ValueError(f"第{index}物件 badge 须为不超过12字的短文本")
+        if kind == "drawn":
+            try:
+                check_component(item)
+            except ValueError as exc:
+                raise ValueError(f"第{index}物件：{exc}") from None
+            if "track" in item:
+                check_motion_track(item["track"])
+        elif kind == "meter":
+            total = item.get("total")
+            filled = item.get("filled")
+            if type(total) is not int or not 2 <= total <= 10 or type(filled) is not int or not 0 <= filled <= total:
+                raise ValueError(f"第{index}物件计量格 meter 需要整数 total(2–10) 与 filled(0–total)")
+            for fk in ("unit_text", "caption"):
+                if fk in item and item[fk] is not None and (not isinstance(item[fk], str) or len(item[fk]) > 14):
+                    raise ValueError(f"第{index}物件计量格 {fk} 须为不超过14字的文本")
+            if "tone" in item and item["tone"] not in VALID_PROP_TONES:
+                raise ValueError(f"第{index}物件计量格 tone 无效")
+        elif kind == "ticket":
+            if not isinstance(item.get("head"), str) or not item["head"].strip() or len(item["head"]) > 14:
+                raise ValueError(f"第{index}物件票据 ticket 缺少不超过14字的 head")
+            if not isinstance(item.get("value"), str) or not item["value"].strip() or len(item["value"]) > 14:
+                raise ValueError(f"第{index}物件票据 ticket 缺少不超过14字的 value")
+            if "foot" in item and item["foot"] is not None and (not isinstance(item["foot"], str) or len(item["foot"]) > 14):
+                raise ValueError(f"第{index}物件票据 foot 须为不超过14字的文本")
+            if "tone" in item and item["tone"] not in VALID_PROP_TONES:
+                raise ValueError(f"第{index}物件票据 tone 无效")
+        elif kind == "bin":
+            if not isinstance(item.get("tag"), str) or not item["tag"].strip() or len(item["tag"]) > 10:
+                raise ValueError(f"第{index}物件托盘 bin 缺少不超过10字的 tag")
+            if "value" in item and item["value"] is not None and (not isinstance(item["value"], str) or len(item["value"]) > 12):
+                raise ValueError(f"第{index}物件托盘 value 须为不超过12字的文本")
+            if "tone" in item and item["tone"] not in VALID_PROP_TONES:
+                raise ValueError(f"第{index}物件托盘 tone 无效")
         if "position" in item:
             pos = item["position"]
             if (not isinstance(pos, list) or len(pos) != 3 or any(type(v) is not int for v in pos)
@@ -1102,9 +1179,20 @@ def sanitize_flat_plan(
                 raise ValueError("未生成可渲染的平涂镜头")
             return fallback
         shots[-1]["to"] = round(dur, 3)
+        raw_theme = str(raw.get("theme") or "").strip()
+        theme = raw_theme if raw_theme in VALID_FLAT_THEMES else "warm_study"
+        chapters: list[dict] = []
+        if isinstance(raw.get("chapters"), list):
+            for ch in raw["chapters"][:7]:
+                if isinstance(ch, dict) and isinstance(ch.get("title"), str) and ch["title"].strip():
+                    ch_from = float(ch.get("from", ch.get("start", 0.0)) or 0.0)
+                    chapters.append({"from": round(max(0.0, min(dur, ch_from)), 3), "title": _clean_text(ch["title"], 10)})
+            chapters.sort(key=lambda c: c["from"])
         return {
             "title": _clean_text(raw.get("title") or title, 20),
             "topic": _clean_phrase(raw.get("topic") or title, 12, "核心拆解"),
+            "theme": theme,
+            "chapters": chapters,
             "duration": round(dur, 3),
             "badge": _build_badge(owner_persona),
             "shots": shots,
@@ -1178,9 +1266,21 @@ def sanitize_flat_plan(
         return fallback
     cleaned[-1]["to"] = round(dur, 3)
 
+    raw_theme = str(raw.get("theme") or "").strip()
+    theme = raw_theme if raw_theme in VALID_FLAT_THEMES else "warm_study"
+    chapters: list[dict] = []
+    if isinstance(raw.get("chapters"), list):
+        for ch in raw["chapters"][:7]:
+            if isinstance(ch, dict) and isinstance(ch.get("title"), str) and ch["title"].strip():
+                ch_from = float(ch.get("from", ch.get("start", 0.0)) or 0.0)
+                chapters.append({"from": round(max(0.0, min(dur, ch_from)), 3), "title": _clean_text(ch["title"], 10)})
+        chapters.sort(key=lambda c: c["from"])
+
     return {
         "title": _clean_text(raw.get("title") or title, 20),
         "topic": _clean_phrase(raw.get("topic") or title, 12, "核心拆解"),
+        "theme": theme,
+        "chapters": chapters,
         "duration": round(dur, 3),
         "badge": _build_badge(owner_persona),
         "shots": cleaned,
@@ -1551,15 +1651,32 @@ def render_flat(manifest_path: Path) -> dict:
             raw_plan = json.loads(plan_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             raw_plan = None
-    plan = require_flat_plan(raw_plan, duration) if spec.get("strict_ai_director") else sanitize_flat_plan(raw_plan, title=title, body=body, captions=captions, duration=duration, owner_persona=owner_persona)
+
+    canvas_scene_file = work / "flat_canvas_scene.js"
+    blueprint_file = work / "flat_blueprint.json"
+    use_canvas_mode = False
+    blueprint: dict = {}
+    if canvas_scene_file.is_file():
+        from scripts.flat_canvas_sandbox import strip_js_fence, validate_flat_canvas_js
+
+        scene_code = strip_js_fence(canvas_scene_file.read_text(encoding="utf-8"))
+        ok_canvas, canvas_reason = validate_flat_canvas_js(scene_code, check_node_syntax=True)
+        if not ok_canvas:
+            raise RuntimeError(f"平涂精修画布脚本校验失败：{canvas_reason}")
+        if blueprint_file.is_file():
+            try:
+                loaded_bp = json.loads(blueprint_file.read_text(encoding="utf-8"))
+                if isinstance(loaded_bp, dict):
+                    blueprint = loaded_bp
+            except (OSError, ValueError):
+                blueprint = {}
+        use_canvas_mode = True
 
     # Stage self-contained browser project
     stage = work / "_flat_stage"
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(STAGEKIT_DIR, stage / "stagekit")
     shutil.copytree(ENGINE_DIR, stage / "engine")
-    shutil.copyfile(ENGINE_DIR / "index.html", stage / "index.html")
     shutil.copyfile(BROWSER_LAUNCH, stage / "engine" / "browser_launch.mjs")
 
     # Symlink Playwright node_modules from managed Markmap runtime (zero extra npm installs!)
@@ -1569,11 +1686,35 @@ def render_flat(manifest_path: Path) -> dict:
 
     # Local Noto Sans SC variable fonts for identical typography on macOS & bare Linux servers
     (stage / "fonts.css").write_text(_build_local_font_css(stage), encoding="utf-8")
-    (stage / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if use_canvas_mode:
+        shutil.copyfile(ENGINE_DIR / "flat_canvas_host.html", stage / "index.html")
+        (stage / "scene.js").write_text(scene_code, encoding="utf-8")
+        canvas_cfg = {
+            "duration": round(duration, 3),
+            "title": str(blueprint.get("title") or title)[:40],
+            "subtitles": captions,
+            "chapters": blueprint.get("chapters") or [],
+            "cuts": blueprint.get("cuts") or [],
+            "persona": _build_badge(owner_persona),
+        }
+        (stage / "canvas_config.json").write_text(json.dumps(canvas_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        sfx_actions = blueprint.get("actions") or []
+        plan = {
+            "source": "ai_flat_canvas_refined",
+            "shots": blueprint.get("cuts") or [],
+            "actions": sfx_actions,
+        }
+    else:
+        plan = require_flat_plan(raw_plan, duration) if spec.get("strict_ai_director") else sanitize_flat_plan(raw_plan, title=title, body=body, captions=captions, duration=duration, owner_persona=owner_persona)
+        shutil.copytree(STAGEKIT_DIR, stage / "stagekit")
+        shutil.copyfile(ENGINE_DIR / "index.html", stage / "index.html")
+        (stage / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+        sfx_actions = plan.get("actions") or []
     print("PROGRESS 12", flush=True)
 
     # Synthesize procedural SFX + 3-track broadcast audio mix
-    sfx_wav = _render_flat_sfx(work, plan.get("actions") or [], duration)
+    sfx_wav = _render_flat_sfx(work, sfx_actions, duration)
     mix_wav = stage / "mix.wav"
     _mix_flat_audio(work, voice_wav, sfx_wav, duration, mix_wav, ffmpeg_bin, enable_bgm=enable_bgm)
     print("PROGRESS 24", flush=True)
@@ -1667,7 +1808,7 @@ def render_flat(manifest_path: Path) -> dict:
 
     print("PROGRESS 95", flush=True)
     meta = {
-        "lanshu_engine": "flat_stagekit",
+        "lanshu_engine": "flat_canvas_2d" if use_canvas_mode else "flat_stagekit",
         "storyboard_source": plan.get("source", "rule_flat_plan"),
         "resolution": "1920x1080",
         "aspect_ratio": "16:9",

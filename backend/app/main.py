@@ -990,7 +990,7 @@ def create_app(data_dir=None):
     def update_settings(data: dict, user=Depends(current), db=Depends(get_db)):
         admin_only(user)
         fields = {
-            'model': {'base_url', 'model', 'api_key', 'enabled'},
+            'model': {'base_url', 'model', 'api_key', 'enabled', 'director_reasoning_effort'},
             'copywriting': {
                 'base_url', 'model', 'api_key', 'enabled',
                 'stage2_enabled', 'stage2_base_url', 'stage2_model', 'stage2_api_key',
@@ -1041,6 +1041,8 @@ def create_app(data_dir=None):
             for key, val in patch.items():
                 if key not in fields[section]:
                     raise HTTPException(422, '未知设置字段')
+                if section == 'model' and key == 'director_reasoning_effort' and val not in (None, '', 'auto', 'low', 'medium', 'high'):
+                    raise HTTPException(422, '视频导演推理强度须为 auto、low、medium 或 high')
                 if key == 'clone_engine' and val not in ('off', 'spark', 'qwen'):
                     raise HTTPException(422, '请选择可用的声音克隆引擎')
                 if section == 'feishu' and key == 'auth_mode' and val not in ('app', 'cli'):
