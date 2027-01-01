@@ -906,7 +906,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     if (showPublicAvatars && publicAvatar) payload.append("public_avatar_id", publicAvatar);
     if (chooseFramevideoPerson && digitalPerson === "self") payload.append("framevideo_self", "true");
     payload.append("cover_ratios", coverRatios.length ? coverRatios.join(",") : "none");
-    if (prompt.trim()) payload.append("prompt", prompt.trim());
     if (job) payload.append("replace_job_id", job.id);
     payload.append("voice", usingCustomAudio ? "custom_audio" : selectedVoice);
     if (scheme.id === "markmap") {
@@ -2046,17 +2045,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       {isFramevideo && <p id="pixel-framevideo-notice" className="muted">
         提交后，当前稿件将由所选音频服务合成配音并驱动数字人生成视频，可能消耗数字人时长额度。
       </p>}
-      {(!isFramevideo || job) && <>
-        <Field label={isFramevideo ? "调整提示词（可选）" : "导演与画面要求（可选）"}><textarea rows={2} maxLength={600} value={prompt}
-          placeholder={isFramevideo
-            ? "例：暖色、大字幕、封面文案：先查保障"
-            : "例：第二段用柱状图对比保费，节奏紧凑，重点突出等待期和免赔额，不要配乐"}
-          aria-describedby="pixel-regeneration-hint" disabled={busy} onChange={event => setPrompt(event.target.value)} /></Field>
-        <p id="pixel-regeneration-hint" className="muted">
-          {isFramevideo ? "支持暖色、冷色和大字幕。可输入「封面文案：先查保障」修改封面文字。"
-            : "可直接描述镜头、图表、对比、重点词、节奏或配色要求，也支持「关闭配乐、暖色、冷色、大字幕、封面文案：…」。"}
-        </p>
-      </>}
       {(isFramevideo || (supportsTransition && transition)) && (
         <fieldset
           style={{

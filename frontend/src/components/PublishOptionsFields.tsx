@@ -26,6 +26,7 @@ export type ScheduleContentInfo = {
   title: string;
   version?: number;
   publish_copy: string;
+  tags?: string[];
   video: string | null;
   cover: string | null;
   cover2?: string | null;
@@ -108,8 +109,8 @@ type Props = {
   onCommentTextChange: (next: string) => void;
   structuredOptions: Record<string, any>;
   onStructuredOptionsChange: (next: Record<string, any>) => void;
-  extraJsonText: string;
-  onExtraJsonTextChange: (next: string) => void;
+  extraJsonText?: string;
+  onExtraJsonTextChange?: (next: string) => void;
   extraWechatDrafts?: Array<{ id: string; title: string; skill?: string }>;
   disabled?: boolean;
 };
@@ -125,8 +126,6 @@ export default function PublishOptionsFields({
   onCommentTextChange,
   structuredOptions,
   onStructuredOptionsChange,
-  extraJsonText,
-  onExtraJsonTextChange,
   extraWechatDrafts = [],
   disabled = false,
 }: Props) {
@@ -459,12 +458,12 @@ export default function PublishOptionsFields({
         </div>
       )}
 
-      <Field label={`话题标签（可选，逗号或空格分隔，不含 #，当前 ${parsedTags.length}/10）`}>
+      <Field label={`话题标签（已自动从稿件 #话题 同步，不含 #，当前 ${parsedTags.length}/10）`}>
         <input
           value={tagsText}
           disabled={disabled}
           onChange={(e) => onTagsTextChange(e.target.value)}
-          placeholder="例如：保险科普 家庭保障 避坑指南"
+          placeholder="自动提取文稿中的 #话题；也可空格分隔补充，如：保险科普 家庭保障"
           maxLength={300}
         />
       </Field>
@@ -539,22 +538,6 @@ export default function PublishOptionsFields({
           })}
         </div>
       )}
-
-      {/* Layer 3: Collapsed advanced platformOptions JSON fallback */}
-      <details>
-        <summary>高级平台扩展参数 JSON（可选，覆盖或补充底层字段）</summary>
-        <Field label="platformOptions（JSON 对象）">
-          <textarea
-            key={platCode}
-            rows={3}
-            maxLength={8000}
-            disabled={disabled}
-            value={extraJsonText}
-            onChange={(e) => onExtraJsonTextChange(e.target.value)}
-            placeholder='{"visibility_type": 1}'
-          />
-        </Field>
-      </details>
     </div>
   );
 }

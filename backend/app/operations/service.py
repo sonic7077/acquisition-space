@@ -5227,7 +5227,19 @@ class VcatOperationsService:
         elif resolved_schedule_mode == "scheduled_draft":
             prepublish_at_utc = planned_utc
 
-        clean_tags = self._clean_tags(tags if tags is not None else sp.get("tags"))
+        desc_text = (
+            draft.payload.get("body", "")
+            if is_wechat
+            else (
+                video_publish_copy(draft.payload)
+                or (str(draft.payload.get("body") or "").strip()[:1000] if resolved_content_type == "pics" else "")
+            )
+        )
+        raw_tags_input = tags if tags is not None else sp.get("tags")
+        clean_tags = self._clean_tags(raw_tags_input)
+        if not clean_tags and not is_wechat and raw_tags_input is None:
+            from ..writing import extract_draft_hashtags
+            clean_tags = self._clean_tags(extract_draft_hashtags(draft.payload, fallback_text=desc_text))
         clean_comment = self._clean_comment(comment if comment is not None else sp.get("comment"))
         use_video = asset if resolved_content_type == "video" else None
         use_cover2 = cover2_asset if (resolved_content_type == "video" and acc.platform in ("Douyin", "Channels")) else None
@@ -5236,14 +5248,7 @@ class VcatOperationsService:
         snapshot: dict[str, Any] = {
             "content_type": resolved_content_type,
             "title": draft.payload.get("title", ""),
-            "desc": (
-                draft.payload.get("body", "")
-                if is_wechat
-                else (
-                    video_publish_copy(draft.payload)
-                    or (str(draft.payload.get("body") or "").strip()[:1000] if resolved_content_type == "pics" else "")
-                )
-            ),
+            "desc": desc_text,
             "video_asset_id": use_video.id if use_video else None,
             "video_storage_mode": (use_video.payload.get("storage_mode") or "server") if use_video else None,
             "video_local_path": use_video.payload.get("local_path") if use_video else None,

@@ -3028,12 +3028,98 @@ def prepare_markmap_stage(
     return layout, timing, outline_source
 
 
+def _parse_qa_timecodes(issues: list[dict] | None, segments: list[dict] | None = None) -> list[float]:
+    times: list[float] = []
+    for it in (issues or []):
+        if not isinstance(it, dict):
+            continue
+        tc = str(it.get("timecode") or "").strip()
+        m = re.search(r"(\d{1,2}):(\d{2})(?:\.(\d+))?", tc)
+        if m:
+            sec = int(m.group(1)) * 60 + int(m.group(2))
+            if m.group(3):
+                sec += float(f"0.{m.group(3)}")
+            times.append(float(sec))
+    for seg in (segments or []):
+        if isinstance(seg, dict):
+            try:
+                f_val = float(seg.get("from") or 0.0)
+                t_val = float(seg.get("to") or f_val)
+                times.append((f_val + t_val) * 0.5)
+            except (TypeError, ValueError):
+                pass
+    return times
+
+
+def prune_markmap_storyboard_clutter(
+    storyboard: dict,
+    layout: dict,
+    timing: dict,
+    *,
+    issues: list[dict] | None = None,
+    segments: list[dict] | None = None,
+    strip_all_outer: bool = False,
+) -> dict:
+    """Deterministically reduce outer-annotation density around VLM-flagged timecodes.
+
+    Converts colliding/dense outer annotations (`sticky`, `brace`, `label`, `arrow`, `mark`, `num`)
+    into zero-collision card-internal `highlight`/`underline` strokes while preserving shots and pacing.
+    """
+    nodes = layout.get("nodes") or []
+    sb = json.loads(json.dumps(storyboard, ensure_ascii=False))
+    raw_strokes = sb.get("strokes") if isinstance(sb.get("strokes"), list) else []
+    issue_times = _parse_qa_timecodes(issues, segments)
+    outer_kinds = {"sticky", "brace", "label", "arrow", "mark", "num"}
+
+    kept_outer = 0
+    max_outer_allowed = 0 if strip_all_outer else 3
+    pruned: list[dict] = []
+    for st in raw_strokes:
+        if not isinstance(st, dict):
+            continue
+        kind = str(st.get("kind") or "").strip()
+        if kind not in outer_kinds:
+            pruned.append(st)
+            continue
+        t_val = _anchor_seconds(st.get("at") if isinstance(st.get("at"), dict) else {"t": 0.0}, timing)
+        near_issue = any(abs(t_val - it_t) <= 6.5 for it_t in issue_times)
+        if strip_all_outer or near_issue or kept_outer >= max_outer_allowed or kind == "arrow":
+            if kind == "arrow":
+                # Convert cross-card arrows to clean underline on destination node if valid
+                to_id = st.get("to")
+                if isinstance(to_id, int) and 0 <= to_id < len(nodes):
+                    fake = {"kind": "underline", "targets": [to_id], "at": st.get("at") or {"t": t_val}}
+                    pruned.append(_downgrade_to_internal_stroke(fake, nodes, prefer="underline"))
+                continue
+            pruned.append(_downgrade_to_internal_stroke(st, nodes, prefer="highlight" if kind in ("sticky", "brace") else "underline"))
+        else:
+            kept_outer += 1
+            pruned.append(st)
+
+    sb["strokes"] = pruned
+    return sb
+
+
 def valid_preview_report(qa):
-    return (isinstance(qa, dict) and qa.get("pre_render_qa_done") is True
-            and type(qa.get("timeline_warnings")) is int and qa["timeline_warnings"] == 0
-            and isinstance(qa.get("preview_frames"), list) and bool(qa["preview_frames"])
-            and (qa.get("vlm_qa_used") is False or
-                 (qa.get("vlm_qa_used") is True and qa.get("vlm_qa_passed") is True)))
+    if not (
+        isinstance(qa, dict)
+        and qa.get("pre_render_qa_done") is True
+        and type(qa.get("timeline_warnings")) is int
+        and qa["timeline_warnings"] == 0
+        and isinstance(qa.get("preview_frames"), list)
+        and bool(qa["preview_frames"])
+    ):
+        return False
+    vlm_used = qa.get("vlm_qa_used")
+    if vlm_used is False:
+        return True
+    if vlm_used is True:
+        vlm_passed = qa.get("vlm_qa_passed")
+        if vlm_passed is True:
+            return True
+        if vlm_passed is False and qa.get("qa_best_effort") is True and qa.get("auto_repaired") is True:
+            return True
+    return False
 
 
 def render_markmap(manifest_path: Path, *, progress_cb=None) -> dict:

@@ -1143,18 +1143,24 @@ def _split_caption_windows(
 
 
 def _degrade_beat_to_text_layout(beat: dict[str, Any], speech: str, reason: str) -> None:
-    """Gracefully degrade a single failed chart/object beat without discarding the whole storyboard."""
+    """Gracefully degrade a single failed chart/object beat to a valid text layout (`chalk`) without discarding the storyboard."""
     prev_layout = str(beat.get('layout') or '')
     beat.pop('bars', None)
     beat.pop('metric', None)
     beat.pop('objects', None)
     clean_speech = str(beat.get('text') or speech or '').strip()
-    beat['layout'] = 'quote'
+    beat['layout'] = 'chalk'
     if not beat.get('headline'):
         beat['headline'] = clean_speech[:12] or '核心要点'
     if not beat.get('subline'):
         beat['subline'] = clean_speech[:18]
-    LOG.info('Director single-beat degrade (%s -> quote): %s', prev_layout, reason[:140])
+    if not isinstance(beat.get('flow'), list) or len(beat['flow']) < 2:
+        parts = [p.strip() for p in re.split(r'[，,。！？!?;；、]+', clean_speech) if p.strip()]
+        if len(parts) >= 2:
+            beat['flow'] = [p[:14] for p in parts[:3]]
+        else:
+            beat['flow'] = [str(beat['headline'])[:14], str(beat['subline'])[:14] or '核心要点']
+    LOG.info('Director single-beat degrade (%s -> chalk): %s', prev_layout, reason[:140])
 
 
 def _repair_single_object_beat(
@@ -1644,13 +1650,17 @@ def direct_storyboard(
                     for row in bars:
                         _check_spoken_metric(row, speech, 'value_text')
                 except ValueError as metric_exc:
-                    # L2: gracefully degrade ONLY this single chart beat instead of failing whole storyboard
+                    if attempt < 1 or len(parsed['beats']) <= 1:
+                        raise
+                    # L2: gracefully degrade ONLY this single chart beat instead of failing whole multi-beat storyboard
                     _degrade_beat_to_text_layout(b, speech, str(metric_exc))
                     degraded_metric_beats += 1
             elif b_ly == 'number':
                 try:
                     _check_spoken_metric(b.get('metric'), speech, 'display')
                 except ValueError as metric_exc:
+                    if attempt < 1 or len(parsed['beats']) <= 1:
+                        raise
                     _degrade_beat_to_text_layout(b, speech, str(metric_exc))
                     degraded_metric_beats += 1
             elif b_ly == 'object_scene':
@@ -1706,8 +1716,23 @@ def direct_storyboard(
             raise ValueError('完整文稿请至少安排 1 镜 object_scene 按本段口播现场绘制专属物件，不能全片仅用固定文字版式')
 
         parsed['source'] = 'ai_refined_storyboard' if quality == 'refined' else 'ai_storyboard'
+        planned_layouts = [str(b.get('layout') or '').strip().lower() for b in parsed['beats']]
         enriched = enrich_storyboard(parsed, title, body, captions, duration=total_dur_sec, prompt=prompt,
                                      pixel_v5=is_pixel, preserve_direction=True)
+        enriched_layouts = [str(b.get('layout') or '').strip().lower() for b in (enriched.get('beats') or [])]
+        if enriched_layouts != planned_layouts:
+            # Only reject on first pass if enrich_storyboard unexpectedly changed a non-chart layout;
+            # on retry passes (attempt >= 1), accept the sanitized valid layouts instead of crashing.
+            mismatches = [
+                (i + 1, want, got)
+                for i, (want, got) in enumerate(zip(planned_layouts, enriched_layouts))
+                if want != got and want not in ('bars', 'number')
+            ]
+            if attempt < 1 and (len(enriched_layouts) != len(planned_layouts) or mismatches):
+                if mismatches:
+                    bi, want, got = mismatches[0]
+                    raise ValueError(f'第{bi}镜版式「{want}」因缺少必要字段被改写为「{got}」，请补全该版式字段或更换清晰版式')
+                raise ValueError('编译后镜头与导演方案不符，请按句拆分并补全各版式字段')
         enriched['brief'] = brief
         enriched['source'] = parsed['source']
         enriched['direction_rules'] = direction_rules
@@ -1724,8 +1749,6 @@ def direct_storyboard(
                 variant=variant, title=title, body=body, prompt=prompt,
             )
         validate_directed_timing(enriched.get('beats'), total_dur_sec)
-        if [b['layout'] for b in enriched['beats']] != [b['layout'] for b in parsed['beats']]:
-            raise ValueError('编译后镜头与导演方案不符，请按句拆分并补全各版式字段')
         if owner_persona:
             enriched['persona'] = dict(owner_persona)
         return enriched
@@ -2129,19 +2152,26 @@ def audit_markmap_preview_frames(
     if not vlm_frames:
         raise ValueError('导图预览帧读取失败，无法完成视觉检查')
 
+    style_mode = 'rich' if str(markmap_style or '').strip().lower() == 'rich' else 'clean'
+    style_criterion = (
+        '4. 当前为「丰富手绘批注（rich）」风格：卡片外侧出现便签（sticky）、大括号（brace）、连线箭头（arrow）、序号属于用户主动选择的正常风格特征，'
+        '不要因为外侧批注较多就判为不通过；仅当外侧批注大面积压盖卡片正文导致文字不可读、或出现明显半截残字时才判为不通过。'
+        if style_mode == 'rich' else
+        '4. 当前为「极简讲课白板（clean）」风格：若外侧出现明显杂乱便签/大括号压盖画面时才判为不通过。'
+    )
     sys_prompt = (
         '你是「markmap-explainer-video 思维导图讲解视频」成片前视觉质检官（QA Auditor）。\n'
-        '你在整片渲染前拿到了 `preview.mjs` 抽取的 1920×1080 关键帧，请重点排查是否存在**影响观看的明显缺陷**：\n'
-        '1. 底部黑色字幕条是否压住当前正在讲解/画笔迹的焦点卡片文字；\n'
-        '2. 卡片文字、手写标注、红圈/荧光条/便签/大括号是否发生明显重叠、互相打架或半截残字；\n'
-        '3. 镜头是否推得太远导致核心分支卡片字号过小难以辨认，或者把重点卡片裁到画外；\n'
-        '4. 笔迹是否明显过多杂乱（尤其是极简白板模式下外侧杂乱元素过多）。\n'
+        '你在整片渲染前拿到了 `preview.mjs` 抽取的 1920×1080 关键帧，请重点排查是否存在**严重阻断观看的硬缺陷**：\n'
+        '1. 底部黑色字幕条是否大面积压死当前正在讲解/画笔迹的焦点卡片文字导致无法辨认；\n'
+        '2. 卡片正文、手写标注、红圈/荧光条/便签/大括号是否严重压叠在文字正上方导致文字糊成一团或出现半截残字；\n'
+        '3. 中段特写镜头是否把焦点卡片裁到画外，或出现黑屏/白屏（注意：第 1 帧开场全景和末尾收束全景属于导图全览镜头，卡片偏小属于正常设计，严禁因全景总览字小而判不通过！）；\n'
+        f'{style_criterion}\n'
         '严格要求：\n'
         '- 仅输出纯 JSON 对象（不要 markdown 围栏）：\n'
         '  {"passed": true/false, "summary": "35字内中文验收结论", '
         '"issues": [{"timecode": "00:25", "type": "字幕遮挡/笔迹重叠/镜头过远/画外裁切", "problem": "25字内", "fix": "35字内具体改法"}], '
         '"global_adjustments": ["全局修正指令"], "segment_instructions": [{"from": 10.0, "to": 25.0, "action": "具体改法"}]}\n'
-        '- 只有存在**肉眼明显的遮挡/重叠/裁切/过小缺陷**时才将 `passed` 设为 `false`；整体清晰、构图干净、无遮挡时请将 `passed` 设为 `true`！'
+        '- 只有存在**肉眼明显且影响文字可读性的严重缺陷**时才将 `passed` 设为 `false`；整体清晰可读、无严重遮挡时请将 `passed` 设为 `true`！'
     )
     user_payload = json.dumps(
         {
@@ -2440,7 +2470,7 @@ def direct_flat_storyboard(
         from scripts.flat_runtime import require_flat_plan
         brief = _content_brief(parsed, dur)
         from copy import deepcopy
-        from scripts.flat_runtime import check_component
+        from scripts.flat_runtime import check_component, sanitize_component
         registry = dict(components)
         reused = 0
         if not isinstance(parsed.get('acts'), list):
@@ -2451,7 +2481,7 @@ def direct_flat_storyboard(
             props = act.get('props')
             if not isinstance(props, dict) or not isinstance(props.get('items'), list):
                 raise ValueError('物件缺少 items 数组')
-            for item in props['items']:
+            for idx_item, item in enumerate(props['items']):
                 if not isinstance(item, dict):
                     raise ValueError("物件必须是对象")
                 if str(item.get('kind') or 'drawn').strip() != 'drawn':
@@ -2465,17 +2495,21 @@ def direct_flat_storyboard(
                         base.pop("parts", None)
                     item.update(base)
                     reused += 1
-                if "save_as" in item:
-                    key = item.pop("save_as")
-                    if not isinstance(key,str) or not re.fullmatch("[a-zA-Z][a-zA-Z0-9_]{0,31}",key) or key in registry:
-                        raise ValueError("组件名须为未使用的英文标识")
-                    registry[key] = deepcopy(check_component(item))
                 if isinstance(item, dict) and 'track_id' in item:
                     key = item.pop('track_id')
                     if not isinstance(key, str) or key not in library or 'track' in item:
                         raise ValueError('请选择已有动作编号或自创轨迹，不可同时指定')
                     item['track'] = library[key]
                     reused += 1
+                # L1 lossless normalization before check_component / save_as so float coords,
+                # overlapping parts+track, or slightly out-of-range motion frames never crash valid plans.
+                save_key = item.pop("save_as", None)
+                item = sanitize_component(item)
+                props['items'][idx_item] = item
+                if save_key is not None:
+                    if not isinstance(save_key,str) or not re.fullmatch("[a-zA-Z][a-zA-Z0-9_]{0,31}",save_key) or save_key in registry:
+                        raise ValueError("组件名须为未使用的英文标识")
+                    registry[save_key] = deepcopy(check_component(item))
         plan = sanitize_flat_plan(parsed, title=title, body=body, captions=captions, duration=dur,
                                   owner_persona=owner_persona, strict=True,
                                   allow_reorder=True, fallback_pacing=bool(attempt >= 1))

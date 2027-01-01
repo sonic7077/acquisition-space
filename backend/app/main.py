@@ -3190,10 +3190,13 @@ def create_app(data_dir=None):
         publish_copy_text = video_publish_copy(draft.payload)
         if not publish_copy_text and draft.payload.get('skill') in ('tietu-writer', 'moments-writer', 'gzh-writer'):
             publish_copy_text = str(draft.payload.get('body') or '').strip()[:1000]
+        from .writing import extract_draft_hashtags
+        extracted_tags = extract_draft_hashtags(draft.payload, fallback_text=publish_copy_text)
         return {
             'title': draft.payload['title'],
             'version': draft.payload['version'],
             'publish_copy': publish_copy_text,
+            'tags': extracted_tags,
             'video': video.payload['filename'] if video else None,
             'cover': cover.payload['filename'] if cover else None,
             'cover2': cover2.payload['filename'] if cover2 else None,

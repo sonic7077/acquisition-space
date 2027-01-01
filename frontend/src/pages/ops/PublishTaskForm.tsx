@@ -51,12 +51,10 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
   const [manualAccount, setManualAccount] = useState("");
   const [action, setAction] = useState("auto_publish");
   const [plannedTime, setPlannedTime] = useState(initialTime);
-  const [scheduleOwner, setScheduleOwner] = useState("server");
   const [contentType, setContentType] = useState<"video" | "pics" | "wechat_draft">("video");
   const [tagsText, setTagsText] = useState("");
   const [commentText, setCommentText] = useState("");
   const [structuredOptions, setStructuredOptions] = useState<Record<string, any>>({});
-  const [extraJsonText, setExtraJsonText] = useState("");
   const [contentResult, setContentResult] = useState<{ draftId: string; content?: ScheduleContentInfo; error?: string } | null>(null);
   const [accountResult, setAccountResult] = useState<{ query: string; accounts: ScheduleAccount[]; error?: string } | null>(null);
   const [accountReloadNonce, setAccountReloadNonce] = useState(0);
@@ -167,6 +165,8 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
       .then((value) => {
         if (!controller.signal.aborted) {
           setContentResult({ draftId, content: value });
+          const autoTags = Array.isArray(value.tags) ? value.tags.filter(Boolean).slice(0, 10) : [];
+          setTagsText(autoTags.join(" "));
         }
       })
       .catch((error) => {
@@ -252,7 +252,7 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
       ? { ok: true as const, value: {} }
       : wechat
         ? { ok: true as const, value: wechatOpts }
-        : buildMergedPlatformOptions(structuredOptions, extraJsonText);
+        : buildMergedPlatformOptions(structuredOptions, "");
     if (!mergedOpts.ok) {
       setSaveError(mergedOpts.error);
       return;
@@ -275,7 +275,7 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
               mode: formal ? "publish" : "draft",
               content_type: effectiveContentType,
               schedule_mode: effectiveAction,
-              schedule_owner: wechat ? "server" : (formal ? scheduleOwner : "server"),
+              schedule_owner: "server",
               platform_options: mergedOpts.value,
               ...(tags.length ? { tags } : {}),
               ...(comment ? { comment } : {}),
@@ -308,8 +308,8 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
             setDraftId(e.target.value);
             setAccountId("");
             setManualAccount("");
+            setTagsText("");
             setStructuredOptions({});
-            setExtraJsonText("");
             setSaveError("");
           }}>
             <option value="">请选择稿件</option>
@@ -323,11 +323,9 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
             const nextPlat = e.target.value;
             setAccountResult(null);
             setPlatform(nextPlat);
-            setScheduleOwner("server");
             setAccountId("");
             setManualAccount("");
             setStructuredOptions({});
-            setExtraJsonText("");
             if (nextPlat === "公众号") {
               setContentType("wechat_draft");
               setAction("immediate_draft");
@@ -470,8 +468,6 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
             onCommentTextChange={setCommentText}
             structuredOptions={structuredOptions}
             onStructuredOptionsChange={setStructuredOptions}
-            extraJsonText={extraJsonText}
-            onExtraJsonTextChange={setExtraJsonText}
             extraWechatDrafts={extraWechatDrafts}
             disabled={saving}
           />
@@ -502,14 +498,6 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
             )}
           </select>
         </Field>
-        {formal && !wechat && (
-          <Field label="定时调度方式">
-            <select value={scheduleOwner} disabled={saving} onChange={(e) => setScheduleOwner(e.target.value)}>
-              <option value="server">服务器到点执行</option>
-              <option value="platform">平台原生定时</option>
-            </select>
-          </Field>
-        )}
         {!immediate && <Field label="计划时间（北京时间）">
           <input type="datetime-local" required value={plannedTime} disabled={saving}
             onChange={e => { setPlannedTime(e.target.value); setSaveError(""); }} />
@@ -525,7 +513,6 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
                 : "服务端将在计划时间自动把图文推送到公众号草稿箱（含封面与正文插图）。")
           : immediate ? "创建后，后台会推送草稿箱。"
           : !formal ? "到计划时间推送草稿箱。"
-          : scheduleOwner === "platform" ? "创建后，后台会提前向平台提交定时发布任务。"
           : "服务器按配置提前推送草稿，到计划时间执行正式发布。"}</Notice>
         {saveError && <p className="error-text" role="alert">{saveError}</p>}
         <div className="modal-actions">

@@ -164,6 +164,8 @@ def test_validate_and_sync_beat_objects_succeeds_after_lossless_sanitization():
 # ---------------------------------------------------------------------------
 
 def test_degrade_beat_to_text_layout_clears_hallucinated_chart_fields():
+    from scripts.video_story import VALID_LAYOUTS
+
     beat = {
         "start": 4.0,
         "end": 9.0,
@@ -172,9 +174,84 @@ def test_degrade_beat_to_text_layout_clears_hallucinated_chart_fields():
         "bars": [{"label": "医疗险", "value": 500, "value_text": "500元"}],
     }
     _degrade_beat_to_text_layout(beat, beat["text"], "图表数值与当前口播不符")
-    assert beat["layout"] == "quote"
+    assert beat["layout"] == "chalk"
+    assert beat["layout"] in VALID_LAYOUTS
     assert "bars" not in beat
     assert beat["headline"]
+    assert isinstance(beat.get("flow"), list) and len(beat["flow"]) >= 2
+
+
+def test_pixel_director_survives_l2_chart_degrade_and_preflight_step_split(monkeypatch):
+    """Regression for 图5: L2 degrade + preflight_pixel_storyboard splitting >3 steps must NOT trigger 编译后镜头与导演方案不符."""
+    import json as _json
+    from backend.app import video_director as vd
+
+    caps = [
+        [0.0, 4.0, "六百块和上万块，保障差在哪？"],
+        [4.0, 8.0, "第一看住院医疗，第二看外购药，第三看重疾，第四看续保。"],
+        [8.0, 12.0, "先看核心保费区别，别被宣传误导。"],
+    ]
+    calls = []
+
+    def fake_llm(*_a, **_kw):
+        calls.append(1)
+        return _json.dumps({
+            "brief": {"question": "六百块和上万块差在哪", "point": "按核心责任分层对比", "thread": "医疗与重疾保单"},
+            "beats": [
+                {
+                    "start": 0.0, "end": 4.0, "layout": "hero",
+                    "text": "六百块和上万块，保障差在哪？", "headline": "六百与上万差别",
+                    "stage_skin": "desk", "action": "flip_card", "actor_mood": "point",
+                },
+                {
+                    "start": 4.0, "end": 8.0, "layout": "steps",
+                    "text": "第一看住院医疗，第二看外购药，第三看重疾，第四看续保。",
+                    "headline": "四项核心排查",
+                    "steps": [
+                        {"num": 1, "title": "第1步", "detail": "看住院医疗"},
+                        {"num": 2, "title": "第2步", "detail": "看外购药"},
+                        {"num": 3, "title": "第3步", "detail": "看重疾责任"},
+                        {"num": 4, "title": "第4步", "detail": "看续保条款"},
+                    ],
+                    "stage_skin": "board", "action": "point_card", "actor_mood": "talk",
+                },
+                {
+                    "start": 8.0, "end": 12.0, "layout": "bars",
+                    "text": "先看核心保费区别，别被宣传误导。", "headline": "保费拆解",
+                    "bars": [
+                        {"label": "方案A", "value": 9999, "value_text": "9999元"},
+                        {"label": "方案B", "value": 8888, "value_text": "8888元"},
+                    ],
+                    "stage_skin": "arcade_hud", "action": "hold_sign", "actor_mood": "warn",
+                },
+            ],
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(vd, "llm_director_ready", lambda _: True)
+    monkeypatch.setattr(vd, "_call_director_llm", fake_llm)
+    sb = vd.direct_storyboard(
+        object(),
+        title="六百块和上万块，保障差在哪",
+        body="六百块和上万块，保障差在哪？第一看住院医疗，第二看外购药，第三看重疾，第四看续保。先看核心保费区别，别被宣传误导。",
+        captions=caps,
+        scheme="pixel",
+        variant="arcade",
+        audio_duration=12.0,
+    )
+    assert len(calls) == 2  # retried once on ungrounded bars, then L2 cleanly degraded only beat 3 to chalk
+    assert sb["sanitized_metric_beats"] == 1
+    assert len(sb["beats"]) >= 3  # preflight_pixel_storyboard split the 4-step beat cleanly without failing!
+    assert sb["beats"][-1]["layout"] == "chalk"
+
+
+def test_extract_draft_hashtags_merges_tags_and_publish_copy():
+    from backend.app.writing import extract_draft_hashtags
+
+    payload = {
+        "tags": ["父母保险", "#意外险"],
+        "publish_copy": "爸妈摔一跤该翻哪张保单？#父母保险该怎么买 #百万医疗 #意外险 #123",
+    }
+    assert extract_draft_hashtags(payload) == ["父母保险", "意外险", "父母保险该怎么买", "百万医疗"]
 
 
 def test_split_captions_into_windows_and_runtime_policy_defaults():

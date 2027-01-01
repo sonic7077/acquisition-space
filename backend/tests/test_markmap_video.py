@@ -699,3 +699,35 @@ def test_markmap_solver_enforces_opening_cut_anti_stall_and_in_frame_strokes():
             assert all(tid in active["fit"] for tid in tids), f"Off-screen stroke {st} outside {active}"
 
 
+def test_markmap_pruner_and_best_effort_qa_contract():
+    from scripts.markmap_runtime import prune_markmap_storyboard_clutter, valid_preview_report
+
+    layout = {
+        "nodes": [
+            {"i": 0, "text": "爸妈摔一跤哪张保单能赔", "depth": 0, "parent": -1, "children": [1, 2]},
+            {"i": 1, "text": "门诊拍片先看意外险", "depth": 1, "parent": 0, "children": []},
+            {"i": 2, "text": "大额住院看百万医疗", "depth": 1, "parent": 0, "children": []},
+        ],
+    }
+    timing = {"total": 20.0, "sentences": []}
+    sb = {
+        "shots": [{"at": {"t": 0.0}, "fit": "all", "dur": 0.0}],
+        "strokes": [
+            {"kind": "sticky", "targets": [1], "text": "先查意外医疗", "at": {"t": 5.0}},
+            {"kind": "arrow", "from": 1, "to": 2, "at": {"t": 8.0}},
+            {"kind": "highlight", "targets": [2], "kw": "百万医疗", "at": {"t": 12.0}},
+        ],
+    }
+    pruned = prune_markmap_storyboard_clutter(
+        sb, layout, timing, issues=[{"timecode": "00:05", "problem": "便签偏挤"}], strip_all_outer=False,
+    )
+    assert all(st["kind"] in ("highlight", "underline", "circle", "strike") for st in pruned["strokes"])
+
+    # Strict bool still rejects forged strings & un-repaired failures, while allowing verified best-effort repairs
+    base = {"pre_render_qa_done": True, "timeline_warnings": 0, "preview_frames": [{"time": 1.0}], "vlm_qa_used": True}
+    assert not valid_preview_report({**base, "vlm_qa_passed": "false", "qa_best_effort": True, "auto_repaired": True})
+    assert not valid_preview_report({**base, "vlm_qa_passed": False})
+    assert valid_preview_report({**base, "vlm_qa_passed": False, "qa_best_effort": True, "auto_repaired": True})
+
+
+

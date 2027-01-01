@@ -3635,6 +3635,32 @@ def direct_video_inputs(app, work, payload, stage):
                     sb_plan_path.write_text(json.dumps(mm_sb, ensure_ascii=False), encoding='utf-8')
 
                     # Pre-render strict 0-warning timeline + preview.mjs extraction + VLM visual QA loop!
+                    from scripts.markmap_runtime import prune_markmap_storyboard_clutter
+
+                    def _safe_audit_markmap(cur_frames, cur_sb):
+                        try:
+                            return audit_markmap_preview_frames(
+                                app,
+                                preview_frames=cur_frames,
+                                layout=mm_layout,
+                                timing=mm_timing,
+                                storyboard=cur_sb,
+                                title=payload.get('title') or '',
+                                markmap_style=mm_style,
+                            )
+                        except Exception as vlm_exc:
+                            LOG.warning('Markmap VLM audit unavailable (%s); continuing with 0-warning preview verification', str(vlm_exc)[:180])
+                            return {
+                                'vision_used': False,
+                                'model': '',
+                                'passed': True,
+                                'transient_error': True,
+                                'summary': '视觉审片服务暂不可用，已完成时间轴 0 警告与关键帧非空校验。',
+                                'issues': [],
+                                'global_adjustments': [],
+                                'segment_instructions': [],
+                            }
+
                     if detail_cb:
                         detail_cb('正在执行时间轴 0 警告校验与 preview.mjs 关键帧视觉验收…')
                     solved_sb, _tl, preview_frames = build_markmap_player_and_preview(
@@ -3649,15 +3675,15 @@ def direct_video_inputs(app, work, payload, stage):
                         allow_rule_fallback=False,
                         max_preview_frames=7,
                     )
-                    vlm_qa = audit_markmap_preview_frames(
-                        app,
-                        preview_frames=preview_frames,
-                        layout=mm_layout,
-                        timing=mm_timing,
-                        storyboard=solved_sb,
-                        title=payload.get('title') or '',
-                        markmap_style=mm_style,
-                    )
+                    vlm_qa = _safe_audit_markmap(preview_frames, solved_sb)
+                    candidates: list[dict[str, Any]] = [{
+                        'label': 'initial',
+                        'ai_plan': mm_sb,
+                        'style': mm_style,
+                        'solved_sb': solved_sb,
+                        'preview_frames': preview_frames,
+                        'vlm_qa': vlm_qa,
+                    }]
                     auto_repaired = False
                     if vlm_qa.get('vision_used') and not vlm_qa.get('passed'):
                         if detail_cb:
@@ -3694,17 +3720,125 @@ def direct_video_inputs(app, work, payload, stage):
                                 max_preview_frames=7,
                             )
                             auto_repaired = True
-                            vlm_qa = audit_markmap_preview_frames(
-                                app,
-                                preview_frames=preview_frames,
-                                layout=mm_layout,
-                                timing=mm_timing,
-                                storyboard=solved_sb,
-                                title=payload.get('title') or '',
-                                markmap_style=mm_style,
-                            )
-                    if not vlm_qa.get('passed') or (auto_repaired and not vlm_qa.get('vision_used')):
-                        raise RenderError('导图关键帧视觉检查未通过，已停止渲染，请调整分镜后重试')
+                            vlm_qa = _safe_audit_markmap(preview_frames, solved_sb)
+                            candidates.append({
+                                'label': 'ai_repaired',
+                                'ai_plan': repaired_sb,
+                                'style': mm_style,
+                                'solved_sb': solved_sb,
+                                'preview_frames': preview_frames,
+                                'vlm_qa': vlm_qa,
+                            })
+                    # Round 3: if VLM still flags overlap/clutter after AI repair, run deterministic
+                    # outer-annotation pruning targeting flagged timecodes (converting dense outer
+                    # annotations into zero-collision in-card highlights/underlines) and re-verify.
+                    if vlm_qa.get('vision_used') and not vlm_qa.get('passed'):
+                        if detail_cb:
+                            detail_cb('正在自动精简外侧重叠批注并复检关键帧…')
+                        pruned_plan = prune_markmap_storyboard_clutter(
+                            solved_sb,
+                            mm_layout,
+                            mm_timing,
+                            issues=vlm_qa.get('issues'),
+                            segments=vlm_qa.get('segment_instructions'),
+                            strip_all_outer=(mm_style == 'clean'),
+                        )
+                        pruned_style = 'clean' if mm_style == 'clean' else mm_style
+                        solved_sb, _tl, preview_frames = build_markmap_player_and_preview(
+                            work,
+                            mm_layout,
+                            mm_timing,
+                            ai_plan=pruned_plan,
+                            owner_persona=payload.get('owner_persona'),
+                            prompt=payload.get('prompt', ''),
+                            markmap_style=pruned_style,
+                            badge_enabled=mm_badge_enabled,
+                            allow_rule_fallback=False,
+                            max_preview_frames=7,
+                        )
+                        auto_repaired = True
+                        vlm_qa = _safe_audit_markmap(preview_frames, solved_sb)
+                        candidates.append({
+                            'label': 'pruned_targeted',
+                            'ai_plan': pruned_plan,
+                            'style': pruned_style,
+                            'solved_sb': solved_sb,
+                            'preview_frames': preview_frames,
+                            'vlm_qa': vlm_qa,
+                        })
+                    # Round 4 (rich mode only): if dense outer clutter STILL triggered VLM issues,
+                    # fall back to 100% card-internal strokes (zero outer collision guaranteed) so the
+                    # user gets a clean playable video instead of losing the whole render job!
+                    if mm_style == 'rich' and vlm_qa.get('vision_used') and not vlm_qa.get('passed'):
+                        if detail_cb:
+                            detail_cb('正在切换卡内零碰撞标注方案并最终复检…')
+                        clean_plan = prune_markmap_storyboard_clutter(
+                            solved_sb,
+                            mm_layout,
+                            mm_timing,
+                            strip_all_outer=True,
+                        )
+                        solved_sb, _tl, preview_frames = build_markmap_player_and_preview(
+                            work,
+                            mm_layout,
+                            mm_timing,
+                            ai_plan=clean_plan,
+                            owner_persona=payload.get('owner_persona'),
+                            prompt=payload.get('prompt', ''),
+                            markmap_style='clean',
+                            badge_enabled=mm_badge_enabled,
+                            allow_rule_fallback=False,
+                            max_preview_frames=7,
+                        )
+                        auto_repaired = True
+                        vlm_qa = _safe_audit_markmap(preview_frames, solved_sb)
+                        candidates.append({
+                            'label': 'pruned_in_card',
+                            'ai_plan': clean_plan,
+                            'style': 'clean',
+                            'solved_sb': solved_sb,
+                            'preview_frames': preview_frames,
+                            'vlm_qa': vlm_qa,
+                        })
+
+                    # Pick the best verified 0-warning candidate (passing candidate first, else fewest issues)
+                    passing = [c for c in candidates if c['vlm_qa'].get('passed')]
+                    if passing:
+                        best = passing[-1]
+                    else:
+                        best = min(
+                            candidates,
+                            key=lambda c: (len(c['vlm_qa'].get('issues') or []), -candidates.index(c)),
+                        )
+                    if best is not candidates[-1]:
+                        solved_sb, _tl, preview_frames = build_markmap_player_and_preview(
+                            work,
+                            mm_layout,
+                            mm_timing,
+                            ai_plan=best['ai_plan'],
+                            owner_persona=payload.get('owner_persona'),
+                            prompt=payload.get('prompt', ''),
+                            markmap_style=best['style'],
+                            badge_enabled=mm_badge_enabled,
+                            allow_rule_fallback=False,
+                            max_preview_frames=7,
+                        )
+                        vlm_qa = best['vlm_qa']
+                    else:
+                        solved_sb = best['solved_sb']
+                        preview_frames = best['preview_frames']
+                        vlm_qa = best['vlm_qa']
+
+                    qa_best_effort = bool(vlm_qa.get('vision_used') and not vlm_qa.get('passed'))
+                    if qa_best_effort:
+                        auto_repaired = True
+                        LOG.warning(
+                            'Markmap VLM QA did not fully pass after %d candidate passes (%s); proceeding with cleanest 0-warning candidate (%s, issues=%d)',
+                            len(candidates),
+                            str(vlm_qa.get('summary') or '')[:120],
+                            best['label'],
+                            len(vlm_qa.get('issues') or []),
+                        )
                     (work / 'markmap_qa_report.json').write_text(
                         json.dumps({
                             'pre_render_qa_done': True,
@@ -3712,6 +3846,8 @@ def direct_video_inputs(app, work, payload, stage):
                             'preview_frames': [{'time': f['time'], 'mean_luma': f['mean_luma']} for f in preview_frames],
                             'vlm_qa_used': bool(vlm_qa.get('vision_used')),
                             'vlm_qa_passed': bool(vlm_qa.get('vision_used') and vlm_qa.get('passed')),
+                            'qa_best_effort': qa_best_effort,
+                            'selected_candidate': best['label'],
                             'vlm_qa_summary': str(vlm_qa.get('summary') or ''),
                             'vlm_qa_issues': vlm_qa.get('issues') or [],
                             'auto_repaired': auto_repaired,

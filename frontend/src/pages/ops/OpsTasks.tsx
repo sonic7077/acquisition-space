@@ -235,7 +235,7 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
       const res = await post(`/ops/schedules/${scheduleId}/dispatch`, {
         account_id: selectedSchedule?.account_id || f.get("account_id"),
         mode: f.get("mode"),
-        schedule_owner: f.get("schedule_owner"),
+        schedule_owner: "server",
       });
       setDispatchModal(false);
       reportAttemptResult(res);
@@ -247,14 +247,13 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
   async function promoteDraft(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!promoteTarget) return;
-    const f = new FormData(e.currentTarget);
     setPromoteError("");
     await c.run(async () => {
       let res: Row;
       try {
         res = await post(`/ops/publish-tasks/${promoteTarget.id}/publish-draft`, {
           confirm: true,
-          schedule_owner: f.get("schedule_owner") || "server",
+          schedule_owner: "server",
         });
       } catch (error) {
         setPromoteError(getError(error));
@@ -839,13 +838,7 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                 <option value="publish">正式创建发布任务</option>
               </select>
             </Field>
-            <Field label="定时调度归属">
-              <select name="schedule_owner" defaultValue="server">
-                <option value="server">获客空间服务器到点触发</option>
-                <option value="platform">提交为平台原生定时（适合前端关机场景）</option>
-              </select>
-            </Field>
-            <Notice>系统会自动校验稿件批准状态、视频 SHA-256 哈希与每账号每日最多 3 条上限；提交后将自动核对平台结果。</Notice>
+            <Notice>系统会自动校验稿件批准状态、视频 SHA-256 哈希与每账号每日最多 3 条上限；默认由服务器到点触发并自动核对平台结果。</Notice>
             <div className="modal-actions">
               <button className="primary" disabled={!selectedSchedule?.account_id && !platformAccounts.length}>提交执行</button>
             </div>
@@ -867,12 +860,6 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
             ）。提交后会自动查询确认平台结果。
           </Notice>
           <form onSubmit={promoteDraft}>
-            <Field label="定时调度归属">
-              <select name="schedule_owner" defaultValue={promoteTarget.schedule_owner || "server"}>
-                <option value="server">立即进入队列 / 服务端触发</option>
-                <option value="platform">提交为平台原生定时</option>
-              </select>
-            </Field>
             {promoteError && <p className="error-text" role="alert">{promoteError}</p>}
             <div className="modal-actions">
               <button className="primary">确认转正式发布</button>

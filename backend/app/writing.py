@@ -108,9 +108,42 @@ RESOURCE_HOOK = re.compile(
 SENTENCE_BOUNDARY = re.compile(r'(?<=[。！？!?；;])|(?<=\.)[ \t]+|\n+')
 
 
+HASHTAG_RE = re.compile(r'#([^\s#，,。！？!?;；：:、\[\]【】()（）"\'“”‘’]{1,30})')
+
+
 def video_publish_copy(payload):
     text = payload.get('publish_copy')
     return text.strip()[:PUBLISH_COPY_LIMIT].rstrip() if isinstance(text, str) else ''
+
+
+def extract_draft_hashtags(payload, *, fallback_text='', limit=10):
+    """Collect deduplicated hashtags (without `#`) from draft.tags and `#话题` mentions in publish_copy/body."""
+    seen: list[str] = []
+    if isinstance(payload, dict):
+        raw_tags = payload.get('tags')
+        if isinstance(raw_tags, list):
+            for item in raw_tags:
+                val = str(item or '').strip().lstrip('#').strip()[:50]
+                if val and not val.isdigit() and val not in seen:
+                    seen.append(val)
+        elif isinstance(raw_tags, str):
+            for item in re.split(r'[,，、\s]+', raw_tags):
+                val = item.strip().lstrip('#').strip()[:50]
+                if val and not val.isdigit() and val not in seen:
+                    seen.append(val)
+    text_sources = []
+    if isinstance(payload, dict):
+        pc = video_publish_copy(payload)
+        if pc:
+            text_sources.append(pc)
+    if isinstance(fallback_text, str) and fallback_text.strip() and fallback_text not in text_sources:
+        text_sources.append(fallback_text)
+    for src in text_sources:
+        for m in HASHTAG_RE.finditer(src):
+            val = m.group(1).strip().rstrip('#').strip()[:50]
+            if val and not val.isdigit() and val not in seen:
+                seen.append(val)
+    return seen[: max(1, int(limit or 10))]
 
 
 def normalize(text):
