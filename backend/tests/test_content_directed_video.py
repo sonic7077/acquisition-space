@@ -410,3 +410,100 @@ def test_new_flat_jobs_reject_demo_sets_and_map_only_scripts():
             director.validate_flat_creation(dict(duration=8,shots=[{'stage':stage,'from':0,'to':8}]),'核对记录')
     director.validate_flat_creation(dict(duration=8,shots=[
         {'stage':'object_scene','from':0,'to':5},{'stage':'process_map','from':5,'to':8}]),'核对记录')
+
+
+def test_flat_director_prompt_includes_brief_and_recovers_missing_brief_with_layer_repair(monkeypatch):
+    """Regression for Claude omitting brief when final JSON template lacked brief + _repair_layers burning retry."""
+    monkeypatch.setattr(director, "llm_director_ready", lambda _: True)
+    caps = [
+        [0, 5, "脸皮薄不想硬推销，"],
+        [5, 10, "先把客户常问的问题写清楚，"],
+        [10, 15, "再把保单核对清单发出去，"],
+        [15, 20, "愿意聊的人自然会主动找你。"],
+    ]
+    body = "".join(c[2] for c in caps)
+    calls = []
+
+    def respond(*_, system_prompt, user_payload, **kw):
+        calls.append((system_prompt, user_payload))
+        if len(calls) == 1:
+            # Verify final JSON template explicitly includes "brief" so strict schema models like Claude emit it directly
+            assert '"brief":{"question":' in system_prompt
+            assert '格式 {"brief":' in system_prompt
+            # Simulate a model that still omitted brief AND emitted 1 out-of-bounds SVG layer
+            return json.dumps({
+                "title": "脸皮薄，保险客户去哪找",
+                "acts": [
+                    {
+                        "from": 0, "to": 10, "stage": "object_scene",
+                        "props": {
+                            "title": "先写清问题",
+                            "items": [
+                                {"label": "问题清单", "anchor": "脸皮薄", "motion": "rise",
+                                 "layers": [["ink", "M10 10 L90 10 L90 90 L10 90 Z"], ["gold", "M10 20 L999 20 Z"]]},
+                                {"label": "问答笔记", "anchor": "常问的问题", "motion": "slide",
+                                 "layers": [["teal", "M20 20 L80 20 L80 80 L20 80 Z"], ["white", "M30 35 L70 35 Z"]]},
+                            ],
+                        },
+                    },
+                    {
+                        "from": 10, "to": 20, "stage": "object_scene",
+                        "props": {
+                            "title": "发出清单吸引咨询",
+                            "items": [
+                                {"label": "核对清单", "anchor": "核对清单", "motion": "rise",
+                                 "layers": [["ink", "M15 15 L85 15 L85 85 L15 85 Z"], ["gold", "M25 30 L75 30 Z"]]},
+                                {"label": "主动咨询", "anchor": "主动找你", "motion": "pulse",
+                                 "layers": [["sky", "M20 20 L80 20 L80 70 L20 70 Z"], ["coral", "M35 35 L65 55 Z"]]},
+                            ],
+                        },
+                    },
+                ],
+            }, ensure_ascii=False)
+        if "补全 JSON 顶层的 brief" in system_prompt:
+            return json.dumps({
+                "question": "脸皮薄不愿硬推销怎么获客",
+                "point": "用清晰问题清单替代硬推销，让有意向客户主动咨询",
+                "thread": "一份问答清单流转成客户主动联系",
+            }, ensure_ascii=False)
+        if "仅修复以下错误图层" in system_prompt:
+            probs = json.loads(user_payload)
+            return json.dumps({p["id"]: ["gold", "M10 20 L90 20 Z"] for p in probs}, ensure_ascii=False)
+        raise AssertionError(f"Unexpected extra director call: {system_prompt[:80]}")
+
+    monkeypatch.setattr(director, "_call_director_llm", respond)
+    plan = director.direct_flat_storyboard(
+        object(), title="脸皮薄，保险客户去哪找", body=body, captions=caps, duration=20.0,
+    )
+    assert len(calls) == 3  # 1 initial plan + 1 tiny brief completion + 1 targeted SVG layer repair (no wasted full redraw!)
+    assert plan["brief"]["question"] == "脸皮薄不愿硬推销怎么获客"
+    assert plan["shots"][0]["props"]["items"][0]["layers"][1][1] == "M10 20 L90 20 Z"
+
+
+def test_storyboard_prompts_include_brief_in_final_schema_and_accept_top_level_fields(monkeypatch):
+    monkeypatch.setattr(director, "llm_director_ready", lambda _: True)
+    caps = [[0, 6, "先把基础保障配齐，"], [6, 12, "再看保费和条款细节，"], [12, 18, "最后核对健康告知。"]]
+    seen_prompts = []
+
+    def respond(*_, system_prompt, **kw):
+        seen_prompts.append(system_prompt)
+        # Model placed question/point/thread directly at top-level; _content_brief accepts cleanly
+        return json.dumps({
+            "question": "家庭保障先买什么",
+            "point": "先基础保障再看条款与健康告知",
+            "thread": "三步核对清单",
+            "beats": [
+                {"start": a, "end": b, "text": t, "headline": t[:6], "layout": "hero",
+                 "stage_skin": "desk", "action": "flip_card", "actor_mood": "nod"}
+                for a, b, t in caps
+            ],
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(director, "_call_director_llm", respond)
+    for scheme, variant in (("pixel", "arcade"), ("lanshu", "editorial")):
+        res = director.direct_storyboard(
+            object(), title="保障顺序", body="".join(c[2] for c in caps),
+            captions=caps, scheme=scheme, variant=variant,
+        )
+        assert res["brief"]["thread"] == "三步核对清单"
+    assert all('{"brief":{"question":' in p for p in seen_prompts)
