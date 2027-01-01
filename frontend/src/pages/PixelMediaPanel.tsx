@@ -2124,14 +2124,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           }}>{preview.learning.disabled ? "恢复此版学习" : "排除此版学习"}</button>
         </div>
       )}
-      {preview.director_brief && (
-        <details key={preview.id} style={{ marginBottom: 10, fontSize: 13, lineHeight: 1.65 }}>
-          <summary style={{ cursor: "pointer" }}>查看文案理解与分镜设计</summary>
-          <div><strong>要回答的问题：</strong>{preview.director_brief.question}</div>
-          <div><strong>核心观点：</strong>{preview.director_brief.point}</div>
-          <div><strong>画面主线：</strong>{preview.director_brief.thread}</div>
-        </details>
-      )}
       {preview.render_node_name && (
         <p className="muted" style={{ margin: "0 0 6px", fontSize: 12, color: "#166534" }}>
           ⚡ 由厚客户端「{preview.render_node_name}」本机加速渲染
