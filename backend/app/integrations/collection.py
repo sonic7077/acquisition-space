@@ -252,13 +252,19 @@ class Collector:
         return ('HTTP 400' in msg) and ('上游平台接口临时异常' in msg or '未扣费' in msg)
 
     def _search_douyin_v3_fallback(self, keyword: str, opts: dict):
+        label_type = '1' if opts.get('low_fan_only') else '0'
         v3_opts = {
             **opts,
             'douyin_search_mode': 'low_fan_v3',
             # Broad recall when degrading from general/video unless user explicitly requested low-fan only.
-            'douyin_label_type': '1' if opts.get('low_fan_only') else '0',
+            'douyin_label_type': label_type,
         }
         items, more, nxt = platforms.search(self.request, 'douyin', keyword, v3_opts, 1, {})
+        # For narrow/product queries where V3 official low-fan badge yields 0 hits, widen to label_type='0' once.
+        if not items and label_type == '1':
+            items, more, nxt = platforms.search(
+                self.request, 'douyin', keyword, {**v3_opts, 'douyin_label_type': '0'}, 1, {}
+            )
         self.douyin_v3_degraded = True
         label = '抖音视频爆款搜(V3)自动降级'
         if label not in self.used_backup_providers:
@@ -662,7 +668,8 @@ class Collector:
                     }
                     prefilter_author_cache[ekey] = cached_fields
                     return cached_fields
-            if ekey in enriched_keys or enriched_counts.get(plat_cn, 0) >= opts['max_videos']:
+            enrich_cap = max(opts['max_videos'] * 2, 10) if opts.get('low_fan_only') else opts['max_videos']
+            if ekey in enriched_keys or enriched_counts.get(plat_cn, 0) >= enrich_cap:
                 return None
             enriched_keys.add(ekey)
             enriched_counts[plat_cn] = enriched_counts.get(plat_cn, 0) + 1
@@ -850,10 +857,15 @@ class Collector:
                                         'invalid': False,
                                     })
                                 continue
-                            if attempts >= opts['max_videos'] or word_attempts >= opts.get('per_word_limit', 20):
+                            per_word_cap = opts.get('per_word_limit', 20)
+                            if len(platform_materials) >= opts['max_videos'] or kw_plat_admitted >= per_word_cap:
                                 break
-                            attempts += 1
-                            word_attempts += 1
+                            # Guard WeChat Channels paid WX_DETAIL lookups so errors/rejections never cause unbounded API spend.
+                            if platform == 'wechat_channels' and (attempts >= opts['max_videos'] or word_attempts >= per_word_cap):
+                                break
+                            if platform == 'wechat_channels':
+                                attempts += 1
+                                word_attempts += 1
                             if raw_id:
                                 seen_results[raw_id] = None
                             try:
@@ -866,8 +878,9 @@ class Collector:
                                     sec_uid=str(a.get('sec_uid') or ''),
                                     name=str(a.get('title') or ''),
                                 ):
-                                    attempts = max(0, attempts - 1)
-                                    word_attempts = max(0, word_attempts - 1)
+                                    if platform == 'wechat_channels':
+                                        attempts = max(0, attempts - 1)
+                                        word_attempts = max(0, word_attempts - 1)
                                     continue
                                 if item_cutoff_ts is not None and m.get('published_at') and m['published_at'] < item_cutoff_ts:
                                     skipped_by_time += 1
@@ -915,9 +928,21 @@ class Collector:
                                         continue
                                 admit_material_item(keyword, kw_stat, page, raw_id, m, a)
                                 kw_plat_admitted += 1
+                                if platform != 'wechat_channels':
+                                    attempts += 1
+                                    word_attempts += 1
                             except (IntegrationError, httpx.HTTPError) as exc:
                                 errors.append(platforms.PLATFORMS[platform] + '作品：' + (str(exc) if isinstance(exc, IntegrationError) else '连接失败或超时'))
-                        if not more or page == max_pages or attempts >= opts['max_videos'] or word_attempts >= opts.get('per_word_limit', 20):
+                        if (
+                            not more
+                            or page == max_pages
+                            or len(platform_materials) >= opts['max_videos']
+                            or kw_plat_admitted >= opts.get('per_word_limit', 20)
+                            or (
+                                platform == 'wechat_channels'
+                                and (attempts >= opts['max_videos'] or word_attempts >= opts.get('per_word_limit', 20))
+                            )
+                        ):
                             break
                         token = str(nxt.get('cursor'))
                         if nxt.get('cursor') is None or token in seen or nxt.get('cursor') == state.get('cursor', 0):
@@ -1049,7 +1074,7 @@ class Collector:
                         kw_stat['low_fan_floor_exhausted'] = True
                         kw_stat['low_fan_effective_rule'] = last_relaxed_rule
 
-                if attempts >= opts['max_videos'] and len(platform_materials) >= opts['max_videos']:
+                if len(platform_materials) >= opts['max_videos']:
                     break
         if opts.get('enrich_authors'):
             for a in [a for a in authors.values() if a.get('platform') in ('抖音', '小红书')]:

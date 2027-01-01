@@ -496,3 +496,221 @@ def test_xhs_low_fan_month_and_half_year_failover_justoneapi_v2_and_circuit_brea
     assert run_601['status'] == 'failed'
     assert 'HTTP 400' in (run_601.get('error') or '')
     assert '余额不足' in (run_601.get('error') or '')
+
+
+def test_product_keyword_segmentation_matching_and_rule_expansion(tmp_path):
+    from backend.app.integrations import platforms
+    from backend.app.integrations.routes import SearchInput
+
+    # Default duration_filter must be 'all' so 5+ min product explainers are never silently dropped
+    assert SearchInput(keywords='尊享e生').duration_filter == 'all'
+
+    # Atomic mixed-script product tokenization (never split into ['尊享', 'e', '生'])
+    assert platforms._keyword_parts('尊享e生')[0] == ['尊享e生']
+    assert platforms.is_specific_product_keyword('尊享e生') is True
+    assert platforms.is_specific_product_keyword('尊享e生2026') is True
+    assert platforms.is_specific_product_keyword('老人保险怎么买') is False
+
+    # Trailing edition/year token stays optional when flagship product matches
+    assert platforms.keyword_matches_text('尊享e生2026', '众安尊享e生中高端测评，保费相差20%') is True
+    assert platforms.keyword_matches_text('尊享e生2026', '尊享e生2026版深度拆解') is True
+    assert platforms.keyword_matches_text('尊享e生', '汽车车险理赔避坑指南') is False
+
+    # Rule fallback without LLM or TikHub suggest still expands specific product into 4 buyer-decision terms
+    app, client = _setup(tmp_path)
+    me = client.get('/api/auth/me').json()
+    _seed_insurance_owner_manual(app, me['id'])
+
+    res = client.post('/api/collection/persona-calibrate', json={'keywords': '尊享e生'}).raise_for_status().json()
+    assert res['mode'] == 'rule'
+    assert res['is_product_query'] is True
+    assert res['suggested_keywords'][0] == '尊享e生'
+    assert '尊享e生2026' in res['suggested_keywords']
+    assert '尊享e生中高端' in res['suggested_keywords']
+    assert len(res['suggested_keywords']) >= 3
+
+
+def test_persona_calibrate_with_tikhub_platform_suggestions_and_v1_fallback(tmp_path):
+    app, client = _setup(tmp_path)
+    me = client.get('/api/auth/me').json()
+    _seed_insurance_owner_manual(app, me['id'])
+
+    seen: list[tuple[str, str]] = []
+
+    def suggest_ok_handler(req: httpx.Request):
+        seen.append((req.method, req.url.path))
+        if req.url.path == '/api/v1/douyin/search/fetch_search_suggest_v2':
+            body = json.loads(req.content)
+            assert body == {'keyword': '尊享e生'}
+            return httpx.Response(200, json={
+                'code': 200,
+                'data': {
+                    'words': [
+                        {'content': '尊享e生2026'},
+                        {'content': '尊享e生中高端'},
+                        {'content': '尊享e生续保规则'},
+                        {'content': '车险尊享e生'},
+                    ],
+                },
+            })
+        if req.url.path == '/api/v1/xiaohongshu/web_v3/fetch_search_suggest':
+            assert req.url.params.get('keyword') == '尊享e生'
+            return httpx.Response(200, json={
+                'code': 200,
+                'data': {
+                    'sug_items': [
+                        {'text': '尊享e生2026'},
+                        {'text': '尊享e生价格表'},
+                    ],
+                },
+            })
+        raise AssertionError(f'Unexpected request: {req.method} {req.url}')
+
+    app.state.integration_transport = httpx.MockTransport(suggest_ok_handler)
+    res = client.post('/api/collection/persona-calibrate', json={
+        'keywords': '尊享e生',
+        'include_platform_suggest': True,
+        'platforms': ['douyin', 'xiaohongshu'],
+    }).raise_for_status().json()
+
+    assert res['is_product_query'] is True
+    assert res['suggest_sources'] == ['抖音', '小红书']
+    # Shared suggestion across both platforms ranks first; hard-excluded '车险尊享e生' is filtered out
+    assert res['platform_suggestions'][0] == {'term': '尊享e生2026', 'platforms': ['抖音', '小红书']}
+    assert not any('车险' in item['term'] for item in res['platform_suggestions'])
+    assert res['suggested_keywords'][0] == '尊享e生'
+    assert '尊享e生2026' in res['suggested_keywords']
+    assert client.get('/api/collection/status').json()['today_calls'] == 2
+
+    # Verify Douyin V2 failure falls back cleanly to V1, while XHS HTTP 400 degrades silently without billing
+    fallback_seen: list[str] = []
+
+    def suggest_fallback_handler(req: httpx.Request):
+        fallback_seen.append(req.url.path)
+        if req.url.path == '/api/v1/douyin/search/fetch_search_suggest_v2':
+            return httpx.Response(400, json={'detail': {'code': 400, 'message': 'Retry'}})
+        if req.url.path == '/api/v1/douyin/search/fetch_search_suggest':
+            return httpx.Response(200, json={
+                'code': 200,
+                'data': {'sug_list': [{'content': '众安尊享e生2026'}, {'content': '尊享e生怎么买'}]},
+            })
+        if req.url.path == '/api/v1/xiaohongshu/web_v3/fetch_search_suggest':
+            return httpx.Response(400, json={'detail': {'code': 400, 'message': 'Retry'}})
+        raise AssertionError(f'Unexpected request: {req.url}')
+
+    app.state.integration_transport = httpx.MockTransport(suggest_fallback_handler)
+    res2 = client.post('/api/collection/persona-calibrate', json={
+        'keywords': '尊享e生',
+        'include_platform_suggest': True,
+        'platforms': ['douyin', 'xiaohongshu'],
+    }).raise_for_status().json()
+
+    assert '/api/v1/douyin/search/fetch_search_suggest_v2' in fallback_seen
+    assert '/api/v1/douyin/search/fetch_search_suggest' in fallback_seen
+    assert res2['suggest_sources'] == ['抖音']
+    assert any(item['term'] == '众安尊享e生2026' for item in res2['platform_suggestions'])
+    # Only the single successful V1 call is charged (+1 -> 3 total)
+    assert client.get('/api/collection/status').json()['today_calls'] == 3
+
+
+def test_xhs_missing_comment_count_preserved_and_rejected_items_dont_burn_quota(tmp_path):
+    from backend.app.integrations import platforms
+
+    # 1) XHS search cards routinely omit comment_count; must NOT be falsely rejected as 0 comments
+    xhs_high_like_no_cmt = {
+        'id': 'xhs-missing-cmt',
+        'note_card': {
+            'display_title': '尊享e生中高端plus2026 人工核保终于通过啦',
+            'interact_info': {'liked_count': '295'},
+        },
+    }
+    xhs_low_like_with_cmt = {
+        'id': 'xhs-with-cmt',
+        'note_card': {
+            'display_title': '尊享e生2026学习笔记',
+            'interact_info': {'liked_count': '5', 'comment_count': '1'},
+        },
+    }
+    xhs_dead_zero = {
+        'id': 'xhs-dead',
+        'note_card': {
+            'display_title': '尊享e生2026无人问津',
+            'interact_info': {'liked_count': '0', 'comment_count': '0', 'collected_count': '0'},
+        },
+    }
+    assert platforms.raw_passes_prefilter(
+        'xiaohongshu',
+        xhs_high_like_no_cmt,
+        {'min_likes': 150, 'min_comments': 10},
+    ) is True
+    kept = platforms.filter_relevant_items(
+        'xiaohongshu',
+        '尊享e生',
+        [xhs_high_like_no_cmt, xhs_low_like_with_cmt, xhs_dead_zero],
+    )
+    assert {item['id'] for item in kept} == {'xhs-missing-cmt', 'xhs-with-cmt'}
+
+    # 2) Rejected mega-influencers must NOT consume max_videos admission slots in collection.py
+    app, client = _setup(tmp_path)
+
+    def quota_handler(req: httpx.Request):
+        items = [
+            {
+                'aweme_info': {
+                    'aweme_id': 'mega-1',
+                    'desc': '尊享e生2026深度对比测评 #尊享e生',
+                    'create_time': 1797000000,
+                    'author': {'uid': 'm1', 'nickname': '百万大V一号', 'follower_count': 500000},
+                    'statistics': {'digg_count': 5000, 'comment_count': 200, 'collect_count': 300, 'share_count': 100},
+                    'video': {'duration': 480000},
+                },
+            },
+            {
+                'aweme_info': {
+                    'aweme_id': 'mega-2',
+                    'desc': '众安尊享e生中高端拆解 #尊享e生',
+                    'create_time': 1797000000,
+                    'author': {'uid': 'm2', 'nickname': '百万大V二号', 'follower_count': 800000},
+                    'statistics': {'digg_count': 4200, 'comment_count': 180, 'collect_count': 260, 'share_count': 90},
+                    'video': {'duration': 600000},
+                },
+            },
+            {
+                'aweme_info': {
+                    'aweme_id': 'small-gem-1',
+                    'desc': '尊享e生2026条款逐字精讲 #尊享e生',
+                    'create_time': 1797000000,
+                    'author': {'uid': 's1', 'nickname': '小号保单精讲1', 'follower_count': 4500},
+                    'statistics': {'digg_count': 1200, 'comment_count': 45, 'collect_count': 210, 'share_count': 50},
+                    'video': {'duration': 720000},
+                },
+            },
+            {
+                'aweme_info': {
+                    'aweme_id': 'small-gem-2',
+                    'desc': '尊享e生中高端计划一和计划二对比 #尊享e生',
+                    'create_time': 1797000000,
+                    'author': {'uid': 's2', 'nickname': '小号保单精讲2', 'follower_count': 6000},
+                    'statistics': {'digg_count': 980, 'comment_count': 32, 'collect_count': 180, 'share_count': 40},
+                    'video': {'duration': 540000},
+                },
+            },
+        ]
+        return httpx.Response(200, json={'code': 200, 'data': {'status_code': 0, 'data': items, 'has_more': 0}})
+
+    app.state.integration_transport = httpx.MockTransport(quota_handler)
+    job = client.post('/api/collection/search', json={
+        'platforms': ['douyin'],
+        'keywords': '尊享e生',
+        'pages': 1,
+        'max_videos': 2,
+        'per_word_limit': 2,
+        'comment_limit': 0,
+        'publish_time': '180',
+        'douyin_search_mode': 'video',
+        'low_fan_only': True,
+    }).raise_for_status().json()
+    run_collection_job(app, job['id'])
+
+    mats = client.get('/api/records/materials').raise_for_status().json()
+    assert {m['platform_id'] for m in mats} == {'small-gem-1', 'small-gem-2'}

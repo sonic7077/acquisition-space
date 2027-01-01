@@ -606,7 +606,7 @@ def test_douyin_v3_low_fan_viral_mode(env):
     assert res['options']['fixed_search_calls'] == 1
     assert res['estimated_calls'] == 1
     run_collection_job(app, res['id'])
-    assert seen_bodies == [{'query': '老人保险', 'date_type': 0, 'label_type': 1, 'duration_type': 7}]
+    assert seen_bodies == [{'query': '老人保险', 'date_type': 0, 'label_type': 1, 'duration_type': 0}]
     mats = client.get('/api/records/materials').json()
     assert len(mats) == 1
     assert mats[0]['platform_id'] == '7714950392198661369'

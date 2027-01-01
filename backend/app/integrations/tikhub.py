@@ -8,6 +8,8 @@ BASE = BASE_CN
 SEARCH = '/api/v1/douyin/search/fetch_general_search_v1'
 VIDEO_SEARCH = '/api/v1/douyin/search/fetch_video_search_v1'
 VIDEO_SEARCH_V3 = '/api/v1/douyin/search/fetch_video_search_v3'
+SEARCH_SUGGEST = '/api/v1/douyin/search/fetch_search_suggest'
+SEARCH_SUGGEST_V2 = '/api/v1/douyin/search/fetch_search_suggest_v2'
 COMMENTS = '/api/v1/douyin/web/fetch_video_comments'
 PROFILE = '/api/v1/douyin/web/fetch_user_profile_by_uid'
 

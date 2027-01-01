@@ -107,6 +107,27 @@ function detectLinkPlatform(raw: string): string {
   return '公开网页';
 }
 
+const KNOWN_PRODUCT_KEYWORDS = [
+  '尊享e生', '众民保', '蓝医保', '好医保', '金医保', '长相安', '星相守',
+  'e生保', '微医保', '医保加', '医享无忧', '超越保', '心医保',
+  '超级玛丽', '达尔文', '守卫者', '小青龙', '大黄蜂', '青云卫', '慧馨安',
+  '大护甲', '小蜜蜂', '定海柱', '大麦', '岁岁享', '星海赢家', '快享福',
+  '福满佳', '一生中意', '鑫玺越', '普惠e生', '水滴保',
+];
+
+function looksLikeProductKeyword(raw: string): boolean {
+  const terms = raw.split(/[,，、\n]+/).map((s) => s.trim()).filter(Boolean);
+  return terms.some((t) => {
+    const low = t.toLowerCase();
+    if (KNOWN_PRODUCT_KEYWORDS.some((p) => low.includes(p.toLowerCase()))) return true;
+    const hasCjk = /[\u4e00-\u9fff]/.test(t);
+    const hasMixedProductCode = /[a-z]/i.test(t) || /(?:20\d{2}版?|\d+号|plus|pro|max|升级版)$/i.test(t);
+    return hasCjk && hasMixedProductCode && t.length <= 20;
+  });
+}
+
+type PlatformSuggestionItem = { term: string; platforms: string[] };
+
 export type TopicSearchRequest = {
   keywords: string;
   autoRun: boolean;
@@ -134,8 +155,12 @@ export default function Topics(
     [sortType, setSortType] = useState<'0' | '1' | '2' | 'comment' | 'collect'>('0'),
     [douyinSearchMode, setDouyinSearchMode] = useState<'video' | 'low_fan_v3' | 'general'>('general'),
     [douyinLabelType, setDouyinLabelType] = useState<'0' | '1' | '2' | '3' | '4'>('1'),
-    [durationFilter, setDurationFilter] = useState<'all' | 'short' | 'medium' | 'long'>('medium'),
+    [durationFilter, setDurationFilter] = useState<'all' | 'short' | 'medium' | 'long'>('all'),
     [lowFanOnly, setLowFanOnly] = useState(true),
+    [platformSuggestions, setPlatformSuggestions] = useState<PlatformSuggestionItem[]>([]),
+    [suggestSources, setSuggestSources] = useState<string[]>([]),
+    [calibrateRationale, setCalibrateRationale] = useState(''),
+    [calibratedProductQuery, setCalibratedProductQuery] = useState(false),
     [publishMenuOpen, setPublishMenuOpen] = useState(false),
     [sourcePreviewMat, setSourcePreviewMat] = useState<Row | null>(null),
     [customDaysDraft, setCustomDaysDraft] = useState(''),
@@ -319,22 +344,45 @@ export default function Topics(
     }
     setCalibratingPersona(true);
     try {
-      const res = await post('/collection/persona-calibrate', { keywords: seed });
+      const res = await post('/collection/persona-calibrate', {
+        keywords: seed,
+        include_platform_suggest: true,
+        platforms,
+      });
       const sug: string[] = Array.isArray(res?.suggested_keywords)
         ? res.suggested_keywords.map((s: any) => String(s || '').trim()).filter(Boolean)
         : [];
       const exc: string[] = Array.isArray(res?.exclude_terms)
         ? res.exclude_terms.map((s: any) => String(s || '').trim()).filter(Boolean)
         : [];
+      const platSugs: PlatformSuggestionItem[] = Array.isArray(res?.platform_suggestions)
+        ? res.platform_suggestions
+            .filter((item: any) => item && typeof item.term === 'string' && item.term.trim())
+            .map((item: any) => ({
+              term: String(item.term).trim(),
+              platforms: Array.isArray(item.platforms) ? item.platforms.map((p: any) => String(p)) : [],
+            }))
+        : [];
+      const sources: string[] = Array.isArray(res?.suggest_sources)
+        ? res.suggest_sources.map((s: any) => String(s || '').trim()).filter(Boolean)
+        : [];
+      setPlatformSuggestions(platSugs);
+      setSuggestSources(sources);
+      setCalibrateRationale(String(res?.rationale || '').trim());
+      setCalibratedProductQuery(Boolean(res?.is_product_query));
+      if (sources.length) {
+        setBudgetPulse((v) => v + 1);
+      }
       if (sug.length) {
         setKeywords(sug.join('，'));
       }
       if (exc.length && !personaExcludeTouched) {
         setPersonaExcludeText(exc.join('，'));
       }
+      const sourceText = sources.length ? `（已融合${sources.join('/')}实时热词）` : '';
       c.notify(
         sug.length
-          ? `已按关键词联想校准并直接填充 ${sug.length} 个推荐搜索词`
+          ? `已联想校准并填充 ${sug.length} 个推荐搜索词${sourceText}`
           : '已完成关键词联想校准',
       );
       keywordInputRef.current?.focus();
@@ -343,6 +391,43 @@ export default function Topics(
     } finally {
       setCalibratingPersona(false);
     }
+  }
+
+  const currentKeywordTerms = keywords
+    .split(/[,，、\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const isProductQueryDetected = calibratedProductQuery || looksLikeProductKeyword(keywords);
+  const activeSearchPreset: 'viral' | 'product' = lowFanOnly ? 'viral' : 'product';
+
+  function applySearchPreset(mode: 'viral' | 'product') {
+    if (mode === 'product') {
+      setLowFanOnly(false);
+      setDurationFilter('all');
+      setSortType('0');
+      setDouyinSearchMode('general');
+      setLimitDrafts((prev) => ({ ...prev, pages: '2', max_videos: '10' }));
+      c.notify('已切换「具体产品 · 深度找素材」：关闭低粉硬拦截、不限视频时长、每词深挖 2 页 / 10 条');
+    } else {
+      setLowFanOnly(true);
+      setDurationFilter('all');
+      setLimitDrafts((prev) => ({ ...prev, pages: '1', max_videos: '5' }));
+      c.notify('已切换「泛选题 · 低粉爆款」：优先筛选小号高赞黑马爆款');
+    }
+  }
+
+  function toggleSuggestionTerm(term: string) {
+    const exists = currentKeywordTerms.some((t) => t.toLowerCase() === term.toLowerCase());
+    if (exists) {
+      const next = currentKeywordTerms.filter((t) => t.toLowerCase() !== term.toLowerCase());
+      setKeywords(next.join('，'));
+      return;
+    }
+    if (currentKeywordTerms.length >= 5) {
+      c.notify('每次最多填写 5 个关键词，可先点掉一个再添加');
+      return;
+    }
+    setKeywords([...currentKeywordTerms, term].join('，'));
   }
 
   // Self-heal quickly if initial /collection/status hit a brief deploy restart (502/503/504)
@@ -883,7 +968,7 @@ export default function Topics(
           <p className="muted">关键词建议：业务词（你提供什么）、客户问题词（客户会问什么）、场景词（何时何地使用）。每次1至5词，以逗号、顿号或换行分隔；英文短语中的空格保留。</p>
           <fieldset className="topic-platforms"><legend>搜索平台（可多选）</legend>{PLATFORMS.map(([id, name]) => <label className="check-row" key={id}><input type="checkbox" checked={platforms.includes(id)} onChange={(e) => setPlatforms((p) => e.target.checked ? [...p, id] : p.filter((x) => x !== id))} />{name}</label>)}</fieldset>
           <div className="topic-search-row" data-tour="topics-search-area">
-            <Field label="搜索关键词"><input ref={keywordInputRef} placeholder="多个词用逗号分隔，如：老人保险怎么买，孩子保险配置" value={keywords} onChange={(e) => setKeywords(e.target.value)} required maxLength={300} /></Field>
+            <Field label="搜索关键词"><input ref={keywordInputRef} placeholder="多个词用逗号分隔，如：老人保险怎么买，或具体产品：尊享e生" value={keywords} onChange={(e) => { setKeywords(e.target.value); if (calibratedProductQuery) setCalibratedProductQuery(false); }} required maxLength={300} /></Field>
             <div className="field publish-time-field" ref={publishMenuRef}>
               <label htmlFor="topic-publish-time-trigger">发布时间</label>
               <button
@@ -1010,39 +1095,183 @@ export default function Topics(
                 修改
               </button>
             </div>
+
+            {(platformSuggestions.length > 0 || calibrateRationale) && (
+              <div
+                style={{
+                  marginTop: 2,
+                  paddingTop: 8,
+                  borderTop: '1px dashed #cbd5e1',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                {calibrateRationale && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12, color: '#334155' }}>
+                    {suggestSources.length > 0 && (
+                      <span
+                        style={{
+                          padding: '1px 7px',
+                          borderRadius: 999,
+                          background: '#dbeafe',
+                          color: '#1d4ed8',
+                          fontWeight: 600,
+                          fontSize: 11,
+                        }}
+                      >
+                        {suggestSources.join(' / ')}实时下拉热词
+                      </span>
+                    )}
+                    <span>{calibrateRationale}</span>
+                  </div>
+                )}
+                {platformSuggestions.length > 0 && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <span className="muted" style={{ fontSize: 11.5 }}>点选增减关键词（最多5词）：</span>
+                    {platformSuggestions.map((item) => {
+                      const activeChip = currentKeywordTerms.some((t) => t.toLowerCase() === item.term.toLowerCase());
+                      return (
+                        <button
+                          key={item.term}
+                          type="button"
+                          onClick={() => toggleSuggestionTerm(item.term)}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            padding: '3px 9px',
+                            borderRadius: 999,
+                            fontSize: 12,
+                            cursor: 'pointer',
+                            border: activeChip ? '1px solid #2563eb' : '1px solid #cbd5e1',
+                            background: activeChip ? '#eff6ff' : '#fff',
+                            color: activeChip ? '#1d4ed8' : '#334155',
+                            fontWeight: activeChip ? 600 : 400,
+                          }}
+                          title={`来源：${item.platforms.join(' / ') || '平台联想'}（点击${activeChip ? '移出' : '加入'}搜索框）`}
+                        >
+                          <span>{activeChip ? '✓ ' : '+ '}{item.term}</span>
+                          {item.platforms.length > 0 && (
+                            <span style={{ fontSize: 10, opacity: 0.72 }}>
+                              {item.platforms.map((p) => (p === '抖音' ? '抖' : p === '小红书' ? '红' : p[0])).join('/')}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {!onlyDouyinV3 && (
-            <div className="topic-prefilter-panel" style={{ padding: '10px 14px', marginTop: 12 }}>
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                <label className="check-row" style={{ margin: 0 }}>
-                  <input
-                    type="checkbox"
-                    checked={lowFanOnly}
-                    onChange={(e) => setLowFanOnly(e.target.checked)}
-                  />
-                  <span><strong>优先筛选小号高赞爆款</strong>（推荐 · 普通人更好跟拍）</span>
-                </label>
-                <span
-                  className="topic-field-tip-wrap"
-                  tabIndex={0}
-                  data-tip-for="low-fan-only"
-                  aria-label="查看低粉爆款说明与系统配置"
-                >
-                  <HelpCircle size={14} className="topic-field-tip-icon" />
-                  <span className="topic-field-tip-pop tip-align-left tip-wide" role="tooltip">
-                    <span style={{ display: 'block', lineHeight: 1.5, marginBottom: 6, color: '#e2e8f0' }}>
-                      优先挑选粉丝不多但点赞高的黑马爆款——不靠大 V 粉丝基数，新手照着拍更容易出效果。
-                    </span>
-                    <strong style={{ display: 'block', color: '#fff', fontSize: 11.5, marginBottom: 4 }}>系统设置 · 低粉爆款配置</strong>
-                    {lowFanPlatformSummary.map((item) => (
-                      <span key={item.id} style={{ display: 'block', lineHeight: 1.55 }}>
-                        {item.label}：{item.text}
+            <div className="topic-prefilter-panel" style={{ padding: '10px 14px', marginTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 12.5, fontWeight: 600, color: '#334155' }}>找素材模式：</span>
+                  <button
+                    type="button"
+                    onClick={() => applySearchPreset('viral')}
+                    style={{
+                      padding: '4px 11px',
+                      borderRadius: 999,
+                      fontSize: 12,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      border: activeSearchPreset === 'viral' ? '1px solid #2563eb' : '1px solid #cbd5e1',
+                      background: activeSearchPreset === 'viral' ? '#eff6ff' : '#fff',
+                      color: activeSearchPreset === 'viral' ? '#1d4ed8' : '#475569',
+                    }}
+                  >
+                    泛选题 · 低粉爆款
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applySearchPreset('product')}
+                    style={{
+                      padding: '4px 11px',
+                      borderRadius: 999,
+                      fontSize: 12,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      border: activeSearchPreset === 'product' ? '1px solid #0f766e' : '1px solid #cbd5e1',
+                      background: activeSearchPreset === 'product' ? '#f0fdfa' : '#fff',
+                      color: activeSearchPreset === 'product' ? '#0f766e' : '#475569',
+                    }}
+                  >
+                    具体产品 · 深度找素材
+                  </button>
+                </div>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <label className="check-row" style={{ margin: 0 }}>
+                    <input
+                      type="checkbox"
+                      checked={lowFanOnly}
+                      onChange={(e) => setLowFanOnly(e.target.checked)}
+                    />
+                    <span><strong>优先筛选小号高赞爆款</strong>（普通人更好跟拍）</span>
+                  </label>
+                  <span
+                    className="topic-field-tip-wrap"
+                    tabIndex={0}
+                    data-tip-for="low-fan-only"
+                    aria-label="查看低粉爆款说明与系统配置"
+                  >
+                    <HelpCircle size={14} className="topic-field-tip-icon" />
+                    <span className="topic-field-tip-pop tip-align-left tip-wide" role="tooltip">
+                      <span style={{ display: 'block', lineHeight: 1.5, marginBottom: 6, color: '#e2e8f0' }}>
+                        泛选题建议开启「低粉爆款」抓小号黑马；搜索具体产品名（如尊享e生、众民保）建议切到「具体产品 · 深度找素材」，保留高干货长视频与精细测评笔记。
                       </span>
-                    ))}
+                      <strong style={{ display: 'block', color: '#fff', fontSize: 11.5, marginBottom: 4 }}>系统设置 · 低粉爆款配置</strong>
+                      {lowFanPlatformSummary.map((item) => (
+                        <span key={item.id} style={{ display: 'block', lineHeight: 1.55 }}>
+                          {item.label}：{item.text}
+                        </span>
+                      ))}
+                    </span>
                   </span>
-                </span>
+                </div>
               </div>
+              {isProductQueryDetected && lowFanOnly && (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                    padding: '7px 11px',
+                    borderRadius: 8,
+                    background: '#fffbeb',
+                    border: '1px solid #fde68a',
+                    fontSize: 12,
+                    color: '#92400e',
+                  }}
+                >
+                  <span>
+                    检测到具体产品词：产品测评与条款拆解多为小众精细笔记或 5 分钟以上精讲，「低粉爆款」门槛容易误筛高价值素材。
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => applySearchPreset('product')}
+                    style={{
+                      padding: '3px 10px',
+                      borderRadius: 6,
+                      border: '1px solid #d97706',
+                      background: '#fef3c7',
+                      color: '#92400e',
+                      fontSize: 12,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      flexShrink: 0,
+                    }}
+                  >
+                    一键切到产品深度模式
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -1061,6 +1290,7 @@ export default function Topics(
             {!advanced && (
               <span className="muted" style={{ fontSize: 12 }}>
                 当前默认：{sortType === '0' ? '综合排序' : sortType === '1' ? '最多点赞' : sortType === '2' ? '最新发布' : sortType === 'comment' ? '最多评论' : '最多收藏'}
+                {' · '}{durationFilter === 'all' ? '不限时长' : durationFilter === 'short' ? '1分钟以内' : durationFilter === 'medium' ? '1–5分钟' : '5分钟以上'}
                 {' · '}每词 {limits.pages} 页 · {limits.max_videos} 作品 · {limits.comment_limit} 评论
               </span>
             )}
