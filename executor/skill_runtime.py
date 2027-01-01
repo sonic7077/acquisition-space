@@ -331,20 +331,43 @@ class _MinimalCDPClient:
                 raise RuntimeError(f"CDP 错误 ({method}): {err.get('message') or err}")
             return parsed.get("result") or {}
 
-    def eval_value(self, expression: str, *, await_promise: bool = True, timeout: float = 30.0) -> Any:
-        res = self.call(
-            "Runtime.evaluate",
-            {
-                "expression": expression,
-                "returnByValue": True,
-                "awaitPromise": await_promise,
-            },
-            timeout=timeout,
-        )
+    def eval_value(
+        self,
+        expression: str,
+        *,
+        await_promise: bool = True,
+        timeout: float = 30.0,
+        return_value: bool = True,
+    ) -> Any:
+        try:
+            res = self.call(
+                "Runtime.evaluate",
+                {
+                    "expression": expression,
+                    "returnByValue": bool(return_value),
+                    "awaitPromise": await_promise,
+                },
+                timeout=timeout,
+            )
+        except RuntimeError as exc:
+            if return_value and "Object reference chain is too long" in str(exc):
+                res = self.call(
+                    "Runtime.evaluate",
+                    {
+                        "expression": expression,
+                        "returnByValue": False,
+                        "awaitPromise": await_promise,
+                    },
+                    timeout=timeout,
+                )
+            else:
+                raise
         exc = res.get("exceptionDetails")
         if exc:
             desc = (exc.get("exception") or {}).get("description") or exc.get("text") or str(exc)
             raise RuntimeError(f"页面 JS 执行异常: {desc[:300]}")
+        if not return_value:
+            return None
         return (res.get("result") or {}).get("value")
 
 
@@ -4563,7 +4586,12 @@ class SkillRunner:
 
                 blank_detected = False
                 if warmup_frames > 0:
-                    cdp.eval_value(seek_template.format(t=f"{0.0:.6f}"), await_promise=False, timeout=15.0)
+                    cdp.eval_value(
+                        seek_template.format(t=f"{0.0:.6f}"),
+                        await_promise=False,
+                        timeout=15.0,
+                        return_value=False,
+                    )
                     shot_res = cdp.call("Page.captureScreenshot", {"format": "png", "fromSurface": True}, timeout=25.0)
                     warm_bytes = base64.b64decode(shot_res.get("data") or "")
                     if check_blank and (len(warm_bytes) < 512 or self._is_frame_pure_black(warm_bytes)):
@@ -4766,7 +4794,12 @@ class SkillRunner:
                             if cancel_ev.is_set() or abort_ev.is_set():
                                 raise RuntimeError("视频渲染任务已被取消")
                             t_sec = frame_i / float(fps)
-                            cdp.eval_value(seek_template.format(t=f"{t_sec:.6f}"), await_promise=False, timeout=25.0)
+                            cdp.eval_value(
+                                seek_template.format(t=f"{t_sec:.6f}"),
+                                await_promise=False,
+                                timeout=25.0,
+                                return_value=False,
+                            )
                             shot_res = cdp.call("Page.captureScreenshot", shot_params, timeout=30.0)
                             raw_img = base64.b64decode(shot_res.get("data") or "")
                             if not raw_img:

@@ -14,12 +14,13 @@ import pytest
 
 def _make_versioned_agent_bytes(version: str) -> tuple[bytes, str]:
     """Create a valid self-contained vcat_agent.py variant stamped with `version`."""
-    from backend.app.operations.agent_installer import read_current_agent_script
+    from backend.app.operations.agent_installer import CURRENT_AGENT_VERSION, read_current_agent_script
 
     base_bytes, _ = read_current_agent_script()
     text = base_bytes.decode("utf-8")
-    assert 'AGENT_VERSION = "3.9.0"' in text
-    stamped = text.replace('AGENT_VERSION = "3.9.0"', f'AGENT_VERSION = "{version}"', 1)
+    marker = f'AGENT_VERSION = "{CURRENT_AGENT_VERSION}"'
+    assert marker in text
+    stamped = text.replace(marker, f'AGENT_VERSION = "{version}"', 1)
     raw = stamped.encode("utf-8")
     return raw, hashlib.sha256(raw).hexdigest()
 
@@ -395,12 +396,13 @@ def test_backend_version_meta_write_lock_and_packaging_guards(tmp_path: Path):
     from executor.vcat_agent import _is_vcat_write_tool, _shared_vcat_write_lock
 
     meta = get_current_agent_package_meta()
-    assert meta["version"] == CURRENT_AGENT_VERSION == "3.9.0"
+    assert meta["version"] == CURRENT_AGENT_VERSION == "3.9.1"
     assert len(meta["sha256"]) == 64
 
     assert is_agent_version_outdated("3.8.0") is True
-    assert is_agent_version_outdated("3.9.0") is False
-    assert is_agent_version_ahead("3.9.0") is False
+    assert is_agent_version_outdated("3.9.0") is True
+    assert is_agent_version_outdated("3.9.1") is False
+    assert is_agent_version_ahead("3.9.1") is False
     assert is_agent_version_ahead("4.0.0") is True
 
     assert _is_vcat_write_tool("vcat_list_accounts") is False

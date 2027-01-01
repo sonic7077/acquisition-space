@@ -115,6 +115,7 @@ function getDemoCover(tpl: Row, stripCopyLabel: boolean): { kind: "image" | "vid
 export interface WorkshopTemplatePickerModalProps {
   open: boolean;
   mode: "creator" | "studio";
+  theme?: "light" | "dark";
   items: Row[];
   selectedId: string;
   initialInspectId?: string;
@@ -129,6 +130,7 @@ export interface WorkshopTemplatePickerModalProps {
 export default function WorkshopTemplatePickerModal({
   open,
   mode,
+  theme = "light",
   items,
   selectedId,
   initialInspectId,
@@ -209,12 +211,17 @@ export default function WorkshopTemplatePickerModal({
 
   return createPortal(
     <>
-      <div className="wc-modal-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div
+        className={`wc-modal-backdrop${theme === "light" ? " wc-modal-light" : ""}`}
+        onClick={(e) => {
+          if (e.target === e.currentTarget) onClose();
+        }}
+      >
         <div className="wc-modal" role="dialog" aria-modal="true" aria-label={titleText}>
           <div className="wc-modal-head">
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <Sparkles size={18} color="#22d3ee" />
-              <strong style={{ fontSize: 17, color: "#fff" }}>{titleText}</strong>
+              <Sparkles size={18} color={theme === "light" ? "#2563eb" : "#22d3ee"} />
+              <strong className="wc-modal-title" style={{ fontSize: 17 }}>{titleText}</strong>
               <span className="wc-chip cyan">
                 符合条件 {filteredItems.length} / {items.length} {unitText}
               </span>
@@ -405,7 +412,7 @@ export default function WorkshopTemplatePickerModal({
                 <>
                   <div className="wc-detail-scroll">
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                      <h3 style={{ margin: 0, fontSize: 18, color: "#fff", fontWeight: 800 }}>
+                      <h3 className="wc-detail-title" style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>
                         {cleanDisplayName(inspectedItem.name, !isStudio)}
                       </h3>
                       {activeDetailOut?.modality === "image" && activeDetailOut.asset_url && (
@@ -463,12 +470,12 @@ export default function WorkshopTemplatePickerModal({
                         <video src={String(activeDetailOut.asset_url)} controls playsInline />
                       ) : (
                         <div
+                          className="wc-detail-text-preview"
                           style={{
                             width: "100%",
                             padding: 18,
                             fontSize: 13.5,
                             lineHeight: 1.7,
-                            color: "#e2e8f0",
                             whiteSpace: "pre-wrap",
                             maxHeight: 380,
                             overflowY: "auto",
@@ -498,31 +505,25 @@ export default function WorkshopTemplatePickerModal({
                     )}
 
                     {/* Description & Input Sample */}
-                    <div
-                      style={{
-                        padding: "12px 14px",
-                        borderRadius: 12,
-                        background: "rgba(15, 23, 42, 0.8)",
-                        border: "1px solid rgba(148, 163, 184, 0.16)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 8,
-                      }}
-                    >
-                      <strong style={{ fontSize: 13, color: "#fff" }}>{isStudio ? "Skill 副本说明与依赖" : "模板说明"}</strong>
+                    <div className="wc-detail-desc-box">
+                      <strong className="wc-detail-desc-head" style={{ fontSize: 13 }}>
+                        {isStudio ? "Skill 副本说明与依赖" : "模板说明"}
+                      </strong>
                       {isStudio && (
-                        <div style={{ fontSize: 12, color: "#94a3b8" }}>
+                        <div className="wc-detail-desc-meta" style={{ fontSize: 12 }}>
                           副本 ID：{String(inspectedItem.id)} · 编译器：{String(inspectedItem.compiler_kind || "cloud_writer")} · 插件依赖：
                           {(inspectedItem.required_packs || []).join(", ") || "免插件"}
                         </div>
                       )}
-                      <p style={{ margin: 0, fontSize: 12.5, color: "#cbd5e1", lineHeight: 1.6 }}>
+                      <p className="wc-detail-desc-body" style={{ margin: 0, fontSize: 12.5, lineHeight: 1.6 }}>
                         {cleanDisplaySummary(inspectedItem, inspectedDemo, !isStudio)}
                       </p>
                       {inspectedDemo?.input_sample?.text && (
                         <>
-                          <strong style={{ fontSize: 12.5, color: "#67e8f9", marginTop: 4 }}>参考输入示例</strong>
-                          <div style={{ fontSize: 12, color: "#94a3b8", lineHeight: 1.55, whiteSpace: "pre-wrap" }}>
+                          <strong className="wc-detail-sample-head" style={{ fontSize: 12.5, marginTop: 4 }}>
+                            参考输入示例
+                          </strong>
+                          <div className="wc-detail-desc-meta" style={{ fontSize: 12, lineHeight: 1.55, whiteSpace: "pre-wrap" }}>
                             {String(inspectedDemo.input_sample.text).slice(0, 220)}
                           </div>
                         </>

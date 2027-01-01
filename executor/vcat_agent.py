@@ -41,7 +41,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.9.0"
+AGENT_VERSION = "3.9.1"
 
 _VCAT_READONLY_TOOL_PREFIXES = (
     "vcat_list_",
@@ -2516,7 +2516,7 @@ class VcatAgentRunner:
             if server_path.startswith("/internal/agents/"):
                 url = server_path if self._server_client is not None else f"{self.server_url}{server_path}"
                 headers = {
-                    **self._auth_headers(),
+                    **self._srv_headers(),
                     "Content-Type": ctype,
                     "X-Action-Id": action_id,
                     "X-File-Sha256": _skill_runtime._sha256_file(fpath),
