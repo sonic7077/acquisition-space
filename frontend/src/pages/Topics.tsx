@@ -1168,71 +1168,66 @@ export default function Topics(
 
           {!onlyDouyinV3 && (
             <div className="topic-prefilter-panel" style={{ padding: '10px 14px', marginTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: 12.5, fontWeight: 600, color: '#334155' }}>找素材模式：</span>
-                  <button
-                    type="button"
-                    onClick={() => applySearchPreset('viral')}
-                    style={{
-                      padding: '4px 11px',
-                      borderRadius: 999,
-                      fontSize: 12,
-                      fontWeight: 600,
-                      cursor: 'pointer',
-                      border: activeSearchPreset === 'viral' ? '1px solid #2563eb' : '1px solid #cbd5e1',
-                      background: activeSearchPreset === 'viral' ? '#eff6ff' : '#fff',
-                      color: activeSearchPreset === 'viral' ? '#1d4ed8' : '#475569',
-                    }}
-                  >
-                    泛选题 · 低粉爆款
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applySearchPreset('product')}
-                    style={{
-                      padding: '4px 11px',
-                      borderRadius: 999,
-                      fontSize: 12,
-                      fontWeight: 600,
-                      cursor: 'pointer',
-                      border: activeSearchPreset === 'product' ? '1px solid #0f766e' : '1px solid #cbd5e1',
-                      background: activeSearchPreset === 'product' ? '#f0fdfa' : '#fff',
-                      color: activeSearchPreset === 'product' ? '#0f766e' : '#475569',
-                    }}
-                  >
-                    具体产品 · 深度找素材
-                  </button>
-                </div>
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <label className="check-row" style={{ margin: 0 }}>
-                    <input
-                      type="checkbox"
-                      checked={lowFanOnly}
-                      onChange={(e) => setLowFanOnly(e.target.checked)}
-                    />
-                    <span><strong>优先筛选小号高赞爆款</strong>（普通人更好跟拍）</span>
-                  </label>
-                  <span
-                    className="topic-field-tip-wrap"
-                    tabIndex={0}
-                    data-tip-for="low-fan-only"
-                    aria-label="查看低粉爆款说明与系统配置"
-                  >
-                    <HelpCircle size={14} className="topic-field-tip-icon" />
-                    <span className="topic-field-tip-pop tip-align-left tip-wide" role="tooltip">
-                      <span style={{ display: 'block', lineHeight: 1.5, marginBottom: 6, color: '#e2e8f0' }}>
-                        泛选题建议开启「低粉爆款」抓小号黑马；搜索具体产品名（如尊享e生、众民保）建议切到「具体产品 · 深度找素材」，保留高干货长视频与精细测评笔记。
-                      </span>
-                      <strong style={{ display: 'block', color: '#fff', fontSize: 11.5, marginBottom: 4 }}>系统设置 · 低粉爆款配置</strong>
-                      {lowFanPlatformSummary.map((item) => (
-                        <span key={item.id} style={{ display: 'block', lineHeight: 1.55 }}>
-                          {item.label}：{item.text}
-                        </span>
-                      ))}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 12.5, fontWeight: 600, color: '#334155' }}>找素材模式：</span>
+                <button
+                  type="button"
+                  aria-pressed={activeSearchPreset === 'viral'}
+                  onClick={() => applySearchPreset('viral')}
+                  style={{
+                    padding: '4px 11px',
+                    borderRadius: 999,
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    border: activeSearchPreset === 'viral' ? '1px solid #2563eb' : '1px solid #cbd5e1',
+                    background: activeSearchPreset === 'viral' ? '#eff6ff' : '#fff',
+                    color: activeSearchPreset === 'viral' ? '#1d4ed8' : '#475569',
+                  }}
+                >
+                  泛选题 · 低粉爆款
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={activeSearchPreset === 'product'}
+                  onClick={() => applySearchPreset('product')}
+                  style={{
+                    padding: '4px 11px',
+                    borderRadius: 999,
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    border: activeSearchPreset === 'product' ? '1px solid #0f766e' : '1px solid #cbd5e1',
+                    background: activeSearchPreset === 'product' ? '#f0fdfa' : '#fff',
+                    color: activeSearchPreset === 'product' ? '#0f766e' : '#475569',
+                  }}
+                >
+                  具体产品 · 深度找素材
+                </button>
+                <span
+                  className="topic-field-tip-wrap"
+                  tabIndex={0}
+                  data-tip-for="low-fan-only"
+                  aria-label="查看找素材模式说明与低粉爆款参数"
+                >
+                  <HelpCircle size={14} className="topic-field-tip-icon" />
+                  <span className="topic-field-tip-pop tip-align-left tip-wide" role="tooltip">
+                    <strong style={{ display: 'block', color: '#fff', fontSize: 11.5, marginBottom: 4 }}>泛选题 · 低粉爆款（选中即启用）</strong>
+                    <span style={{ display: 'block', lineHeight: 1.5, marginBottom: 6, color: '#e2e8f0' }}>
+                      优先筛选小号高赞爆款（普通人更好跟拍）——不靠大 V 粉丝基数，新手照着拍更容易出效果（默认每词 1 页 · 5 作品 · 不限时长）。
                     </span>
+                    <strong style={{ display: 'block', color: '#fff', fontSize: 11.5, marginBottom: 4 }}>具体产品 · 深度找素材</strong>
+                    <span style={{ display: 'block', lineHeight: 1.5, marginBottom: 6, color: '#e2e8f0' }}>
+                      关闭低粉硬拦截，保留 5 分钟以上深度条款精讲与精细测评笔记（综合排序 · 不限时长 · 每词 2 页 · 10 作品），适合搜具体产品名（如尊享e生、众民保）。
+                    </span>
+                    <strong style={{ display: 'block', color: '#fff', fontSize: 11.5, marginBottom: 4 }}>系统设置 · 低粉爆款配置</strong>
+                    {lowFanPlatformSummary.map((item) => (
+                      <span key={item.id} style={{ display: 'block', lineHeight: 1.55 }}>
+                        {item.label}：{item.text}
+                      </span>
+                    ))}
                   </span>
-                </div>
+                </span>
               </div>
               {isProductQueryDetected && lowFanOnly && (
                 <div
