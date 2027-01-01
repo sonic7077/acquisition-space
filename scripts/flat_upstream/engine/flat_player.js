@@ -34,40 +34,46 @@ function camTransform(cam0) {
   return `translate(960 540) scale(${k.toFixed(4)}) translate(${(-cx).toFixed(2)} ${(-cy).toFixed(2)})`;
 }
 
-function makeSegHUD(badge) {
+function makeSegHUD(badge, bp = null) {
+  const accent = (bp && bp.primary) || '#f0c25c';
+  const pillText = (bp && bp.primary) ? '#ffffff' : '#20263a';
   const g = group({ transform: 'translate(36 30)' });
   const hasOwner = Boolean(badge && (badge.name || badge.role));
   if (hasOwner) {
     const name = String(badge.name || '').slice(0, 12);
     const role = String(badge.industry || badge.role || '').slice(0, 16);
     const nameSize = name.length > 9 ? 24 : name.length > 7 ? 28 : 32;
-    g.appendChild(roundRect(0, 0, 444, 108, 14, 'rgba(12,14,20,0.80)'));
-    g.appendChild(roundRect(0, 0, 8, 108, 4, '#f0c25c'));
+    g.appendChild(roundRect(0, 0, 444, 108, 14, 'rgba(12,14,20,0.82)'));
+    g.appendChild(roundRect(0, 0, 8, 108, 4, accent));
     g.appendChild(text(name || '主讲顾问', { x: 26, y: 46, size: nameSize, fill: '#ffffff', weight: 800, anchor: 'start', letter: 1 }));
     if (role) {
       g.appendChild(text(role, { x: 26, y: 84, size: 21, fill: '#c9d0de', weight: 500, anchor: 'start' }));
     }
-    g.appendChild(roundRect(306, 18, 124, 40, 20, '#f0c25c'));
-    const v = text('01', { x: 368, y: 46, size: 22, fill: '#20263a', weight: 800, anchor: 'middle', letter: 1 });
+    g.appendChild(roundRect(306, 18, 124, 40, 20, accent));
+    const v = text('01', { x: 368, y: 46, size: 22, fill: pillText, weight: 800, anchor: 'middle', letter: 1 });
     g.appendChild(v);
     let last = null;
     return { node: g, set(s) { if (s === last) return; last = s; v.textContent = s; } };
   }
   // Compact chapter pill when no owner persona is configured (zero hardcoded third-party name!)
-  g.appendChild(roundRect(0, 0, 214, 58, 29, 'rgba(12,14,20,0.78)'));
-  g.appendChild(roundRect(8, 8, 14, 42, 7, '#f0c25c'));
+  g.appendChild(roundRect(0, 0, 214, 58, 29, 'rgba(12,14,20,0.80)'));
+  g.appendChild(roundRect(8, 8, 14, 42, 7, accent));
   const v = text('第 01 幕', { x: 118, y: 39, size: 25, fill: '#f8fafc', weight: 800, anchor: 'middle', letter: 1 });
   g.appendChild(v);
   let last = null;
   return { node: g, set(s) { if (s === last) return; last = s; v.textContent = s; } };
 }
 
-function makePotHUD(topicLabel) {
+function makePotHUD(topicLabel, bp = null) {
+  const accent = (bp && (bp.accentLight || bp.primary)) || '#f0c25c';
   const g = group({ transform: 'translate(1474 30)' });
-  g.appendChild(roundRect(0, 0, 410, 108, 10, 'rgba(12,14,20,0.78)'));
+  g.appendChild(roundRect(0, 0, 410, 108, 10, 'rgba(12,14,20,0.80)'));
+  if (bp && bp.primary) {
+    g.appendChild(roundRect(0, 0, 8, 108, 4, bp.primary));
+  }
   const topLabel = String(topicLabel || '核心拆解').replace(/[…]+$/g, '').slice(0, 14);
-  g.appendChild(text(topLabel, { x: 20, y: 34, size: 19, fill: '#9aa3b5', weight: 500, anchor: 'start' }));
-  const v = text('', { x: 20, y: 84, size: 36, fill: '#f0c25c', weight: 800, anchor: 'start', letter: 1 });
+  g.appendChild(text(topLabel, { x: 20, y: 34, size: 19, fill: '#cbd5e1', weight: 500, anchor: 'start' }));
+  const v = text('', { x: 20, y: 84, size: 36, fill: accent, weight: 800, anchor: 'start', letter: 1 });
   g.appendChild(v);
   let last = null;
   return {
@@ -127,8 +133,9 @@ async function boot() {
   const layers = group({});
   root.appendChild(layers);
 
-  const segHUD = makeSegHUD(plan.badge || null);
-  const potHUD = makePotHUD(plan.topic || plan.title || '平涂拆解');
+  const bp = plan.brand_palette && plan.brand_palette.primary ? plan.brand_palette : null;
+  const segHUD = makeSegHUD(plan.badge || null, bp);
+  const potHUD = makePotHUD(plan.topic || plan.title || '平涂拆解', bp);
   const sub = makeSubtitle();
 
   // Paper grain overlay above scenes, below HUD
@@ -144,12 +151,12 @@ async function boot() {
     const stageKey = raw.stage;
     if (!Object.hasOwn(STAGE_MAKERS, stageKey)) throw new Error('未知平涂舞台：' + stageKey);
     const maker = STAGE_MAKERS[stageKey];
-    const obj = maker({ ...(raw.props || {}), _planTheme: planTheme });
+    const obj = maker({ ...(raw.props || {}), _planTheme: planTheme, _brandPalette: bp });
     const camG = group({ transform: camTransform(raw.cam) });
     camG.appendChild(obj.node);
     const ovList = (raw.overlays || []).map(buildOverlay).filter(Boolean);
     ovList.forEach(o => camG.appendChild(o.node));
-    const grade = STAGE_GRADES[stageKey];
+    const grade = bp ? [bp.primary, stageKey === 'object_scene' || stageKey === 'process_map' ? 0.14 : 0.28] : STAGE_GRADES[stageKey];
     if (grade) {
       const gr = S('rect', { x: 0, y: 0, width: W, height: H, fill: grade[0], opacity: grade[1] });
       gr.style.mixBlendMode = 'soft-light';
@@ -181,7 +188,7 @@ async function boot() {
 
   const chapters = Array.isArray(plan.chapters) ? plan.chapters : [];
   const progTrack = roundRect(60, 1058, 1800, 8, 4, 'rgba(16,34,53,0.45)');
-  const progFill = roundRect(60, 1058, 1, 8, 4, '#ffca56');
+  const progFill = roundRect(60, 1058, 1, 8, 4, (bp && bp.primary) || '#ffca56');
   root.appendChild(progTrack);
   root.appendChild(progFill);
 

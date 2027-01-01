@@ -333,3 +333,72 @@ def test_style_demo_poster_extraction_and_disk_cache(tmp_path: Path):
     os.utime(mp4_path, (future_ts, future_ts))
     poster3 = ensure_style_demo_poster(tmp_path, "pixel", "arcade", mp4_path=mp4_path)
     assert poster3 is not None and poster3.stat().st_mtime != mtime1
+
+
+def test_ai_refine_interpreter_and_flat_brand_palette_injection(tmp_path: Path):
+    """Natural-language color comment ('我希望页面已红色为主。') parses cleanly and injects real brand_palette into flat plan."""
+    import json
+    import tarfile
+    import wave
+    from backend.app.local_workshop.media_tree import _ai_interpret_refine_feedback
+    from backend.app.local_workshop.timeline_bundler import _build_brand_theme_palette, prepare_flat_bundle
+
+    fake_app = SimpleNamespace(state=SimpleNamespace(data_dir=tmp_path))
+
+    # 1. Flat engine: red color request (even with typo '已') resolves to #C8442C visual_restyle with clean Chinese summary (no ['...'])
+    dec_flat = _ai_interpret_refine_feedback(
+        fake_app,
+        None,
+        feedback_text="我希望页面已红色为主。",
+        modality="video",
+        engine_scheme="flat",
+        current_overlay={},
+        ts_comments=[],
+    )
+    assert dec_flat["action"] == "visual_restyle"
+    assert dec_flat["brand_primary_color"] == "#C8442C"
+    assert "[" not in dec_flat["summary"] and "]" not in dec_flat["summary"]
+
+    # 2. Pixel engine (no HTML brand CSS): escalates to semantic_refine instead of spinning 0-AI
+    dec_px = _ai_interpret_refine_feedback(
+        fake_app,
+        None,
+        feedback_text="我希望页面已红色为主。",
+        modality="video",
+        engine_scheme="pixel",
+        current_overlay={},
+        ts_comments=[],
+    )
+    assert dec_px["action"] == "semantic_refine"
+
+    # 3. Palette builder & prepare_flat_bundle embed real brand_palette into timeline-bundle plan.json
+    bp_light = _build_brand_theme_palette("#C8442C", "light")
+    bp_dark = _build_brand_theme_palette("#C8442C", "dark")
+    assert bp_light is not None and bp_light["primary"] == "#C8442C" and bp_light["dark"] is False
+    assert bp_dark is not None and bp_dark["dark"] is True
+
+    work = tmp_path / "flat_brand_work"
+    work.mkdir()
+    with wave.open(str(work / "narration.wav"), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(b"\x00\x00" * 24000)
+    (work / "captions.json").write_text(json.dumps([[0.0, 1.0, "测试红色主调平涂矢量"]]), encoding="utf-8")
+
+    bundle = prepare_flat_bundle(
+        work,
+        {
+            "title": "红色主题测试",
+            "body": "测试红色主调平涂矢量",
+            "brand_primary_color": "#C8442C",
+            "brand_surface_mode": "light",
+        },
+        client_preprocess=True,
+    )
+    with tarfile.open(bundle["bundle_archive"], "r:gz") as tf:
+        plan_member = tf.extractfile("plan.json")
+        assert plan_member is not None
+        plan_data = json.loads(plan_member.read().decode("utf-8"))
+        assert plan_data["brand_palette"]["primary"] == "#C8442C"
+        assert plan_data["brand_palette"]["dark"] is False
