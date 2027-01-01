@@ -8,4 +8,9 @@ $LegacyRuntimeDir = Join-Path $env:USERPROFILE ".acquisition-vcat-agent\runtime"
 if (Test-Path $LegacyRuntimeDir) {
   Remove-Item -Recurse -Force $LegacyRuntimeDir
 }
+# Clean up any move-aside _old_* backup directories left by atomic overwrite installs
+$AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+Get-ChildItem -Path $AppDir -Directory -Filter "_old_*" | ForEach-Object {
+  Remove-Item -Recurse -Force $_.FullName
+}
 exit 0

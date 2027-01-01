@@ -514,6 +514,9 @@ class ShellSupervisor:
         self._profiles: dict[str, ProfileRecord] = {}
         self._workers: dict[str, ManagedWorker] = {}
         self._profile_worker_map: dict[str, str] = {}  # profile_id -> worker_id
+        self._previous_healthy_runtime: dict[str, tuple[str, str, str]] = {}  # profile_id -> (ver, sha, runtime_key)
+        self._runtime_crash_times: dict[str, list[float]] = {}
+        self._blocked_runtimes: set[str] = set()
         self._stop_event = threading.Event()
         self._gateway_srv: ThreadingHTTPServer | None = None
         self._watchdog_thread: threading.Thread | None = None
@@ -1165,8 +1168,15 @@ class ShellSupervisor:
                         )
             raise
 
-        # 2. Switch routing pointer to new worker
+        # 2. Switch routing pointer to new worker (recording previous healthy runtime for rollback)
         with self._lock:
+            if old_worker is not None and old_worker.runtime_key != target_key:
+                self._previous_healthy_runtime[profile_id] = (
+                    rec.pinned_version or old_worker.version,
+                    rec.pinned_sha256 or old_worker.sha256,
+                    old_worker.runtime_key,
+                )
+            self._blocked_runtimes.discard(target_key)
             target_worker.mounted_profiles[profile_id] = new_internal_port
             self._profile_worker_map[profile_id] = target_worker.worker_id
             self._profiles[profile_id] = updated_rec
@@ -1958,6 +1968,18 @@ class ShellSupervisor:
                     self._send_json(200, {"ok": True, "uninstalling": True})
                     return
 
+                if parsed.path == "/_internal/shutdown":
+                    if (self.headers.get("Origin") or "").strip():
+                        self._send_json(403, {"detail": "forbidden browser origin"})
+                        return
+                    tok = (self.headers.get("X-Shell-Token") or "").strip()
+                    if not tok or not hmac.compare_digest(tok, sup.shell_internal_token):
+                        self._send_json(401, {"detail": "invalid shell token"})
+                        return
+                    threading.Thread(target=sup.stop, daemon=True).start()
+                    self._send_json(200, {"ok": True, "shutting_down": True})
+                    return
+
                 # Proxy all remaining profile-scoped POST routes (/local/diagnose, /local/workshop/*, /local/workbuddy/*, /local/files/*)
                 raw_origin = (self.headers.get("Origin") or "").strip()
                 length = int(self.headers.get("Content-Length") or "0")
@@ -1977,6 +1999,46 @@ class ShellSupervisor:
         t.start()
         return srv
 
+    def _record_worker_crash_and_should_rollback(self, runtime_key: str, *, window_sec: float = 45.0, threshold: int = 2) -> bool:
+        """Return True when a non-bundled runtime repeatedly crashes within `window_sec`, triggering auto-rollback."""
+        if not runtime_key or runtime_key == self.runtime_mgr.bundled_runtime_key:
+            return False
+        now_m = time.monotonic()
+        with self._lock:
+            hist = [ts for ts in self._runtime_crash_times.get(runtime_key, []) if (now_m - ts) <= window_sec]
+            hist.append(now_m)
+            self._runtime_crash_times[runtime_key] = hist
+            if len(hist) >= threshold:
+                self._blocked_runtimes.add(runtime_key)
+                return True
+        return False
+
+    def _rollback_profile_to_healthy(self, rec: ProfileRecord, broken_runtime_key: str) -> None:
+        with self._lock:
+            prev = self._previous_healthy_runtime.get(rec.profile_id)
+        if prev and prev[2] and prev[2] != broken_runtime_key and prev[2] not in self._blocked_runtimes:
+            fb_ver, fb_sha, fb_key = prev
+        else:
+            fb_ver = self.runtime_mgr.bundled_version
+            fb_sha = self.runtime_mgr.bundled_sha256
+            fb_key = self.runtime_mgr.bundled_runtime_key
+        rec.pinned_version = fb_ver
+        rec.pinned_sha256 = fb_sha
+        rec.runtime_key = fb_key
+        rec.updated_at = datetime.now(timezone.utc).isoformat()
+        try:
+            self.runtime_mgr.remove_runtime(broken_runtime_key)
+        except Exception:
+            pass
+        self.logger.warning(
+            "Worker Runtime[%s] 短时间内连续崩溃，已自动熔断并回滚 Profile[%s] 至安全版本 v%s (%s)",
+            broken_runtime_key,
+            rec.profile_id,
+            fb_ver,
+            fb_key,
+        )
+        self.mount_profile(rec)
+
     def _watchdog_loop(self) -> None:
         while not self._stop_event.is_set():
             self._stop_event.wait(timeout=5.0)
@@ -1987,14 +2049,24 @@ class ShellSupervisor:
                 recs = dict(self._profiles)
             for w in dead_workers:
                 affected = list(w.mounted_profiles.keys())
-                self.logger.warning("检测到 Worker[%s] (v%s) 异常退出，正在隔离重启并恢复 %d 个 Profile", w.worker_id, w.version, len(affected))
+                should_rollback = self._record_worker_crash_and_should_rollback(w.runtime_key)
+                self.logger.warning(
+                    "检测到 Worker[%s] (v%s) 异常退出，正在%s并恢复 %d 个 Profile",
+                    w.worker_id,
+                    w.version,
+                    "自动熔断回滚" if should_rollback else "隔离重启",
+                    len(affected),
+                )
                 with self._lock:
                     self._workers.pop(w.worker_id, None)
                 for pid in affected:
                     rec = recs.get(pid)
                     if rec is not None:
                         try:
-                            self.mount_profile(rec)
+                            if should_rollback:
+                                self._rollback_profile_to_healthy(rec, w.runtime_key)
+                            else:
+                                self.mount_profile(rec)
                         except Exception as exc:
                             self.logger.warning("恢复 Profile[%s] 失败: %s", pid, exc)
 

@@ -361,9 +361,11 @@ def workshop_providers(monkeypatch):
 
     def direct(*_, user_payload, **kwargs):
         body = json.loads(user_payload)["body"]
-        return json.dumps({"acts": [{"from": 0, "to": 4, "stage": "process_map", "props": {
-            "mode": "steps", "title": "要点", "items": [
-                {"label": k, "anchor": k} for k in ("第一", "第二", "第三")
+        return json.dumps({"acts": [{"from": 0, "to": 4, "stage": "object_scene", "props": {
+            "title": "要点对照",
+            "items": [
+                {"kind": "meter", "label": "第一要点", "anchor": "第一", "motion": "rise", "total": 10, "filled": 6, "unit_text": "第一", "caption": "核心一", "tone": "gold"},
+                {"kind": "ticket", "label": "第二要点", "anchor": "第二", "motion": "slide", "head": "第二", "value": "第三", "foot": "核对", "tone": "teal"},
             ],
         }}]}) if "第三" in body else None
 

@@ -1159,8 +1159,9 @@ def prepare_workshop_timeline_inputs(
     node_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Prepare narration.wav, captions.json, AI storyboard, and lightweight bundle for Local Workshop."""
+    from ..db import User
     from ..integrations import minimax_tts
-    from ..minimax_voice import resolve_job_minimax_config
+    from ..minimax_voice import default_user_voice, resolve_job_minimax_config
     from ..pixel_media import (
         direct_video_inputs,
         require_video_director,
@@ -1190,6 +1191,8 @@ def prepare_workshop_timeline_inputs(
         "prompt": str(opts.get("prompt") or ""),
         "voice": str(opts.get("voice") or "minimax"),
     }
+    if opts.get("minimax_voice_id"):
+        spec["minimax_voice_id"] = str(opts["minimax_voice_id"]).strip()
 
     spec["quality"] = "refined" if opts.get("quality") == "refined" else "ai"
     spec["markmap_style"] = opts.get("markmap_style") or "clean"
@@ -1218,15 +1221,46 @@ def prepare_workshop_timeline_inputs(
         try:
             secrets = getattr(app.state, "secrets", None)
             if secrets is not None:
-                mm_cfg = resolve_job_minimax_config(db, user_id, "auto", secrets)
+                credential_scope = str(opts.get("minimax_credential_scope") or "auto").strip() or "auto"
+                resolved_voice_id = str(spec.get("minimax_voice_id") or "").strip()
+                if not resolved_voice_id and db is not None and user_id:
+                    try:
+                        user_obj = db.get(User, user_id)
+                        if user_obj is not None:
+                            u_voice = default_user_voice(db, user_obj)
+                            if u_voice and u_voice.get("voice_id"):
+                                v_scope = str(u_voice.get("credential_scope") or "system").strip() or "system"
+                                v_cfg = resolve_job_minimax_config(db, user_id, v_scope, secrets)
+                                if minimax_tts.minimax_ready(v_cfg, secrets):
+                                    resolved_voice_id = str(u_voice["voice_id"]).strip()
+                                    credential_scope = v_scope
+                    except Exception:
+                        pass
+
+                mm_cfg = resolve_job_minimax_config(db, user_id, credential_scope, secrets)
+                if not minimax_tts.minimax_ready(mm_cfg, secrets) and credential_scope != "auto":
+                    mm_cfg = resolve_job_minimax_config(db, user_id, "auto", secrets)
                 if minimax_tts.minimax_ready(mm_cfg, secrets):
+                    if not resolved_voice_id:
+                        cfg_vid = str(mm_cfg.get("voice_id") or "").strip()
+                        if cfg_vid:
+                            resolved_voice_id = cfg_vid
+                    if not resolved_voice_id:
+                        raw_voice = str(spec.get("voice") or "").strip().lower()
+                        gender = raw_voice if raw_voice in ("male", "female") else "female"
+                        resolved_voice_id = minimax_tts.default_system_voice(gender)
+                    spec["minimax_voice_id"] = resolved_voice_id
+
                     def _tts_stage(_st: str, pct: int, *_rest: Any) -> None:
                         _emit("narrating", min(44, max(18, int(pct))), "云端正在合成口播配音与字幕时间轴…")
 
                     generate_minimax_narration(work, spec, mm_cfg, secrets, _tts_stage)
                     tts_done = narration_wav.is_file() and captions_path.is_file()
         except Exception as exc:
-            raise RuntimeError("口播配音失败，请检查音频服务或上传录音") from exc
+            LOG.exception("prepare_workshop_timeline_inputs 口播配音失败 (scheme=%s, user_id=%s)", scheme, user_id)
+            detail = str(exc).strip()
+            msg = f"口播配音失败：{detail[:120]}" if detail else "口播配音失败，请检查音频服务或上传录音"
+            raise RuntimeError(msg) from exc
         if not tts_done:
             raise RuntimeError("缺少有效配音，请配置音频服务或上传录音")
     else:

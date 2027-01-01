@@ -331,13 +331,51 @@ export default function UnifiedMediaStudioPanel({
           [failedSrc]: { kind: "unknown", detail: String(data?.detail || `HTTP ${resp.status}`) },
         }));
       } catch {
+        const agentOnlineOnServer = Boolean(
+          treeData?.active_agent?.online || treeData?.active_agent?.workshop_ready,
+        );
+        const isHttpsPage =
+          typeof window !== "undefined" && window.location.protocol === "https:";
         setBrokenLocalUrls((prev) => ({
           ...prev,
-          [failedSrc]: { kind: "offline", detail: `无法连接本机执行端（127.0.0.1:${port}）` },
+          [failedSrc]: agentOnlineOnServer && isHttpsPage
+            ? {
+                kind: "offline",
+                detail: `本机执行端在线，但当前浏览器拦截了本地预览请求（HTTPS 访问 http://127.0.0.1:${port} 被限制）。请在地址栏站点设置中允许「不安全内容 / 本地网络」后刷新重试`,
+              }
+            : { kind: "offline", detail: `无法连接本机执行端（127.0.0.1:${port}），请确认客户端已启动` },
         }));
       }
     },
-    [localTicket, requestLocalTicket],
+    [localTicket, requestLocalTicket, treeData?.active_agent?.online, treeData?.active_agent?.workshop_ready],
+  );
+
+  const handleDeleteNode = useCallback(
+    async (nodeId: string) => {
+      if (!nodeId || busyAction) return;
+      setBusyAction("deleting");
+      setError("");
+      try {
+        const res = await api<Row>(`/media-studio/nodes/${encodeURIComponent(nodeId)}`, {
+          method: "DELETE",
+        });
+        const nextList: TreeNode[] = Array.isArray(res?.nodes)
+          ? res.nodes
+          : nodes.filter((n) => n.node_id !== nodeId);
+        setNodes(nextList);
+        const preferred =
+          [...nextList].reverse().find((n) => n.demo_status === "succeeded") ||
+          nextList[nextList.length - 1] ||
+          null;
+        setSelectedNodeId(preferred ? preferred.node_id : "");
+        setNotice("已移除该历史失败记录");
+      } catch (err) {
+        setError(getError(err));
+      } finally {
+        setBusyAction("");
+      }
+    },
+    [busyAction, nodes],
   );
 
   const loadTree = useCallback(
@@ -352,7 +390,14 @@ export default function UnifiedMediaStudioPanel({
         const list: TreeNode[] = Array.isArray(res.nodes) ? res.nodes : [];
         setNodes(list);
         if (!selectedNodeId && list.length > 0) {
-          setSelectedNodeId(list[list.length - 1].node_id);
+          // Prefer latest active or succeeded node instead of landing on an old historical failure
+          const preferred =
+            [...list]
+              .reverse()
+              .find((n) => ["preparing", "queued", "running"].includes(String(n.demo_status || ""))) ||
+            [...list].reverse().find((n) => n.demo_status === "succeeded") ||
+            list[list.length - 1];
+          setSelectedNodeId(preferred.node_id);
         }
         if (res.brand_visual?.primary_color && !silent) {
           setCustomColor(String(res.brand_visual.primary_color));
@@ -936,9 +981,57 @@ export default function UnifiedMediaStudioPanel({
                         : `正在本机渲染小样（${selectedNode.demo_percent || 15}%）…`}
                     </div>
                   ) : selectedNode.demo_status === "failed" && activeOutputs.length === 0 ? (
-                    <p role="alert" className="error-text" style={{ margin: 0, fontSize: 12 }}>
-                      {selectedNode.demo_error || "小样生成失败，请检查配置或重试。"}
-                    </p>
+                    <div
+                      role="alert"
+                      style={{
+                        display: "grid",
+                        gap: 8,
+                        padding: "12px 14px",
+                        borderRadius: 10,
+                        border: "1px solid #fecaca",
+                        background: "#fef2f2",
+                        color: "#991b1b",
+                        fontSize: 12.5,
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      <strong style={{ fontSize: 13 }}>本次小样生成未完成</strong>
+                      <span>
+                        {String(selectedNode.demo_error || "").includes("Object reference chain is too long")
+                          ? "旧版执行端浏览器渲染脚本返回值异常导致中断（升级执行端或重新生成即可恢复）。"
+                          : String(selectedNode.demo_error || "").includes("口播配音")
+                            ? String(selectedNode.demo_error)
+                            : "渲染过程中发生异常，建议直接重新生成或移除此历史失败记录。"}
+                      </span>
+                      {selectedNode.demo_error && (
+                        <details style={{ fontSize: 11.5, color: "#7f1d1d" }}>
+                          <summary style={{ cursor: "pointer" }}>查看技术详情</summary>
+                          <div style={{ marginTop: 4, wordBreak: "break-all", opacity: 0.9 }}>
+                            {selectedNode.demo_error}
+                          </div>
+                        </details>
+                      )}
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", paddingTop: 2 }}>
+                        <button
+                          type="button"
+                          className="primary"
+                          style={{ fontSize: 12, padding: "4px 10px" }}
+                          disabled={Boolean(busyAction)}
+                          onClick={() => void handleCreateRoot()}
+                        >
+                          重新生成小样
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary"
+                          style={{ fontSize: 12, padding: "4px 10px" }}
+                          disabled={Boolean(busyAction)}
+                          onClick={() => void handleDeleteNode(selectedNode.node_id)}
+                        >
+                          移除该失败记录
+                        </button>
+                      </div>
+                    </div>
                   ) : activeOutputs.length === 0 ? (
                     <p className="muted" style={{ margin: 0, fontSize: 12 }}>暂无可展示产物，请重新生成。</p>
                   ) : modality === "video" ? (

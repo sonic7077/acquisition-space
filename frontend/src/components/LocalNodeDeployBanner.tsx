@@ -144,10 +144,10 @@ export function useLocalNodeStatus(
     const ownOnlineOrMcpErrNodes = ownActiveNodes.filter(
       (n) => n.agent_online === true || n.status === "online" || n.status === "mcp_error",
     );
-    // On non-HTTPS public addresses (where Chrome PNA blocks 127.0.0.1 loopback),
-    // fall back to the current user's active online server node instead of falsely reporting "服务未启动".
+    // When browser blocks direct loopback to http://127.0.0.1 (either non-HTTPS PNA or HTTPS mixed-content),
+    // fall back to the current user's active online server node instead of falsely reporting "未部署节点 / 服务未启动".
     const serverFallbackLocal: Row | null =
-      !localProbe?.reachable && insecureHttp && ownOnlineOrMcpErrNodes.length > 0
+      !localProbe?.reachable && ownOnlineOrMcpErrNodes.length > 0
         ? (hint?.last_node_id &&
             ownOnlineOrMcpErrNodes.find((n) => n.id === hint.last_node_id)) ||
           ownOnlineOrMcpErrNodes.find((n) => n.status === "online" && n.is_default) ||
@@ -156,6 +156,7 @@ export function useLocalNodeStatus(
           ownOnlineOrMcpErrNodes[0] ||
           null
         : null;
+    void insecureHttp;
     const matchedLocal = loopbackMatchedLocal || serverFallbackLocal;
     const matchedViaServerRelay = Boolean(!loopbackMatchedLocal && serverFallbackLocal);
     const otherOnlineNodesCount = ownActiveNodes.filter(
@@ -872,7 +873,7 @@ export default function LocalNodeDeployBanner({
             <div
               style={{
                 display: "flex",
-                justifyContent: "space-between",
+                justifyContent: launchPhase === "started" ? "flex-end" : "space-between",
                 alignItems: "center",
                 flexWrap: "wrap",
                 gap: 8,
@@ -881,25 +882,28 @@ export default function LocalNodeDeployBanner({
                 fontSize: 12,
               }}
             >
+              {launchPhase !== "started" && (
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => {
+                    stopLaunchPolling();
+                    setLaunchOpen(false);
+                    setDeployOpen(true);
+                  }}
+                >
+                  尚未安装或版本过旧？前往下载最新安装包 / 配对
+                </button>
+              )}
               <button
                 type="button"
-                className="text-button"
+                className={launchPhase === "started" ? "primary" : undefined}
                 onClick={() => {
                   stopLaunchPolling();
                   setLaunchOpen(false);
-                  setDeployOpen(true);
                 }}
               >
-                尚未安装或版本过旧？前往下载最新安装包 / 配对
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  stopLaunchPolling();
-                  setLaunchOpen(false);
-                }}
-              >
-                关闭
+                {launchPhase === "started" ? "完成" : "关闭"}
               </button>
             </div>
           </div>

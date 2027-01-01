@@ -2680,3 +2680,36 @@ def register_media_tree_routes(app, get_db, current, audit):
                 "Cache-Control": "private, max-age=300",
             },
         )
+
+    @app.delete("/api/media-studio/nodes/{node_id}")
+    def delete_media_tree_node(
+        node_id: str,
+        user: User = Depends(current),
+        db=Depends(get_db),
+    ):
+        """Remove a failed or unwanted non-active media studio tree node and return refreshed tree."""
+        row = _ensure_tree_node_access(db, user, node_id)
+        p = dict(row.payload or {})
+        if str(p.get("demo_status") or "") in ("preparing", "queued", "running"):
+            raise HTTPException(409, "节点正在生成中，请等待完成或取消后再移除")
+        draft_id = str(p.get("draft_id") or "")
+        draft_version = int(p.get("draft_version") or 1)
+        modality = str(p.get("modality") or "video")
+        # Detach any children referencing this node so tree stays intact
+        siblings = db.scalars(select(Record).where(Record.kind == TREE_NODE_KIND)).all()
+        for sib in siblings:
+            if sib.id == row.id:
+                continue
+            sp = dict(sib.payload or {})
+            if sp.get("parent_node_id") == node_id:
+                sp["parent_node_id"] = p.get("parent_node_id") or ""
+                sib.payload = sp
+                sib.updated_at = now()
+        db.delete(row)
+        db.commit()
+        audit(db, user, "移除统一工作台小样节点", f"{draft_id}:{node_id}")
+        return {
+            "ok": True,
+            "deleted_node_id": node_id,
+            "nodes": _list_draft_tree_nodes(db, draft_id, draft_version, modality) if draft_id else [],
+        }

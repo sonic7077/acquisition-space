@@ -65,26 +65,58 @@ begin
   end;
 end;
 
+function IsAppDirLocked(const AppDir: String): Boolean;
+var
+  TargetExe: String;
+  FindRec: TFindRec;
+  InternalDir: String;
+begin
+  Result := False;
+  TargetExe := AddBackslash(AppDir) + 'AcquisitionAgent.exe';
+  if IsFileLockedForWrite(TargetExe) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  InternalDir := AddBackslash(AppDir) + '_internal';
+  if DirExists(InternalDir) and FindFirst(AddBackslash(InternalDir) + 'python3*.dll', FindRec) then
+  begin
+    try
+      repeat
+        if IsFileLockedForWrite(AddBackslash(InternalDir) + FindRec.Name) then
+        begin
+          Result := True;
+          Exit;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
 function StopRunningAgentAndWait(const TargetExe: String): Boolean;
 var
   ResultCode: Integer;
   Attempt: Integer;
   StillRunning: Boolean;
+  AppDir: String;
 begin
   Result := True;
   StillRunning := False;
+  AppDir := ExtractFileDir(TargetExe);
 
-  { Proactively stop any running AcquisitionAgent.exe (and child processes) before Inno Setup
+  { Proactively stop any running AcquisitionAgent.exe (and child worker processes) before Inno Setup
     runs Restart Manager / file replacement, because the pystray tray app does not respond to
     WM_CLOSE / Restart Manager shutdown signals. }
-  for Attempt := 1 to 20 do
+  for Attempt := 1 to 24 do
   begin
     ResultCode := -1;
     if Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM AcquisitionAgent.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     begin
       { taskkill exit code 128 = process not found; 0 = terminated successfully }
       StillRunning := (ResultCode <> 128);
-      if (ResultCode = 128) and (not IsFileLockedForWrite(TargetExe)) then
+      if (ResultCode = 128) and (not IsAppDirLocked(AppDir)) then
       begin
         Result := True;
         Exit;
@@ -93,27 +125,54 @@ begin
     else
     begin
       { Fallback if taskkill invocation itself failed: rely on file-lock check }
-      if not IsFileLockedForWrite(TargetExe) then
+      if not IsAppDirLocked(AppDir) then
       begin
         Result := True;
         Exit;
       end;
     end;
-    Sleep(250);
+    Sleep(300);
   end;
 
-  if IsFileLockedForWrite(TargetExe) or StillRunning then
+  if IsAppDirLocked(AppDir) or StillRunning then
     Result := False;
+end;
+
+function TryMoveAsideLockedInstall(const AppDir: String): Boolean;
+var
+  BackupDir: String;
+  OldExe: String;
+  OldInternal: String;
+begin
+  Result := False;
+  if not DirExists(AppDir) then
+    Exit;
+  BackupDir := AddBackslash(AppDir) + '_old_' + GetDateTimeString('yyyymmddhhnnss', '', '');
+  if not ForceDirectories(BackupDir) then
+    Exit;
+  OldExe := AddBackslash(AppDir) + 'AcquisitionAgent.exe';
+  OldInternal := AddBackslash(AppDir) + '_internal';
+  if FileExists(OldExe) then
+    RenameFile(OldExe, AddBackslash(BackupDir) + 'AcquisitionAgent.exe');
+  if DirExists(OldInternal) then
+    RenameFile(OldInternal, AddBackslash(BackupDir) + '_internal');
+  Result := not IsAppDirLocked(AppDir);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
+  AppDir: String;
   TargetExe: String;
 begin
   Result := '';
-  TargetExe := AddBackslash(ExpandConstant('{app}')) + 'AcquisitionAgent.exe';
+  AppDir := ExpandConstant('{app}');
+  TargetExe := AddBackslash(AppDir) + 'AcquisitionAgent.exe';
   if not StopRunningAgentAndWait(TargetExe) then
   begin
+    { Windows allows renaming locked image files aside while AV/Explorer holds handles;
+      try atomic move-aside before surfacing an error to the user. }
+    if TryMoveAsideLockedInstall(AppDir) then
+      Exit;
     Result :=
       '无法自动关闭正在运行的「获客空间本机执行端」(AcquisitionAgent.exe)，或目标文件仍被占用：' + #13#10 +
       TargetExe + #13#10#13#10 +

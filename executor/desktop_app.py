@@ -323,9 +323,194 @@ def _format_profile_label(p: dict) -> str:
     return f"{dot} {origin} · {node_name} (v{ver})"
 
 
+def _make_open_profile_logs_handler(log_dir: Path):
+    """Return a strict 2-arg pystray callback (icon, item) required by Windows pystray._assert_action."""
+    target_dir = Path(log_dir)
+
+    def _handler(_icon, _item):
+        _open_folder(target_dir)
+
+    return _handler
+
+
+def _build_tray_menu(
+    pystray_mod,
+    sup: shell_supervisor.ShellSupervisor,
+    *,
+    on_open_status,
+    on_set_token,
+    on_prune_runtimes,
+    on_open_logs,
+    on_uninstall,
+    on_quit,
+    make_unbind_handler,
+):
+    text, _ = _shell_status_summary_and_color(sup)
+    profiles = sup.list_profiles()
+    workers = sup.list_workers()
+    items: list = [
+        pystray_mod.MenuItem(f"状态：{text} (外壳 v{shell_supervisor.SHELL_VERSION})", None, enabled=False),
+        pystray_mod.MenuItem(f"运行中版本 Worker：{len(workers)} 个", None, enabled=False),
+        pystray_mod.Menu.SEPARATOR,
+    ]
+    if profiles:
+        for p in profiles:
+            lbl = _format_profile_label(p)
+            pid = str(p.get("profile_id") or "")
+            items.append(
+                pystray_mod.MenuItem(
+                    lbl,
+                    pystray_mod.Menu(
+                        pystray_mod.MenuItem(
+                            f"账号：{p.get('owner_user_id') or '-'} · PID {p.get('worker_pid') or '-'}",
+                            None,
+                            enabled=False,
+                        ),
+                        pystray_mod.MenuItem(
+                            "打开该环境日志目录",
+                            _make_open_profile_logs_handler(sup.profile_dir(pid) / "logs"),
+                        ),
+                        pystray_mod.MenuItem("解除该环境绑定…", make_unbind_handler(pid, lbl)),
+                    ),
+                )
+            )
+        items.append(pystray_mod.Menu.SEPARATOR)
+    items.extend(
+        [
+            pystray_mod.MenuItem(f"打开多环境状态页 ({sup.gateway_port})", on_open_status),
+            pystray_mod.MenuItem("配置共享发布端令牌 (VCAT_MCP_TOKEN)…", on_set_token),
+            pystray_mod.MenuItem("清理未使用的旧版本 Runtime 缓存", on_prune_runtimes),
+            pystray_mod.MenuItem("打开外壳日志目录", on_open_logs),
+            pystray_mod.Menu.SEPARATOR,
+            pystray_mod.MenuItem("卸载执行端（含老版残留）…", on_uninstall),
+            pystray_mod.MenuItem("退出执行端", on_quit),
+        ]
+    )
+    return pystray_mod.Menu(*items)
+
+
+def run_smoke_test(report_path: str = "") -> int:
+    """Self-contained CI/post-build smoke test exercising real frozen startup, paired profile menu, and gateway health."""
+    import json as _json
+    import tempfile as _tempfile
+    import traceback as _tb
+    import httpx as _httpx
+
+    result: dict = {"ok": False, "checks": {}, "agent_version": str(getattr(vcat_agent, "AGENT_VERSION", ""))}
+    tmp_root = Path(_tempfile.mkdtemp(prefix="acq-agent-smoke-"))
+    sup: shell_supervisor.ShellSupervisor | None = None
+    try:
+        # 1. Verify core modules & skill_runtime symbols
+        sr = getattr(vcat_agent, "_skill_runtime", None)
+        if not hasattr(vcat_agent, "VcatAgentRunner"):
+            raise RuntimeError("vcat_agent 缺少 VcatAgentRunner")
+        if sr is None or not all(hasattr(sr, a) for a in ("PluginManager", "LocalAssetRegistry", "SkillRunner")):
+            raise RuntimeError("skill_runtime 缺少核心类 (PluginManager/LocalAssetRegistry/SkillRunner)")
+        result["checks"]["modules"] = True
+
+        # 2. Seed a synthetic paired profile so menu construction exercises the paired-profile submenu branch
+        pid = shell_supervisor.make_profile_id("https://smoke.local", "smoke-user")
+        pdir = tmp_root / "profiles" / pid
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "profile.json").write_text(
+            _json.dumps(
+                {
+                    "profile_id": pid,
+                    "server_url": "https://smoke.local",
+                    "server_origin": "https://smoke.local",
+                    "owner_user_id": "smoke-user",
+                    "node_id": "smoke-node-1",
+                    "node_name": "SmokeHost",
+                    "pinned_version": str(getattr(vcat_agent, "AGENT_VERSION", "3.9.1")),
+                    "pinned_sha256": "",
+                    "runtime_key": "",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (pdir / "node_credentials.json").write_text(
+            _json.dumps({"node_id": "smoke-node-1", "node_secret": "smoke-secret", "owner_user_id": "smoke-user"}),
+            encoding="utf-8",
+        )
+
+        # 3. Boot ShellSupervisor on ephemeral loopback port (in-proc worker avoids network calls in CI)
+        sup = shell_supervisor.ShellSupervisor(
+            root_dir=tmp_root,
+            gateway_port=0,
+            bundled_script_path=_resolve_bundled_agent_script(),
+            use_subprocess_workers=False,
+        )
+        port = sup.start(handle_url="", acquire_lock=True)
+        with _httpx.Client(timeout=5.0, trust_env=False) as hc:
+            r = hc.get(f"http://127.0.0.1:{port}/health")
+            if r.status_code != 200:
+                raise RuntimeError(f"gateway /health 返回 HTTP {r.status_code}")
+            body = r.json()
+            if body.get("gateway_mode") != "multi_profile":
+                raise RuntimeError(f"gateway_mode 异常: {body.get('gateway_mode')}")
+        result["checks"]["gateway_health"] = True
+
+        # 4. Exercise pystray Menu & MenuItem._assert_action with non-empty paired profiles
+        import pystray as _pystray  # type: ignore
+
+        def _noop(_i, _it):
+            return None
+
+        menu = _build_tray_menu(
+            _pystray,
+            sup,
+            on_open_status=_noop,
+            on_set_token=_noop,
+            on_prune_runtimes=_noop,
+            on_open_logs=_noop,
+            on_uninstall=_noop,
+            on_quit=_noop,
+            make_unbind_handler=lambda _pid, _lbl: _noop,
+        )
+        if not menu.items:
+            raise RuntimeError("托盘菜单为空")
+        _make_status_icon("#10b981")
+        result["checks"]["pystray_menu"] = True
+        result["ok"] = True
+    except Exception as exc:
+        result["error"] = f"{exc!r}"
+        result["traceback"] = _tb.format_exc()
+    finally:
+        if sup is not None:
+            try:
+                sup.stop()
+            except Exception:
+                pass
+        try:
+            import shutil as _shutil
+
+            _shutil.rmtree(tmp_root, ignore_errors=True)
+        except Exception:
+            pass
+
+    if report_path:
+        try:
+            rp = Path(report_path)
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            rp.write_text(_json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    print(_json.dumps(result, ensure_ascii=False))
+    return 0 if result["ok"] else 1
+
+
 def main() -> int:
     os.environ.setdefault("ACQ_VCAT_INSTALL_KIND", "gui_app")
     os.environ["ACQ_VCAT_HOT_UPGRADE_ENABLED"] = "1"
+
+    if "--smoke-test" in sys.argv[1:]:
+        rep = ""
+        for idx, arg in enumerate(sys.argv[1:], start=1):
+            if arg == "--smoke-report" and idx + 1 < len(sys.argv):
+                rep = sys.argv[idx + 1]
+            elif arg.startswith("--smoke-report="):
+                rep = arg.split("=", 1)[1]
+        return run_smoke_test(report_path=rep)
 
     worker_rc = _maybe_exec_worker_script(sys.argv)
     if worker_rc is not None:
@@ -450,56 +635,49 @@ def main() -> int:
             pass
 
     def _build_menu():
-        text, _ = _shell_status_summary_and_color(sup)
-        profiles = sup.list_profiles()
-        workers = sup.list_workers()
-        items: list = [
-            pystray.MenuItem(f"状态：{text} (外壳 v{shell_supervisor.SHELL_VERSION})", None, enabled=False),
-            pystray.MenuItem(f"运行中版本 Worker：{len(workers)} 个", None, enabled=False),
-            pystray.Menu.SEPARATOR,
-        ]
-        if profiles:
-            for p in profiles:
-                lbl = _format_profile_label(p)
-                pid = str(p.get("profile_id") or "")
-                items.append(
-                    pystray.MenuItem(
-                        lbl,
-                        pystray.Menu(
-                            pystray.MenuItem(
-                                f"账号：{p.get('owner_user_id') or '-'} · PID {p.get('worker_pid') or '-'}",
-                                None,
-                                enabled=False,
-                            ),
-                            pystray.MenuItem(
-                                "打开该环境日志目录",
-                                lambda _i, _it, d=sup.profile_dir(pid) / "logs": _open_folder(d),
-                            ),
-                            pystray.MenuItem("解除该环境绑定…", _make_unbind_handler(pid, lbl)),
-                        ),
-                    )
-                )
-            items.append(pystray.Menu.SEPARATOR)
-        items.extend(
-            [
-                pystray.MenuItem(f"打开多环境状态页 ({sup.gateway_port})", _on_open_status),
-                pystray.MenuItem("配置共享发布端令牌 (VCAT_MCP_TOKEN)…", _on_set_token),
-                pystray.MenuItem("清理未使用的旧版本 Runtime 缓存", _on_prune_runtimes),
-                pystray.MenuItem("打开外壳日志目录", _on_open_logs),
-                pystray.Menu.SEPARATOR,
-                pystray.MenuItem("卸载执行端（含老版残留）…", _on_uninstall),
-                pystray.MenuItem("退出执行端", _on_quit),
-            ]
+        return _build_tray_menu(
+            pystray,
+            sup,
+            on_open_status=_on_open_status,
+            on_set_token=_on_set_token,
+            on_prune_runtimes=_on_prune_runtimes,
+            on_open_logs=_on_open_logs,
+            on_uninstall=_on_uninstall,
+            on_quit=_on_quit,
+            make_unbind_handler=_make_unbind_handler,
         )
-        return pystray.Menu(*items)
+
+    def _run_headless_keepalive() -> None:
+        try:
+            while not stop_event.is_set():
+                stop_event.wait(timeout=1.0)
+        except KeyboardInterrupt:
+            pass
 
     init_text, init_color = _shell_status_summary_and_color(sup)
-    icon = pystray.Icon(
-        "AcquisitionAgent",
-        icon=_make_status_icon(init_color),
-        title=f"获客空间执行端 · {init_text}",
-        menu=_build_menu(),
-    )
+    try:
+        icon = pystray.Icon(
+            "AcquisitionAgent",
+            icon=_make_status_icon(init_color),
+            title=f"获客空间执行端 · {init_text}",
+            menu=_build_menu(),
+        )
+    except Exception as exc:
+        try:
+            import traceback
+
+            log_path = sup.logs_dir / "desktop_app.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(f"[desktop_app] 系统托盘初始化失败，自动降级为后台保活模式: {exc!r}\n{traceback.format_exc()}\n")
+        except Exception:
+            pass
+        try:
+            _run_headless_keepalive()
+        finally:
+            stop_event.set()
+            sup.stop()
+        return 0
 
     def _setup(tray_icon) -> None:
         tray_icon.visible = True
@@ -528,6 +706,17 @@ def main() -> int:
 
     try:
         icon.run(setup=_setup)
+    except Exception as exc:
+        try:
+            import traceback
+
+            log_path = sup.logs_dir / "desktop_app.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(f"[desktop_app] 系统托盘运行异常，自动降级为后台保活模式: {exc!r}\n{traceback.format_exc()}\n")
+        except Exception:
+            pass
+        _run_headless_keepalive()
     finally:
         stop_event.set()
         sup.stop()

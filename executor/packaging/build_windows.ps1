@@ -52,6 +52,25 @@ if ($LASTEXITCODE -ne 0) {
   throw "PyInstaller 打包失败，退出码: $LASTEXITCODE"
 }
 
+Write-Host "[2.5/4] 对构建产出的 AcquisitionAgent.exe 执行 Windows 真机冒烟门禁 (--smoke-test)..."
+$BuiltExe = Join-Path $DistDir "AcquisitionAgent\AcquisitionAgent.exe"
+$SmokeReport = Join-Path $BuildDir "smoke_report.json"
+if (Test-Path $SmokeReport) { Remove-Item -Force $SmokeReport }
+$SmokeProc = Start-Process -FilePath $BuiltExe -ArgumentList @("--smoke-test", "--smoke-report=$SmokeReport") -PassThru -Wait
+if ($SmokeProc.ExitCode -ne 0) {
+  if (Test-Path $SmokeReport) { Get-Content $SmokeReport | Write-Host }
+  throw "Windows 真机冒烟门禁失败（退出码 $($SmokeProc.ExitCode)），已阻断安装包发布！"
+}
+if (-not (Test-Path $SmokeReport)) {
+  throw "Windows 真机冒烟门禁未生成 smoke_report.json，已阻断安装包发布！"
+}
+$SmokeJson = Get-Content $SmokeReport -Raw | ConvertFrom-Json
+if (-not $SmokeJson.ok) {
+  Get-Content $SmokeReport | Write-Host
+  throw "Windows 真机冒烟门禁校验未通过: $($SmokeJson.error)"
+}
+Write-Host "Windows 真机冒烟门禁通过: modules=$($SmokeJson.checks.modules), gateway=$($SmokeJson.checks.gateway_health), pystray_menu=$($SmokeJson.checks.pystray_menu)"
+
 Write-Host "[3/4] 使用 Inno Setup 编译免管理员安装器 (.exe)..."
 $Iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
 if (-not $Iscc) {

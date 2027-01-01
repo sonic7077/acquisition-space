@@ -1636,22 +1636,69 @@ def _human_stage_label(job: dict[str, Any]) -> str:
     return STAGE_LABELS_ZH.get(st, st)
 
 
-def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: int = 30) -> dict[str, Any]:
-    """Build a clean, real-time local async queue snapshot for the current user."""
-    all_jobs = list_workshop_jobs(db, limit=max(limit, 40))
-    filtered = [
-        j for j in all_jobs
+_CUSTOMER_AGENT_CMD_LABELS: dict[str, str] = {
+    "skill_plan_run": "本机内容制作",
+    "vcat_create_publish_task": "本机发布任务",
+    "vcat_create_draft": "推送至草稿箱",
+    "vcat_publish_draft": "草稿一键发布",
+    "vcat_create_del_post_task": "删除已发布作品",
+}
+
+
+def _parse_iso_dt(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def _duration_between_iso(start_iso: Any, end_iso: Any) -> int | None:
+    s_dt = _parse_iso_dt(start_iso)
+    e_dt = _parse_iso_dt(end_iso)
+    if s_dt is None or e_dt is None:
+        return None
+    return max(0, int(round((e_dt - s_dt).total_seconds())))
+
+
+def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: int = 50) -> dict[str, Any]:
+    """Build a unified, real-time local thick-client task queue snapshot for the current user.
+
+    Unifies:
+    1. `workshop_jobs` (Unified Studio demos / 0-AI final exports / standalone local workshop jobs)
+    2. `draft_media_tree_nodes` currently in cloud `preparing` phase before workshop job dispatch
+    3. `pixel_media_jobs` dispatched to thick client (`pm-timeline-*` classic 1080p renders)
+    4. Unclaimed customer-initiated `AgentCommand`s on the user's thick-client nodes
+    """
+    from ..db import AgentCommand, ExecutorNode, live_record
+
+    clamped_limit = max(1, min(int(limit or 50), 100))
+    now_dt = datetime.now(timezone.utc)
+    server_now_iso = now_dt.isoformat()
+
+    # Load user's accessible executor nodes for cross-referencing AgentCommands
+    all_nodes = db.scalars(
+        select(ExecutorNode).where(ExecutorNode.transport_mode == "agent_relay")
+    ).all()
+    node_name_by_id = {n.id: (n.name or "本机执行端") for n in all_nodes}
+    accessible_node_ids = {
+        n.id
+        for n in all_nodes
+        if (user.role == "admin" or n.owner_user_id == user.id)
+        and (not node_id or n.id == node_id)
+    }
+
+    # 1. Workshop jobs
+    all_jobs = list_workshop_jobs(db, limit=max(clamped_limit, 80))
+    filtered_ws = [
+        j
+        for j in all_jobs
         if (user.role == "admin" or str(j.get("created_by") or "") == user.id)
         and (not node_id or str(j.get("node_id") or "") == node_id)
     ]
-
-    # Separate active (running / queued) vs finished
-    running_items = [j for j in filtered if j.get("status") == "running"]
-    queued_items = sorted(
-        [j for j in filtered if j.get("status") == "queued"],
-        key=lambda x: str(x.get("created_at") or ""),
-    )
-    done_items = [j for j in filtered if j.get("status") in ("succeeded", "failed", "cancelled", "expired")][:limit]
 
     # Attach scheduled publish count per job
     sched_rows = db.scalars(select(Record).where(Record.kind == WORKSHOP_SCHEDULE_KIND)).all()
@@ -1664,77 +1711,461 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
         if jid:
             sched_by_job.setdefault(jid, []).append(sp)
 
-    now_dt = datetime.now(timezone.utc)
-    server_now_iso = now_dt.isoformat()
+    claimed_cmd_ids: set[str] = set()
+    claimed_action_ids: set[str] = set()
+    claimed_tree_node_ids: set[str] = set()
 
-    def _compact(j: dict[str, Any], *, queue_pos: int | None = None) -> dict[str, Any]:
+    # Preload recent relevant AgentCommands for exact timing/claiming
+    recent_cmds: list[AgentCommand] = []
+    if accessible_node_ids:
+        recent_cmds = list(
+            db.scalars(
+                select(AgentCommand)
+                .where(AgentCommand.node_id.in_(accessible_node_ids))
+                .order_by(AgentCommand.created_at.desc())
+                .limit(180)
+            )
+        )
+    cmd_by_id = {c.id: c for c in recent_cmds}
+    cmd_by_action = {c.action_id: c for c in recent_cmds if c.action_id}
+
+    def _compute_timing(
+        *,
+        status: str,
+        created_at: Any,
+        started_at: Any,
+        finished_at: Any,
+        percent: int,
+        detail: str = "",
+        raw_eta: Any = None,
+        eta_updated_at: Any = None,
+        explicit_elapsed_sec: int | None = None,
+    ) -> tuple[str | None, str | None, int | None, int | None, str | None]:
+        is_running = status in ("running", "preparing")
+        is_done = status in ("succeeded", "failed", "cancelled", "expired")
+        eff_started = str(started_at or "") or (str(created_at or "") if (is_running or is_done) else "") or None
+        eff_finished = (str(finished_at or "") or None) if is_done else None
+
+        elapsed_sec: int | None = explicit_elapsed_sec
+        if elapsed_sec is None:
+            if is_running and eff_started:
+                age = _iso_age_seconds(eff_started)
+                if age is not None:
+                    elapsed_sec = max(0, int(age))
+            elif is_done and eff_started and eff_finished:
+                elapsed_sec = _duration_between_iso(eff_started, eff_finished)
+
+        eta_sec: int | None = None
+        if is_running:
+            parsed_eta = raw_eta
+            if parsed_eta is None and detail:
+                m_eta = _ETA_FROM_DETAIL_RE.search(str(detail))
+                if m_eta:
+                    parsed_eta = int(m_eta.group(1))
+            if parsed_eta is not None:
+                eta_age = _iso_age_seconds(eta_updated_at) if eta_updated_at else 0.0
+                eta_sec = max(1, int(round(int(parsed_eta) - (eta_age or 0.0)))) if int(parsed_eta) > 0 else 0
+            elif elapsed_sec is not None and elapsed_sec >= 3 and 5 <= percent < 100:
+                eta_sec = max(1, int(round(elapsed_sec * (100 - percent) / float(percent))))
+
+        estimated_finish_at = (
+            (now_dt + timedelta(seconds=eta_sec)).isoformat()
+            if (is_running and eta_sec is not None)
+            else None
+        )
+        return eff_started, eff_finished, elapsed_sec, eta_sec, estimated_finish_at
+
+    unified_items: list[dict[str, Any]] = []
+
+    for j in filtered_ws:
+        cmd_id = str(j.get("command_id") or "")
+        act_id = str(j.get("action_id") or "")
+        tnode_id = str(j.get("tree_node_id") or "")
+        if cmd_id:
+            claimed_cmd_ids.add(cmd_id)
+        if act_id:
+            claimed_action_ids.add(act_id)
+        if tnode_id:
+            claimed_tree_node_ids.add(tnode_id)
+
         spec = j.get("render_spec") or {}
         st = str(j.get("status") or "queued")
         pct = int(j.get("percent") or (100 if st == "succeeded" else 0))
-        started_at = j.get("started_at") or (j.get("created_at") if st == "running" else None)
-        elapsed_sec: int | None = None
-        if st == "running" and started_at:
-            age = _iso_age_seconds(started_at)
-            if age is not None:
-                elapsed_sec = int(age)
-        eta_sec: int | None = None
-        eta_updated_at = j.get("eta_updated_at")
-        if st == "running":
-            raw_eta = j.get("eta_seconds")
-            if raw_eta is None and j.get("detail"):
-                m_eta = _ETA_FROM_DETAIL_RE.search(str(j.get("detail")))
-                if m_eta:
-                    raw_eta = int(m_eta.group(1))
-            if raw_eta is not None:
-                eta_age = _iso_age_seconds(eta_updated_at) if eta_updated_at else 0.0
-                eta_sec = max(1, int(round(int(raw_eta) - (eta_age or 0.0)))) if int(raw_eta) > 0 else 0
-            elif elapsed_sec is not None and elapsed_sec >= 3 and 5 <= pct < 100:
-                eta_sec = max(1, int(round(elapsed_sec * (100 - pct) / float(pct))))
-        estimated_finish_at = (
-            (now_dt + timedelta(seconds=eta_sec)).isoformat()
-            if (st == "running" and eta_sec is not None)
+        tier = "demo" if str(j.get("render_tier") or "final") == "demo" else "final"
+        cmd_obj = cmd_by_id.get(cmd_id) or cmd_by_action.get(act_id)
+        eff_started, eff_finished, elapsed_sec, eta_sec, est_finish = _compute_timing(
+            status=st,
+            created_at=j.get("created_at"),
+            started_at=j.get("started_at") or (getattr(cmd_obj, "created_at", None) if st == "running" else None),
+            finished_at=j.get("finished_at") or (getattr(cmd_obj, "finished_at", None) if st != "running" else None),
+            percent=pct,
+            detail=str(j.get("detail") or ""),
+            raw_eta=j.get("eta_seconds"),
+            eta_updated_at=j.get("eta_updated_at"),
+        )
+        unified_items.append(
+            {
+                "job_id": j.get("job_id"),
+                "title": j.get("title") or j.get("skill_name") or "未命名任务",
+                "draft_id": j.get("draft_id") or "",
+                "tree_node_id": tnode_id,
+                "skill_id": j.get("skill_id") or "",
+                "skill_name": j.get("skill_name") or "",
+                "source_kind": "workshop",
+                "source_label": "统一工作台 · 小样" if tier == "demo" else "统一工作台 · 正式成品",
+                "execution_mode": j.get("execution_mode") or "client_hybrid",
+                "node_id": j.get("node_id") or "",
+                "node_name": j.get("node_name") or node_name_by_id.get(str(j.get("node_id") or ""), ""),
+                "status": st,
+                "stage_label": _human_stage_label(j),
+                "detail": j.get("detail") or "",
+                "percent": pct,
+                "render_tier": tier,
+                "render_spec": spec,
+                "preset_label": spec.get("preset_label") or ("快速预览小样" if tier == "demo" else "正式成品"),
+                "platform_preset": spec.get("platform_preset") or "",
+                "primary_modality": j.get("primary_modality") or "image",
+                "queue_position": None,
+                "can_cancel": st in ("queued", "running"),
+                "parent_demo_job_id": j.get("parent_demo_job_id") or "",
+                "revision_session_id": j.get("revision_session_id") or "",
+                "revision_no": int(j.get("revision_no") or 0),
+                "output_count": len(j.get("outputs") or []),
+                "outputs": j.get("outputs") or [],
+                "scheduled_publishes": sched_by_job.get(str(j.get("job_id") or ""), []),
+                "created_at": j.get("created_at"),
+                "started_at": eff_started,
+                "elapsed_sec": elapsed_sec,
+                "eta_seconds": eta_sec,
+                "eta_updated_at": j.get("eta_updated_at"),
+                "estimated_finish_at": est_finish,
+                "finished_at": eff_finished,
+                "error_message": j.get("error_message"),
+            }
+        )
+
+    # 2. Media Studio tree nodes currently in cloud `preparing` phase before workshop job is created
+    tree_rows = db.scalars(
+        select(Record)
+        .where(Record.kind == "draft_media_tree_nodes")
+        .order_by(Record.updated_at.desc())
+        .limit(40)
+    ).all()
+    for trow in tree_rows:
+        if not live_record(trow, "draft_media_tree_nodes"):
+            continue
+        if user.role != "admin" and trow.owner_id != user.id:
+            continue
+        tp = trow.payload or {}
+        if str(tp.get("demo_status") or "") != "preparing":
+            continue
+        if trow.id in claimed_tree_node_ids or str(tp.get("demo_job_id") or "").strip():
+            continue
+        tnode_target = str(tp.get("node_id") or "")
+        if node_id and tnode_target and tnode_target != node_id:
+            continue
+        pct = max(5, min(95, int(tp.get("demo_percent") or 15)))
+        label = str(tp.get("demo_stage_label") or "云端正在准备配音与分镜…")
+        ver_lbl = str(tp.get("version_label") or "v0")
+        draft_title = str(tp.get("draft_title") or tp.get("title") or tp.get("skill_name") or "视频小样").strip()
+        eff_started, eff_finished, elapsed_sec, eta_sec, est_finish = _compute_timing(
+            status="preparing",
+            created_at=trow.created_at,
+            started_at=trow.created_at,
+            finished_at=None,
+            percent=pct,
+            detail=label,
+        )
+        unified_items.append(
+            {
+                "job_id": f"tree:{trow.id}",
+                "title": f"{draft_title} · 小样 {ver_lbl}",
+                "draft_id": str(tp.get("draft_id") or ""),
+                "tree_node_id": trow.id,
+                "skill_id": str(tp.get("skill_id") or ""),
+                "skill_name": str(tp.get("skill_name") or ""),
+                "source_kind": "media_tree_preparing",
+                "source_label": "统一工作台 · 云端准备中",
+                "execution_mode": "client_hybrid",
+                "node_id": tnode_target,
+                "node_name": node_name_by_id.get(tnode_target, ""),
+                "status": "running",
+                "stage": "preparing",
+                "stage_label": label,
+                "detail": label,
+                "percent": pct,
+                "render_tier": "demo",
+                "render_spec": {},
+                "preset_label": "云端前置准备",
+                "platform_preset": "",
+                "primary_modality": str(tp.get("modality") or "video"),
+                "queue_position": None,
+                "can_cancel": False,
+                "parent_demo_job_id": "",
+                "revision_session_id": "",
+                "revision_no": 0,
+                "output_count": 0,
+                "outputs": [],
+                "scheduled_publishes": [],
+                "created_at": trow.created_at,
+                "started_at": eff_started,
+                "elapsed_sec": elapsed_sec,
+                "eta_seconds": eta_sec,
+                "eta_updated_at": trow.updated_at,
+                "estimated_finish_at": est_finish,
+                "finished_at": None,
+                "error_message": None,
+            }
+        )
+
+    # 3. Classic pixel_media jobs dispatched to thick client (`pm-timeline-*` AgentCommands)
+    pm_cmds_by_job_id: dict[str, AgentCommand] = {}
+    for cmd in recent_cmds:
+        if cmd.id in claimed_cmd_ids or (cmd.action_id and cmd.action_id in claimed_action_ids):
+            continue
+        act = str(cmd.action_id or "")
+        if act.startswith("pm-timeline-"):
+            args_j = cmd.arguments_json if isinstance(cmd.arguments_json, dict) else {}
+            pm_jid = str(args_j.get("job_id") or "").strip()
+            if not pm_jid:
+                # Format: pm-timeline-{job_id}-{6hex}
+                body = act[len("pm-timeline-") :]
+                pm_jid = body.rsplit("-", 1)[0] if "-" in body else body
+            if pm_jid and pm_jid not in pm_cmds_by_job_id:
+                pm_cmds_by_job_id[pm_jid] = cmd
+
+    pm_rows = db.scalars(
+        select(Record)
+        .where(Record.kind == "pixel_media_jobs")
+        .order_by(Record.updated_at.desc())
+        .limit(60)
+    ).all()
+    scheme_labels = {
+        "flat": "平涂矢量 1080p",
+        "markmap": "思维导图 1080p",
+        "lanshu": "蓝书信息图 1080p",
+        "pixel": "像素讲解 1080p",
+        "digital": "数字人口播 1080p",
+    }
+    for pm_row in pm_rows:
+        if not live_record(pm_row, "pixel_media_jobs"):
+            continue
+        pp = pm_row.payload or {}
+        req_by = str(pp.get("requested_by") or pm_row.owner_id or "")
+        if user.role != "admin" and req_by != user.id:
+            continue
+        cmd_obj = pm_cmds_by_job_id.get(pm_row.id)
+        has_client_node = bool(cmd_obj is not None or str(pp.get("render_node_name") or "").strip())
+        if not has_client_node:
+            continue
+        cmd_node_id = cmd_obj.node_id if cmd_obj is not None else ""
+        if node_id and cmd_node_id and cmd_node_id != node_id:
+            continue
+        if cmd_obj is not None:
+            claimed_cmd_ids.add(cmd_obj.id)
+            if cmd_obj.action_id:
+                claimed_action_ids.add(cmd_obj.action_id)
+
+        raw_pm_status = str(pp.get("status") or "").lower()
+        cmd_status = str(cmd_obj.status or "").lower() if cmd_obj is not None else ""
+        if raw_pm_status in ("completed", "succeeded"):
+            st = "succeeded"
+        elif raw_pm_status in ("cancelled", "canceled"):
+            st = "cancelled"
+        elif raw_pm_status == "failed":
+            st = "failed"
+        elif cmd_status == "leased" or raw_pm_status in ("running", "rendering", "preparing"):
+            st = "running"
+        elif cmd_status == "queued" or raw_pm_status == "queued":
+            st = "queued"
+        elif cmd_status == "succeeded":
+            st = "succeeded"
+        elif cmd_status in ("failed", "expired"):
+            st = cmd_status
+        else:
+            st = "running" if raw_pm_status else "queued"
+
+        c_prog = (cmd_obj.progress_json if (cmd_obj and isinstance(cmd_obj.progress_json, dict)) else {}) or {}
+        c_res = (cmd_obj.result_json if (cmd_obj and isinstance(cmd_obj.result_json, dict)) else {}) or {}
+        pct = int(c_prog.get("percent") or pp.get("progress") or (100 if st == "succeeded" else 0))
+        detail_msg = str(c_prog.get("message") or pp.get("render_detail") or pp.get("stage") or "").strip()
+        scheme = str(pp.get("scheme") or "").lower()
+        preset_lbl = scheme_labels.get(scheme, "经典配音 1080p")
+        pm_title = str(pp.get("title") or pp.get("draft_title") or preset_lbl).strip()
+        stage_lbl = (
+            "已完成"
+            if st == "succeeded"
+            else "已取消"
+            if st == "cancelled"
+            else "生成失败"
+            if st == "failed"
+            else "排队等待本机空闲"
+            if st == "queued"
+            else (detail_msg or "本机渲染正片中")
+        )
+        err_msg = None
+        if st in ("failed", "expired"):
+            err_msg = str(pp.get("error") or c_res.get("error_message") or "渲染失败")[:240]
+
+        started_iso = (cmd_obj.created_at if cmd_obj is not None else None) or pp.get("started_at") or pm_row.created_at
+        finished_iso = (
+            (pp.get("finished_at") or (cmd_obj.finished_at if cmd_obj is not None else None) or pm_row.updated_at)
+            if st in ("succeeded", "failed", "cancelled", "expired")
             else None
         )
-        return {
-            "job_id": j.get("job_id"),
-            "title": j.get("title") or j.get("skill_name") or "未命名任务",
-            "draft_id": j.get("draft_id") or "",
-            "tree_node_id": j.get("tree_node_id") or "",
-            "skill_id": j.get("skill_id") or "",
-            "skill_name": j.get("skill_name") or "",
-            "execution_mode": j.get("execution_mode") or "client_hybrid",
-            "node_id": j.get("node_id") or "",
-            "node_name": j.get("node_name") or "",
-            "status": st,
-            "stage_label": _human_stage_label(j),
-            "detail": j.get("detail") or "",
-            "percent": pct,
-            "render_tier": j.get("render_tier") or "final",
-            "render_spec": spec,
-            "preset_label": spec.get("preset_label") or ("快速预览" if j.get("render_tier") == "demo" else "正式成品"),
-            "platform_preset": spec.get("platform_preset") or "",
-            "primary_modality": j.get("primary_modality") or "image",
-            "queue_position": queue_pos,
-            "can_cancel": st in ("queued", "running"),
-            "parent_demo_job_id": j.get("parent_demo_job_id") or "",
-            "revision_session_id": j.get("revision_session_id") or "",
-            "revision_no": int(j.get("revision_no") or 0),
-            "output_count": len(j.get("outputs") or []),
-            "outputs": j.get("outputs") or [],
-            "scheduled_publishes": sched_by_job.get(str(j.get("job_id") or ""), []),
-            "created_at": j.get("created_at"),
-            "started_at": started_at,
-            "elapsed_sec": elapsed_sec,
-            "eta_seconds": eta_sec,
-            "eta_updated_at": eta_updated_at,
-            "estimated_finish_at": estimated_finish_at,
-            "finished_at": j.get("finished_at"),
-            "error_message": j.get("error_message"),
-        }
+        eff_started, eff_finished, elapsed_sec, eta_sec, est_finish = _compute_timing(
+            status=st,
+            created_at=pm_row.created_at,
+            started_at=started_iso,
+            finished_at=finished_iso,
+            percent=pct,
+            detail=detail_msg,
+            eta_updated_at=c_prog.get("updated_at") or pm_row.updated_at,
+        )
+        unified_items.append(
+            {
+                "job_id": f"pm:{pm_row.id}",
+                "title": pm_title,
+                "draft_id": str(pp.get("draft_id") or ""),
+                "tree_node_id": "",
+                "skill_id": f"pixel_media:{scheme}" if scheme else "pixel_media",
+                "skill_name": preset_lbl,
+                "source_kind": "pixel_media",
+                "source_label": f"经典正片 · {preset_lbl}",
+                "execution_mode": "client_hybrid",
+                "node_id": cmd_node_id,
+                "node_name": str(pp.get("render_node_name") or node_name_by_id.get(cmd_node_id, "")),
+                "status": st,
+                "stage_label": stage_lbl,
+                "detail": detail_msg,
+                "percent": pct,
+                "render_tier": "final",
+                "render_spec": {"preset_label": preset_lbl},
+                "preset_label": preset_lbl,
+                "platform_preset": "",
+                "primary_modality": "video",
+                "queue_position": None,
+                "can_cancel": st in ("queued", "running"),
+                "parent_demo_job_id": "",
+                "revision_session_id": "",
+                "revision_no": 0,
+                "output_count": 1 if st == "succeeded" else 0,
+                "outputs": [],
+                "scheduled_publishes": [],
+                "created_at": pm_row.created_at,
+                "started_at": eff_started,
+                "elapsed_sec": elapsed_sec,
+                "eta_seconds": eta_sec,
+                "eta_updated_at": c_prog.get("updated_at"),
+                "estimated_finish_at": est_finish,
+                "finished_at": eff_finished,
+                "error_message": err_msg,
+            }
+        )
 
-    running_view = [_compact(j, queue_pos=0) for j in running_items]
-    queued_view = [_compact(j, queue_pos=idx) for idx, j in enumerate(queued_items, start=1)]
-    done_view = [_compact(j, queue_pos=None) for j in done_items]
+    # 4. Fallback unclaimed customer-triggered AgentCommands (publish / draft / standalone skill_plan_run)
+    for cmd in recent_cmds:
+        if cmd.id in claimed_cmd_ids or (cmd.action_id and cmd.action_id in claimed_action_ids):
+            continue
+        tool = str(cmd.tool_name or "")
+        if tool not in _CUSTOMER_AGENT_CMD_LABELS:
+            continue
+        c_st = str(cmd.status or "").lower()
+        if c_st == "leased":
+            st = "running"
+        elif c_st == "queued":
+            st = "queued"
+        elif c_st in ("succeeded", "failed", "expired", "cancelled"):
+            st = c_st
+        else:
+            continue
+        c_prog = (cmd.progress_json if isinstance(cmd.progress_json, dict) else {}) or {}
+        c_res = (cmd.result_json if isinstance(cmd.result_json, dict) else {}) or {}
+        args_j = (cmd.arguments_json if isinstance(cmd.arguments_json, dict) else {}) or {}
+        pct = int(c_prog.get("percent") or (100 if st == "succeeded" else (10 if st == "running" else 0)))
+        detail_msg = str(c_prog.get("message") or "").strip()
+        cmd_title = str(
+            args_j.get("title")
+            or (args_j.get("plan") or {}).get("title")
+            or _CUSTOMER_AGENT_CMD_LABELS[tool]
+        ).strip()
+        eff_started, eff_finished, elapsed_sec, eta_sec, est_finish = _compute_timing(
+            status=st,
+            created_at=cmd.created_at,
+            started_at=cmd.created_at if st != "queued" else None,
+            finished_at=cmd.finished_at,
+            percent=pct,
+            detail=detail_msg,
+            eta_updated_at=c_prog.get("updated_at"),
+        )
+        unified_items.append(
+            {
+                "job_id": f"cmd:{cmd.id}",
+                "title": cmd_title,
+                "draft_id": str(args_j.get("draft_id") or ""),
+                "tree_node_id": "",
+                "skill_id": tool,
+                "skill_name": _CUSTOMER_AGENT_CMD_LABELS[tool],
+                "source_kind": "agent_command",
+                "source_label": f"本机任务 · {_CUSTOMER_AGENT_CMD_LABELS[tool]}",
+                "execution_mode": "client_hybrid",
+                "node_id": cmd.node_id,
+                "node_name": node_name_by_id.get(cmd.node_id, ""),
+                "status": st,
+                "stage_label": detail_msg or (_CUSTOMER_AGENT_CMD_LABELS[tool] if st == "running" else STAGE_LABELS_ZH.get(st, st)),
+                "detail": detail_msg,
+                "percent": pct,
+                "render_tier": "final",
+                "render_spec": {},
+                "preset_label": _CUSTOMER_AGENT_CMD_LABELS[tool],
+                "platform_preset": "",
+                "primary_modality": "video" if tool == "skill_plan_run" else "task",
+                "queue_position": None,
+                "can_cancel": False,
+                "parent_demo_job_id": "",
+                "revision_session_id": "",
+                "revision_no": 0,
+                "output_count": 0,
+                "outputs": [],
+                "scheduled_publishes": [],
+                "created_at": cmd.created_at,
+                "started_at": eff_started,
+                "elapsed_sec": elapsed_sec,
+                "eta_seconds": eta_sec,
+                "eta_updated_at": c_prog.get("updated_at"),
+                "estimated_finish_at": est_finish,
+                "finished_at": eff_finished,
+                "error_message": str(c_res.get("error_message") or "")[:240] or None if st in ("failed", "expired") else None,
+            }
+        )
+
+    running_view = sorted(
+        [it for it in unified_items if it["status"] == "running"],
+        key=lambda x: str(x.get("started_at") or x.get("created_at") or ""),
+        reverse=True,
+    )
+    for it in running_view:
+        it["queue_position"] = 0
+
+    queued_view = sorted(
+        [it for it in unified_items if it["status"] == "queued"],
+        key=lambda x: str(x.get("created_at") or ""),
+    )
+    for idx, it in enumerate(queued_view, start=1):
+        it["queue_position"] = idx
+
+    done_view = sorted(
+        [it for it in unified_items if it["status"] in ("succeeded", "failed", "cancelled", "expired")],
+        key=lambda x: str(x.get("finished_at") or x.get("created_at") or ""),
+        reverse=True,
+    )[:clamped_limit]
+
+    all_visible = [*running_view, *queued_view, *done_view]
+    preparing_count = sum(1 for it in running_view if it.get("source_kind") == "media_tree_preparing")
+    succeeded_count = sum(1 for it in done_view if it["status"] == "succeeded")
+    failed_count = sum(1 for it in done_view if it["status"] in ("failed", "expired"))
+    demo_count = sum(1 for it in all_visible if it.get("render_tier") == "demo")
+    final_count = sum(1 for it in all_visible if it.get("render_tier") != "demo")
 
     return {
         "server_now": server_now_iso,
@@ -1742,7 +2173,14 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
             "active_total": len(running_view) + len(queued_view),
             "running_count": len(running_view),
             "queued_count": len(queued_view),
-            "completed_count": sum(1 for j in done_view if j["status"] == "succeeded"),
+            "preparing_count": preparing_count,
+            "unfinished_count": len(running_view) + len(queued_view),
+            "completed_count": len(done_view),
+            "succeeded_count": succeeded_count,
+            "failed_count": failed_count,
+            "demo_count": demo_count,
+            "final_count": final_count,
+            "total_count": len(all_visible),
         },
         "running": running_view,
         "queued": queued_view,

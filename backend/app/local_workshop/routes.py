@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 
-from ..db import ExecutorNode, Record, User, now, uid
+from ..db import AgentCommand, ExecutorNode, Record, User, now, uid
 from ..security import admin_only
 from .ai_escort import (
     MAX_AUTO_ESCORT_ROUNDS,
@@ -788,8 +788,8 @@ def register_local_workshop(app, get_db, current, audit):
     # ---------- Async Local Queue, Batch Multi-Platform Render & One-Click Scheduled Publish ----------
 
     @app.get("/api/admin/local-workshop/queue")
-    def workshop_local_queue(node_id: str = "", user: User = Depends(current), db=Depends(get_db)):
-        return get_user_local_queue(db, user, node_id=node_id.strip() or None)
+    def workshop_local_queue(node_id: str = "", limit: int = 50, user: User = Depends(current), db=Depends(get_db)):
+        return get_user_local_queue(db, user, node_id=node_id.strip() or None, limit=limit)
 
     @app.post("/api/admin/local-workshop/jobs/batch-render-final")
     def workshop_batch_render_final(data: BatchRenderFinalInput, user: User = Depends(current), db=Depends(get_db)):
@@ -1119,6 +1119,41 @@ def register_local_workshop(app, get_db, current, audit):
 
     @app.post("/api/admin/local-workshop/jobs/{job_id}/cancel")
     def workshop_cancel_job(job_id: str, user: User = Depends(current), db=Depends(get_db)):
+        if job_id.startswith("pm:"):
+            pm_id = job_id[len("pm:") :].strip()
+            pm_row = db.get(Record, pm_id)
+            if not pm_row or pm_row.kind != "pixel_media_jobs":
+                raise HTTPException(404, "指定的经典视频渲染任务不存在")
+            pp = dict(pm_row.payload or {})
+            req_by = str(pp.get("requested_by") or pm_row.owner_id or "")
+            if user.role != "admin" and req_by != user.id:
+                raise HTTPException(403, "无权取消他人的渲染任务")
+            if str(pp.get("status") or "").lower() in ("completed", "succeeded", "failed", "cancelled", "canceled"):
+                return pp
+            pp["cancel_requested"] = True
+            pp["status"] = "cancelled"
+            pp["error"] = "用户已取消任务"
+            pp["finished_at"] = now()
+            pm_row.payload = pp
+            pm_row.updated_at = now()
+            # Also cancel active client AgentCommand if present
+            active_cmds = db.scalars(
+                select(AgentCommand).where(
+                    AgentCommand.action_id.like(f"pm-timeline-{pm_id}-%"),
+                    AgentCommand.status.in_(("queued", "leased")),
+                )
+            ).all()
+            for c_row in active_cmds:
+                enqueue_agent_workshop_command(
+                    app,
+                    db,
+                    node_id=c_row.node_id,
+                    action_id=f"cancel-{c_row.action_id}",
+                    tool_name="skill_plan_cancel",
+                    arguments={"job_id": pm_id, "action_id": c_row.action_id},
+                )
+            db.commit()
+            return pp
         row = _ensure_job_access(db, user, job_id)
         p = dict(row.payload or {})
         if p.get("status") in ("succeeded", "failed", "cancelled"):
