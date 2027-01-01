@@ -83,7 +83,10 @@ def _is_recent_iso(ts: str | None, minutes: int = 20) -> bool:
 
 
 def material_inputs_current(db,user,ctx):
-    for key,kind in [(ctx.get('material_id'),'materials'),*[(c['id'],'leads') for c in ctx.get('comments',[])],*[(d['id'],'drafts') for d in ctx.get('evolution_evidence',[])]]:
+    checks = [*[(c['id'],'leads') for c in ctx.get('comments',[])],*[(d['id'],'drafts') for d in ctx.get('evolution_evidence',[])]]
+    if not ctx.get('publish_derivative'):
+        checks.insert(0, (ctx.get('material_id'),'materials'))
+    for key,kind in checks:
         if not key:continue
         row=db.get(Record,key)
         if not row or row.kind!=kind or not can_record(db,user,row):return False

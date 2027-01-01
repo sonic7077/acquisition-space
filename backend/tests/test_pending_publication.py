@@ -603,3 +603,101 @@ def test_newly_approved_derivative_floats_parent_and_matches_sidebar_badge(env, 
     assert 'review_images' in orphan_entry
     notif_orphan = client.get('/api/notifications').json()
     assert sum(item['need_media_count'] for item in listing_orphan) == notif_orphan['pending_publish']['need_media']
+
+
+def test_admin_generates_derivatives_for_member_draft_with_different_owner_manual_and_deleted_material(env, monkeypatch):
+    """Reproduces the exact '写手规则或素材/评论权限已变更，请重新预览' bug when:
+    1) Admin submits/retries derivative generation on a member's draft while Admin has an owner-manual
+       (or custom default-writer rules) that the draft owner does not;
+    2) The parent draft's upstream raw material record was soft-deleted after approval.
+    """
+    app, client, ip, users = env
+    member = users['member']
+
+    assert client.put('/api/settings', json={'model': {
+        'enabled': True, 'base_url': 'https://example.org/v1', 'model': 'test', 'api_key': 'test',
+    }}).is_success
+
+    # Admin owns a verified Boss Manual (gives admin `owner-manual-default` on every default writer, while member has none)
+    with app.state.Session.begin() as db:
+        admin_user = db.query(worker.User).filter(worker.User.role == 'admin').first()
+        member_user = db.query(worker.User).filter(worker.User.role == 'member').first()
+        assert admin_user is not None and member_user is not None
+        db.add(Record(
+            id='know-admin-owner-manual',
+            kind='knowledge',
+            ip_id=None,
+            owner_id=admin_user.id,
+            payload={
+                'title': '管理员老板说明书',
+                'text': '我是管理员，专注家庭医疗险配置。',
+                'hash': 'hash-admin-om',
+                'status': 'verified',
+                'category_id': 'owner-manual',
+                'category_path': '1-老板说明书/老板说明书',
+                'path': '1-老板说明书/老板说明书',
+            },
+        ))
+        # Upstream raw material that has already been soft-deleted
+        db.add(Record(
+            id='mat-deleted-origin',
+            kind='materials',
+            ip_id=None,
+            owner_id=member_user.id,
+            payload={
+                'title': '医疗险三条底线原素材',
+                'body': '旧素材正文',
+                'deleted_at': '2027-01-01T00:00:00+00:00',
+            },
+        ))
+
+    # Member creates a generic parent draft referencing the soft-deleted material, then admin approves it
+    parent = member.post('/api/drafts', json={
+        'title': '医疗险三条底线',
+        'body': '买百万医疗险先盯住保证续保、外购药清单和免赔额三条底线。',
+    }).json()
+    with app.state.Session.begin() as db:
+        prow = db.get(Record, parent['id'])
+        prow.payload = {**prow.payload, 'material_id': 'mat-deleted-origin'}
+    assert client.post(f"/api/drafts/{parent['id']}/approve", json={'version': 1}).is_success
+
+    class FakeModel:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def post(self, url, **kwargs):
+            content = json.dumps({'title': '医疗险三条底线', 'body': '逐项核对续保、外购药与免赔额。'}, ensure_ascii=False)
+            return httpx.Response(200, json={'choices': [{'message': {'content': content}}]}, request=httpx.Request('POST', url))
+
+    monkeypatch.setattr(worker.httpx, 'Client', FakeModel)
+
+    # Admin clicks generate/retry for all 4 derivative skills on member's draft
+    skills = ['original-video-writer', 'gzh-writer', 'tietu-writer', 'moments-writer']
+    gen = client.post(f"/api/assets/pending-content/{parent['id']}/generate", json={
+        'version': 1, 'skills': skills,
+    })
+    assert gen.is_success, gen.text
+    job_ids = [j['id'] for j in gen.json()['jobs']]
+    assert len(job_ids) == 4
+
+    for _ in skills:
+        assert worker.run_once(app)
+
+    # All 4 jobs MUST complete cleanly without '写手规则或素材/评论权限已变更，请重新预览'
+    with app.state.Session() as db:
+        for jid in job_ids:
+            jrow = db.get(Record, jid)
+            assert jrow.payload['status'] == 'completed', jrow.payload
+            assert not jrow.payload.get('error')
+            assert jrow.payload.get('draft_id')
+
+    listing = client.get('/api/assets/pending-content').json()
+    group = next(item for item in listing if item['id'] == parent['id'])
+    assert {ch['skill'] for ch in group['children']} == set(skills)
+

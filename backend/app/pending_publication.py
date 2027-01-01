@@ -553,21 +553,20 @@ def register(app, get_db, current, audit, review_image_fields):
                 ctx.update(parent_draft_id=key, parent_version=data.version, publish_derivative=True,
                            original_body=source['body'],
                            root_draft_id=source.get('root_draft_id') or key)
-                if source.get('material_id'):
+                origin_mat = db.get(Record, source['material_id']) if source.get('material_id') else None
+                if live_record(origin_mat, 'materials') and can_record(db, context_user, origin_mat):
                     ctx['material_id'] = source['material_id']
                 src_tags = extract_source_hashtags(
                     extra_tags=source.get('source_hashtags') or (),
                     max_count=MAX_HASHTAGS,
                 )
-                if not src_tags and source.get('material_id'):
-                    origin_mat = db.get(Record, source['material_id'])
-                    if live_record(origin_mat, 'materials'):
-                        src_tags = extract_source_hashtags(
-                            str(origin_mat.payload.get('title') or ''),
-                            str(origin_mat.payload.get('body') or ''),
-                            origin_mat.payload.get('tags') if isinstance(origin_mat.payload.get('tags'), list) else None,
-                            max_count=MAX_HASHTAGS,
-                        )
+                if not src_tags and live_record(origin_mat, 'materials'):
+                    src_tags = extract_source_hashtags(
+                        str(origin_mat.payload.get('title') or ''),
+                        str(origin_mat.payload.get('body') or ''),
+                        origin_mat.payload.get('tags') if isinstance(origin_mat.payload.get('tags'), list) else None,
+                        max_count=MAX_HASHTAGS,
+                    )
                 if not src_tags and isinstance(source.get('material_snapshot'), dict):
                     snap = source['material_snapshot']
                     src_tags = extract_source_hashtags(

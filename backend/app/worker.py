@@ -303,6 +303,11 @@ def _claim_next_writer_job(app):
                     job_id, ip_id, owner_id, ctx = row.id, row.ip_id, row.owner_id, row.payload['context']
                     credits_op_id = row.payload.get('credits_op_id')
                     owner = db.get(User, owner_id)
+                    source_owner = (
+                        db.get(User, ctx['source_owner_id'])
+                        if ctx.get('source_owner_id')
+                        else owner
+                    ) or owner
                     settings = db.get(Record, 'system-settings')
                     sp_all = settings.payload if (settings and isinstance(settings.payload, dict)) else {}
                     config = resolve_writer_model_config(sp_all, skill=ctx.get('skill'))
@@ -313,11 +318,21 @@ def _claim_next_writer_job(app):
                         fail_reason = '提交者权限已变更，任务已取消'
                     elif not demand_current(db, owner, ctx):
                         fail_reason = '需求证据已失效、变更或权限不足，请重新整理需求'
-                    elif not default_inputs_current(db, owner, ctx) or not material_inputs_current(db, owner, ctx):
+                    elif not default_inputs_current(db, source_owner, ctx):
+                        logging.getLogger(__name__).warning(
+                            'Writer job %s rejected on claim: default_inputs_current failed (owner=%s source_owner=%s writer=%s ip=%s)',
+                            job_id, owner_id, getattr(source_owner, 'id', None), (ctx.get('writer_snapshot') or {}).get('id'), ip_id,
+                        )
+                        fail_reason = '写手规则或素材/评论权限已变更，请重新预览'
+                    elif not material_inputs_current(db, source_owner, ctx):
+                        logging.getLogger(__name__).warning(
+                            'Writer job %s rejected on claim: material_inputs_current failed (owner=%s source_owner=%s material=%s derivative=%s)',
+                            job_id, owner_id, getattr(source_owner, 'id', None), ctx.get('material_id'), bool(ctx.get('publish_derivative')),
+                        )
                         fail_reason = '写手规则或素材/评论权限已变更，请重新预览'
                     elif not rewrite_inputs_current(db, owner, ip_id, ctx):
                         fail_reason = '写手已归档或原稿不可用，请重新选择'
-                    elif not sources_current(db, owner, ctx):
+                    elif not sources_current(db, source_owner, ctx):
                         fail_reason = '引用知识已变更或失效，请重新生成写作上下文后提交'
                     elif not config.get('enabled') or not all(config.get(k) for k in ('base_url', 'model', 'api_key_encrypted')):
                         fail_reason = '模型配置不完整或未启用'
@@ -999,14 +1014,18 @@ def _execute_writer_job(app, claimed):
         if not owner or not owner.active or not demand_current(db, owner, ctx):
             retain_raw = False
             error = '需求证据已失效、变更或权限不足，结果未写入稿件'
-        if owner and (not default_inputs_current(db, owner, ctx) or not material_inputs_current(db, owner, ctx)):
-            retain_raw = False
-            error = '写手规则或素材/评论权限已变更，结果未写入'
         source_owner = (
             db.get(User, ctx['source_owner_id'])
             if ctx.get('source_owner_id')
             else owner
         ) or owner
+        if owner and (not default_inputs_current(db, source_owner, ctx) or not material_inputs_current(db, source_owner, ctx)):
+            logging.getLogger(__name__).warning(
+                'Writer job %s rejected on commit: default/material inputs changed (owner=%s source_owner=%s writer=%s material=%s)',
+                job_id, owner_id, getattr(source_owner, 'id', None), (ctx.get('writer_snapshot') or {}).get('id'), ctx.get('material_id'),
+            )
+            retain_raw = False
+            error = '写手规则或素材/评论权限已变更，结果未写入'
         if not owner or not sources_current(db, source_owner, ctx):
             retain_raw = False
             error = '生成期间引用知识已变更，结果未写入稿件，请重新生成'
