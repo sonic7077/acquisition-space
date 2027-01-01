@@ -160,6 +160,16 @@
   background: #f8fbff;
 }
 
+.ums-tree-node.is-failed {
+  border-color: #fecaca;
+  background: #fffafa;
+}
+
+.ums-tree-node.is-failed.is-selected {
+  border-color: #dc2626;
+  box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.14);
+}
+
 .ums-tree-node-top {
   display: flex;
   align-items: center;
@@ -174,6 +184,28 @@
   border-radius: 6px;
   background: #0f172a;
   color: #fff;
+}
+
+.ums-status-dot {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 999px;
+}
+
+.ums-status-dot.is-ok {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.ums-status-dot.is-fail {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.ums-status-dot.is-run {
+  background: #dbeafe;
+  color: #1d4ed8;
 }
 
 .ums-channel-badge {
@@ -200,18 +232,97 @@
 
 .ums-tree-thumb-row {
   display: flex;
-  gap: 7px;
+  gap: 8px;
   align-items: center;
+  min-width: 0;
+}
+
+.ums-tree-thumb-wrap {
+  position: relative;
+  flex-shrink: 0;
+  line-height: 0;
 }
 
 .ums-tree-thumb {
-  width: 36px;
-  height: 44px;
+  width: 38px;
+  height: 48px;
   border-radius: 6px;
   object-fit: cover;
   border: 1px solid #e2e8f0;
   background: #0f172a;
   flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+}
+
+.ums-tree-thumb.is-video {
+  width: 68px;
+  height: 40px;
+}
+
+.ums-tree-thumb.is-failed {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #dc2626;
+}
+
+.ums-tree-thumb.is-running {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #2563eb;
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.ums-tree-play-dot {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.72);
+  color: #fff;
+  font-size: 8px;
+  line-height: 1.2;
+  pointer-events: none;
+}
+
+.ums-tree-info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ums-tree-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: #0f172a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ums-tree-sub {
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: #64748b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ums-tree-err {
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: #dc2626;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ums-tree-summary {

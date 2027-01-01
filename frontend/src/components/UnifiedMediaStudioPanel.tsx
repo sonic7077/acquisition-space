@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -30,7 +31,10 @@ interface TreeNode extends Row {
   skill_id: string;
   effective_skill_id?: string;
   skill_name: string;
+  template_label?: string;
+  voice_label?: string;
   timeline_scheme?: string;
+  created_at?: string;
   channel_type: "initial" | "visual_restyle" | "semantic_refine";
   ai_invoked: boolean;
   tts_reused: boolean;
@@ -163,6 +167,67 @@ function formatVideoTimestampSec(sec: number): string {
   return Math.abs(rounded - Math.round(rounded)) < 0.05 ? String(Math.round(rounded)) : rounded.toFixed(1);
 }
 
+function formatShortClock(iso?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function resolveTreeNodeHeadline(node: TreeNode): { title: string; subtitle: string } {
+  const ov = (node.style_overlay || {}) as Row;
+  const cleanSkill = String(node.skill_name || "").replace(/[（(]副本[^）)]*[）)]/g, "").trim();
+  const variant = String(ov.variant || "").trim().toLowerCase();
+  const lanMap: Record<string, string> = Object.fromEntries(LANSHU_VARIANTS.map((x) => [x.id, x.label]));
+  const pxMap: Record<string, string> = Object.fromEntries(PIXEL_VARIANTS.map((x) => [x.id, x.label]));
+
+  let tplLabel = String(node.template_label || "").trim();
+  if (!tplLabel) {
+    const eng = inferSelectedEngine(String(node.effective_skill_id || node.skill_id || ""));
+    if (eng === "pixel") tplLabel = `像素风 · ${pxMap[variant] || "街机闯关"}`;
+    else if (eng === "lanshu") tplLabel = `信息图 · ${lanMap[variant] || "留白"}`;
+    else if (eng === "markmap") tplLabel = "思维导图";
+    else if (eng === "flat") tplLabel = "平涂矢量";
+    else if (eng === "framevideo") tplLabel = ov.packaging_mode === "classic" ? "数字人口播 · 经典" : "数字人口播 · 增强";
+    else tplLabel = cleanSkill || (node.modality === "video" ? "短视频模板" : "图文卡片");
+  }
+
+  const rawSummary = String(node.change_summary || "").trim();
+  const isGenericSummary =
+    !rawSummary ||
+    rawSummary === "首次生成极轻小样" ||
+    rawSummary === "极轻小样" ||
+    rawSummary.startsWith("首次生成（");
+
+  if (node.channel_type === "visual_restyle" || node.channel_type === "semantic_refine") {
+    return {
+      title: rawSummary || (node.channel_type === "visual_restyle" ? "⚡ 0 AI 视觉换肤" : "✨ AI 语义微调"),
+      subtitle: tplLabel,
+    };
+  }
+
+  const voiceRaw = String(ov.voice || "").trim().toLowerCase();
+  const voiceTag =
+    String(node.voice_label || "").trim() ||
+    (node.modality === "video"
+      ? voiceRaw === "custom_audio"
+        ? "自录配音"
+        : voiceRaw.startsWith("chanjing")
+          ? "蝉镜音频"
+          : inferSelectedEngine(String(node.effective_skill_id || node.skill_id || ""))
+            ? "MiniMax"
+            : "0 AI 合片"
+      : "");
+  const aspectTag = String(ov.aspect_ratio || (node.modality === "video" ? "16:9" : "3:4"));
+  const subParts = [voiceTag, aspectTag].filter(Boolean);
+  const customNote = !isGenericSummary && !rawSummary.startsWith(tplLabel) ? rawSummary : "";
+  return {
+    title: tplLabel,
+    subtitle: customNote || subParts.join(" · "),
+  };
+}
+
 export default function UnifiedMediaStudioPanel({
   draftId,
   version,
@@ -221,6 +286,7 @@ export default function UnifiedMediaStudioPanel({
   const [cardShortTitle, setCardShortTitle] = useState<string>("");
   const [momentsSingle, setMomentsSingle] = useState<boolean>(false);
   const [useExistingPhoto, setUseExistingPhoto] = useState<boolean>(false);
+  const [targetAspect, setTargetAspect] = useState<string>(modality === "video" ? "16:9" : "3:4");
 
   useEffect(() => {
     if (modality !== "video") return;
@@ -679,8 +745,15 @@ export default function UnifiedMediaStudioPanel({
           engineOverlay.transition_person = digitalPerson;
           engineOverlay.transition_gender = transitionGender;
         }
+        engineOverlay.aspect_ratio = "16:9";
+      } else if (modality === "video") {
+        engineOverlay.aspect_ratio = targetAspect === "16:9" ? "16:9" : "9:16";
       } else if (modality === "card") {
         engineOverlay.card_count = cardCount;
+        engineOverlay.aspect_ratio = targetAspect;
+        if (targetAspect === "1:1") engineOverlay.deck_format = "square_1x1";
+        else if (targetAspect === "2.35:1") engineOverlay.deck_format = "wechat_cover_pair";
+        else engineOverlay.deck_format = "xhs_3x4";
         if (cardCoverTitle.trim()) engineOverlay.cover_title = cardCoverTitle.trim();
         if (cardShortTitle.trim()) engineOverlay.short_title = cardShortTitle.trim();
         if (tplVariant === "moments_card") engineOverlay.moments_single = momentsSingle;
@@ -968,7 +1041,36 @@ export default function UnifiedMediaStudioPanel({
         const cjIsMainSite = Number(mediaConfig?.chanjing_audio_voice_source || 0) === 1;
         const hasPersonalAvatar = Boolean(mediaConfig?.personal_avatar);
 
-        if (modality === "video" && !engineKind) return null;
+        if (modality === "video" && !engineKind) {
+          return (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 12,
+                flexWrap: "wrap",
+                padding: "8px 14px",
+                borderRadius: 10,
+                background: "#f8fafc",
+                border: "1px solid #e2e8f0",
+                fontSize: 12,
+              }}
+            >
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <span className="muted" style={{ fontWeight: 600 }}>目标画幅 / 渠道</span>
+                <select
+                  value={targetAspect === "16:9" ? "16:9" : "9:16"}
+                  onChange={(e) => setTargetAspect(e.target.value)}
+                  style={{ fontSize: 12, padding: "2px 8px" }}
+                >
+                  <option value="9:16">9:16 竖屏（抖音 / 视频号 / 小红书）</option>
+                  <option value="16:9">16:9 横屏（视频号横版 / B站 / 知识讲解）</option>
+                </select>
+              </label>
+              <span className="muted">小样将按选定画幅排版，定稿后导出正片仍支持 0 AI 多端复用。</span>
+            </div>
+          );
+        }
 
         return (
           <div
@@ -1141,6 +1243,18 @@ export default function UnifiedMediaStudioPanel({
 
               {modality === "card" && (
                 <>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <span className="muted">目标画幅</span>
+                    <select
+                      value={targetAspect}
+                      onChange={(e) => setTargetAspect(e.target.value)}
+                      style={{ fontSize: 12, padding: "2px 8px" }}
+                    >
+                      <option value="3:4">3:4 竖图（小红书推荐）</option>
+                      <option value="1:1">1:1 方图（朋友圈推荐）</option>
+                      <option value="2.35:1">2.35:1 横图（公众号主封面）</option>
+                    </select>
+                  </label>
                   <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                     <span className="muted">组图张数</span>
                     <select
@@ -1468,19 +1582,40 @@ export default function UnifiedMediaStudioPanel({
                 const firstOut = (node.demo_outputs || [])[0];
                 const thumbSrc = firstOut ? resolveOutputSrc(firstOut, node.agent_local_port, localTicket) : "";
                 const readyFinals = (node.final_exports || []).filter((e: Row) => e.status === "succeeded").length;
+                const isFailed = node.demo_status === "failed";
+                const isSucceeded = node.demo_status === "succeeded";
+                const { title: nodeHeadline, subtitle: nodeSub } = resolveTreeNodeHeadline(node);
+                const clockStr = formatShortClock(node.created_at);
+                const elapsedLabel = isSucceeded
+                  ? node.prepare_elapsed_ms
+                    ? `云端 ${((Number(node.prepare_elapsed_ms) || 0) / 1000).toFixed(1)}s · 本机 ${((node.demo_elapsed_ms || 0) / 1000).toFixed(1)}s`
+                    : Number(node.demo_elapsed_ms || 0) > 0
+                      ? `本机 ${((node.demo_elapsed_ms || 0) / 1000).toFixed(1)}s`
+                      : "已完成"
+                  : isFailed
+                    ? "生成失败"
+                    : node.demo_status === "preparing"
+                      ? `${node.demo_stage_label || "云端准备中"} (${node.demo_percent || 5}%)`
+                      : `渲染中 (${node.demo_percent || 10}%)…`;
                 return (
                   <button
                     key={node.node_id}
                     type="button"
-                    className={`ums-tree-node${isSelected ? " is-selected" : ""}`}
+                    className={`ums-tree-node${isSelected ? " is-selected" : ""}${isFailed ? " is-failed" : ""}`}
                     style={{ marginLeft: depth * 12 }}
+                    title={isFailed && node.demo_error ? `失败原因：${node.demo_error}` : nodeHeadline}
                     onClick={() => {
                       setSelectedNodeId(node.node_id);
                       setPreviewTab("demo");
                     }}
                   >
                     <div className="ums-tree-node-top">
-                      <span className="ums-ver-tag">{node.version_label}</span>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <span className="ums-ver-tag">{node.version_label}</span>
+                        <span className={`ums-status-dot ${isSucceeded ? "is-ok" : isFailed ? "is-fail" : "is-run"}`}>
+                          {isSucceeded ? "成功" : isFailed ? "失败" : "进行中"}
+                        </span>
+                      </div>
                       <span
                         className={`ums-channel-badge ${
                           node.channel_type === "visual_restyle"
@@ -1491,44 +1626,47 @@ export default function UnifiedMediaStudioPanel({
                         }`}
                       >
                         {node.channel_type === "visual_restyle"
-                          ? "⚡ 0 AI 换肤"
+                          ? "⚡ 换肤"
                           : node.channel_type === "semantic_refine"
-                            ? "✨ AI 改稿"
-                            : "初始小样"}
+                            ? "✨ 改稿"
+                            : "根版本"}
                       </span>
                     </div>
                     <div className="ums-tree-thumb-row">
-                      {thumbSrc && firstOut?.modality !== "video" ? (
+                      {isSucceeded && thumbSrc && firstOut?.modality === "video" ? (
+                        <div className="ums-tree-thumb-wrap is-video">
+                          <video
+                            className="ums-tree-thumb is-video"
+                            src={thumbSrc.includes("#") ? thumbSrc : `${thumbSrc}#t=0.5`}
+                            muted
+                            playsInline
+                            preload="metadata"
+                          />
+                          <span className="ums-tree-play-dot">▶</span>
+                        </div>
+                      ) : isSucceeded && thumbSrc ? (
                         <img className="ums-tree-thumb" src={thumbSrc} alt={node.version_label} />
+                      ) : isFailed ? (
+                        <div className={`ums-tree-thumb is-failed${modality === "video" ? " is-video" : ""}`}>
+                          <AlertTriangle size={15} />
+                        </div>
                       ) : (
-                        <div
-                          className="ums-tree-thumb"
-                          style={{
-                            background: String(node.style_overlay?.brand_primary_color || "#1e293b"),
-                            display: "grid",
-                            placeItems: "center",
-                            color: "#fff",
-                            fontSize: 10,
-                            fontWeight: 700,
-                          }}
-                        >
-                          {modality === "video" ? "MP4" : "PIC"}
+                        <div className={`ums-tree-thumb is-running${modality === "video" ? " is-video" : ""}`}>
+                          <Loader2 size={13} className="spin" />
+                          <span>{node.demo_percent || 10}%</span>
                         </div>
                       )}
-                      <span className="ums-tree-summary">{node.change_summary || "极轻小样"}</span>
+                      <div className="ums-tree-info">
+                        <span className="ums-tree-title">{nodeHeadline}</span>
+                        {isFailed && node.demo_error ? (
+                          <span className="ums-tree-err">{String(node.demo_error)}</span>
+                        ) : (
+                          nodeSub && <span className="ums-tree-sub">{nodeSub}</span>
+                        )}
+                      </div>
                     </div>
                     <div className="ums-tree-meta">
-                      <span>
-                        {node.demo_status === "succeeded"
-                          ? node.prepare_elapsed_ms
-                            ? `云端 ${((Number(node.prepare_elapsed_ms) || 0) / 1000).toFixed(1)}s · 本机 ${((node.demo_elapsed_ms || 0) / 1000).toFixed(2)}s`
-                            : `${((node.demo_elapsed_ms || 0) / 1000).toFixed(2)}s`
-                          : node.demo_status === "failed"
-                            ? "生成失败"
-                            : node.demo_status === "preparing"
-                              ? `${node.demo_stage_label || "云端准备中"} (${node.demo_percent || 5}%)`
-                              : `渲染中 (${node.demo_percent || 10}%)…`}
-                      </span>
+                      <span>{clockStr ? `${clockStr} · ${elapsedLabel}` : elapsedLabel}</span>
                       {readyFinals > 0 && <span style={{ color: "#15803d", fontWeight: 700 }}>已出 {readyFinals} 正片</span>}
                       {node.saved_template_id && <span style={{ color: "#b45309" }}>★ 已收藏</span>}
                     </div>
@@ -2238,6 +2376,15 @@ export default function UnifiedMediaStudioPanel({
           const eng = inferSelectedEngine(nextId);
           if (eng === "pixel" && variant) setPixelVariant(variant);
           if (eng === "lanshu" && variant) setLanshuVariant(variant);
+          if (modality === "video") {
+            setTargetAspect(eng ? "16:9" : "9:16");
+          } else if (variant === "moments_card") {
+            setTargetAspect("1:1");
+          } else if (variant === "wechat_full") {
+            setTargetAspect("2.35:1");
+          } else {
+            setTargetAspect("3:4");
+          }
           if (eng === "framevideo" && audioProvider === "custom_audio") {
             setAudioProvider("minimax");
             setVoiceChoice("minimax");

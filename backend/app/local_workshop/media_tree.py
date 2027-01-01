@@ -1405,19 +1405,129 @@ def _build_effect_input_schema(
     }
 
 
+_VIDEO_GROUP_SORT_ORDER: dict[str, int] = {
+    "像素风": 1,
+    "信息图": 2,
+    "思维导图": 3,
+    "平涂矢量": 4,
+    "数字人口播": 5,
+    "本机快速合片": 6,
+    "其他模板": 90,
+}
+
+
+def _build_server_style_video_demo(
+    scheme: str,
+    variant: str,
+    display_name: str,
+    summary: str,
+) -> dict[str, Any]:
+    """Build a video Demo entry pointing directly to the official Server MP4 style demo endpoint."""
+    from scripts.style_demos import demo_version_for
+
+    ver = demo_version_for(scheme)
+    asset_url = f"/api/assets/pixel/demos/{scheme}/{variant}?v={ver}"
+    return {
+        "demo_id": f"server-style-demo-{scheme}-{variant}",
+        "title": f"{display_name} · 真实视频效果 Demo",
+        "summary": summary,
+        "source_type": "server_style_demo",
+        "is_default": True,
+        "outputs": [
+            {
+                "modality": "video",
+                "title": f"{display_name}（真实演示视频）",
+                "asset_url": asset_url,
+                "mime_type": "video/mp4",
+                "filename": f"{scheme}_{variant}.mp4",
+            }
+        ],
+    }
+
+
+def _resolve_root_node_display_meta(
+    modality: str,
+    effective_skill_id: str,
+    skill_name: str,
+    overlay: dict[str, Any],
+) -> tuple[str, str]:
+    """Return human-readable (template_label, voice_label) for version-tree root cards."""
+    from scripts.video_schemes import FLAT_STYLES, FRAMEVIDEO_STYLES, LANSHU_STYLES, MARKMAP_STYLES, PIXEL_STYLES
+
+    sid_l = str(effective_skill_id or "").strip().lower()
+    variant = str(overlay.get("variant") or "").strip().lower()
+    card_variant = str(overlay.get("card_variant") or "").strip().lower()
+
+    if modality == "video":
+        if sid_l == "copy-pixel-explainer":
+            vname = PIXEL_STYLES.get(variant, PIXEL_STYLES["arcade"])[0]
+            tpl_label = f"像素风 · {vname}"
+        elif sid_l in ("copy-lanshu-explainer", "workshop-timeline-lanshu"):
+            vname = LANSHU_STYLES.get(variant, LANSHU_STYLES["editorial"])[0]
+            tpl_label = f"信息图 · {vname}"
+        elif sid_l in ("workshop-timeline-markmap", "copy-markmap-mindmap-video"):
+            tpl_label = MARKMAP_STYLES["mindmap"][0]
+        elif sid_l in ("workshop-timeline-flat", "copy-flat-vector-video"):
+            tpl_label = FLAT_STYLES["vector"][0]
+        elif sid_l == "copy-framevideo-compositor":
+            pmode = "经典模式" if str(overlay.get("packaging_mode") or "") == "classic" else "增强包装"
+            tpl_label = f"{FRAMEVIDEO_STYLES['presenter'][0]} · {pmode}"
+        elif sid_l == "workshop-media-video-local":
+            tpl_label = "本机快速合片"
+        else:
+            tpl_label = re.sub(r"[（(]副本[^）)]*[）)]", "", str(skill_name or "短视频")).strip() or "短视频"
+
+        voice_raw = str(overlay.get("voice") or "").strip().lower()
+        if sid_l == "workshop-media-video-local":
+            voice_label = "0 AI · FFmpeg"
+        elif voice_raw == "custom_audio":
+            voice_label = "自录配音"
+        elif voice_raw.startswith("chanjing"):
+            voice_label = "蝉镜音频"
+        elif overlay.get("reuse_audio"):
+            voice_label = "复用原配音"
+        else:
+            voice_label = "MiniMax"
+        return tpl_label, voice_label
+
+    card_names = {
+        "editorial": "杂志留白 · 3:4 组图",
+        "grid": "商务网格 · 干货卡",
+        "moments_card": "朋友圈 · 金句卡",
+        "wechat_full": "公众号 · 封面与信息卡",
+    }
+    tpl_label = card_names.get(card_variant) or re.sub(r"[（(]副本[^）)]*[）)]", "", str(skill_name or "图文卡片")).strip() or "图文卡片"
+    return tpl_label, ""
+
+
 def _list_unified_templates(app, db, user: User, modality: str) -> list[dict[str, Any]]:
     """Aggregate platform published templates + user's personal templates for Unified Media Studio.
 
     Expands multi-style skills into exact 1-to-1 legacy effect template cards (17 video + 4 card)
-    while keeping underlying converged `base_skill_id` and tool packs unified.
+    in strict Server mode order (像素风 -> 信息图 -> 思维导图 -> 平涂矢量 -> 数字人口播 -> 本机快速合片),
+    attaches official Server MP4 style demos directly, and includes built-in official baselines for
+    pixel & digital-human skills so they are never gated behind manual Skill Studio publishing.
     Strictly excludes `workshop-style-clone-local` per user decision.
     """
     from scripts.video_schemes import FLAT_STYLES, FRAMEVIDEO_STYLES, LANSHU_STYLES, MARKMAP_STYLES, PIXEL_STYLES
+    from .studio import list_official_baseline_video_skills
 
     published_studio = list_studio_skills(db, only_published=True)
+    published_ids = {str(ps.get("id") or "").lower() for ps in published_studio}
+
+    # Include official baseline video skills (copy-pixel-explainer, copy-framevideo-compositor)
+    # whenever they are not yet published in Skill Studio DB so the 17-item Server parity catalog is always complete.
+    baseline_additions: list[dict[str, Any]] = []
+    if modality == "video":
+        for bs in list_official_baseline_video_skills():
+            if str(bs.get("id") or "").lower() not in published_ids:
+                baseline_additions.append(bs)
+
+    all_studio = [*published_studio, *baseline_additions]
+
     # Deduplicate timeline pilot templates when the corresponding Skill Studio copy is already published
     published_tl_schemes: set[str] = set()
-    for ps in published_studio:
+    for ps in all_studio:
         ck = str(ps.get("compiler_kind") or "").lower()
         ps_id = str(ps.get("id") or "").lower()
         if ck == "timeline_flat" or ps_id == "copy-flat-vector-video":
@@ -1434,7 +1544,7 @@ def _list_unified_templates(app, db, user: User, modality: str) -> list[dict[str
         )
     ]
     all_platform = [
-        s for s in [*deduped_pilots, *published_studio]
+        s for s in [*deduped_pilots, *all_studio]
         if str(s.get("id") or "") not in EXCLUDED_MAIN_SKILL_IDS
     ]
     demo_map = ensure_default_demos(app.state.data_dir, db, user.id, all_platform)
@@ -1466,7 +1576,9 @@ def _list_unified_templates(app, db, user: User, modality: str) -> list[dict[str
 
         if modality == "video":
             if sid_l == "copy-pixel-explainer" or ck == "pixel_jaycen":
-                for var_key, (var_name, var_desc) in PIXEL_STYLES.items():
+                for v_idx, (var_key, (var_name, var_desc)) in enumerate(PIXEL_STYLES.items()):
+                    disp = f"像素风 · {var_name}"
+                    srv_demo = _build_server_style_video_demo("pixel", var_key, disp, var_desc)
                     out.append({
                         **s,
                         "id": f"{sid}:{var_key}",
@@ -1474,17 +1586,20 @@ def _list_unified_templates(app, db, user: User, modality: str) -> list[dict[str
                         "template_group": "像素风",
                         "default_variant": var_key,
                         "engine_scheme": "pixel",
-                        "name": f"像素风 · {var_name}",
+                        "name": disp,
                         "summary": var_desc,
                         "input_schema": _build_effect_input_schema(kind="pixel"),
                         "is_customer_skill": False,
-                        "demos": demos,
-                        "default_demo": default_demo,
-                        "demo_count": len(demos),
+                        "demos": [srv_demo],
+                        "default_demo": srv_demo,
+                        "demo_count": 1,
+                        "_sort_order": (_VIDEO_GROUP_SORT_ORDER["像素风"], v_idx),
                     })
                 continue
             if sid_l in ("copy-lanshu-explainer", "workshop-timeline-lanshu") or ck == "timeline_lanshu":
-                for var_key, (var_name, var_desc) in LANSHU_STYLES.items():
+                for v_idx, (var_key, (var_name, var_desc)) in enumerate(LANSHU_STYLES.items()):
+                    disp = f"信息图 · {var_name}"
+                    srv_demo = _build_server_style_video_demo("lanshu", var_key, disp, var_desc)
                     out.append({
                         **s,
                         "id": f"{sid}:{var_key}",
@@ -1492,17 +1607,19 @@ def _list_unified_templates(app, db, user: User, modality: str) -> list[dict[str
                         "template_group": "信息图",
                         "default_variant": var_key,
                         "engine_scheme": "lanshu",
-                        "name": f"信息图 · {var_name}",
+                        "name": disp,
                         "summary": var_desc,
                         "input_schema": _build_effect_input_schema(kind="lanshu"),
                         "is_customer_skill": False,
-                        "demos": demos,
-                        "default_demo": default_demo,
-                        "demo_count": len(demos),
+                        "demos": [srv_demo],
+                        "default_demo": srv_demo,
+                        "demo_count": 1,
+                        "_sort_order": (_VIDEO_GROUP_SORT_ORDER["信息图"], v_idx),
                     })
                 continue
             if sid_l in ("workshop-timeline-flat", "copy-flat-vector-video") or ck == "timeline_flat":
                 var_name, var_desc = FLAT_STYLES["vector"]
+                srv_demo = _build_server_style_video_demo("flat", "vector", var_name, var_desc)
                 out.append({
                     **s,
                     "id": sid,
@@ -1514,13 +1631,15 @@ def _list_unified_templates(app, db, user: User, modality: str) -> list[dict[str
                     "summary": var_desc,
                     "input_schema": _build_effect_input_schema(kind="flat"),
                     "is_customer_skill": False,
-                    "demos": demos,
-                    "default_demo": default_demo,
-                    "demo_count": len(demos),
+                    "demos": [srv_demo],
+                    "default_demo": srv_demo,
+                    "demo_count": 1,
+                    "_sort_order": (_VIDEO_GROUP_SORT_ORDER["平涂矢量"], 0),
                 })
                 continue
             if sid_l in ("workshop-timeline-markmap", "copy-markmap-mindmap-video") or ck == "timeline_markmap":
                 var_name, var_desc = MARKMAP_STYLES["mindmap"]
+                srv_demo = _build_server_style_video_demo("markmap", "mindmap", var_name, var_desc)
                 out.append({
                     **s,
                     "id": sid,
@@ -1532,9 +1651,10 @@ def _list_unified_templates(app, db, user: User, modality: str) -> list[dict[str
                     "summary": var_desc,
                     "input_schema": _build_effect_input_schema(kind="markmap"),
                     "is_customer_skill": False,
-                    "demos": demos,
-                    "default_demo": default_demo,
-                    "demo_count": len(demos),
+                    "demos": [srv_demo],
+                    "default_demo": srv_demo,
+                    "demo_count": 1,
+                    "_sort_order": (_VIDEO_GROUP_SORT_ORDER["思维导图"], 0),
                 })
                 continue
             if sid_l == "copy-framevideo-compositor" or ck == "framevideo_polish":
@@ -1553,6 +1673,7 @@ def _list_unified_templates(app, db, user: User, modality: str) -> list[dict[str
                     "demos": demos,
                     "default_demo": default_demo,
                     "demo_count": len(demos),
+                    "_sort_order": (_VIDEO_GROUP_SORT_ORDER["数字人口播"], 0),
                 })
                 continue
             if sid_l == "workshop-media-video-local":
@@ -1569,6 +1690,7 @@ def _list_unified_templates(app, db, user: User, modality: str) -> list[dict[str
                     "demos": demos,
                     "default_demo": default_demo,
                     "demo_count": len(demos),
+                    "_sort_order": (_VIDEO_GROUP_SORT_ORDER["本机快速合片"], 0),
                 })
                 continue
         else:
@@ -1621,7 +1743,13 @@ def _list_unified_templates(app, db, user: User, modality: str) -> list[dict[str
             "demos": demos,
             "default_demo": default_demo,
             "demo_count": len(demos),
+            "_sort_order": (_VIDEO_GROUP_SORT_ORDER["其他模板"], len(out)),
         })
+
+    if modality == "video":
+        out.sort(key=lambda item: item.get("_sort_order", (99, 0)))
+        for item in out:
+            item.pop("_sort_order", None)
 
     for cs in list_visible_customer_skills(db, user, resolve_any_workshop_skill):
         if str(cs.get("parent_skill_id") or "") in EXCLUDED_MAIN_SKILL_IDS:
@@ -1973,10 +2101,13 @@ def register_media_tree_routes(app, get_db, current, audit):
 
         manifest = _build_initial_content_manifest(title=title, body=body, modality=mod, max_items=5)
         tl_scheme = _resolve_timeline_scheme_for_skill(db, effective_skill_id) if mod == "video" else None
-        if tl_scheme:
+        if tl_scheme or effective_skill_id == "copy-framevideo-compositor":
             overlay["aspect_ratio"] = "16:9"
+        template_label, voice_label = _resolve_root_node_display_meta(mod, effective_skill_id, skill_name, overlay)
+        aspect_label = str(overlay.get("aspect_ratio") or ("16:9" if mod == "video" else "3:4"))
+        base_summary = " · ".join(p for p in (template_label, voice_label, aspect_label if mod == "video" else "") if p)
         ai_invoked = False
-        change_summary = "首次生成极轻小样"
+        change_summary = base_summary or template_label
         deferred_semantic_fb = ""
         if req.custom_instructions.strip():
             overlay["custom_instructions"] = req.custom_instructions.strip()[:500]
@@ -1984,7 +2115,7 @@ def register_media_tree_routes(app, get_db, current, audit):
                 if tl_scheme:
                     deferred_semantic_fb = req.custom_instructions.strip()
                     ai_invoked = True
-                    change_summary = "首次生成（云端异步准备配音与分镜）"
+                    change_summary = f"{template_label} · {req.custom_instructions.strip()[:28]}"
                 else:
                     manifest, change_summary, ai_invoked = _apply_semantic_adjustment(app, db, manifest, req.custom_instructions)
             else:
@@ -1995,7 +2126,7 @@ def register_media_tree_routes(app, get_db, current, audit):
                         overlay["brand_primary_color"] = st_tok["primary_color"]
                     if st_tok.get("tone_mode"):
                         overlay["brand_surface_mode"] = st_tok["tone_mode"]
-                change_summary = f"首次生成（已按视觉偏好应用：{csum or req.custom_instructions[:24]}）"
+                change_summary = f"{template_label}（{csum or req.custom_instructions[:24]}）"
 
         existing = _list_draft_tree_nodes(db, draft_id, eff_ver, mod)
         # Support `reuse_audio` by copying saved narration.wav & captions.json from latest sibling node
@@ -2036,6 +2167,8 @@ def register_media_tree_routes(app, get_db, current, audit):
                 "skill_id": chosen_skill_id or effective_skill_id,
                 "effective_skill_id": effective_skill_id,
                 "skill_name": skill_name,
+                "template_label": template_label,
+                "voice_label": voice_label,
                 "timeline_scheme": tl_scheme,
                 "timeline_bundle": None,
                 "channel_type": "initial",
@@ -2153,6 +2286,8 @@ def register_media_tree_routes(app, get_db, current, audit):
             "skill_id": chosen_skill_id or effective_skill_id,
             "effective_skill_id": effective_skill_id,
             "skill_name": skill_name,
+            "template_label": template_label,
+            "voice_label": voice_label,
             "timeline_scheme": tl_scheme or "",
             "timeline_bundle": saved_tl_bundle,
             "channel_type": "initial",

@@ -230,6 +230,55 @@ def test_unified_templates_expand_1_to_1_with_legacy_schemes(tmp_path: Path, mon
     assert px_tpl["input_schema"]["supported_aspects"] == ["16:9"]
     assert px_tpl["input_schema"]["allow_custom_audio"] is True
 
+    # Strict Server-mode group ordering: 像素风(3) -> 信息图(10) -> 思维导图(1) -> 平涂矢量(1) -> 数字人口播(1) -> 本机快速合片(1)
+    ordered_groups = []
+    for t in video_tpls:
+        g = t.get("template_group")
+        if not ordered_groups or ordered_groups[-1] != g:
+            ordered_groups.append(g)
+    assert ordered_groups == ["像素风", "信息图", "思维导图", "平涂矢量", "数字人口播", "本机快速合片"]
+
+    # Every Server-engine video template MUST attach its real Server MP4 demo URL (never text fallback)
+    for t in video_tpls:
+        eng = t.get("engine_scheme")
+        if eng in ("pixel", "lanshu", "markmap", "flat"):
+            dd = t.get("default_demo") or {}
+            outs = dd.get("outputs") or []
+            assert outs and outs[0]["modality"] == "video"
+            assert outs[0]["asset_url"].startswith(f"/api/assets/pixel/demos/{eng}/{t['default_variant']}")
+
     card_tpls = media_tree._list_unified_templates(fake_app, None, fake_user, "card")
     card_groups = {t.get("template_group") for t in card_tpls}
     assert {"杂志留白", "商务网格", "朋友圈", "公众号"}.issubset(card_groups)
+
+
+def test_builtin_official_video_baselines_work_without_db_publish(tmp_path: Path, monkeypatch):
+    """Even when Skill Studio DB has ZERO lab_published rows, all 17 video templates appear in exact Server order."""
+    from backend.app.local_workshop import media_tree
+    from backend.app.local_workshop.studio import get_official_baseline_studio_skill
+
+    monkeypatch.setattr(media_tree, "list_studio_skills", lambda db, only_published=True: [])
+    monkeypatch.setattr(media_tree, "ensure_default_demos", lambda *a, **kw: {})
+    monkeypatch.setattr(media_tree, "list_visible_customer_skills", lambda *a, **kw: [])
+
+    fake_app = SimpleNamespace(state=SimpleNamespace(data_dir=tmp_path))
+    fake_user = SimpleNamespace(id="u-test", role="user")
+    video_tpls = media_tree._list_unified_templates(fake_app, None, fake_user, "video")
+    assert len(video_tpls) == 17
+    assert video_tpls[0]["id"] == "copy-pixel-explainer:arcade"
+    assert video_tpls[3]["id"].endswith(":editorial")
+    assert video_tpls[13]["template_group"] == "思维导图"
+    assert video_tpls[14]["template_group"] == "平涂矢量"
+    assert video_tpls[15]["id"] == "copy-framevideo-compositor"
+    assert video_tpls[16]["id"] == "workshop-media-video-local"
+
+    # Official baseline skills resolve cleanly without DB rows
+    assert get_official_baseline_studio_skill("copy-pixel-explainer") is not None
+    assert get_official_baseline_studio_skill("copy-framevideo-compositor") is not None
+
+    # Descriptive root node display meta replaces generic "首次生成极轻小样"
+    tpl_lbl, voice_lbl = media_tree._resolve_root_node_display_meta(
+        "video", "copy-lanshu-explainer", "蓝书", {"variant": "chalkboard", "voice": "chanjing_female"}
+    )
+    assert tpl_lbl == "信息图 · 黑板报"
+    assert voice_lbl == "蝉镜音频"

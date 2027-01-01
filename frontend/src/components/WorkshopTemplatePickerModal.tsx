@@ -99,9 +99,13 @@ function inputLabels(tpl: Row): string[] {
 function getDemoCover(tpl: Row, stripCopyLabel: boolean): { kind: "image" | "video" | "text"; url: string; title: string; text: string } {
   const demo = tpl.default_demo || (Array.isArray(tpl.demos) && tpl.demos[0]) || null;
   const outs: Row[] = Array.isArray(demo?.outputs) ? demo.outputs : [];
-  const img = outs.find((o) => o.modality === "image" && o.asset_url);
-  if (img) return { kind: "image", url: String(img.asset_url), title: String(demo?.title || cleanDisplayName(tpl.name, stripCopyLabel)), text: "" };
+  const isVideoTpl = primaryOutputLabel(tpl) === "视频";
   const vid = outs.find((o) => o.modality === "video" && o.asset_url);
+  const img = outs.find((o) => o.modality === "image" && o.asset_url);
+  if (isVideoTpl && vid) {
+    return { kind: "video", url: String(vid.asset_url), title: String(demo?.title || cleanDisplayName(tpl.name, stripCopyLabel)), text: "" };
+  }
+  if (img) return { kind: "image", url: String(img.asset_url), title: String(demo?.title || cleanDisplayName(tpl.name, stripCopyLabel)), text: "" };
   if (vid) return { kind: "video", url: String(vid.asset_url), title: String(demo?.title || cleanDisplayName(tpl.name, stripCopyLabel)), text: "" };
   const txt = outs.find((o) => o.text);
   return {
@@ -411,7 +415,39 @@ export default function WorkshopTemplatePickerModal({
                         {cover.kind === "image" && cover.url ? (
                           <img src={cover.url} alt={displayName} loading="lazy" />
                         ) : cover.kind === "video" && cover.url ? (
-                          <video src={cover.url} muted playsInline preload="metadata" />
+                          <>
+                            <video
+                              src={cover.url.includes("#") ? cover.url : `${cover.url}#t=0.5`}
+                              muted
+                              loop
+                              playsInline
+                              preload="metadata"
+                              onMouseEnter={(e) => {
+                                const el = e.currentTarget;
+                                el.play().catch(() => {});
+                              }}
+                              onMouseLeave={(e) => {
+                                const el = e.currentTarget;
+                                el.pause();
+                              }}
+                            />
+                            <span
+                              style={{
+                                position: "absolute",
+                                right: 8,
+                                bottom: 8,
+                                padding: "2px 7px",
+                                borderRadius: 999,
+                                background: "rgba(15, 23, 42, 0.72)",
+                                color: "#fff",
+                                fontSize: 10.5,
+                                fontWeight: 700,
+                                pointerEvents: "none",
+                              }}
+                            >
+                              ▶ 样片
+                            </span>
+                          </>
                         ) : (
                           <div className="wc-text-cover">
                             <span className="wc-text-cover-title">{cover.title}</span>
@@ -527,7 +563,16 @@ export default function WorkshopTemplatePickerModal({
                           }
                         />
                       ) : activeDetailOut?.modality === "video" && activeDetailOut.asset_url ? (
-                        <video src={String(activeDetailOut.asset_url)} controls playsInline />
+                        <video
+                          key={String(activeDetailOut.asset_url)}
+                          src={String(activeDetailOut.asset_url)}
+                          controls
+                          autoPlay
+                          muted
+                          loop
+                          playsInline
+                          style={{ width: "100%", maxHeight: 360, borderRadius: 10, background: "#0f172a" }}
+                        />
                       ) : (
                         <div
                           className="wc-detail-text-preview"
