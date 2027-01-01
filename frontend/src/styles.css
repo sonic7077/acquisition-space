@@ -2604,8 +2604,22 @@ footer {
   font-weight: 700;
   overflow-wrap: anywhere;
 }
-.topic-cover { width: 66px; height: 94px; flex: 0 0 66px; background: #eef2f6; border-radius: 8px; overflow: hidden; display: flex; align-items:center; justify-content:center; color:#93a0ae; font-size:12px; }
+.topic-cover { position: relative; width: 66px; height: 94px; flex: 0 0 66px; background: #eef2f6; border-radius: 8px; overflow: hidden; display: flex; align-items:center; justify-content:center; color:#93a0ae; font-size:12px; }
 .topic-cover img { width: 100%; height: 100%; object-fit: cover; }
+.topic-cover-multi-badge {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.74);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.35;
+  pointer-events: none;
+  backdrop-filter: blur(2px);
+}
 .topic-actions { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; white-space:nowrap; }
 .topic-actions .text-button { padding:3px 6px; margin-left:0; justify-content:center; text-align:center; white-space:nowrap; }
 .topic-actions .text-button.is-disabled,
@@ -11870,22 +11884,127 @@ input[type="time"] {
   display: block;
   font-size: 12px;
 }
+.global-image-lightbox-counter {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1d4ed8;
+  font-size: 12px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.global-image-lightbox-loading {
+  font-size: 12px;
+  color: #64748b;
+  flex-shrink: 0;
+}
 .global-image-lightbox-stage {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
   background: #f8fafc;
   border-radius: 10px;
   overflow: hidden;
-  min-width: 240px;
+  min-width: 280px;
+  min-height: 220px;
 }
 .global-image-lightbox-stage img {
   display: block;
   max-width: min(90vw, 920px);
-  max-height: calc(92vh - 88px);
+  max-height: calc(92vh - 154px);
   width: auto;
   height: auto;
   object-fit: contain;
+}
+.global-image-lightbox-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  width: 42px;
+  height: 42px;
+  min-width: 42px;
+  min-height: 42px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(15, 23, 42, 0.62);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.28);
+  transition: background 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
+}
+.global-image-lightbox-nav.is-prev {
+  left: 12px;
+}
+.global-image-lightbox-nav.is-next {
+  right: 12px;
+}
+.global-image-lightbox-nav:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.88);
+  transform: translateY(-50%) scale(1.06);
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.36);
+}
+.global-image-lightbox-nav:active:not(:disabled) {
+  transform: translateY(-50%) scale(0.98);
+}
+.global-image-lightbox-thumbs {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px 4px;
+  max-width: min(90vw, 920px);
+}
+.global-image-lightbox-thumb {
+  position: relative;
+  flex: 0 0 auto;
+  width: 44px;
+  height: 56px;
+  min-height: 0;
+  padding: 0;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 2px solid transparent;
+  background: #e2e8f0;
+  opacity: 0.68;
+  cursor: pointer;
+  transition: opacity 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+}
+.global-image-lightbox-thumb:hover {
+  opacity: 0.92;
+}
+.global-image-lightbox-thumb.is-active {
+  border-color: #2563eb;
+  opacity: 1;
+  transform: translateY(-1px);
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.25);
+}
+.global-image-lightbox-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.global-image-lightbox-thumb span {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.72);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.35;
 }
 
 .topic-cover.is-zoomable {

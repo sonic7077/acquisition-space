@@ -20,8 +20,10 @@ import {
   describeViral,
   draftTimestamp,
   formatDuration,
+  getMaterialImageCount,
   isManualMaterial,
   manualAuthorDisplay,
+  openMaterialImageLightbox,
   platformBadgeClass,
   resolveDraftMaterialId,
   resolveMaterialCoverSrc,
@@ -912,17 +914,21 @@ export default function PendingMaterials(
       >
         <td>
           <div className="topic-material">
+            {(() => {
+              const imgCount = getMaterialImageCount(r);
+              const zoomSubtitle = `${platName} · ${a?.title || r.author || ''}`;
+              return (
             <div
               className="topic-cover is-zoomable"
               role="button"
               tabIndex={0}
-              title="点击放大查看作品封面"
+              title={imgCount > 1 ? `点击预览多图（共 ${imgCount} 张，支持左右切换）` : '点击放大查看作品封面'}
               aria-label={`放大查看 ${r.title || '作品'} 封面`}
-              onClick={() => coverSrc && setZoomCover({ src: coverSrc, alt: r.title || '作品封面', subtitle: `${platName} · ${a?.title || r.author || ''}` })}
+              onClick={() => coverSrc && openMaterialImageLightbox(r, zoomSubtitle, setZoomCover)}
               onKeyDown={(e) => {
                 if ((e.key === 'Enter' || e.key === ' ') && coverSrc) {
                   e.preventDefault();
-                  setZoomCover({ src: coverSrc, alt: r.title || '作品封面', subtitle: `${platName} · ${a?.title || r.author || ''}` });
+                  openMaterialImageLightbox(r, zoomSubtitle, setZoomCover);
                 }
               }}
             >
@@ -942,7 +948,10 @@ export default function PendingMaterials(
               ) : (
                 <span>素材</span>
               )}
+              {imgCount > 1 && <span className="topic-cover-multi-badge">{imgCount}图</span>}
             </div>
+              );
+            })()}
             <div>
               <strong className="table-title">{r.title}</strong>
               <small>

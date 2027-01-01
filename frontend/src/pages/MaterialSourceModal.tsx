@@ -195,6 +195,23 @@ export default function MaterialSourceModal({
   const hasOcrText = Boolean(data.ocr_text && data.ocr_text.trim());
   const ocrPages = Array.isArray(data.ocr_pages) ? data.ocr_pages : [];
   const hasOcrResult = hasOcrText || data.ocr_status === 'empty' || ocrPages.length > 0;
+  const openGalleryAt = (idx: number) => {
+    if (!data.images.length) return;
+    const safeIdx = Math.max(0, Math.min(data.images.length - 1, idx));
+    const subtitle = [data.platform || '小红书', data.author].filter(Boolean).join(' · ');
+    setZoom({
+      src: data.images[safeIdx],
+      alt: data.title,
+      subtitle,
+      images: data.images.map((imgSrc, i) => ({
+        src: imgSrc,
+        alt: `${data.title}（${i === 0 ? '图 1 封面' : `图 ${i + 1}`} / 共 ${data.images.length} 张）`,
+        subtitle,
+      })),
+      initialIndex: safeIdx,
+      galleryKey: `source-modal:${data.id}:${safeIdx}:${data.images.length}`,
+    });
+  };
 
   return (
     <>
@@ -246,8 +263,8 @@ export default function MaterialSourceModal({
                       display: 'block',
                       minHeight: 0,
                     }}
-                    title="点击放大查看原图"
-                    onClick={() => setZoom({ src, alt: `${data.title}（图 ${idx + 1}/${data.images.length}）` })}
+                    title={data.images.length > 1 ? '点击放大查看原图（支持左右切换）' : '点击放大查看原图'}
+                    onClick={() => openGalleryAt(idx)}
                   >
                     <img
                       src={src}
@@ -446,9 +463,7 @@ export default function MaterialSourceModal({
                             <button
                               type="button"
                               style={{ padding: '2px 8px', fontSize: 11.5 }}
-                              onClick={() =>
-                                setZoom({ src: thumbSrc, alt: `${data.title}（图 ${pg.index}/${data.images.length}）` })
-                              }
+                              onClick={() => openGalleryAt(pg.index - 1)}
                             >
                               查看原图
                             </button>

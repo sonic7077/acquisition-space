@@ -1,4 +1,6 @@
-import type { Row } from '../api';
+import type { Dispatch, SetStateAction } from 'react';
+import { api, type Row } from '../api';
+import type { LightboxImage, LightboxSlide } from '../components/ImageLightbox';
 
 export const PLATFORMS = [['douyin', '抖音'], ['xiaohongshu', '小红书'], ['wechat_channels', '视频号']] as const;
 
@@ -83,6 +85,91 @@ export function resolveMaterialCoverSrc(r: Row): string {
     return r.id ? proxyUrl : raw;
   }
   return raw;
+}
+
+export function getMaterialImageCount(r?: Row | null): number {
+  if (!r) return 0;
+  if (Array.isArray(r.images) && r.images.length > 0) return r.images.length;
+  return r.cover ? 1 : 0;
+}
+
+export function buildMaterialLightbox(r: Row, subtitle?: string, initialIndex = 0): LightboxImage | null {
+  const title = String(r.title || '作品封面');
+  const matId = String(r.id || '');
+  const proxyBase = matId ? `/api/materials/${encodeURIComponent(matId)}/cover` : '';
+  const rawImages = Array.isArray(r.images) ? r.images.filter((u: any) => typeof u === 'string' && u.trim()) : [];
+  if (rawImages.length > 1 && proxyBase) {
+    const slides: LightboxSlide[] = rawImages.map((_: string, idx: number) => ({
+      src: `${proxyBase}?idx=${idx}`,
+      alt: `${title}（${idx === 0 ? '图 1 封面' : `图 ${idx + 1}`} / 共 ${rawImages.length} 张）`,
+      subtitle,
+    }));
+    const safeIdx = Math.max(0, Math.min(slides.length - 1, initialIndex));
+    return {
+      src: slides[safeIdx].src,
+      alt: title,
+      subtitle,
+      images: slides,
+      initialIndex: safeIdx,
+      galleryKey: `mat:${matId}`,
+    };
+  }
+  const coverSrc = resolveMaterialCoverSrc(r);
+  if (!coverSrc) return null;
+  return {
+    src: coverSrc,
+    fallbackSrc: proxyBase || undefined,
+    alt: title,
+    subtitle,
+    images: [{ src: coverSrc, fallbackSrc: proxyBase || undefined, alt: title, subtitle }],
+    initialIndex: 0,
+    galleryKey: matId ? `mat:${matId}` : coverSrc,
+  };
+}
+
+/**
+ * Open a material cover/gallery in ImageLightbox immediately, and for image notes that currently
+ * have <=1 stored image, lazily hydrate the full multi-image list via `/materials/{id}/source-preview`
+ * so left/right arrows appear automatically as soon as carousel images arrive.
+ */
+export function openMaterialImageLightbox(
+  r: Row,
+  subtitle: string | undefined,
+  setLightbox: Dispatch<SetStateAction<LightboxImage | null>>,
+): void {
+  const initial = buildMaterialLightbox(r, subtitle, 0);
+  if (!initial) return;
+  const matId = String(r.id || '');
+  const shouldHydrate = Boolean(matId && isImageNoteMaterial(r) && (!initial.images || initial.images.length <= 1));
+  setLightbox(shouldHydrate ? { ...initial, loadingMore: true } : initial);
+  if (!shouldHydrate) return;
+
+  const targetKey = initial.galleryKey;
+  const title = String(r.title || '作品封面');
+  void api<{ images?: string[] }>(`/materials/${encodeURIComponent(matId)}/source-preview`, { cache: 'no-store' })
+    .then((res) => {
+      const fetched = Array.isArray(res?.images) ? res.images.filter((u) => typeof u === 'string' && u.trim()) : [];
+      setLightbox((prev) => {
+        if (!prev || prev.galleryKey !== targetKey) return prev;
+        if (fetched.length > 1) {
+          const slides: LightboxSlide[] = fetched.map((src, idx) => ({
+            src,
+            alt: `${title}（${idx === 0 ? '图 1 封面' : `图 ${idx + 1}`} / 共 ${fetched.length} 张）`,
+            subtitle,
+          }));
+          return {
+            ...prev,
+            src: slides[0].src,
+            images: slides,
+            loadingMore: false,
+          };
+        }
+        return { ...prev, loadingMore: false };
+      });
+    })
+    .catch(() => {
+      setLightbox((prev) => (prev && prev.galleryKey === targetKey ? { ...prev, loadingMore: false } : prev));
+    });
 }
 
 /**

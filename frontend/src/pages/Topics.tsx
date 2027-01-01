@@ -24,8 +24,10 @@ import {
   describePublishedAge,
   describeViral,
   formatDuration,
+  getMaterialImageCount,
   isManualMaterial,
   manualAuthorDisplay,
+  openMaterialImageLightbox,
   platformBadgeClass,
   resolveMaterialCoverSrc,
   scrollMaterialRowIntoView,
@@ -1323,18 +1325,20 @@ export default function Topics(
         const rowClass = [isRowBusy ? 'is-row-busy' : '', isHighlighted ? 'is-jump-highlight' : ''].filter(Boolean).join(' ') || undefined;
         const coverSrc = resolveMaterialCoverSrc(r);
         const proxyCoverSrc = `/api/materials/${encodeURIComponent(String(r.id))}/cover`;
+        const imgCount = getMaterialImageCount(r);
+        const zoomSubtitle = `${platName} · ${a?.title || r.author || ''}`;
         return <tr key={r.id} data-material-section="active" data-material-id={r.id} className={rowClass}>
           <td><div className="topic-material"><div
             className="topic-cover is-zoomable"
             role="button"
             tabIndex={0}
-            title="点击放大查看作品封面"
+            title={imgCount > 1 ? `点击预览多图（共 ${imgCount} 张，支持左右切换）` : '点击放大查看作品封面'}
             aria-label={`放大查看 ${r.title || '作品'} 封面`}
-            onClick={() => coverSrc && setZoomCover({ src: coverSrc, alt: r.title || '作品封面', subtitle: `${platName} · ${a?.title || r.author || ''}` })}
+            onClick={() => coverSrc && openMaterialImageLightbox(r, zoomSubtitle, setZoomCover)}
             onKeyDown={(e) => {
               if ((e.key === 'Enter' || e.key === ' ') && coverSrc) {
                 e.preventDefault();
-                setZoomCover({ src: coverSrc, alt: r.title || '作品封面', subtitle: `${platName} · ${a?.title || r.author || ''}` });
+                openMaterialImageLightbox(r, zoomSubtitle, setZoomCover);
               }
             }}
           >{coverSrc ? <img src={coverSrc} loading="lazy" referrerPolicy="no-referrer" alt="作品封面" onError={(e) => {
@@ -1342,7 +1346,7 @@ export default function Topics(
               e.currentTarget.dataset.proxied = '1';
               e.currentTarget.src = proxyCoverSrc;
             }
-          }} /> : <span>素材</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className={platformBadgeClass(platName)}>{platName}</span> {isManual ? (
+          }} /> : <span>素材</span>}{imgCount > 1 && <span className="topic-cover-multi-badge">{imgCount}图</span>}</div><div><strong className="table-title">{r.title}</strong><small><span className={platformBadgeClass(platName)}>{platName}</span> {isManual ? (
             <span>{manualAuthorDisplay(r, c.me.name || c.me.username)}</span>
           ) : (
             <>
@@ -1574,25 +1578,29 @@ export default function Topics(
                     >
                       <td>
                         <div className="topic-material">
-                          <div className="topic-cover">
+                          <div className="topic-cover is-zoomable">
                             {(() => {
                               const exCover = resolveMaterialCoverSrc(r);
                               const exProxy = `/api/materials/${encodeURIComponent(String(r.id))}/cover`;
+                              const exCount = getMaterialImageCount(r);
                               return exCover ? (
-                                <img
-                                  src={exCover}
-                                  loading="lazy"
-                                  referrerPolicy="no-referrer"
-                                  alt="作品封面"
-                                  style={{ cursor: 'zoom-in' }}
-                                  onClick={() => setZoomCover({ src: exCover, alt: r.title || '作品封面', subtitle: sourcePlatform(r) })}
-                                  onError={(e) => {
-                                    if (!e.currentTarget.dataset.proxied && r.id) {
-                                      e.currentTarget.dataset.proxied = '1';
-                                      e.currentTarget.src = exProxy;
-                                    }
-                                  }}
-                                />
+                                <>
+                                  <img
+                                    src={exCover}
+                                    loading="lazy"
+                                    referrerPolicy="no-referrer"
+                                    alt="作品封面"
+                                    style={{ cursor: 'zoom-in' }}
+                                    onClick={() => openMaterialImageLightbox(r, sourcePlatform(r), setZoomCover)}
+                                    onError={(e) => {
+                                      if (!e.currentTarget.dataset.proxied && r.id) {
+                                        e.currentTarget.dataset.proxied = '1';
+                                        e.currentTarget.src = exProxy;
+                                      }
+                                    }}
+                                  />
+                                  {exCount > 1 && <span className="topic-cover-multi-badge">{exCount}图</span>}
+                                </>
                               ) : <span>素材</span>;
                             })()}
                           </div>
