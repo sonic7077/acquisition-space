@@ -14,9 +14,23 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 try:
-    from .flat_runtime import check_component, check_motion_track, normalize_layer
+    from .flat_runtime import (
+        AnchorResolutionError,
+        _fit_track_to_remaining,
+        check_component,
+        check_motion_track,
+        normalize_layer,
+        resolve_spoken_anchors,
+    )
 except ImportError:
-    from flat_runtime import check_component, check_motion_track, normalize_layer  # type: ignore
+    from flat_runtime import (  # type: ignore
+        AnchorResolutionError,
+        _fit_track_to_remaining,
+        check_component,
+        check_motion_track,
+        normalize_layer,
+        resolve_spoken_anchors,
+    )
 
 
 PIXEL_PALETTES: dict[str, dict[str, tuple[int, int, int]]] = {
@@ -57,36 +71,19 @@ def validate_and_sync_beat_objects(
     *,
     min_items: int = 2,
     max_items: int = 3,
+    allow_reorder: bool = False,
+    fallback_pacing: bool = False,
 ) -> list[dict[str, Any]]:
-    """Validate bespoke copy-drawn objects and bind each object's `at` offset to its verbatim spoken anchor."""
+    """Validate bespoke copy-drawn objects and bind each object's `at` offset to its spoken anchor."""
     if not isinstance(raw_objects, list) or not min_items <= len(raw_objects) <= max_items:
         raise ValueError(f"object_scene 需要 {min_items} 至 {max_items} 个有原文依据的绘制物件")
 
     b_start = float(beat_start)
     b_end = max(b_start + 0.4, float(beat_end))
+    beat_dur = b_end - b_start
 
-    # Build character-level spoken timeline strictly inside [b_start, b_end)
-    chars: list[str] = []
-    times: list[float] = []
-    for row in beat_captions or []:
-        if isinstance(row, dict):
-            ra, rb, rtxt = float(row.get("start", 0.0)), float(row.get("end", 0.0)), str(row.get("text") or "")
-        elif isinstance(row, (list, tuple)) and len(row) >= 3:
-            ra, rb, rtxt = float(row[0]), float(row[1]), str(row[2] or "")
-        else:
-            continue
-        clean = re.sub(r"\s+", "", rtxt)
-        if not clean:
-            continue
-        for idx_c, ch in enumerate(clean):
-            t_ch = round(ra + (rb - ra) * idx_c / len(clean), 3)
-            if b_start - 0.02 <= t_ch < b_end:
-                chars.append(ch)
-                times.append(max(b_start, t_ch))
-    speech = "".join(chars)
-
-    validated: list[dict[str, Any]] = []
-    cursor = 0
+    # Pass 1: validate structure, vector layers, tracks, and links before anchor resolution
+    prepared: list[dict[str, Any]] = []
     for idx, raw_item in enumerate(raw_objects, 1):
         if not isinstance(raw_item, dict):
             raise ValueError(f"第{idx}物件格式无效")
@@ -100,7 +97,6 @@ def validate_and_sync_beat_objects(
         item["label"] = label
         item["anchor"] = anchor
         item["motion"] = motion
-        # Deep-copy layers so check_component normalizes in place cleanly
         if isinstance(item.get("layers"), list):
             item["layers"] = [list(ly) if isinstance(ly, (list, tuple)) else ly for ly in item["layers"]]
         if isinstance(item.get("parts"), list):
@@ -118,52 +114,84 @@ def validate_and_sync_beat_objects(
             target = item["link_to"]
             if type(target) is not int or not 1 <= target <= len(raw_objects) or target == idx:
                 raise ValueError(f"第{idx}物件连线必须指向本镜另一物件（1..{len(raw_objects)}）")
+        prepared.append(item)
 
-        clean_anchor = re.sub(r"\s+", "", anchor)
-        pos = speech.find(clean_anchor, cursor)
-        if not clean_anchor or pos < 0:
-            raise ValueError(
-                f"第{idx}物件锚点「{anchor}」未按顺序出现在 {b_start:g}–{b_end:g} 秒口播原话中，请按顺序逐字摘取"
-            )
-        cursor = pos + len(clean_anchor)
-        at_rel = round(max(0.0, times[pos] - b_start), 3)
-        remaining_ms = max(0, round((b_end - (b_start + at_rel)) * 1000))
+    # Pass 2: align anchors against beat captions (handles boundary-split captions, punctuation & compact stems)
+    try:
+        resolved, order = resolve_spoken_anchors(
+            [it["anchor"] for it in prepared],
+            beat_captions,
+            b_start,
+            b_end,
+            allow_reorder=allow_reorder,
+            fallback_pacing=fallback_pacing,
+        )
+    except AnchorResolutionError as exc:
+        preview_hint = f"（该时段实际口播：「{exc.speech_preview}」）" if exc.speech_preview else ""
+        raise ValueError(
+            f"第{exc.index}物件锚点「{exc.anchor}」未按顺序出现在 {b_start:g}–{b_end:g} 秒口播原话中，"
+            f"请按顺序逐字摘取{preview_hint}"
+        ) from None
+
+    old_to_new = {old_i + 1: new_i + 1 for new_i, old_i in enumerate(order)}
+    ordered_items = [prepared[old_i] for old_i in order]
+    if order != list(range(len(prepared))):
+        for it in ordered_items:
+            if "link_to" in it and isinstance(it["link_to"], int) and it["link_to"] in old_to_new:
+                it["link_to"] = old_to_new[it["link_to"]]
+
+    validated: list[dict[str, Any]] = []
+    prev_at = 0.0
+    for idx, (item, info) in enumerate(zip(ordered_items, resolved), 1):
+        at_rel = float(info["at"])
+        remaining_ms = max(0, round((beat_dur - at_rel) * 1000))
+
+        if fallback_pacing:
+            req_tracks = ([item["track"]] if "track" in item else []) + [
+                p["track"] for p in (item.get("parts") or []) if isinstance(p, dict) and p.get("track")
+            ]
+            min_need = max((100 * (len(tr) - 1) for tr in req_tracks if len(tr) >= 2), default=0)
+            if min_need and remaining_ms < min_need:
+                min_at = prev_at + (0.05 if idx > 1 else 0.0)
+                target_at = max(min_at, round(beat_dur - (min_need + 60) / 1000.0, 3))
+                if target_at < at_rel:
+                    at_rel = round(max(0.0, target_at), 3)
+                    remaining_ms = max(0, round((beat_dur - at_rel) * 1000))
 
         if "track" in item:
-            tr = item["track"]
-            if tr[-1][0] > remaining_ms:
-                if remaining_ms < 100 * (len(tr) - 1):
-                    raise ValueError(f"第{idx}物件动作超出本镜剩余时间（仅剩 {remaining_ms}ms），请提前锚点或精简关键帧")
-                fitted = []
-                for n_k, (ms, dx, dy, ang) in enumerate(tr):
-                    earliest = fitted[-1][0] + 100 if fitted else 0
-                    latest = remaining_ms - 100 * (len(tr) - 1 - n_k)
-                    fitted.append([max(earliest, min(latest, round(ms * remaining_ms / tr[-1][0]))), dx, dy, ang])
-                item["track"] = check_motion_track(fitted)
+            fitted_tr = _fit_track_to_remaining(
+                item["track"],
+                remaining_ms,
+                allow_compact=fallback_pacing,
+                too_short_error=f"第{idx}物件动作超出本镜剩余时间（仅剩 {remaining_ms}ms），请提前锚点或精简关键帧",
+            )
+            if fitted_tr:
+                item["track"] = fitted_tr
+            else:
+                item.pop("track", None)
 
         if item.get("parts"):
             fitted_parts: list[dict[str, Any]] = []
             for p_no, part in enumerate(item["parts"], 1):
-                tr = part["track"]
-                if tr[-1][0] > remaining_ms:
-                    if remaining_ms < 100 * (len(tr) - 1):
-                        raise ValueError(
-                            f"第{idx}物件第{p_no}部件动作仅剩 {remaining_ms}ms，需提前锚点或减少关键帧"
-                        )
-                    fitted = []
-                    for n_k, (ms, dx, dy, ang) in enumerate(tr):
-                        earliest = fitted[-1][0] + 100 if fitted else 0
-                        latest = remaining_ms - 100 * (len(tr) - 1 - n_k)
-                        fitted.append([max(earliest, min(latest, round(ms * remaining_ms / tr[-1][0]))), dx, dy, ang])
-                    part = {**part, "track": check_motion_track(fitted)}
-                fitted_parts.append(part)
-            item["parts"] = fitted_parts
+                fitted_tr = _fit_track_to_remaining(
+                    part["track"],
+                    remaining_ms,
+                    allow_compact=fallback_pacing,
+                    too_short_error=f"第{idx}物件第{p_no}部件动作仅剩 {remaining_ms}ms，需提前锚点或减少关键帧",
+                )
+                if fitted_tr:
+                    fitted_parts.append({**part, "track": fitted_tr})
+            if fitted_parts:
+                item["parts"] = fitted_parts
+            else:
+                item.pop("parts", None)
 
+        prev_at = at_rel
         out_entry: dict[str, Any] = {
-            "label": label,
-            "anchor": anchor,
-            "at": at_rel,
-            "motion": motion,
+            "label": item["label"],
+            "anchor": item["anchor"],
+            "at": round(at_rel, 3),
+            "motion": item["motion"],
             "layers": item["layers"],
         }
         if item.get("parts"):

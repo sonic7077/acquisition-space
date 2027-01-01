@@ -343,3 +343,94 @@ def test_lanshu_story_preserves_object_scene_beats_for_performed_beats_js():
     assert story['lines'][0]['visual']['layout'] == 'object_scene'
     assert len(story['lines'][0]['visual']['objects']) == 3
     assert story['lines'][0]['visual']['objects'][0]['label'] == '绿萝盆栽'
+
+
+def test_boundary_split_punctuation_contraction_and_reorder_anchor_sync():
+    # 1) Exact regression: overlapping caption [50.8, 54.6] contains '检查费' before beat_start=52.4
+    boundary_caps = [
+        {'start': 50.8, 'end': 54.6, 'text': '看门诊、检查费、化验费这些日常花销，'},
+        {'start': 54.6, 'end': 57.13, 'text': '普通家庭自己都能扛得住。'},
+    ]
+    obj1 = {**_POTHOS_POT_OBJ, 'label': '检查开销', 'anchor': '检查费'}
+    obj2 = {**_WATERING_CAN_OBJ, 'label': '家庭兜底', 'anchor': '扛得住', 'link_to': 1}
+    synced = validate_and_sync_beat_objects([obj1, obj2], boundary_caps, 52.4, 57.13)
+    assert len(synced) == 2
+    assert synced[0]['at'] == 0.0
+    assert 0.0 < synced[1]['at'] < (57.13 - 52.4)
+
+    # 2) Punctuation & natural Chinese contraction ('检查的费用' -> anchor '检查费')
+    contracted_caps = [
+        {'start': 0.0, 'end': 3.5, 'text': '住院前做检查、化验的费用，'},
+        {'start': 3.5, 'end': 7.0, 'text': '超过免赔额的部分才按比例报。'},
+    ]
+    c_obj1 = {**_POTHOS_POT_OBJ, 'label': '检查费用', 'anchor': '检查费'}
+    c_obj2 = {**_SUNLIGHT_OBJ, 'label': '免赔门槛', 'anchor': '免赔额'}
+    c_synced = validate_and_sync_beat_objects([c_obj1, c_obj2], contracted_caps, 0.0, 7.0)
+    assert 0.0 <= c_synced[0]['at'] < c_synced[1]['at'] < 7.0
+
+    # 3) allow_reorder=True sorts reversed anchors by spoken timestamp & remaps link_to cleanly
+    reordered = validate_and_sync_beat_objects(
+        [
+            {**_WATERING_CAN_OBJ, 'label': '过量浇水', 'anchor': '浇水太勤', 'link_to': 2},
+            {**_POTHOS_POT_OBJ, 'label': '绿萝盆栽', 'anchor': '绿萝黄叶'},
+        ],
+        [{'start': 0.0, 'end': 6.0, 'text': '先看绿萝黄叶，再排查浇水太勤。'}],
+        0.0,
+        6.0,
+        allow_reorder=True,
+    )
+    assert [it['label'] for it in reordered] == ['绿萝盆栽', '过量浇水']
+    assert reordered[0]['at'] < reordered[1]['at']
+    assert reordered[1]['link_to'] == 1
+
+
+def test_direct_storyboard_retry_includes_speech_and_gracefully_paces_paraphrased_anchor(monkeypatch):
+    app = SimpleNamespace(state=SimpleNamespace())
+    monkeypatch.setattr('backend.app.video_director.llm_director_ready', lambda _app: True)
+    captions = [
+        [0.0, 5.0, '少儿医疗险怎么选，咱们分五档慢慢看。'],
+        [5.0, 11.0, '日常发烧拍片和抽血化验这类花销，普通家庭自己就能扛。'],
+    ]
+    body = ''.join(c[2] for c in captions)
+    # Anchor '检查费' is a conceptual paraphrase of '拍片和抽血化验' (zero 2-char overlap)
+    paraphrase_plan = {
+        'brief': {'question': '少儿医疗险分几档', 'point': '先保大病再补小额', 'thread': '分档对比医疗开销'},
+        'chapters': [{'title': '分档看保障', 'start': 0.0}],
+        'beats': [
+            {
+                'start': 0.0, 'end': 5.0, 'layout': 'hero', 'headline': '少儿医疗分五档',
+                'subline': '按花销大小配齐', 'keywords': ['少儿医疗险', '五档'], 'cue': '五档',
+                'text': captions[0][2], 'stage_skin': 'hongguo_night', 'action': 'wave', 'actor_mood': 'wave',
+            },
+            {
+                'start': 5.0, 'end': 11.0, 'layout': 'object_scene', 'headline': '小额花销自己扛',
+                'subline': '重点留给大病', 'keywords': ['抽血化验', '普通家庭'], 'cue': '抽血化验',
+                'text': captions[1][2], 'stage_skin': 'desk', 'action': 'present_object', 'actor_mood': 'point',
+                'objects': [
+                    {**_POTHOS_POT_OBJ, 'label': '检查费单', 'anchor': '检查费'},
+                    {**_SUNLIGHT_OBJ, 'label': '家庭兜底', 'anchor': '普通家庭'},
+                ],
+            },
+        ],
+    }
+    prompts_seen: list[str] = []
+
+    def fake_llm(_app, *, system_prompt, **_kwargs):
+        prompts_seen.append(system_prompt)
+        return json.dumps(paraphrase_plan, ensure_ascii=False)
+
+    monkeypatch.setattr('backend.app.video_director._call_director_llm', fake_llm)
+    result = direct_storyboard(
+        app, title='少儿医疗险怎么选', body=body, captions=captions,
+        scheme='pixel', variant='arcade', audio_duration=11.0,
+    )
+    # Attempt 0 rejected and gave retry prompt the ACTUAL spoken text of the beat;
+    # Attempt 1 gracefully paced the remaining paraphrased anchor instead of crashing the whole video!
+    assert len(prompts_seen) == 2
+    assert '该时段实际口播' in prompts_seen[1]
+    assert '拍片和抽血化验' in prompts_seen[1]
+    obj_beat = result['beats'][1]
+    assert obj_beat['layout'] == 'object_scene'
+    assert len(obj_beat['objects']) == 2
+    assert 0.0 <= obj_beat['objects'][0]['at'] < obj_beat['objects'][1]['at'] < 6.0
+

@@ -996,46 +996,365 @@ def _check_scene(stage, props):
             raise ValueError("动态关系图需要有效的模式、短标签和原文锚点")
 
 
-def _sync_process(props, captions, start, end):
-    # Anchor by original characters. For a single long subtitle, interpolate inside its own interval.
-    chars, times = [], []
-    for a, b, line in captions:
-        line = re.sub(r"\s+", "", line)
-        for i, ch in enumerate(line):
-            t = round(a + (b - a) * i / len(line), 3)
-            if start <= t < end:
-                chars.append(ch)
-                times.append(t)
-    speech = "".join(chars)
-    items, cursor = [], 0
-    for item in props["items"]:
-        anchor = re.sub(r"\s+", "", str(item["anchor"]))
-        pos = speech.find(anchor, cursor)
-        if not anchor or pos < 0:
-            raise ValueError(f"动态关系图的锚点与当前字幕或口播顺序不符：{start:g}至{end:g}秒，第{len(items)+1}项。请从该时段上一个锚点之后逐字摘取，不跨幕。")
-        cursor = pos + len(anchor)
+_ANCHOR_NOISE_RE = re.compile(r"[\s，。、；：！？,.!?;:\"'“”‘’（）()【】\[\]—\-·…《》<>]+")
+
+
+class AnchorResolutionError(ValueError):
+    """Raised when an object/process anchor cannot be aligned in spoken order."""
+
+    def __init__(self, message: str, *, index: int, anchor: str, speech_preview: str = "") -> None:
+        super().__init__(message)
+        self.index = index
+        self.anchor = anchor
+        self.speech_preview = speech_preview
+
+
+def _find_anchor_pass(needle: str, hay: str, lo: int, hi: int, mode: str) -> tuple[int, int] | None:
+    if not needle or lo >= hi:
+        return None
+    if mode == "exact":
+        pos = hay.find(needle, lo, hi)
+        return (pos, pos + len(needle)) if pos >= 0 else None
+    if mode == "subseq":
+        if len(needle) < 2:
+            return None
+        max_span = len(needle) + 6
+        scan = lo
+        first_ch = needle[0]
+        while scan < hi:
+            p0 = hay.find(first_ch, scan, hi)
+            if p0 < 0:
+                return None
+            limit = min(hi, p0 + max_span)
+            cur = p0 + 1
+            ok = True
+            for ch in needle[1:]:
+                nxt = hay.find(ch, cur, limit)
+                if nxt < 0:
+                    ok = False
+                    break
+                cur = nxt + 1
+            if ok:
+                return (p0, cur)
+            scan = p0 + 1
+        return None
+    if mode == "stem":
+        if len(needle) < 3:
+            return None
+        min_len = max(2, math.ceil(len(needle) * 0.5))
+        for sub_len in range(len(needle) - 1, min_len - 1, -1):
+            for s in range(len(needle) - sub_len + 1):
+                sub = needle[s : s + sub_len]
+                pos = hay.find(sub, lo, hi)
+                if pos >= 0:
+                    return (pos, pos + sub_len)
+        return None
+    return None
+
+
+def _match_anchor_in_window(
+    needle: str,
+    window_str: str,
+    cursor: int,
+    strict_begin: int,
+    strict_end: int,
+) -> tuple[int, int, bool] | None:
+    """Return (pos_start, pos_end, in_strict) prioritizing strict in-beat exact match before boundary/stem matches."""
+    n_win = len(window_str)
+    s_lo = max(cursor, strict_begin)
+    for mode in ("exact", "subseq", "stem"):
+        hit = _find_anchor_pass(needle, window_str, s_lo, strict_end, mode)
+        if hit is not None:
+            return hit[0], hit[1], True
+        hit_win = _find_anchor_pass(needle, window_str, cursor, n_win, mode)
+        if hit_win is not None:
+            return hit_win[0], hit_win[1], False
+    return None
+
+
+def resolve_spoken_anchors(
+    anchors: list[str],
+    captions: list,
+    start: float,
+    end: float,
+    *,
+    allow_reorder: bool = False,
+    fallback_pacing: bool = False,
+) -> tuple[list[dict], list[int]]:
+    """Align anchor strings to spoken timestamps within [start, end), handling boundary-split captions & punctuation."""
+    b_start = float(start)
+    b_end = max(b_start + 0.4, float(end))
+    beat_dur = b_end - b_start
+
+    window_chars: list[str] = []
+    raw_times: list[float] = []
+    raw_texts: list[str] = []
+    for row in captions or []:
+        if isinstance(row, dict):
+            ra, rb, rtxt = float(row.get("start", 0.0)), float(row.get("end", 0.0)), str(row.get("text") or "")
+        elif isinstance(row, (list, tuple)) and len(row) >= 3:
+            ra, rb, rtxt = float(row[0]), float(row[1]), str(row[2] or "")
+        else:
+            continue
+        if rb <= b_start - 0.5 or ra >= b_end + 0.5:
+            continue
+        stripped = rtxt.strip()
+        if stripped:
+            raw_texts.append(stripped)
+        raw_clean = re.sub(r"\s+", "", rtxt)
+        if not raw_clean:
+            continue
+        n_raw = len(raw_clean)
+        for idx_c, ch in enumerate(raw_clean):
+            if _ANCHOR_NOISE_RE.fullmatch(ch):
+                continue
+            t_ch = round(ra + (rb - ra) * idx_c / n_raw, 3)
+            window_chars.append(ch)
+            raw_times.append(t_ch)
+
+    window_str = "".join(window_chars)
+    speech_preview = " ".join(raw_texts).strip()
+    if len(speech_preview) > 72:
+        speech_preview = speech_preview[:72] + "…"
+
+    strict_indices = [i for i, t in enumerate(raw_times) if b_start - 0.02 <= t < b_end]
+    if strict_indices:
+        strict_begin = strict_indices[0]
+        strict_end = strict_indices[-1] + 1
+    else:
+        strict_begin = 0
+        strict_end = len(window_chars)
+
+    clean_anchors = [_ANCHOR_NOISE_RE.sub("", str(a or "")) for a in anchors]
+
+    def _run_sequential(order: list[int]) -> tuple[list[dict] | None, tuple[int, str] | None]:
+        cursor = 0
+        prev_t = b_start
+        max_clamped_t = max(b_start, round(b_end - 0.12, 3))
+        out: list[dict] = []
+        for slot_pos, orig_i in enumerate(order, 1):
+            needle = clean_anchors[orig_i]
+            hit = _match_anchor_in_window(needle, window_str, cursor, strict_begin, strict_end) if needle else None
+            if hit is None:
+                return None, (slot_pos, str(anchors[orig_i] or ""))
+            p0, p1, in_strict = hit
+            cursor = p1
+            t_raw = raw_times[p0]
+            if in_strict:
+                t_val = max(b_start, t_raw)
+            else:
+                # Clamped boundary-overlapping caption: preserve forward progression without exceeding beat end
+                t_val = max(b_start, min(max_clamped_t, t_raw))
+                if slot_pos > 1 and t_val <= prev_t:
+                    t_val = min(max_clamped_t, round(prev_t + min(0.25, beat_dur * 0.12), 3))
+            prev_t = max(prev_t, t_val)
+            out.append({
+                "at": round(max(0.0, min(beat_dur - 0.05, t_val - b_start)), 3),
+                "anchor": str(anchors[orig_i] or ""),
+                "matched": True,
+            })
+        return out, None
+
+    base_order = list(range(len(anchors)))
+    seq_res, seq_err = _run_sequential(base_order)
+    if seq_res is not None:
+        return seq_res, base_order
+
+    if allow_reorder and len(anchors) >= 2:
+        ind_hits: list[tuple[int, int]] = []
+        all_found = True
+        for orig_i, needle in enumerate(clean_anchors):
+            hit = _match_anchor_in_window(needle, window_str, 0, strict_begin, strict_end) if needle else None
+            if hit is None:
+                all_found = False
+                break
+            ind_hits.append((hit[0], orig_i))
+        if all_found:
+            reordered = [orig_i for _, orig_i in sorted(ind_hits)]
+            re_res, _ = _run_sequential(reordered)
+            if re_res is not None:
+                return re_res, reordered
+
+    if fallback_pacing and anchors:
+        # Final-retry graceful pacing: match every anchor that can be anchored in order,
+        # and place any conceptual-paraphrase anchor cleanly onto a monotonic beat slot.
+        n_items = len(anchors)
+        working_order = base_order
+        if allow_reorder and n_items >= 2:
+            ranked: list[tuple[int, int, int]] = []
+            for orig_i, needle in enumerate(clean_anchors):
+                hit = _match_anchor_in_window(needle, window_str, 0, strict_begin, strict_end) if needle else None
+                ranked.append((0 if hit is not None else 1, hit[0] if hit is not None else orig_i, orig_i))
+            if any(r[0] == 0 for r in ranked):
+                # Only reorder items that matched; keep unmatched slots in relative position
+                matched_pairs = sorted((r[1], r[2]) for r in ranked if r[0] == 0)
+                if len(matched_pairs) == n_items:
+                    working_order = [orig_i for _, orig_i in matched_pairs]
+
+        cursor = 0
+        matched_ats: list[float | None] = []
+        max_clamped_t = max(b_start, round(b_end - 0.12, 3))
+        for orig_i in working_order:
+            needle = clean_anchors[orig_i]
+            hit = _match_anchor_in_window(needle, window_str, cursor, strict_begin, strict_end) if needle else None
+            if hit is not None:
+                p0, p1, in_strict = hit
+                cursor = p1
+                t_val = max(b_start, raw_times[p0]) if in_strict else max(b_start, min(max_clamped_t, raw_times[p0]))
+                matched_ats.append(round(max(0.0, min(beat_dur - 0.12, t_val - b_start)), 3))
+            else:
+                matched_ats.append(None)
+
+        usable_end = max(0.2, round(beat_dur - min(0.45, beat_dur * 0.14), 3))
+        filled_ats: list[float] = []
+        for idx_i, at_val in enumerate(matched_ats):
+            if at_val is not None:
+                if filled_ats and at_val <= filled_ats[-1]:
+                    at_val = min(round(beat_dur - 0.08, 3), round(filled_ats[-1] + 0.15, 3))
+                filled_ats.append(at_val)
+                continue
+            prev_at = filled_ats[-1] if filled_ats else 0.0
+            nxt_known = next((v for v in matched_ats[idx_i + 1 :] if v is not None), None)
+            span_end = nxt_known if nxt_known is not None else usable_end
+            run_len = 1
+            for look in matched_ats[idx_i + 1 :]:
+                if look is None:
+                    run_len += 1
+                else:
+                    break
+            step = max(0.15, (max(prev_at + 0.15, span_end) - prev_at) / (run_len + (1 if nxt_known is not None else 0)))
+            cand = prev_at if (idx_i == 0 and prev_at == 0.0) else round(prev_at + step, 3)
+            filled_ats.append(round(max(0.0, min(beat_dur - 0.12, cand)), 3))
+
+        out_fb = [
+            {"at": filled_ats[k], "anchor": str(anchors[orig_i] or ""), "matched": matched_ats[k] is not None}
+            for k, orig_i in enumerate(working_order)
+        ]
+        return out_fb, working_order
+
+    bad_idx, bad_anchor = seq_err or (1, str(anchors[0] if anchors else ""))
+    raise AnchorResolutionError(
+        f"锚点「{bad_anchor}」未按顺序出现在 {b_start:g}–{b_end:g} 秒口播原话中",
+        index=bad_idx,
+        anchor=bad_anchor,
+        speech_preview=speech_preview,
+    )
+
+
+def _fit_track_to_remaining(
+    track: list,
+    remaining_ms: int,
+    *,
+    allow_compact: bool = False,
+    too_short_error: str,
+) -> list:
+    """Scale or compact a valid motion track into remaining_ms without dropping poses unless allow_compact=True."""
+    if track[-1][0] <= remaining_ms:
+        return track
+    min_needed = 100 * (len(track) - 1)
+    if remaining_ms < min_needed:
+        if not allow_compact:
+            raise ValueError(too_short_error)
+        if remaining_ms < 100:
+            return []
+        end_ms = max(100, min(4000, int(remaining_ms)))
+        return check_motion_track([list(track[0]), [end_ms, track[-1][1], track[-1][2], track[-1][3]]])
+    fitted = []
+    for n, (ms, x, y, angle) in enumerate(track):
+        earliest = fitted[-1][0] + 100 if fitted else 0
+        latest = remaining_ms - 100 * (len(track) - 1 - n)
+        fitted.append([max(earliest, min(latest, round(ms * remaining_ms / track[-1][0]))), x, y, angle])
+    return check_motion_track(fitted)
+
+
+def _sync_process(
+    props,
+    captions,
+    start,
+    end,
+    *,
+    allow_reorder: bool = False,
+    fallback_pacing: bool = False,
+):
+    raw_items = list(props["items"])
+    try:
+        resolved, order = resolve_spoken_anchors(
+            [str(it.get("anchor") or "") for it in raw_items],
+            captions,
+            start,
+            end,
+            allow_reorder=allow_reorder,
+            fallback_pacing=fallback_pacing,
+        )
+    except AnchorResolutionError as exc:
+        preview_hint = f"（该时段实际口播：「{exc.speech_preview}」）" if exc.speech_preview else ""
+        raise ValueError(
+            f"动态关系图的锚点与当前字幕或口播顺序不符：{start:g}至{end:g}秒，第{exc.index}项「{exc.anchor}」。"
+            f"请从该时段上一个锚点之后逐字摘取，不跨幕。{preview_hint}"
+        ) from None
+
+    old_to_new = {old_i + 1: new_i + 1 for new_i, old_i in enumerate(order)}
+    ordered_items = [dict(raw_items[old_i]) for old_i in order]
+    if order != list(range(len(raw_items))):
+        for it in ordered_items:
+            if "link_to" in it and isinstance(it["link_to"], int) and it["link_to"] in old_to_new:
+                it["link_to"] = old_to_new[it["link_to"]]
+
+    b_start = float(start)
+    b_end = max(b_start + 0.4, float(end))
+    beat_dur = b_end - b_start
+    items: list[dict] = []
+    prev_at = 0.0
+    for idx_1, (item, info) in enumerate(zip(ordered_items, resolved), 1):
+        at_rel = float(info["at"])
+        remaining = max(0, round((beat_dur - at_rel) * 1000))
+
+        # On final-retry graceful pacing, nudge at_rel slightly earlier if needed to fit minimum keyframe window
+        if fallback_pacing:
+            req_tracks = ([item["track"]] if "track" in item else []) + [
+                p["track"] for p in (item.get("parts") or []) if isinstance(p, dict) and p.get("track")
+            ]
+            min_need = max((100 * (len(tr) - 1) for tr in req_tracks if len(tr) >= 2), default=0)
+            if min_need and remaining < min_need:
+                min_at = prev_at + (0.05 if idx_1 > 1 else 0.0)
+                target_at = max(min_at, round(beat_dur - (min_need + 60) / 1000.0, 3))
+                if target_at < at_rel:
+                    at_rel = round(max(0.0, target_at), 3)
+                    remaining = max(0, round((beat_dur - at_rel) * 1000))
+
         if "track" in item:
             check_motion_track(item["track"])
-            if item["track"][-1][0] > round((end - times[pos]) * 1000):
-                raise ValueError("局部动作超出本幕剩余时间，请缩短动作")
+            if item["track"][-1][0] > remaining:
+                if not fallback_pacing:
+                    raise ValueError("局部动作超出本幕剩余时间，请缩短动作")
+                fitted_tr = _fit_track_to_remaining(
+                    item["track"],
+                    remaining,
+                    allow_compact=True,
+                    too_short_error="局部动作超出本幕剩余时间，请缩短动作",
+                )
+                if fitted_tr:
+                    item = {**item, "track": fitted_tr}
+                else:
+                    item = {k: v for k, v in item.items() if k != "track"}
         if item.get("parts"):
-            remaining = round((end - start - round(times[pos] - start, 3))*1000)
             parts = []
             for number, part in enumerate(item["parts"], 1):
                 track = part["track"]
-                if track[-1][0] > remaining:
-                    if remaining < 100*(len(track)-1):
-                        raise ValueError(f"{start:g}秒幕第{len(items)+1}物件第{number}部件仅剩{remaining}毫秒，需提前锚点或减少关键帧")
-                    # Preserve all poses and their order, reserving 100 ms per interval.
-                    fitted = []
-                    for n, (ms,x,y,angle) in enumerate(track):
-                        earliest = fitted[-1][0]+100 if fitted else 0
-                        latest = remaining-100*(len(track)-1-n)
-                        fitted.append([max(earliest, min(latest, round(ms*remaining/track[-1][0]))),x,y,angle])
-                    part = {**part, "track": check_motion_track(fitted)}
-                parts.append(part)
-            item = {**item, "parts":parts}
-        items.append({**item, "at": round(times[pos] - start, 3)})
+                fitted_tr = _fit_track_to_remaining(
+                    track,
+                    remaining,
+                    allow_compact=fallback_pacing,
+                    too_short_error=f"{start:g}秒幕第{idx_1}物件第{number}部件仅剩{remaining}毫秒，需提前锚点或减少关键帧",
+                )
+                if fitted_tr:
+                    parts.append({**part, "track": fitted_tr})
+            if parts:
+                item = {**item, "parts": parts}
+            else:
+                item = {k: v for k, v in item.items() if k != "parts"}
+        prev_at = at_rel
+        items.append({**item, "at": round(at_rel, 3)})
     return {**props, "items": items}
 
 
@@ -1067,6 +1386,8 @@ def sanitize_flat_plan(
     duration: float,
     owner_persona: dict | None = None,
     strict: bool = False,
+    allow_reorder: bool = False,
+    fallback_pacing: bool = False,
 ) -> dict:
     """Compile AI acts once. A production renderer must consume the exact directed plan."""
     dur = max(2.0, float(duration))
@@ -1137,7 +1458,14 @@ def sanitize_flat_plan(
             if strict:
                 props = act["props"]
                 if stage in ("process_map", "object_scene"):
-                    props = _sync_process(props, act_caps, t_from, t_to)
+                    props = _sync_process(
+                        props,
+                        act_caps,
+                        t_from,
+                        t_to,
+                        allow_reorder=allow_reorder,
+                        fallback_pacing=fallback_pacing,
+                    )
             else:
                 fb_props = _stage_props_from_text(stage, title, act_text, i, act_caps=content_caps, desk_step_no=desk_step_no)
                 props = _repair_stage_props(stage, act.get("props") if isinstance(act.get("props"), dict) else {}, fb_props)

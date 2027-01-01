@@ -1105,7 +1105,16 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   }, [active]);
 
   const formVisible = Boolean(accessReady && config?.enabled && (!previewReady || editing) && !active && !job?.recoverable);
-  const showFailedJobError = Boolean(job?.status === "failed" && job.id !== dismissedFailedJobId);
+  const failedJobMatchesSelection = Boolean(
+    job?.status === "failed"
+    && (!job.scheme || job.scheme === scheme.id)
+    && (!job.variant || job.variant === variant.id)
+  );
+  const showFailedJobError = Boolean(
+    job?.status === "failed"
+    && job.id !== dismissedFailedJobId
+    && failedJobMatchesSelection
+  );
   const activeErrorText = error || (showFailedJobError ? (job?.error || "生成失败，可以重新提交。") : "");
   const clearVoiceRelatedErrors = () => {
     setError("");
@@ -1224,6 +1233,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
               })),
             ]}
             onChange={(val) => {
+              setError("");
               if (val === "animation") {
                 if (ANIMATION_SCHEME_IDS.has(scheme.id)) return;
                 const next =
@@ -1271,6 +1281,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                     })),
                   )}
                   onChange={(raw) => {
+                    setError("");
                     const sep = raw.indexOf(":");
                     if (sep < 0) return;
                     const nextSchemeId = raw.slice(0, sep);
@@ -1306,6 +1317,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                   disabled: item.available === false,
                 }))}
                 onChange={(nextVariant) => {
+                  setError("");
                   setVariantId(nextVariant);
                   if (scheme.id === "framevideo" && nextVariant === "agent") setDigitalPerson("public");
                 }}

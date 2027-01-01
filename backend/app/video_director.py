@@ -11,6 +11,7 @@ Bridges the gap between the official agent-authored skills and the web app:
 from __future__ import annotations
 
 import base64
+import inspect
 import io
 import json
 import logging
@@ -726,29 +727,52 @@ def _repair_layers(app, parsed):
     from scripts.flat_runtime import normalize_layer
     problems, targets = [], []
     acts = parsed.get("acts")
-    if not isinstance(acts, list):
-        return False
-    for a, act in enumerate(acts, 1):
-        if not isinstance(act, dict) or act.get("stage") != "object_scene":
-            continue
-        props = act.get("props")
-        items = props.get("items") if isinstance(props, dict) else None
-        if not isinstance(items, list) or not 2 <= len(items) <= 4:
-            continue
-        for b, item in enumerate(items, 1):
-            layers = item.get("layers") if isinstance(item, dict) else None
-            if not isinstance(layers, list) or not 2 <= len(layers) <= 12:
+    beats = parsed.get("beats")
+    if isinstance(acts, list):
+        for a, act in enumerate(acts, 1):
+            if not isinstance(act, dict) or act.get("stage") != "object_scene":
                 continue
-            for c, layer in enumerate(layers):
-                try:
-                    layers[c] = normalize_layer(layer)
-                except ValueError as exc:
-                    loc = f"第{a}幕第{b}物件第{c+1}层"
-                    if len(targets) >= 12:
-                        raise ValueError(f"实物图形错误超过12层，{loc}：{exc}")
-                    problems.append(dict(id=loc, reason=str(exc), label=str(item.get("label"))[:10],
-                                         layer=json.dumps(layer, ensure_ascii=False)[:1100]))
-                    targets.append((layers,c))
+            props = act.get("props")
+            items = props.get("items") if isinstance(props, dict) else None
+            if not isinstance(items, list) or not 2 <= len(items) <= 4:
+                continue
+            for b, item in enumerate(items, 1):
+                layers = item.get("layers") if isinstance(item, dict) else None
+                if not isinstance(layers, list) or not 2 <= len(layers) <= 12:
+                    continue
+                for c, layer in enumerate(layers):
+                    try:
+                        layers[c] = normalize_layer(layer)
+                    except ValueError as exc:
+                        loc = f"第{a}幕第{b}物件第{c+1}层"
+                        if len(targets) >= 12:
+                            raise ValueError(f"实物图形错误超过12层，{loc}：{exc}")
+                        problems.append(dict(id=loc, reason=str(exc), label=str(item.get("label"))[:10],
+                                             layer=json.dumps(layer, ensure_ascii=False)[:1100]))
+                        targets.append((layers, c))
+    elif isinstance(beats, list):
+        for a, beat in enumerate(beats, 1):
+            if not isinstance(beat, dict) or str(beat.get("layout") or "").strip().lower() != "object_scene":
+                continue
+            items = beat.get("objects")
+            if not isinstance(items, list) or not 2 <= len(items) <= 3:
+                continue
+            for b, item in enumerate(items, 1):
+                layers = item.get("layers") if isinstance(item, dict) else None
+                if not isinstance(layers, list) or not 2 <= len(layers) <= 12:
+                    continue
+                for c, layer in enumerate(layers):
+                    try:
+                        layers[c] = normalize_layer(layer)
+                    except ValueError as exc:
+                        loc = f"第{a}镜第{b}物件第{c+1}层"
+                        if len(targets) >= 12:
+                            raise ValueError(f"实物图形错误超过12层，{loc}：{exc}")
+                        problems.append(dict(id=loc, reason=str(exc), label=str(item.get("label"))[:10],
+                                             layer=json.dumps(layer, ensure_ascii=False)[:1100]))
+                        targets.append((layers, c))
+    else:
+        return False
     if not targets:
         return False
     LOG.warning("Vector repair: %s", [(p["id"],p["reason"]) for p in problems])
@@ -771,6 +795,13 @@ def _request_validated_plan(app, *, validate, system_prompt, repair_layers=False
     """Only malformed model content gets a correction. Transport retries belong to the HTTP client."""
     instruction = system_prompt
     brief_repaired = False
+    try:
+        sig_params = list(inspect.signature(validate).parameters.values())
+        pass_attempt = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig_params) or sum(
+            1 for p in sig_params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ) >= 2
+    except (TypeError, ValueError):
+        pass_attempt = False
     for attempt in range(2):
         try:
             raw = _call_director_llm(app, system_prompt=instruction, **request)
@@ -812,11 +843,11 @@ def _request_validated_plan(app, *, validate, system_prompt, repair_layers=False
                 attempt = 1
                 if not _repair_layers(app, parsed):
                     attempt = 0
-            return validate(parsed)
+            return validate(parsed, attempt) if pass_attempt else validate(parsed)
         except ValueError as exc:
             if attempt:
                 raise ValueError(f'分镜纠正后仍不合格：{exc}') from None
-            instruction = system_prompt + f'\n上一次分镜未通过校验：{str(exc)[:160]}。请按原稿和字幕纠正，重新输出完整 JSON。'
+            instruction = system_prompt + f'\n上一次分镜未通过校验：{str(exc)[:320]}。请按原稿和字幕纠正，重新输出完整 JSON。'
 
 
 def _check_spoken_metric(metric, speech, display_key):
@@ -1063,7 +1094,7 @@ def direct_storyboard(
 
     req_max_tokens = max(4200, min(14000, target_beats * 240)) if is_pixel else max(3600, min(16000, target_beats * 310))
     req_timeout = (150 if quality == 'refined' else 130) if total_dur_sec > 75.0 else (110 if quality == 'refined' else 90)
-    def compile_plan(parsed):
+    def compile_plan(parsed, attempt=0):
         brief = _content_brief(parsed, total_dur_sec)
         validate_directed_timing(parsed.get('beats'), total_dur_sec, max_span=8.5 if is_pixel else 16.0)
 
@@ -1109,7 +1140,14 @@ def direct_storyboard(
                 _check_spoken_metric(b.get('metric'), speech, 'display')
             elif b_ly == 'object_scene':
                 b['objects'] = validate_and_sync_beat_objects(
-                    b.get('objects'), matching, b['start'], b['end'], min_items=2, max_items=3,
+                    b.get('objects'),
+                    matching,
+                    b['start'],
+                    b['end'],
+                    min_items=2,
+                    max_items=3,
+                    allow_reorder=True,
+                    fallback_pacing=bool(attempt >= 1),
                 )
 
         if (
@@ -1144,7 +1182,7 @@ def direct_storyboard(
         return enriched
 
     return _request_validated_plan(
-        app, validate=compile_plan, system_prompt=_CONTENT_DIRECTION + _BRIEF_SCHEMA + sys_prompt,
+        app, validate=compile_plan, repair_layers=True, system_prompt=_CONTENT_DIRECTION + _BRIEF_SCHEMA + sys_prompt,
         repair_brief={'title': title, 'body': body} if total_dur_sec >= 16 else None,
         user_payload=json.dumps(user_data, ensure_ascii=False),
         max_tokens=req_max_tokens, temperature=0.35 if quality == 'refined' else 0.25,
@@ -1730,7 +1768,7 @@ def direct_flat_storyboard(
         },
         ensure_ascii=False,
     )
-    def compile_plan(parsed):
+    def compile_plan(parsed, attempt=0):
         from scripts.flat_runtime import require_flat_plan
         brief = _content_brief(parsed, dur)
         from copy import deepcopy
@@ -1771,7 +1809,8 @@ def direct_flat_storyboard(
                     item['track'] = library[key]
                     reused += 1
         plan = sanitize_flat_plan(parsed, title=title, body=body, captions=captions, duration=dur,
-                                  owner_persona=owner_persona, strict=True)
+                                  owner_persona=owner_persona, strict=True,
+                                  allow_reorder=True, fallback_pacing=bool(attempt >= 1))
         validate_flat_creation(plan, body)
         plan['brief'] = brief
         plan['direction_rules'] = rules
