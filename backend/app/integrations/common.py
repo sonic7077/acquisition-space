@@ -111,6 +111,8 @@ def classify_tikhub_path(path: str) -> str:
     low = (path or '').lower()
     if 'comment' in low:
         return '作品评论采集'
+    if 'suggest' in low:
+        return '平台搜索联想词'
     if 'search' in low:
         return '关键词搜索采集'
     if 'profile' in low or 'user' in low or 'author' in low:

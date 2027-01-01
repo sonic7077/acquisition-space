@@ -174,23 +174,39 @@ _AUDIENCE_GROUPS: tuple[tuple[str, ...], ...] = (_AUDIENCE_ELDERLY, _AUDIENCE_CH
 
 _INSURANCE_MEDICAL: tuple[str, ...] = (
     '百万医疗险', '百万医疗', '长期医疗险', '长期医疗', '商业医疗险', '高端医疗险', '中端医疗险', '小额医疗险',
-    '医疗险', '中端医疗', '高端医疗', '小额医疗', '门诊险', '好医保', '蓝医保', '金医保', '防癌医疗',
+    '医疗险', '中端医疗', '高端医疗', '小额医疗', '门诊险', '防癌医疗',
+    '尊享e生', '众民保', '好医保', '蓝医保', '金医保', '长相安', '星相守', 'e生保', '医享无忧',
 )
 _INSURANCE_CRITICAL: tuple[str, ...] = (
     '少儿重疾险', '成人重疾险', '重疾险', '少儿重疾', '重疾', '重大疾病险', '重大疾病', '大病险',
+    '超级玛丽', '达尔文', '守卫者', '小青龙', '大黄蜂', '青云卫', '慧馨安', '完美人生',
 )
 _INSURANCE_ACCIDENT: tuple[str, ...] = (
     '少儿意外险', '儿童意外险', '成人意外险', '老人意外险', '综合意外险', '意外伤害险', '意外险', '意外保障', '意外医疗',
+    '大护甲', '小蜜蜂', '青龙卫', '小神童', '孝心安',
 )
 _INSURANCE_CANCER: tuple[str, ...] = ('防癌医疗险', '防癌医疗', '防癌险')
 _INSURANCE_SAVINGS: tuple[str, ...] = (
     '增额终身寿险', '增额终身寿', '增额寿', '养老年金险', '养老年金',
     '年金险', '储蓄险', '教育金', '分红险', '养老险',
+    '星海赢家', '快享福', '福满佳', '一生中意', '鑫玺越',
 )
-_INSURANCE_LIFE: tuple[str, ...] = ('定期寿险', '终身寿险', '寿险')
+_INSURANCE_LIFE: tuple[str, ...] = ('定期寿险', '终身寿险', '寿险', '大麦', '定海柱', '擎天柱')
 _INSURANCE_TAX: tuple[str, ...] = (
     '税优健康险', '税优医疗险', '税优护理险', '税优重疾险', '税优险', '税优商业健康险', '岁岁享',
 )
+
+# Known specific commercial insurance product lines (normalized lowercase for matching & product-mode detection).
+KNOWN_PRODUCT_TERMS: tuple[str, ...] = tuple(sorted({
+    '尊享e生', '众民保', '好医保', '蓝医保', '金医保', '长相安', '星相守', 'e生保', '医享无忧',
+    '平安e生保', '众安尊享e生', '太平洋蓝医保', '人保金医保', '支付宝好医保',
+    '超级玛丽', '达尔文', '守卫者', '小青龙', '大黄蜂', '青云卫', '慧馨安', '完美人生',
+    '大护甲', '小蜜蜂', '小神童', '孝心安', '定海柱', '大麦', '擎天柱',
+    '岁岁享', '星海赢家', '快享福', '福满佳', '一生中意', '鑫玺越',
+}, key=len, reverse=True))
+
+_PRODUCT_EDITION_TOKEN_RE = re.compile(r'^(?:20\d{2}版?|plus|pro|max|mini|\d+号|\d+版|版|升级版|旗舰版|经典版)$', re.I)
+_MIXED_PRODUCT_RE = re.compile(r'(?:[\u4e00-\u9fff]+[a-z][\u4e00-\u9fff]+|[\u4e00-\u9fff]{2,}(?:plus|pro|max|\d{1,2}号|20\d{2}版?))', re.I)
 _INSURANCE_SUBTYPE_GROUPS: tuple[tuple[str, ...], ...] = (
     _INSURANCE_MEDICAL,
     _INSURANCE_CRITICAL,
@@ -227,7 +243,7 @@ _BROAD_INSURANCE_TARGETS: tuple[str, ...] = (
     '商业保险', '商保', '保险', '医疗险', '百万医疗险', '百万医疗', '长期医疗', '长期医疗险',
     '重疾险', '重疾', '意外险', '寿险', '年金险', '养老险', '防癌险', '增额寿', '增额终身寿',
     '税优健康险', '税优医疗险', '税优护理险', '税优险', '个人养老金',
-    '惠民保', '长护险', '学平险', '失能险', '护理险', '好医保', '蓝医保', '金医保',
+    '惠民保', '长护险', '学平险', '失能险', '护理险', '尊享e生', '众民保', '好医保', '蓝医保', '金医保', '长相安', 'e生保',
     '投保', '保单', '理赔', '保障',
 )
 _BROAD_SYNONYMS: dict[str, tuple[str, ...]] = {
@@ -252,6 +268,12 @@ _DOMAIN_TERMS: tuple[str, ...] = tuple(sorted({
     '新生儿', '婴幼儿', '小宝宝', '小朋友', '中老年', '老年人', '刚出生', '幼儿园',
     '工薪族', '上班族', '打工人', '职场人', '普通人', '年轻人', '成年人', '免赔额', '等待期', '高血压', '糖尿病',
     '税优险', '岁岁享', '门诊险',
+    '尊享e生', '众民保', '长相安', '星相守', 'e生保', '医享无忧',
+    '超级玛丽', '达尔文', '守卫者', '小青龙', '大黄蜂', '青云卫', '慧馨安', '完美人生',
+    '大护甲', '小蜜蜂', '小神童', '孝心安', '定海柱', '大麦', '擎天柱',
+    '星海赢家', '快享福', '福满佳', '一生中意', '鑫玺越',
+    '中高端', '家庭版', '既往症', '外购药', '续保规则', '续保', '费率', '拒赔',
+    '众安', '平安', '太平洋', '人保', '国寿', '泰康', '复星联合',
     '医疗险', '重疾险', '意外险', '防癌险', '年金险', '养老险', '增额寿', '储蓄险', '分红险',
     '教育金', '惠民保', '长护险', '学平险', '失能险', '护理险', '好医保', '蓝医保', '金医保',
     '健康险', '大病险', '养老金', '退休金', '交强险', '车损险', '三者险', '医保卡', '社保卡',
@@ -300,6 +322,7 @@ PLATFORMS = {'douyin': '抖音', 'xiaohongshu': '小红书', 'wechat_channels': 
 DEFAULT_PUBLISH_TIMES = {'douyin': '180', 'xiaohongshu': '0', 'wechat_channels': '180'}
 NATIVE_PUBLISH_TIMES = {'0', '1', '7', '180'}
 XHS_SEARCH = '/api/v1/xiaohongshu/app_v2/search_notes'
+XHS_SEARCH_SUGGEST = '/api/v1/xiaohongshu/web_v3/fetch_search_suggest'
 XHS_COMMENTS = '/api/v1/xiaohongshu/app_v2/get_note_comments'
 WX_SEARCH = '/api/v1/wechat_search/v2/fetch_search_videos'
 WX_DETAIL = '/api/v1/wechat_channels/v2/fetch_video_detail'
@@ -567,18 +590,56 @@ def _split_cjk_run_with_dict(run):
     return out
 
 
+def is_specific_product_keyword(keyword: str) -> bool:
+    """Return True when the query targets a concrete commercial product/model (e.g. 尊享e生, 蓝医保2026, 超级玛丽18号)."""
+    compact = _normalize_match_text(keyword)
+    if not compact:
+        return False
+    if any(prod in compact for prod in KNOWN_PRODUCT_TERMS):
+        return True
+    if _MIXED_PRODUCT_RE.search(compact):
+        return True
+    return False
+
+
 def _split_cjk_chunk(chunk):
     if not chunk:
         return []
-    segments = re.findall(r'\d+岁|[a-z0-9]+|[\u4e00-\u9fff]+', chunk)
-    if not segments:
-        return [chunk]
+    # Keep known mixed-script product tokens (e.g. 尊享e生, e生保) intact instead of fragmenting around ASCII letters.
+    low = chunk.lower()
+    mixed_terms = tuple(t for t in _DOMAIN_TERMS if any('a' <= ch <= 'z' for ch in t))
     out = []
-    for seg in segments:
-        if re.fullmatch(r'[\u4e00-\u9fff]+', seg):
-            out.extend(_split_cjk_run_with_dict(seg))
+    pos = 0
+    buf_start = 0
+    n = len(low)
+
+    def flush_plain(sub: str):
+        if not sub:
+            return
+        segments = re.findall(r'\d+岁|[a-z0-9]+|[\u4e00-\u9fff]+', sub)
+        if not segments:
+            out.append(sub)
+            return
+        for seg in segments:
+            if re.fullmatch(r'[\u4e00-\u9fff]+', seg):
+                out.extend(_split_cjk_run_with_dict(seg))
+            else:
+                out.append(seg)
+
+    while pos < n:
+        hit = None
+        for term in mixed_terms:
+            if low.startswith(term, pos):
+                hit = term
+                break
+        if hit:
+            flush_plain(low[buf_start:pos])
+            out.append(hit)
+            pos += len(hit)
+            buf_start = pos
         else:
-            out.append(seg)
+            pos += 1
+    flush_plain(low[buf_start:])
     return out
 
 
@@ -695,6 +756,14 @@ def keyword_matches_text(keyword, candidate_text):
     if subtype_parts and not audience_parts and non_soft_parts and len(non_soft_parts) < len(parts):
         return all(_part_in_text(p, compact_text) for p in non_soft_parts)
 
+    # Specific product name + trailing year/edition suffix (e.g. 尊享e生2026 / 蓝医保2026版):
+    # matching the exact product name satisfies relevance while exact edition hits still rank higher via _keyword_hit_ratio.
+    product_parts = [p for p in parts if p in KNOWN_PRODUCT_TERMS]
+    if product_parts:
+        non_edition_parts = [p for p in parts if not _PRODUCT_EDITION_TOKEN_RE.fullmatch(p)]
+        if non_edition_parts and len(non_edition_parts) < len(parts):
+            return all(_part_in_text(p, compact_text) for p in non_edition_parts)
+
     if len(parts) == 2:
         return all(_part_in_text(p, compact_text) for p in parts)
     # 3+ substantive parts:
@@ -734,29 +803,29 @@ def keyword_is_partial_drift(keyword, candidate_text):
     return 0 < len(hits) < len(parts)
 
 
-def _raw_engagement(platform, raw):
-    """Return (has_known_stats, score, likes, comments, collects) for ranking and filtering."""
+def _raw_engagement_fields(platform, raw) -> tuple[bool, int, int | None, int | None, int | None]:
+    """Return (has_known_stats, score, likes_opt, comments_opt, collects_opt), preserving None when a field is omitted."""
     if not isinstance(raw, dict):
-        return False, 0, 0, 0, 0
+        return False, 0, None, None, None
     if platform == 'douyin':
         if raw.get('_v3_item'):
             likes = num(raw.get('likes'))
             if likes is None:
-                return False, 0, 0, 0, 0
-            return True, likes, likes, 0, 0
+                return False, 0, None, None, None
+            return True, likes, likes, None, None
         stats = raw.get('statistics') or {}
         if not isinstance(stats, dict) or not stats:
-            return False, 0, 0, 0, 0
+            return False, 0, None, None, None
         likes = num(stats.get('digg_count'))
         cmts = num(stats.get('comment_count'))
         collects = num(stats.get('collect_count'))
     elif platform == 'xiaohongshu':
         note = raw.get('note_card') or raw.get('note') or raw
         if not isinstance(note, dict):
-            return False, 0, 0, 0, 0
+            return False, 0, None, None, None
         stats = note.get('interact_info') or note
         if not isinstance(stats, dict):
-            return False, 0, 0, 0, 0
+            return False, 0, None, None, None
         likes = num(stats.get('liked_count', stats.get('likes')))
         cmts = num(stats.get('comment_count', stats.get('comments_count')))
         collects = num(stats.get('collected_count'))
@@ -766,10 +835,17 @@ def _raw_engagement(platform, raw):
         collects = num(raw.get('fav_count') if raw.get('fav_count') is not None else raw.get('favCount'))
     known = any(v is not None for v in (likes, cmts, collects))
     if not known:
+        return False, 0, None, None, None
+    score = (likes or 0) + (cmts or 0) * 3 + (collects or 0)
+    return True, score, likes, cmts, collects
+
+
+def _raw_engagement(platform, raw):
+    """Return (has_known_stats, score, likes, comments, collects) for ranking and filtering."""
+    known, score, likes, cmts, collects = _raw_engagement_fields(platform, raw)
+    if not known:
         return False, 0, 0, 0, 0
-    l_val, c_val, col_val = likes or 0, cmts or 0, collects or 0
-    score = l_val + c_val * 3 + col_val
-    return True, score, l_val, c_val, col_val
+    return True, score, likes or 0, cmts or 0, collects or 0
 
 
 def raw_author_followers(platform, raw) -> int | None:
@@ -847,19 +923,19 @@ def raw_passes_prefilter(platform, raw, opts) -> bool:
     if bool((opts or {}).get('low_fan_only')) and is_v3_item and raw.get('isLowFansButHot'):
         return True
 
-    known, _score, likes, cmts, _collects = _raw_engagement(platform, raw)
+    known, _score, likes_opt, cmts_opt, _collects_opt = _raw_engagement_fields(platform, raw)
     if known:
-        if effective_min_likes > 0 and likes < effective_min_likes:
+        if effective_min_likes > 0 and likes_opt is not None and likes_opt < effective_min_likes:
             return False
-        # V3 items omit comment count on search card (only carry likes/fans/viral badges)
-        if effective_min_comments > 0 and not is_v3_item and cmts < effective_min_comments:
+        # Do NOT reject search cards (especially Xiaohongshu search_notes / Douyin V3) when comment_count is omitted (None).
+        if effective_min_comments > 0 and not is_v3_item and cmts_opt is not None and cmts_opt < effective_min_comments:
             return False
 
     fans = raw_author_followers(platform, raw)
     if effective_max_followers > 0 and fans is not None and fans > effective_max_followers:
         return False
 
-    if effective_min_ratio > 0 and known and fans is not None and fans > 0 and (likes / fans) < effective_min_ratio:
+    if effective_min_ratio > 0 and likes_opt is not None and fans is not None and fans > 0 and (likes_opt / fans) < effective_min_ratio:
         return False
 
     return True
@@ -913,26 +989,92 @@ def filter_relevant_items(platform, keyword, items):
     if len(matched) == 1:
         return [matched[0][0]]
     analyzed = [
-        (idx, raw, *_raw_engagement(platform, raw), ratio)
+        (idx, raw, *_raw_engagement_fields(platform, raw), ratio)
         for idx, (raw, ratio) in enumerate(matched)
     ]
     is_v3 = any(platform == 'douyin' and isinstance(row[1], dict) and row[1].get('_v3_item') for row in analyzed)
     if is_v3:
         analyzed.sort(key=lambda row: (1 if row[1].get('isLowFansButHot') else 0, row[3], row[7], -row[0]), reverse=True)
         return [row[1] for row in analyzed]
-    # Tier 1 (strictest): works with BOTH likes > 0 AND comments > 0 so 0-comment/0-like posts don't crowd the list.
-    both_positive = [row for row in analyzed if row[2] and row[4] > 0 and row[5] > 0]
-    if both_positive:
+    # Drop explicit zero-like or zero-comment rows when engaged candidates exist,
+    # WITHOUT discarding high-like notes whose search cards omit comment_count (cmts_opt is None, e.g. XHS).
+    engaged = [
+        row for row in analyzed
+        if row[2] and (row[4] or 0) > 0 and ((row[5] or 0) > 0 or row[5] is None)
+    ]
+    if engaged:
         unknown_stats = [row for row in analyzed if not row[2]]
-        analyzed = both_positive + unknown_stats
-        analyzed.sort(key=lambda row: (1 if row[2] else 0, row[3], row[7], -row[0]), reverse=True)
+        analyzed = engaged + unknown_stats
+        def _rank_key(row):
+            # row = (idx, raw, known, score, likes_opt, cmts_opt, collects_opt, ratio)
+            known, score, likes_opt, cmts_opt, _col_opt, ratio = row[2], row[3], row[4], row[5], row[6], row[7]
+            both_pos = 1 if (known and (likes_opt or 0) > 0 and (cmts_opt or 0) > 0) else 0
+            likes_missing_cmt = 1 if (known and (likes_opt or 0) > 0 and cmts_opt is None) else 0
+            tier = 3 if both_pos else (2 if likes_missing_cmt else (1 if known else 0))
+            return (tier, score, ratio, -row[0])
+        analyzed.sort(key=_rank_key, reverse=True)
     else:
-        any_positive = [row for row in analyzed if row[2] and row[3] > 0]
-        if any_positive:
+        positive = [row for row in analyzed if row[2] and row[3] > 0]
+        if positive:
             unknown_stats = [row for row in analyzed if not row[2]]
-            analyzed = any_positive + unknown_stats
+            analyzed = positive + unknown_stats
             analyzed.sort(key=lambda row: (1 if row[2] else 0, row[3], row[7], -row[0]), reverse=True)
     return [row[1] for row in analyzed]
+
+
+def parse_search_suggestions(platform: str, payload: Any, *, seed: str = '', limit: int = 12) -> list[str]:
+    """Extract clean autocomplete/related keyword strings from TikHub Douyin / Xiaohongshu suggest payloads."""
+    if not isinstance(payload, dict):
+        return []
+    candidates: list[str] = []
+
+    def add_str(val: Any):
+        s = text(val).strip()
+        s = re.sub(r'\s+', ' ', s)
+        if not s or len(s) < 2 or len(s) > 36:
+            return
+        candidates.append(s)
+
+    def walk(obj: Any, depth: int = 0):
+        if depth > 4 or obj is None:
+            return
+        if isinstance(obj, str):
+            add_str(obj)
+            return
+        if isinstance(obj, list):
+            for item in obj[:30]:
+                if isinstance(item, str):
+                    add_str(item)
+                elif isinstance(item, dict):
+                    for k in ('content', 'words_content', 'word', 'text', 'query', 'keyword', 'title', 'name', 'search_word'):
+                        if isinstance(item.get(k), str) and item.get(k).strip():
+                            add_str(item[k])
+                            break
+                    else:
+                        wr = item.get('word_record')
+                        if isinstance(wr, dict) and isinstance(wr.get('words_content'), str):
+                            add_str(wr['words_content'])
+            return
+        if isinstance(obj, dict):
+            for list_key in ('words', 'sug_list', 'sug_items', 'queries', 'suggestions', 'items', 'list', 'search_sug_list'):
+                if list_key in obj and isinstance(obj[list_key], list):
+                    walk(obj[list_key], depth + 1)
+            if 'data' in obj and isinstance(obj['data'], (dict, list)):
+                walk(obj['data'], depth + 1)
+
+    walk(payload)
+    seed_norm = _normalize_match_text(seed)
+    seen: set[str] = set()
+    out: list[str] = []
+    for cand in candidates:
+        norm = _normalize_match_text(cand)
+        if not norm or norm == seed_norm or norm in seen:
+            continue
+        seen.add(norm)
+        out.append(cand)
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _extract_douyin_awemes(data):

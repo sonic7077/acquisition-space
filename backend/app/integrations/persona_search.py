@@ -14,11 +14,17 @@ from typing import Any
 import httpx
 from sqlalchemy import select
 
-from ..db import Record, User, live_record
+from ..db import Record, User, live_record, now
 from ..demand_analysis import _latest_owner_manual_context, get_user_eval_rubric
 from ..security import can_record
-from . import platforms
-from .common import client as http_client, config as integration_config
+from . import platforms, tikhub
+from .common import (
+    append_tikhub_event,
+    client as http_client,
+    config as integration_config,
+    tikhub_budget_calls,
+    tikhub_budget_key,
+)
 
 _INDUSTRY_PACKS: tuple[dict[str, Any], ...] = (
     {
@@ -272,9 +278,206 @@ def resolve_user_persona(db, user: User) -> dict[str, Any]:
     }
 
 
-def _rule_calibrate_keywords(raw_keywords: str, persona: dict[str, Any]) -> dict[str, Any]:
+_MEDICAL_PRODUCT_HINTS = (
+    '尊享e生', '众民保', '蓝医保', '好医保', '金医保', '长相安', '星相守',
+    'e生保', '平安e生保', '微医保', '医保加', '医享无忧', '超越保', '心医保',
+    '百万医疗', '中高端医疗',
+)
+_MID_HIGH_MEDICAL_PRODUCTS = ('尊享e生', '众民保')
+_PRODUCT_EDITION_TAIL_RE = re.compile(r'(?:20\d{2}版?|plus|pro|max|版|升级版|\d+号)$', re.I)
+
+
+def _charge_suggest_call(app, user_id: str, path: str, seed_keyword: str) -> None:
+    try:
+        with app.state.Session() as ledger_db:
+            ledger_db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            key = tikhub_budget_key(user_id)
+            ledger = ledger_db.get(Record, key)
+            used = int(ledger.payload.get('calls', 0)) if ledger else 0
+            events = append_tikhub_event(
+                ledger.payload if ledger else None,
+                user_id=user_id,
+                feature='平台搜索联想词',
+                api_path=path,
+                target_label=seed_keyword,
+                delta=1,
+            )
+            if ledger:
+                ledger.payload = {'calls': used + 1, 'user_id': user_id, 'events': events}
+                ledger.updated_at = now()
+            else:
+                ledger_db.add(Record(
+                    id=key,
+                    kind='integration_budget',
+                    owner_id=user_id,
+                    payload={'calls': 1, 'user_id': user_id, 'events': events},
+                ))
+            ledger_db.commit()
+    except Exception:
+        pass
+
+
+def fetch_platform_search_suggestions(
+    app,
+    db,
+    user: User,
+    raw_keywords: str,
+    *,
+    platforms_list: list[str] | tuple[str, ...] | None = None,
+    hard_exclude_terms: list[str] | tuple[str, ...] = (),
+    limit: int = 12,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Query TikHub live Douyin / Xiaohongshu search-autocomplete endpoints.
+
+    Best-effort and fail-open: returns ([], []) when collection is disabled,
+    unconfigured, over daily budget, or upstream fails. Only bills quota on HTTP 200
+    business-success responses.
+    """
+    terms = [k.strip() for k in re.split(r'[,，、\n]+', raw_keywords or '') if k.strip()]
+    if not terms:
+        return [], []
+    seed = terms[0]
+    if len(seed) < 2:
+        return [], []
+
+    col_cfg = integration_config(app, 'collection')
+    if not col_cfg.get('enabled') or not col_cfg.get('api_key_encrypted'):
+        return [], []
+    daily_budget = int(col_cfg.get('daily_budget') or 100)
+    used = tikhub_budget_calls(db, user.id)
+    remaining = max(0, daily_budget - used)
+    if remaining <= 0:
+        return [], []
+
+    try:
+        api_key = app.state.secrets.decrypt(col_cfg['api_key_encrypted'])
+    except Exception:
+        return [], []
+    if not api_key:
+        return [], []
+
+    requested = [p for p in (platforms_list or ('douyin', 'xiaohongshu')) if p in ('douyin', 'xiaohongshu')]
+    target_platforms = list(dict.fromkeys(requested)) or ['douyin', 'xiaohongshu']
+    primary_base = tikhub.resolve_base(col_cfg)
+    alt_base = tikhub.fallback_base(primary_base)
+    headers = {'Authorization': 'Bearer ' + api_key}
+
+    def _request(http: httpx.Client, method: str, path: str, *, json_body=None, params=None):
+        bases = [primary_base] + ([alt_base] if alt_base else [])
+        for idx, base in enumerate(bases):
+            try:
+                if method == 'POST':
+                    return http.post(base + path, headers=headers, json=json_body)
+                return http.get(base + path, headers=headers, params=params)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if idx + 1 < len(bases):
+                    continue
+                return None
+            except httpx.HTTPError:
+                return None
+        return None
+
+    hard_ex_lower = [t.lower() for t in hard_exclude_terms if len(str(t or '').strip()) >= 2 and str(t).lower() not in seed.lower()]
+    merged_order: list[str] = []
+    merged_map: dict[str, dict[str, Any]] = {}
+    sources_used: list[str] = []
+
+    def _merge(plat_label: str, items: list[str]):
+        added_any = False
+        for term in items:
+            low = term.lower()
+            if any(ex in low for ex in hard_ex_lower):
+                continue
+            key = re.sub(r'\s+', '', low)
+            if not key:
+                continue
+            if key in merged_map:
+                if plat_label not in merged_map[key]['platforms']:
+                    merged_map[key]['platforms'].append(plat_label)
+            else:
+                merged_order.append(key)
+                merged_map[key] = {'term': term, 'platforms': [plat_label]}
+            added_any = True
+        if added_any and plat_label not in sources_used:
+            sources_used.append(plat_label)
+
+    with http_client(app, timeout=8) as http:
+        if 'douyin' in target_platforms and remaining > 0:
+            dy_hits: list[str] = []
+            for dy_path in (tikhub.SEARCH_SUGGEST_V2, tikhub.SEARCH_SUGGEST):
+                if remaining <= 0:
+                    break
+                resp = _request(http, 'POST', dy_path, json_body={'keyword': seed})
+                if resp is None or resp.status_code != 200:
+                    continue
+                try:
+                    body = resp.json()
+                except ValueError:
+                    continue
+                if not isinstance(body, dict) or body.get('code', 200) != 200:
+                    continue
+                _charge_suggest_call(app, user.id, dy_path, seed)
+                remaining -= 1
+                dy_hits = platforms.parse_search_suggestions('douyin', body, seed=seed, limit=limit)
+                if dy_hits:
+                    break
+            if dy_hits:
+                _merge('抖音', dy_hits)
+
+        if 'xiaohongshu' in target_platforms and remaining > 0:
+            resp = _request(http, 'GET', platforms.XHS_SEARCH_SUGGEST, params={'keyword': seed})
+            if resp is not None and resp.status_code == 200:
+                try:
+                    body = resp.json()
+                except ValueError:
+                    body = None
+                if isinstance(body, dict) and body.get('code', 200) == 200:
+                    _charge_suggest_call(app, user.id, platforms.XHS_SEARCH_SUGGEST, seed)
+                    remaining -= 1
+                    xhs_hits = platforms.parse_search_suggestions('xiaohongshu', body, seed=seed, limit=limit)
+                    if xhs_hits:
+                        _merge('小红书', xhs_hits)
+
+    # Prefer suggestions shared by both platforms, preserving original platform ranking within each tier.
+    ranked = sorted(
+        (merged_map[k] for k in merged_order),
+        key=lambda item: (-len(item['platforms']), merged_order.index(re.sub(r'\s+', '', item['term'].lower()))),
+    )
+    return ranked[:limit], sources_used
+
+
+def _expand_product_term_rules(term: str, industry_key: str) -> list[str]:
+    base = _PRODUCT_EDITION_TAIL_RE.sub('', term).strip()
+    if len(base) < 2:
+        base = term
+    low = base.lower()
+    if industry_key == 'insurance' or any(h.lower() in low for h in _MEDICAL_PRODUCT_HINTS) or any(
+        p.lower() in low for p in platforms.KNOWN_PRODUCT_TERMS
+    ):
+        if any(h.lower() in low for h in _MID_HIGH_MEDICAL_PRODUCTS):
+            cands = [term, f'{base}2026', f'{base}中高端', f'{base}续保避坑']
+        elif any(h.lower() in low for h in _MEDICAL_PRODUCT_HINTS):
+            cands = [term, f'{base}2026', f'{base}测评', f'{base}续保避坑']
+        else:
+            cands = [term, f'{base}测评', f'{base}避坑', f'{base}对比']
+    else:
+        cands = [term, f'{base}测评', f'{base}避坑', f'{base}优缺点']
+    return [c for c in dict.fromkeys(cands) if 2 <= len(c) <= 14][:4]
+
+
+def _rule_calibrate_keywords(
+    raw_keywords: str,
+    persona: dict[str, Any],
+    *,
+    platform_suggestions: list[dict[str, Any]] | None = None,
+    suggest_sources: list[str] | None = None,
+) -> dict[str, Any]:
     terms = list(dict.fromkeys(k.strip() for k in re.split(r'[,，、\n]+', raw_keywords or '') if k.strip()))
     pack = next((p for p in _INDUSTRY_PACKS if p['key'] == persona.get('industry_key')), None)
+    is_product_query = any(platforms.is_specific_product_keyword(t) for t in terms)
+    plat_sugs = list(platform_suggestions or [])
+    sources = list(suggest_sources or [])
+
     suggested: list[str] = []
     if pack and pack.get('rewrites'):
         for term in terms:
@@ -288,13 +491,50 @@ def _rule_calibrate_keywords(raw_keywords: str, persona: dict[str, Any]) -> dict
                 suggested.append(term)
     else:
         suggested = list(terms)
+
+    # When live platform autocomplete terms exist, enrich suggestions with the top high-recall platform terms
+    # while always keeping the user's exact product name up front.
+    if plat_sugs:
+        if is_product_query or suggested == terms:
+            enriched = list(terms)
+            for item in plat_sugs:
+                cand = str(item.get('term') or '').strip()
+                if 2 <= len(cand) <= 14 and cand not in enriched:
+                    enriched.append(cand)
+                if len(enriched) >= 4:
+                    break
+            suggested = enriched
+        else:
+            for item in plat_sugs:
+                cand = str(item.get('term') or '').strip()
+                if 2 <= len(cand) <= 12 and cand not in suggested:
+                    suggested.append(cand)
+                if len(suggested) >= 4:
+                    break
+    elif is_product_query and suggested == terms:
+        expanded: list[str] = []
+        for term in terms:
+            if platforms.is_specific_product_keyword(term):
+                expanded.extend(_expand_product_term_rules(term, str(persona.get('industry_key') or 'generic')))
+            else:
+                expanded.append(term)
+        suggested = expanded
+
     suggested = list(dict.fromkeys(suggested))[:4]
     excludes = list(persona.get('default_exclude_terms') or [])[:24]
-    rationale = (
-        f"已结合当前人设（{persona['source_label']}）校准为更贴近主营业务的搜索词，并预设 {len(excludes)} 个非目标排除词。"
-        if suggested != terms or excludes
-        else '当前关键词已较精准，可直接按人设筛选执行搜索。'
-    )
+    if plat_sugs and sources:
+        rationale = (
+            f"已结合{'/'.join(sources)}实时搜索下拉热词与当前人设（{persona['source_label']}）校准，"
+            f"并预设 {len(excludes)} 个非目标排除词。"
+        )
+    elif is_product_query and suggested != terms:
+        rationale = (
+            f"已识别为具体产品词，围绕版本/测评/避坑拓展高召回搜索词；建议开启「具体产品 · 深度找素材」模式。"
+        )
+    elif suggested != terms or excludes:
+        rationale = f"已结合当前人设（{persona['source_label']}）校准为更贴近主营业务的搜索词，并预设 {len(excludes)} 个非目标排除词。"
+    else:
+        rationale = '当前关键词已较精准，可直接按人设筛选执行搜索。'
     return {
         'mode': 'rule',
         'persona': {k: v for k, v in persona.items() if k != 'owner_manual_excerpt'},
@@ -302,6 +542,9 @@ def _rule_calibrate_keywords(raw_keywords: str, persona: dict[str, Any]) -> dict
         'suggested_keywords': suggested,
         'exclude_terms': excludes,
         'rationale': rationale,
+        'is_product_query': is_product_query,
+        'platform_suggestions': plat_sugs,
+        'suggest_sources': sources,
     }
 
 
@@ -310,10 +553,29 @@ def calibrate_keywords_with_persona(
     db,
     user: User,
     raw_keywords: str,
+    *,
+    include_platform_suggest: bool = False,
+    platforms_list: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Use LLM (with deterministic rule fallback) to refine search terms + exclude terms for the user's persona."""
+    """Use live platform autocomplete + LLM (with deterministic rule fallback) to refine search terms."""
     persona = resolve_user_persona(db, user)
-    fallback = _rule_calibrate_keywords(raw_keywords, persona)
+    platform_suggestions: list[dict[str, Any]] = []
+    suggest_sources: list[str] = []
+    if include_platform_suggest:
+        platform_suggestions, suggest_sources = fetch_platform_search_suggestions(
+            app,
+            db,
+            user,
+            raw_keywords,
+            platforms_list=platforms_list,
+            hard_exclude_terms=persona.get('hard_exclude_terms') or (),
+        )
+    fallback = _rule_calibrate_keywords(
+        raw_keywords,
+        persona,
+        platform_suggestions=platform_suggestions,
+        suggest_sources=suggest_sources,
+    )
 
     model_cfg = integration_config(app, 'model')
     if not (
@@ -330,19 +592,25 @@ def calibrate_keywords_with_persona(
         '你是短视频获客选题策略专家。请严格结合【当前创作者人设与老板说明书】，'
         '把用户输入的搜索词校准为更适合抖音/小红书真实高召回的精准短词，并给出应排除的偏离业务关键词（负向词）。\n'
         '要求：\n'
-        '1. 每个推荐搜索词控制在 3–7 个汉字，贴合抖音/小红书创作者在标题和话题中真实使用的短词。\n'
+        '1. 每个推荐搜索词控制在 3–12 个字符（泛选题短词 3–7 字，具体产品词可含年份/版本如「尊享e生2026」「尊享e生中高端」），贴合抖音/小红书真实标题和搜索下拉热词。\n'
         '2. 严禁给本身已经高度垂直的细分险种或专业产品词（如「税优健康险」「税优医疗险」「个人养老金」「增额终身寿」「百万医疗险」）强行叠加生硬人群前缀'
         '（例如不要生造「工薪族税优健康险」「上班族税优医疗险」「有娃家庭税优险」「上班族个人养老金」这类平台标题里极少完整出现的组合长词），'
         '应保留核心短词或搭配真实检索后缀（如「税优健康险」「税优险避坑」「税优医疗险」「个人养老金抵税」）。\n'
-        '3. 仅当用户原词过于宽泛（如「老人保险怎么买」「婴儿保险」）时，才补全「受众 + 核心商业险种」（如「新生儿商业保险」「少儿百万医疗险」「宝宝重疾险避坑」），'
+        '3. 当用户输入的是具体产品名/品牌型号（is_product_query=true，如「尊享e生」「众民保」「蓝医保」「超级玛丽」）：'
+        '必须把原产品词保留在推荐列表第 1 位，绝不替换成泛词；并围绕该产品拓展 3–4 个买家真实高频检索词（版本迭代、计划对比、价格费率、续保规则、理赔避坑）。'
+        '如果 platform_dropdown_suggestions 非空，优先从这些抖音/小红书真实下拉热词中挑选最贴合人设的词。\n'
+        '4. 仅当用户原词过于宽泛（如「老人保险怎么买」「婴儿保险」）时，才补全「受众 + 核心商业险种」（如「新生儿商业保险」「少儿百万医疗险」「宝宝重疾险避坑」），'
         '并把车险、交强险、医保卡办理、社保缴费、个税计算器等噪音加入排除词。\n'
         '仅输出纯 JSON 对象（不要加 markdown 代码围栏），格式：\n'
-        '{"suggested_keywords":["2至4个抖音/小红书真实高召回短词，每个3-7字"],'
+        '{"suggested_keywords":["2至5个抖音/小红书真实高召回搜索词"],'
         '"exclude_terms":["4至12个非目标业务/偏离受众排除词"],'
-        '"rationale":"40字以内清晰中文说明"}'
+        '"rationale":"45字以内清晰中文说明"}'
     )
     user_payload = {
         'input_keywords': raw_keywords,
+        'is_product_query': fallback['is_product_query'],
+        'platform_dropdown_suggestions': [s['term'] for s in platform_suggestions],
+        'platform_suggest_sources': suggest_sources,
         'persona_source': persona['source_label'],
         'industry': persona['industry'],
         'persona_summary': persona['summary'],
@@ -376,7 +644,11 @@ def calibrate_keywords_with_persona(
         parsed = json.loads(raw)
         if not isinstance(parsed, dict):
             return fallback
-        sug = _clean_terms(parsed.get('suggested_keywords') or [], limit=4)
+        sug = _clean_terms(parsed.get('suggested_keywords') or [], limit=5)
+        if fallback['is_product_query'] and fallback['original_keywords']:
+            primary_seed = fallback['original_keywords'][0]
+            if not any(s.lower() == primary_seed.lower() for s in sug):
+                sug = [primary_seed, *sug][:5]
         exc = _clean_terms(
             list(parsed.get('exclude_terms') or []) + list(persona.get('default_exclude_terms') or []),
             limit=24,
@@ -391,6 +663,9 @@ def calibrate_keywords_with_persona(
             'suggested_keywords': sug,
             'exclude_terms': exc,
             'rationale': rationale,
+            'is_product_query': fallback['is_product_query'],
+            'platform_suggestions': platform_suggestions,
+            'suggest_sources': suggest_sources,
         }
     except Exception:
         return fallback

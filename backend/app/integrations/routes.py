@@ -29,7 +29,7 @@ class SearchInput(BaseModel):
     publish_time: str = 'platform_default'
     douyin_search_mode: Literal['general', 'video', 'low_fan_v3'] = 'general'
     douyin_label_type: Literal['0', '1', '2', '3', '4'] = '1'
-    duration_filter: Literal['all', 'short', 'medium', 'long'] = 'medium'
+    duration_filter: Literal['all', 'short', 'medium', 'long'] = 'all'
     xhs_note_type: Literal['不限', '视频笔记', '普通笔记'] = '不限'
     filter_min_likes: int = Field(default=0, ge=0, le=10_000_000)
     filter_min_comments: int = Field(default=0, ge=0, le=1_000_000)
@@ -149,6 +149,11 @@ class BackfillFollowersInput(BaseModel):
 
 class PersonaCalibrateInput(BaseModel):
     keywords: str = Field(min_length=1, max_length=300)
+    include_platform_suggest: bool = False
+    platforms: list[Literal['douyin', 'xiaohongshu', 'wechat_channels']] = Field(
+        default_factory=lambda: ['douyin', 'xiaohongshu'],
+        max_length=3,
+    )
 
 
 def register(app, get_db, current, audit):
@@ -440,7 +445,12 @@ def register(app, get_db, current, audit):
     @app.post('/api/collection/persona-calibrate')
     def collection_persona_calibrate(data: PersonaCalibrateInput, user=Depends(current), db=Depends(get_db)):
         return persona_search.calibrate_keywords_with_persona(
-            app, db, user, data.keywords
+            app,
+            db,
+            user,
+            data.keywords,
+            include_platform_suggest=data.include_platform_suggest,
+            platforms_list=data.platforms,
         )
 
     @app.post('/api/collection/search')
