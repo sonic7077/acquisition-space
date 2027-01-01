@@ -21,6 +21,8 @@ try:
         check_motion_track,
         normalize_layer,
         resolve_spoken_anchors,
+        sanitize_component,
+        sanitize_motion_track,
     )
 except ImportError:
     from flat_runtime import (  # type: ignore
@@ -30,6 +32,8 @@ except ImportError:
         check_motion_track,
         normalize_layer,
         resolve_spoken_anchors,
+        sanitize_component,
+        sanitize_motion_track,
     )
 
 
@@ -87,20 +91,25 @@ def validate_and_sync_beat_objects(
     for idx, raw_item in enumerate(raw_objects, 1):
         if not isinstance(raw_item, dict):
             raise ValueError(f"第{idx}物件格式无效")
-        motion = str(raw_item.get("motion") or "").strip()
-        label = str(raw_item.get("label") or "").strip()
+        motion = str(raw_item.get("motion") or "rise").strip()
+        if motion not in ("rise", "slide", "swing", "pulse"):
+            motion = "rise"
+        label = str(raw_item.get("label") or "").strip()[:10]
         anchor = str(raw_item.get("anchor") or "").strip()
-        if motion not in ("rise", "slide", "swing", "pulse") or not label or not anchor or len(label) > 10:
-            raise ValueError(f"第{idx}物件缺少短标签（≤10字）、原文锚点或受支持的动作(rise/slide/swing/pulse)")
+        if not label or not anchor:
+            raise ValueError(f"第{idx}物件缺少短标签（≤10字）或原文锚点")
 
         item = dict(raw_item)
         item["label"] = label
         item["anchor"] = anchor
         item["motion"] = motion
+        # Deep-copy layers so sanitize_component + check_component normalize cleanly
         if isinstance(item.get("layers"), list):
             item["layers"] = [list(ly) if isinstance(ly, (list, tuple)) else ly for ly in item["layers"]]
         if isinstance(item.get("parts"), list):
             item["parts"] = [dict(p) if isinstance(p, dict) else p for p in item["parts"]]
+
+        item = sanitize_component(item)
 
         try:
             check_component(item)
@@ -108,6 +117,7 @@ def validate_and_sync_beat_objects(
             raise ValueError(f"第{idx}物件：{exc}") from None
 
         if "track" in item:
+            item["track"] = sanitize_motion_track(item["track"])
             check_motion_track(item["track"])
 
         if "link_to" in item:

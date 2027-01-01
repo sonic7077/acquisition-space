@@ -871,6 +871,111 @@ def _check_spoken_metric(metric, speech, display_key):
         raise ValueError('图表数值与当前口播不符，请按原句填写或选择其他画面')
 
 
+def _degrade_beat_to_text_layout(beat: dict[str, Any], speech: str, reason: str) -> None:
+    """Gracefully degrade a single failed chart/object beat without discarding the whole storyboard."""
+    prev_layout = str(beat.get('layout') or '')
+    beat.pop('bars', None)
+    beat.pop('metric', None)
+    beat.pop('objects', None)
+    clean_speech = str(beat.get('text') or speech or '').strip()
+    beat['layout'] = 'quote'
+    if not beat.get('headline'):
+        beat['headline'] = clean_speech[:12] or '核心要点'
+    if not beat.get('subline'):
+        beat['subline'] = clean_speech[:18]
+    LOG.info('Director single-beat degrade (%s -> quote): %s', prev_layout, reason[:140])
+
+
+def _repair_single_object_beat(
+    app: Any,
+    *,
+    beat: dict[str, Any],
+    speech: str,
+    error_reason: str,
+    scheme: str,
+    variant: str,
+) -> dict[str, Any] | None:
+    """Targeted L3 repair: ask LLM to fix ONLY the single broken object_scene beat (~5-10s)."""
+    try:
+        sys_p = (
+            '你是分镜物件局部修复器。仅修复传入的单个 object_scene 镜头的 objects 数组，输出纯 JSON 对象 `{"objects":[...]}`（禁止 markdown 围栏）。\n'
+            '规则：2-3个物件；每个物件需 label(<=10字)、anchor(必须按顺序逐字摘自下方口播原话)、motion("rise"|"slide"|"swing"|"pulse")、'
+            'layers(2-12层，颜色名仅用 ink/teal/gold/coral/white/sky，坐标0-100)、可选 parts(<=4) 或 track(二者互斥，首帧[0,0,0,0])。'
+        )
+        usr_p = json.dumps(
+            {
+                'scheme': scheme,
+                'variant': variant,
+                'error': error_reason[:240],
+                'speech': speech,
+                'beat_start': beat.get('start'),
+                'beat_end': beat.get('end'),
+                'current_objects': beat.get('objects'),
+            },
+            ensure_ascii=False,
+        )
+        raw = _call_director_llm(
+            app,
+            system_prompt=sys_p,
+            user_payload=usr_p,
+            max_tokens=1600,
+            temperature=0.2,
+            timeout=35,
+            reasoning_effort='low',
+        )
+        parsed = _extract_json_object(raw or '')
+        if isinstance(parsed, dict) and isinstance(parsed.get('objects'), list):
+            return parsed
+    except Exception as exc:
+        LOG.warning('Single-beat object_scene repair failed: %s', str(exc)[:140])
+    return None
+
+
+def _resolve_segmented_director_policy(app: Any) -> tuple[bool, float, int]:
+    """Read hot-configurable segmented long-script directing policy from runtime_policy."""
+    default_enabled, default_threshold, default_workers = True, 60.0, 3
+    session_factory = getattr(getattr(app, 'state', None), 'Session', None)
+    if session_factory is None:
+        return default_enabled, default_threshold, default_workers
+    try:
+        from .local_workshop.tool_landscape import get_runtime_policy
+        with session_factory() as db:
+            pol = get_runtime_policy(db)
+        return (
+            bool(pol.get('segmented_director_enabled', default_enabled)),
+            float(pol.get('segmented_director_threshold_sec', default_threshold)),
+            max(1, min(5, int(pol.get('segmented_director_max_workers', default_workers)))),
+        )
+    except Exception:
+        return default_enabled, default_threshold, default_workers
+
+
+def _split_captions_into_windows(captions: list[list], max_windows: int = 3, target_window_sec: float = 48.0) -> list[list[list]]:
+    """Split caption rows into 2..max_windows balanced contiguous time windows along caption boundaries."""
+    if not captions or len(captions) < 6:
+        return [captions]
+    total_start = float(captions[0][0])
+    total_end = float(captions[-1][1])
+    total_dur = max(0.0, total_end - total_start)
+    if total_dur <= target_window_sec * 1.15:
+        return [captions]
+    n_win = max(2, min(max_windows, int(round(total_dur / target_window_sec))))
+    seg_dur = total_dur / float(n_win)
+    windows: list[list[list]] = []
+    cur: list[list] = []
+    next_cut = total_start + seg_dur
+    for idx, row in enumerate(captions):
+        cur.append(row)
+        remaining = len(captions) - 1 - idx
+        if len(windows) < n_win - 1 and float(row[1]) >= next_cut and remaining >= 2:
+            windows.append(cur)
+            cur = []
+            next_cut += seg_dur
+    if cur:
+        windows.append(cur)
+    return windows if len(windows) >= 2 else [captions]
+
+
 def direct_storyboard(
     app: Any,
     *,
@@ -888,6 +993,7 @@ def direct_storyboard(
     audio_duration: float | None = None,
     requester: str | None = None,
     draft_id: str | None = None,
+    _allow_segmented: bool = True,
 ) -> dict[str, Any]:
     """Use only the supplied script and speech timeline to direct the selected renderer."""
     is_pixel = scheme == 'pixel'
@@ -1094,9 +1200,114 @@ def direct_storyboard(
 
     req_max_tokens = max(4200, min(14000, target_beats * 240)) if is_pixel else max(3600, min(16000, target_beats * 310))
     req_timeout = (150 if quality == 'refined' else 130) if total_dur_sec > 75.0 else (110 if quality == 'refined' else 90)
+
+    # L4: Long-script segmented parallel directing (hot-configurable via runtime_policy)
+    if _allow_segmented and not calibration_context and not parsed_directives.get('segment_layouts'):
+        seg_enabled, seg_threshold, seg_max_workers = _resolve_segmented_director_policy(app)
+        if seg_enabled and total_dur_sec > seg_threshold and seg_max_workers >= 2 and len(captions) >= 6:
+            windows = _split_captions_into_windows(captions, max_windows=seg_max_workers, target_window_sec=48.0)
+            if len(windows) >= 2:
+                try:
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    LOG.info(
+                        'Segmented parallel directing enabled: total=%.1fs windows=%d workers=%d scheme=%s',
+                        total_dur_sec, len(windows), min(len(windows), seg_max_workers), scheme,
+                    )
+
+                    def _run_window(win_idx: int, win_caps: list[list]) -> dict[str, Any]:
+                        win_start = float(win_caps[0][0])
+                        win_end = float(win_caps[-1][1])
+                        shifted_caps = [[round(float(c[0]) - win_start, 3), round(float(c[1]) - win_start, 3), c[2]] for c in win_caps]
+                        win_body = ''.join(str(c[2] or '') for c in win_caps)
+                        win_dur = max(1.0, round(win_end - win_start, 3))
+                        sub_sb = direct_storyboard(
+                            app,
+                            title=title,
+                            body=win_body,
+                            captions=shifted_caps,
+                            scheme=scheme,
+                            variant=variant,
+                            aspect_ratio=aspect_ratio,
+                            prompt=prompt,
+                            quality=quality,
+                            owner_persona=owner_persona if win_idx == len(windows) - 1 else None,
+                            generic_title=generic_title,
+                            calibration_context=None,
+                            audio_duration=win_dur,
+                            requester=requester,
+                            draft_id=draft_id,
+                            _allow_segmented=False,
+                        )
+                        return {'offset': win_start, 'end': win_end, 'sb': sub_sb}
+
+                    with ThreadPoolExecutor(max_workers=min(len(windows), seg_max_workers)) as pool:
+                        futures = [pool.submit(_run_window, i, w) for i, w in enumerate(windows)]
+                        results = [f.result() for f in futures]
+
+                    merged_beats: list[dict[str, Any]] = []
+                    merged_chapters: list[dict[str, Any]] = []
+                    merged_recap: list[dict[str, Any]] = []
+                    first_brief = None
+                    for idx_r, item_r in enumerate(results):
+                        off = float(item_r['offset'])
+                        sub = item_r['sb']
+                        if first_brief is None and isinstance(sub.get('brief'), dict):
+                            first_brief = dict(sub['brief'])
+                        for ch in sub.get('chapters') or []:
+                            if isinstance(ch, dict):
+                                c2 = dict(ch)
+                                c2['start'] = round(float(c2.get('start') or 0.0) + off, 3)
+                                merged_chapters.append(c2)
+                        if idx_r == len(results) - 1:
+                            merged_recap = list(sub.get('recap_points') or [])
+                        for b in sub.get('beats') or []:
+                            b2 = dict(b)
+                            b2['start'] = round(float(b2.get('start') or 0.0) + off, 3)
+                            b2['end'] = round(float(b2.get('end') or 0.0) + off, 3)
+                            if b2.get('cue_at') is not None:
+                                b2['cue_at'] = round(float(b2['cue_at']) + off, 3)
+                            merged_beats.append(b2)
+
+                    if merged_beats:
+                        # Stitch adjacent window boundaries cleanly so there are zero gaps/overlaps
+                        merged_beats[0]['start'] = 0.0
+                        for i_b in range(1, len(merged_beats)):
+                            merged_beats[i_b]['start'] = merged_beats[i_b - 1]['end']
+                        merged_beats[-1]['end'] = round(total_dur_sec, 3)
+                        merged_parsed = {
+                            'brief': first_brief or {'question': title, 'point': title, 'thread': title},
+                            'chapters': merged_chapters[:8],
+                            'recap_points': merged_recap[:4],
+                            'beats': merged_beats,
+                            'source': 'ai_refined_storyboard' if quality == 'refined' else 'ai_storyboard',
+                        }
+                        enriched = enrich_storyboard(
+                            merged_parsed, title, body, captions, duration=total_dur_sec, prompt=prompt,
+                            pixel_v5=is_pixel, preserve_direction=True,
+                        )
+                        enriched['brief'] = merged_parsed['brief']
+                        enriched['source'] = merged_parsed['source']
+                        enriched['direction_rules'] = direction_rules
+                        enriched['segmented_windows'] = len(windows)
+                        if is_pixel:
+                            from scripts.jaycen_bridge import preflight_pixel_storyboard
+                            enriched = preflight_pixel_storyboard(
+                                enriched, captions, float(enriched.get('duration') or total_dur_sec),
+                                variant=variant, title=title, body=body, prompt=prompt,
+                            )
+                        validate_directed_timing(enriched.get('beats'), total_dur_sec)
+                        if owner_persona:
+                            enriched['persona'] = dict(owner_persona)
+                        return enriched
+                except Exception as seg_exc:
+                    LOG.warning('Segmented parallel directing fell back to single-shot: %s', str(seg_exc)[:180])
+
     def compile_plan(parsed, attempt=0):
         brief = _content_brief(parsed, total_dur_sec)
         validate_directed_timing(parsed.get('beats'), total_dur_sec, max_span=8.5 if is_pixel else 16.0)
+        degraded_object_beats = 0
+        degraded_metric_beats = 0
 
         for pos, b in enumerate(parsed['beats'], 1):
             if is_pixel and b.get('stage_skin') not in _VARIANT_SKIN_POOLS.get(variant, ()):
@@ -1129,31 +1340,68 @@ def direct_storyboard(
                 raise ValueError('分镜原句与该时间段口播无关，请重新编排')
             if b_ly == 'bars':
                 bars = b.get('bars')
-                if not isinstance(bars, list) or not 2 <= len(bars) <= 4 or not all(
-                    isinstance(row, dict) and type(row.get('value')) in (float, int) and row.get('label')
-                    for row in bars
-                ):
-                    raise ValueError('柱状图需要两至四条带标签的真实数值')
-                for row in bars:
-                    _check_spoken_metric(row, speech, 'value_text')
+                try:
+                    if not isinstance(bars, list) or not 2 <= len(bars) <= 4 or not all(
+                        isinstance(row, dict) and type(row.get('value')) in (float, int) and row.get('label')
+                        for row in bars
+                    ):
+                        raise ValueError('柱状图需要两至四条带标签的真实数值')
+                    for row in bars:
+                        _check_spoken_metric(row, speech, 'value_text')
+                except ValueError as metric_exc:
+                    # L2: gracefully degrade ONLY this single chart beat instead of failing whole storyboard
+                    _degrade_beat_to_text_layout(b, speech, str(metric_exc))
+                    degraded_metric_beats += 1
             elif b_ly == 'number':
-                _check_spoken_metric(b.get('metric'), speech, 'display')
+                try:
+                    _check_spoken_metric(b.get('metric'), speech, 'display')
+                except ValueError as metric_exc:
+                    _degrade_beat_to_text_layout(b, speech, str(metric_exc))
+                    degraded_metric_beats += 1
             elif b_ly == 'object_scene':
-                b['objects'] = validate_and_sync_beat_objects(
-                    b.get('objects'),
-                    matching,
-                    b['start'],
-                    b['end'],
-                    min_items=2,
-                    max_items=3,
-                    allow_reorder=True,
-                    fallback_pacing=bool(attempt >= 1),
-                )
+                try:
+                    b['objects'] = validate_and_sync_beat_objects(
+                        b.get('objects'),
+                        matching,
+                        b['start'],
+                        b['end'],
+                        min_items=2,
+                        max_items=3,
+                        allow_reorder=True,
+                        fallback_pacing=bool(attempt >= 1),
+                    )
+                except ValueError as obj_exc:
+                    if attempt < 1:
+                        raise
+                    # L3: targeted single-beat repair before any fallback
+                    repaired_obj = _repair_single_object_beat(
+                        app, beat=b, speech=speech, error_reason=str(obj_exc), scheme=scheme, variant=variant,
+                    )
+                    if repaired_obj is not None:
+                        try:
+                            b['objects'] = validate_and_sync_beat_objects(
+                                repaired_obj.get('objects'),
+                                matching,
+                                b['start'],
+                                b['end'],
+                                min_items=2,
+                                max_items=3,
+                                allow_reorder=True,
+                                fallback_pacing=bool(attempt >= 1),
+                            )
+                            continue
+                        except ValueError as obj_exc2:
+                            _degrade_beat_to_text_layout(b, speech, str(obj_exc2))
+                            degraded_object_beats += 1
+                    else:
+                        _degrade_beat_to_text_layout(b, speech, str(obj_exc))
+                        degraded_object_beats += 1
 
         if (
             total_dur_sec > 24.0
             and str(body or '').strip()
             and not parsed_directives.get('segment_layouts')
+            and degraded_object_beats == 0
             and not any(str(b.get('layout') or '').strip().lower() == 'object_scene' for b in parsed['beats'])
         ):
             raise ValueError('完整文稿请至少安排 1 镜 object_scene 按本段口播现场绘制专属物件，不能全片仅用固定文字版式')
@@ -1164,6 +1412,8 @@ def direct_storyboard(
         enriched['brief'] = brief
         enriched['source'] = parsed['source']
         enriched['direction_rules'] = direction_rules
+        enriched['sanitized_metric_beats'] = degraded_metric_beats
+        enriched['sanitized_object_beats'] = degraded_object_beats
         enriched['learning_stats'] = {
             'references': len(examples),
             'reused': count_reused_in_storyboard(enriched, learned_tracks, learned_components),

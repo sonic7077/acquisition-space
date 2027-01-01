@@ -69,30 +69,41 @@ const TIMELINE_VIDEO_SKILL_HINTS = [
 ];
 
 const LANSHU_VARIANTS: Array<{ id: string; label: string }> = [
-  { id: "editorial", label: "杂志社论" },
-  { id: "notebook", label: "手账笔记" },
-  { id: "casefile", label: "档案调查" },
-  { id: "poster", label: "海报宣言" },
-  { id: "broadcast", label: "新闻播报" },
-  { id: "drafting", label: "工程制图" },
-  { id: "ledger", label: "账本清单" },
-  { id: "museum", label: "博物展陈" },
-  { id: "classroom", label: "黑板课堂" },
-  { id: "sitcom", label: "轻喜剧场" },
+  { id: "editorial", label: "留白" },
+  { id: "signal", label: "信号" },
+  { id: "notebook", label: "手帐" },
+  { id: "paper", label: "立体书" },
+  { id: "comic", label: "波普漫画" },
+  { id: "drafting", label: "图纸与注脚" },
+  { id: "chalkboard", label: "黑板报" },
+  { id: "reasoning", label: "推演" },
+  { id: "casefile", label: "案卷" },
+  { id: "sitcom", label: "小剧场" },
 ];
 
 const PIXEL_VARIANTS: Array<{ id: string; label: string }> = [
-  { id: "arcade", label: "红果街机剧场" },
-  { id: "console", label: "数据控制台" },
-  { id: "quest", label: "夜市冒险剧场" },
+  { id: "arcade", label: "街机闯关" },
+  { id: "console", label: "科技终端" },
+  { id: "quest", label: "冒险图鉴" },
 ];
 
-function inferSelectedEngine(skillId: string): "flat" | "markmap" | "lanshu" | "pixel" | "" {
-  const sid = String(skillId || "").trim().toLowerCase();
+function splitTemplateId(rawId: string): { baseId: string; variant: string } {
+  const s = String(rawId || "").trim();
+  const idx = s.indexOf(":");
+  if (idx > 0 && !s.startsWith("cs-")) {
+    return { baseId: s.slice(0, idx), variant: s.slice(idx + 1) };
+  }
+  return { baseId: s, variant: "" };
+}
+
+function inferSelectedEngine(skillId: string): "flat" | "markmap" | "lanshu" | "pixel" | "framevideo" | "" {
+  const { baseId } = splitTemplateId(skillId);
+  const sid = baseId.toLowerCase();
   if (sid === "workshop-timeline-flat" || sid === "copy-flat-vector-video") return "flat";
   if (sid === "workshop-timeline-markmap" || sid === "copy-markmap-mindmap-video") return "markmap";
   if (sid === "workshop-timeline-lanshu" || sid === "copy-lanshu-explainer") return "lanshu";
   if (sid === "copy-pixel-explainer" || sid === "pixel-explainer-video") return "pixel";
+  if (sid === "copy-framevideo-compositor") return "framevideo";
   return "";
 }
 
@@ -100,7 +111,8 @@ function isTimelineVideoNode(node: TreeNode | null): boolean {
   if (!node || node.modality !== "video") return false;
   const scheme = String(node.timeline_scheme || "").trim().toLowerCase();
   if (scheme === "flat" || scheme === "markmap" || scheme === "lanshu" || scheme === "pixel") return true;
-  const sid = String(node.effective_skill_id || node.skill_id || "").trim().toLowerCase();
+  const { baseId } = splitTemplateId(String(node.effective_skill_id || node.skill_id || ""));
+  const sid = baseId.toLowerCase();
   return TIMELINE_VIDEO_SKILL_HINTS.includes(sid) || sid.includes("timeline-");
 }
 
@@ -134,7 +146,7 @@ function resolveOutputSrc(output: Row, fallbackPort = 18899, localTicket = ""): 
   if (output.storage_mode === "local_path" && output.local_asset_id) {
     if (!localTicket) return "";
     const port = Number(output.local_port || fallbackPort || 18899);
-    return `http://127.0.0.1:${port}/local/workshop/preview/${encodeURIComponent(String(output.local_asset_id))}?ticket=${encodeURIComponent(localTicket)}`;
+    return `http://localhost:${port}/local/workshop/preview/${encodeURIComponent(String(output.local_asset_id))}?ticket=${encodeURIComponent(localTicket)}`;
   }
   return "";
 }
@@ -175,13 +187,57 @@ export default function UnifiedMediaStudioPanel({
   const [initInstruction, setInitInstruction] = useState("");
   const [refineText, setRefineText] = useState("");
   const [customColor, setCustomColor] = useState("#226448");
-  // Engine-specific video controls (aligned with legacy Skill capabilities)
+  // Engine-specific video controls (1-to-1 parity with legacy PixelMediaPanel & SocialCardPanel)
   const [markmapStyle, setMarkmapStyle] = useState<"clean" | "rich">("clean");
   const [markmapBadgeEnabled, setMarkmapBadgeEnabled] = useState<boolean>(true);
+  const [markmapBadgeOrg, setMarkmapBadgeOrg] = useState<string>("");
+  const [markmapBadgeLicense, setMarkmapBadgeLicense] = useState<string>("");
+  const [customOutlineMd, setCustomOutlineMd] = useState<string>("");
   const [engineQuality, setEngineQuality] = useState<"ai" | "refined">("ai");
   const [lanshuVariant, setLanshuVariant] = useState<string>("editorial");
   const [pixelVariant, setPixelVariant] = useState<string>("arcade");
-  const [pixelAspect, setPixelAspect] = useState<"16:9" | "9:16">("16:9");
+
+  // Legacy-parity audio / digital human / cover / director controls
+  const [mediaConfig, setMediaConfig] = useState<Row | null>(null);
+  const [audioProvider, setAudioProvider] = useState<"minimax" | "chanjing" | "custom_audio">("minimax");
+  const [voiceChoice, setVoiceChoice] = useState<string>("minimax");
+  const [minimaxVoiceId, setMinimaxVoiceId] = useState<string>("");
+  const [reuseAudio, setReuseAudio] = useState<boolean>(false);
+  const [customAudioFile, setCustomAudioFile] = useState<File | null>(null);
+  const [customSrtFile, setCustomSrtFile] = useState<File | null>(null);
+  const [useDraftScript, setUseDraftScript] = useState<boolean>(true);
+  const [useTransition, setUseTransition] = useState<boolean>(false);
+  const [digitalPerson, setDigitalPerson] = useState<"public" | "self">("public");
+  const [transitionGender, setTransitionGender] = useState<"male" | "female">("male");
+  const [packagingMode, setPackagingMode] = useState<"enhanced" | "classic">("enhanced");
+  const [coverPortrait, setCoverPortrait] = useState<boolean>(true);
+  const [coverLandscape, setCoverLandscape] = useState<boolean>(true);
+  const [directorPrompt, setDirectorPrompt] = useState<string>("");
+  const [showAdvancedParams, setShowAdvancedParams] = useState<boolean>(false);
+
+  // Legacy-parity social card controls
+  const [cardCount, setCardCount] = useState<number>(5);
+  const [cardCoverTitle, setCardCoverTitle] = useState<string>("");
+  const [cardShortTitle, setCardShortTitle] = useState<string>("");
+  const [momentsSingle, setMomentsSingle] = useState<boolean>(false);
+  const [useExistingPhoto, setUseExistingPhoto] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (modality !== "video") return;
+    let active = true;
+    api<Row>("/assets/pixel/config")
+      .then((cfg) => {
+        if (!active || !cfg) return;
+        setMediaConfig(cfg);
+        const voices = Array.isArray(cfg.minimax_voices) ? cfg.minimax_voices : [];
+        const defVoice = voices.find((v: Row) => v.is_default) || voices[0];
+        if (defVoice?.voice_id) setMinimaxVoiceId(String(defVoice.voice_id));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [modality]);
 
   // Multi-size export selection
   const [checkedPresets, setCheckedPresets] = useState<string[]>([]);
@@ -545,25 +601,98 @@ export default function UnifiedMediaStudioPanel({
     setNotice("");
     try {
       const engineKind = modality === "video" ? inferSelectedEngine(selectedSkillId) : "";
+      const { variant: tplVariant } = splitTemplateId(selectedSkillId);
       const engineOverlay: Record<string, unknown> = {};
-      if (engineKind === "markmap") {
-        engineOverlay.markmap_style = markmapStyle;
-        engineOverlay.markmap_badge_enabled = markmapBadgeEnabled;
-      } else if (engineKind === "flat") {
-        engineOverlay.quality = engineQuality;
-      } else if (engineKind === "lanshu") {
-        engineOverlay.variant = lanshuVariant;
-        engineOverlay.quality = engineQuality;
-      } else if (engineKind === "pixel") {
-        engineOverlay.variant = pixelVariant;
-        engineOverlay.aspect_ratio = pixelAspect;
+
+      if (modality === "video" && engineKind) {
+        const isFramevideo = engineKind === "framevideo";
+        if (isFramevideo && audioProvider === "custom_audio") {
+          throw new Error("数字人口播暂不支持自录配音，请改选 MiniMax 音频或禅镜音频");
+        }
+        if (
+          !isFramevideo &&
+          audioProvider === "chanjing" &&
+          voiceChoice === "chanjing" &&
+          Number(mediaConfig?.chanjing_audio_voice_source || 0) === 1
+        ) {
+          throw new Error("蝉镜主站个人音色（source=1）仅支持数字人口播，动画方案请改选公共音色或 OpenAPI 定制音色");
+        }
+
+        // Upload custom audio + optional SRT first if custom_audio is selected
+        if (audioProvider === "custom_audio") {
+          if (!customAudioFile) {
+            throw new Error("请先选择要上传的自录配音文件（MP3 / WAV / M4A）");
+          }
+          const fd = new FormData();
+          fd.append("audio", customAudioFile);
+          if (customSrtFile) fd.append("srt", customSrtFile);
+          const upRes = await api<Row>("/media-studio/custom-audio", { method: "POST", body: fd });
+          engineOverlay.voice = "custom_audio";
+          engineOverlay.audio_asset_id = upRes.audio_asset_id;
+          if (upRes.srt_asset_id) engineOverlay.custom_srt_asset_id = upRes.srt_asset_id;
+          engineOverlay.use_draft_script = useDraftScript;
+        } else if (audioProvider === "chanjing") {
+          engineOverlay.voice = voiceChoice.startsWith("chanjing") ? voiceChoice : "chanjing_female";
+          if (engineOverlay.voice === "chanjing" && mediaConfig?.chanjing_audio_voice_id) {
+            engineOverlay.chanjing_voice_id = String(mediaConfig.chanjing_audio_voice_id);
+            engineOverlay.chanjing_voice_source = Number(mediaConfig.chanjing_audio_voice_source || 0);
+          }
+        } else {
+          engineOverlay.voice = voiceChoice === "male" || voiceChoice === "female" ? voiceChoice : "minimax";
+          if (engineOverlay.voice === "minimax" && minimaxVoiceId) {
+            engineOverlay.minimax_voice_id = minimaxVoiceId;
+          }
+        }
+
+        if (reuseAudio && nodes.length > 0 && !isFramevideo) {
+          engineOverlay.reuse_audio = true;
+        }
+        const coverRatios: string[] = [];
+        if (coverPortrait) coverRatios.push("portrait");
+        if (coverLandscape) coverRatios.push("landscape");
+        engineOverlay.cover_ratios = coverRatios;
+        const effPrompt = (directorPrompt.trim() || initInstruction.trim()).slice(0, 500);
+        if (effPrompt) engineOverlay.prompt = effPrompt;
+
+        if (engineKind === "markmap") {
+          engineOverlay.markmap_style = markmapStyle;
+          engineOverlay.markmap_badge_enabled = markmapBadgeEnabled;
+          if (markmapBadgeOrg.trim()) engineOverlay.markmap_badge_org = markmapBadgeOrg.trim();
+          if (markmapBadgeLicense.trim()) engineOverlay.markmap_badge_license = markmapBadgeLicense.trim();
+          if (customOutlineMd.trim()) engineOverlay.custom_outline_md = customOutlineMd.trim();
+        } else if (engineKind === "flat") {
+          engineOverlay.quality = engineQuality;
+        } else if (engineKind === "lanshu") {
+          engineOverlay.variant = tplVariant || lanshuVariant;
+          engineOverlay.quality = engineQuality;
+        } else if (engineKind === "pixel") {
+          engineOverlay.variant = tplVariant || pixelVariant;
+          engineOverlay.aspect_ratio = "16:9";
+        } else if (engineKind === "framevideo") {
+          engineOverlay.variant = "presenter";
+          engineOverlay.digital_person = digitalPerson;
+          engineOverlay.transition_gender = transitionGender;
+          engineOverlay.packaging_mode = packagingMode;
+        }
+
+        if (!isFramevideo && useTransition) {
+          engineOverlay.transition_person = digitalPerson;
+          engineOverlay.transition_gender = transitionGender;
+        }
+      } else if (modality === "card") {
+        engineOverlay.card_count = cardCount;
+        if (cardCoverTitle.trim()) engineOverlay.cover_title = cardCoverTitle.trim();
+        if (cardShortTitle.trim()) engineOverlay.short_title = cardShortTitle.trim();
+        if (tplVariant === "moments_card") engineOverlay.moments_single = momentsSingle;
+        if (useExistingPhoto) engineOverlay.use_existing_photo = true;
       }
+
       const res = await post(`/media-studio/drafts/${encodeURIComponent(draftId)}/nodes`, {
         modality,
         draft_version: version,
         skill_id: selectedSkillId || undefined,
         style_overlay: engineOverlay,
-        custom_instructions: initInstruction.trim(),
+        custom_instructions: (initInstruction.trim() || directorPrompt.trim()),
       });
       if (Array.isArray(res?.nodes)) setNodes(res.nodes);
       if (res?.node?.node_id) {
@@ -828,117 +957,436 @@ export default function UnifiedMediaStudioPanel({
         </div>
       </div>
 
-      {/* Engine-specific controls (Markmap / Flat / Lanshu / Pixel Jaycen v5) */}
-      {modality === "video" && inferSelectedEngine(selectedSkillId) && (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 12,
-            flexWrap: "wrap",
-            padding: "8px 12px",
-            borderRadius: 10,
-            background: "#f8fafc",
-            border: "1px solid #e2e8f0",
-            fontSize: 12,
-          }}
-        >
-          {inferSelectedEngine(selectedSkillId) === "markmap" && (
-            <>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                <span className="muted">导图风格</span>
-                <select
-                  value={markmapStyle}
-                  onChange={(e) => setMarkmapStyle(e.target.value === "rich" ? "rich" : "clean")}
-                  style={{ fontSize: 12, padding: "2px 8px" }}
+      {/* Legacy-Parity Parameter Panel (1-to-1 aligned with PixelMediaPanel & SocialCardPanel) */}
+      {(() => {
+        const engineKind = modality === "video" ? inferSelectedEngine(selectedSkillId) : "";
+        const { variant: tplVariant } = splitTemplateId(selectedSkillId);
+        const isFramevideo = engineKind === "framevideo";
+        const needsAudio = modality === "video" && Boolean(engineKind);
+        const minimaxVoices: Row[] = Array.isArray(mediaConfig?.minimax_voices) ? mediaConfig.minimax_voices : [];
+        const cjHasPersonal = Boolean(mediaConfig?.chanjing_audio_voice_id);
+        const cjIsMainSite = Number(mediaConfig?.chanjing_audio_voice_source || 0) === 1;
+        const hasPersonalAvatar = Boolean(mediaConfig?.personal_avatar);
+
+        if (modality === "video" && !engineKind) return null;
+
+        return (
+          <div
+            style={{
+              display: "grid",
+              gap: 10,
+              padding: "10px 14px",
+              borderRadius: 10,
+              background: "#f8fafc",
+              border: "1px solid #e2e8f0",
+              fontSize: 12,
+            }}
+          >
+            {/* Row 1: Engine style / quality / packaging / card layout */}
+            <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+              {engineKind === "pixel" && (
+                <>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <span className="muted">生成风格</span>
+                    <select
+                      value={tplVariant || pixelVariant}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setPixelVariant(v);
+                        const { baseId } = splitTemplateId(selectedSkillId);
+                        if (baseId) setSelectedSkillId(`${baseId}:${v}`);
+                      }}
+                      style={{ fontSize: 12, padding: "2px 8px" }}
+                    >
+                      {PIXEL_VARIANTS.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.label} ({v.id})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <span className="badge">画幅 16:9</span>
+                </>
+              )}
+              {engineKind === "lanshu" && (
+                <>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <span className="muted">信息图风格</span>
+                    <select
+                      value={tplVariant || lanshuVariant}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setLanshuVariant(v);
+                        const { baseId } = splitTemplateId(selectedSkillId);
+                        if (baseId) setSelectedSkillId(`${baseId}:${v}`);
+                      }}
+                      style={{ fontSize: 12, padding: "2px 8px" }}
+                    >
+                      {LANSHU_VARIANTS.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.label} ({v.id})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <span className="muted">导演编排模式</span>
+                    <select
+                      value={engineQuality}
+                      onChange={(e) => setEngineQuality(e.target.value === "refined" ? "refined" : "ai")}
+                      style={{ fontSize: 12, padding: "2px 8px" }}
+                    >
+                      <option value="ai">标准信息图分镜（快速）</option>
+                      <option value="refined">精修专属动效（高推理）</option>
+                    </select>
+                  </label>
+                  <span className="badge">画幅 16:9</span>
+                </>
+              )}
+              {engineKind === "flat" && (
+                <>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <span className="muted">导演编排模式</span>
+                    <select
+                      value={engineQuality}
+                      onChange={(e) => setEngineQuality(e.target.value === "refined" ? "refined" : "ai")}
+                      style={{ fontSize: 12, padding: "2px 8px" }}
+                    >
+                      <option value="ai">标准 AI 分镜（快速）</option>
+                      <option value="refined">深度定制画布（Canvas 2D 精修）</option>
+                    </select>
+                  </label>
+                  <span className="badge">画幅 16:9</span>
+                </>
+              )}
+              {engineKind === "markmap" && (
+                <>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <span className="muted">导图风格</span>
+                    <select
+                      value={markmapStyle}
+                      onChange={(e) => setMarkmapStyle(e.target.value === "rich" ? "rich" : "clean")}
+                      style={{ fontSize: 12, padding: "2px 8px" }}
+                    >
+                      <option value="clean">极简讲课白板（推荐）</option>
+                      <option value="rich">丰富手绘标注</option>
+                    </select>
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={markmapBadgeEnabled}
+                      onChange={(e) => setMarkmapBadgeEnabled(e.target.checked)}
+                    />
+                    <span>左下角三行专业名牌</span>
+                  </label>
+                  {markmapBadgeEnabled && (
+                    <>
+                      <input
+                        type="text"
+                        value={markmapBadgeOrg}
+                        onChange={(e) => setMarkmapBadgeOrg(e.target.value)}
+                        placeholder="所属机构（选填）"
+                        style={{ fontSize: 12, padding: "2px 8px", width: 130 }}
+                      />
+                      <input
+                        type="text"
+                        value={markmapBadgeLicense}
+                        onChange={(e) => setMarkmapBadgeLicense(e.target.value)}
+                        placeholder="执业证号（选填）"
+                        style={{ fontSize: 12, padding: "2px 8px", width: 130 }}
+                      />
+                    </>
+                  )}
+                </>
+              )}
+              {isFramevideo && (
+                <>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <span className="muted">数字人包装模式</span>
+                    <select
+                      value={packagingMode}
+                      onChange={(e) => setPackagingMode(e.target.value === "classic" ? "classic" : "enhanced")}
+                      style={{ fontSize: 12, padding: "2px 8px" }}
+                    >
+                      <option value="enhanced">✨ 增强包装模式（厚客户端二次精修 · 额外 0 蝉豆）</option>
+                      <option value="classic">🎬 经典模式（原版兼容）</option>
+                    </select>
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <span className="muted">数字人形象</span>
+                    <select
+                      value={digitalPerson}
+                      onChange={(e) => setDigitalPerson(e.target.value === "self" ? "self" : "public")}
+                      style={{ fontSize: 12, padding: "2px 8px" }}
+                    >
+                      <option value="public">公共数字人</option>
+                      <option value="self" disabled={!hasPersonalAvatar}>
+                        {hasPersonalAvatar ? `本人数字人 · ${mediaConfig?.personal_avatar?.name || "已绑定"}` : "本人数字人（需先在个人配置绑定）"}
+                      </option>
+                    </select>
+                  </label>
+                  {digitalPerson === "public" && (
+                    <select
+                      value={transitionGender}
+                      onChange={(e) => setTransitionGender(e.target.value === "female" ? "female" : "male")}
+                      style={{ fontSize: 12, padding: "2px 8px" }}
+                    >
+                      <option value="male">公共男形象</option>
+                      <option value="female">公共女形象</option>
+                    </select>
+                  )}
+                </>
+              )}
+
+              {modality === "card" && (
+                <>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <span className="muted">组图张数</span>
+                    <select
+                      value={cardCount}
+                      onChange={(e) => setCardCount(Number(e.target.value) || 5)}
+                      style={{ fontSize: 12, padding: "2px 8px" }}
+                    >
+                      {[2, 3, 4, 5, 6, 8, 9, 10].map((n) => (
+                        <option key={n} value={n}>{n} 张</option>
+                      ))}
+                    </select>
+                  </label>
+                  {tplVariant === "moments_card" && (
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                      <input type="checkbox" checked={momentsSingle} onChange={(e) => setMomentsSingle(e.target.checked)} />
+                      <span>朋友圈单张金句卡</span>
+                    </label>
+                  )}
+                  <input
+                    type="text"
+                    value={cardCoverTitle}
+                    onChange={(e) => setCardCoverTitle(e.target.value)}
+                    placeholder={tplVariant === "wechat_full" ? "主封面标题（2.35:1，可选）" : "首张封面标题（可选）"}
+                    style={{ fontSize: 12, padding: "2px 8px", width: 190 }}
+                  />
+                  {tplVariant === "wechat_full" && (
+                    <input
+                      type="text"
+                      value={cardShortTitle}
+                      onChange={(e) => setCardShortTitle(e.target.value)}
+                      placeholder="1:1 方图短标题（4–12字）"
+                      style={{ fontSize: 12, padding: "2px 8px", width: 165 }}
+                    />
+                  )}
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                    <input type="checkbox" checked={useExistingPhoto} onChange={(e) => setUseExistingPhoto(e.target.checked)} />
+                    <span>复用稿件已有实拍图作底图</span>
+                  </label>
+                </>
+              )}
+
+              {needsAudio && (
+                <button
+                  type="button"
+                  className="text-button"
+                  style={{ marginLeft: "auto", fontSize: 12 }}
+                  onClick={() => setShowAdvancedParams((v) => !v)}
                 >
-                  <option value="clean">白板极简（推荐）</option>
-                  <option value="rich">丰富手绘标注</option>
-                </select>
-              </label>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                  {showAdvancedParams ? "收起高级参数 ▲" : "展开封面 / 转场 / 导演要求 ▼"}
+                </button>
+              )}
+            </div>
+
+            {/* Row 2: Audio Service Selector (1-to-1 parity with PixelMediaPanel) */}
+            {needsAudio && (
+              <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", paddingTop: 6, borderTop: "1px dashed #e2e8f0" }}>
+                <span className="muted" style={{ fontWeight: 600 }}>配音服务：</span>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                  <input
+                    type="radio"
+                    name={`ums-audio-${draftId}`}
+                    checked={audioProvider === "minimax"}
+                    onChange={() => {
+                      setAudioProvider("minimax");
+                      setVoiceChoice("minimax");
+                    }}
+                  />
+                  <span>MiniMax 音频</span>
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                  <input
+                    type="radio"
+                    name={`ums-audio-${draftId}`}
+                    checked={audioProvider === "chanjing"}
+                    onChange={() => {
+                      setAudioProvider("chanjing");
+                      setVoiceChoice(cjHasPersonal && (isFramevideo || !cjIsMainSite) ? "chanjing" : "chanjing_female");
+                    }}
+                  />
+                  <span>禅境音频</span>
+                </label>
+                {!isFramevideo && (
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                    <input
+                      type="radio"
+                      name={`ums-audio-${draftId}`}
+                      checked={audioProvider === "custom_audio"}
+                      onChange={() => {
+                        setAudioProvider("custom_audio");
+                        setVoiceChoice("custom_audio");
+                      }}
+                    />
+                    <span>自录配音（MP3 + 可选 SRT）</span>
+                  </label>
+                )}
+
+                {audioProvider === "minimax" && (
+                  <select
+                    value={voiceChoice === "male" || voiceChoice === "female" ? voiceChoice : `minimax:${minimaxVoiceId}`}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === "male" || val === "female") {
+                        setVoiceChoice(val);
+                      } else {
+                        setVoiceChoice("minimax");
+                        setMinimaxVoiceId(val.replace(/^minimax:/, ""));
+                      }
+                    }}
+                    style={{ fontSize: 12, padding: "2px 8px" }}
+                  >
+                    {minimaxVoices.map((mv: Row) => (
+                      <option key={String(mv.voice_id)} value={`minimax:${mv.voice_id}`}>
+                        个人音色 · {String(mv.voice_name || mv.voice_id)}
+                      </option>
+                    ))}
+                    <option value="minimax:">默认推荐音色</option>
+                    <option value="female">系统女声</option>
+                    <option value="male">系统男声</option>
+                  </select>
+                )}
+
+                {audioProvider === "chanjing" && (
+                  <>
+                    <select
+                      value={voiceChoice}
+                      onChange={(e) => setVoiceChoice(e.target.value)}
+                      style={{ fontSize: 12, padding: "2px 8px" }}
+                    >
+                      {cjHasPersonal && (
+                        <option value="chanjing" disabled={!isFramevideo && cjIsMainSite}>
+                          个人音色 · {String(mediaConfig?.chanjing_audio_voice_name || mediaConfig?.chanjing_audio_voice_id)}
+                          {!isFramevideo && cjIsMainSite ? "（主站音色仅支持数字人）" : ""}
+                        </option>
+                      )}
+                      <option value="chanjing_female">禅境公共女声</option>
+                      <option value="chanjing_male">禅境公共男声</option>
+                    </select>
+                    {!isFramevideo && cjHasPersonal && cjIsMainSite && (
+                      <span style={{ color: "#b45309", fontSize: 11 }}>
+                        主站音色(source=1)仅支持数字人口播，动画已自动切换为公共音色
+                      </span>
+                    )}
+                  </>
+                )}
+
+                {audioProvider === "custom_audio" && !isFramevideo && (
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <span>录音(必填):</span>
+                      <input
+                        type="file"
+                        accept=".mp3,.wav,.m4a,.aac,.flac"
+                        onChange={(e) => setCustomAudioFile(e.target.files?.[0] || null)}
+                        style={{ fontSize: 11, maxWidth: 180 }}
+                      />
+                    </label>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <span>字幕.srt(可选):</span>
+                      <input
+                        type="file"
+                        accept=".srt"
+                        onChange={(e) => setCustomSrtFile(e.target.files?.[0] || null)}
+                        style={{ fontSize: 11, maxWidth: 160 }}
+                      />
+                    </label>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                      <input type="checkbox" checked={useDraftScript} onChange={(e) => setUseDraftScript(e.target.checked)} />
+                      <span>以审批稿件为准</span>
+                    </label>
+                  </div>
+                )}
+
+                {nodes.length > 0 && !isFramevideo && audioProvider !== "custom_audio" && (
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer", marginLeft: "auto" }}>
+                    <input type="checkbox" checked={reuseAudio} onChange={(e) => setReuseAudio(e.target.checked)} />
+                    <span>复用上次有效配音（0 配音耗时）</span>
+                  </label>
+                )}
+              </div>
+            )}
+
+            {/* Row 3: Collapsible Advanced Legacy Controls (Digital Human Transition / Cover Ratios / Director Prompt / Custom Markmap Outline) */}
+            {needsAudio && showAdvancedParams && (
+              <div style={{ display: "grid", gap: 8, paddingTop: 8, borderTop: "1px dashed #e2e8f0" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
+                  <span className="muted" style={{ fontWeight: 600 }}>封面比例：</span>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                    <input type="checkbox" checked={coverPortrait} onChange={(e) => setCoverPortrait(e.target.checked)} />
+                    <span>3:4 竖版封面</span>
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                    <input type="checkbox" checked={coverLandscape} onChange={(e) => setCoverLandscape(e.target.checked)} />
+                    <span>4:3 横版封面</span>
+                  </label>
+                  {!isFramevideo && (
+                    <>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                        <input type="checkbox" checked={useTransition} onChange={(e) => setUseTransition(e.target.checked)} />
+                        <span>使用数字人转场</span>
+                      </label>
+                      {useTransition && (
+                        <>
+                          <select
+                            value={digitalPerson}
+                            onChange={(e) => setDigitalPerson(e.target.value === "self" ? "self" : "public")}
+                            style={{ fontSize: 12, padding: "2px 8px" }}
+                          >
+                            <option value="public">公共数字人</option>
+                            <option value="self" disabled={!hasPersonalAvatar}>本人数字人</option>
+                          </select>
+                          {digitalPerson === "public" && (
+                            <select
+                              value={transitionGender}
+                              onChange={(e) => setTransitionGender(e.target.value === "female" ? "female" : "male")}
+                              style={{ fontSize: 12, padding: "2px 8px" }}
+                            >
+                              <option value="male">男形象</option>
+                              <option value="female">女形象</option>
+                            </select>
+                          )}
+                        </>
+                      )}
+                    </>
+                  )}
+                </div>
                 <input
-                  type="checkbox"
-                  checked={markmapBadgeEnabled}
-                  onChange={(e) => setMarkmapBadgeEnabled(e.target.checked)}
+                  type="text"
+                  value={directorPrompt}
+                  onChange={(e) => setDirectorPrompt(e.target.value)}
+                  placeholder="导演与画面要求（可选）：如「关闭配乐、暖色调、大字幕、重点突出保证续保、第2段用柱状图」"
+                  style={{ fontSize: 12, padding: "5px 10px" }}
                 />
-                <span>显示左下角三行专业名牌</span>
-              </label>
-            </>
-          )}
-          {inferSelectedEngine(selectedSkillId) === "flat" && (
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <span className="muted">平涂画质档</span>
-              <select
-                value={engineQuality}
-                onChange={(e) => setEngineQuality(e.target.value === "refined" ? "refined" : "ai")}
-                style={{ fontSize: 12, padding: "2px 8px" }}
-              >
-                <option value="ai">标准 AI 分镜（快速）</option>
-                <option value="refined">Canvas 2D 精修动画</option>
-              </select>
-            </label>
-          )}
-          {inferSelectedEngine(selectedSkillId) === "lanshu" && (
-            <>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                <span className="muted">蓝书风格</span>
-                <select
-                  value={lanshuVariant}
-                  onChange={(e) => setLanshuVariant(e.target.value)}
-                  style={{ fontSize: 12, padding: "2px 8px" }}
-                >
-                  {LANSHU_VARIANTS.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.label} ({v.id})
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                <span className="muted">动效档位</span>
-                <select
-                  value={engineQuality}
-                  onChange={(e) => setEngineQuality(e.target.value === "refined" ? "refined" : "ai")}
-                  style={{ fontSize: 12, padding: "2px 8px" }}
-                >
-                  <option value="ai">标准信息图分镜</option>
-                  <option value="refined">精修专属动效</option>
-                </select>
-              </label>
-            </>
-          )}
-          {inferSelectedEngine(selectedSkillId) === "pixel" && (
-            <>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                <span className="muted">Jaycen v5 像素舞台</span>
-                <select
-                  value={pixelVariant}
-                  onChange={(e) => setPixelVariant(e.target.value)}
-                  style={{ fontSize: 12, padding: "2px 8px" }}
-                >
-                  {PIXEL_VARIANTS.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.label} ({v.id})
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                <span className="muted">画幅比例</span>
-                <select
-                  value={pixelAspect}
-                  onChange={(e) => setPixelAspect(e.target.value === "9:16" ? "9:16" : "16:9")}
-                  style={{ fontSize: 12, padding: "2px 8px" }}
-                >
-                  <option value="16:9">16:9 横屏（Jaycen v5 完整剧场）</option>
-                  <option value="9:16">9:16 竖屏（短视频）</option>
-                </select>
-              </label>
-            </>
-          )}
-        </div>
-      )}
+                {engineKind === "markmap" && (
+                  <textarea
+                    rows={3}
+                    value={customOutlineMd}
+                    onChange={(e) => setCustomOutlineMd(e.target.value)}
+                    placeholder="可选：自定义思维导图 Markdown 大纲（留空由 AI 导演自动提炼）"
+                    style={{ fontSize: 12, padding: "6px 10px", fontFamily: "ui-monospace, monospace" }}
+                  />
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {error && <p role="alert" className="error-text" style={{ margin: 0 }}>{error}</p>}
       {notice && <p className="ums-pill is-zero-ai" style={{ justifyContent: "flex-start", borderRadius: 8 }}>{notice}</p>}
@@ -1072,7 +1520,9 @@ export default function UnifiedMediaStudioPanel({
                     <div className="ums-tree-meta">
                       <span>
                         {node.demo_status === "succeeded"
-                          ? `${((node.demo_elapsed_ms || 0) / 1000).toFixed(2)}s`
+                          ? node.prepare_elapsed_ms
+                            ? `云端 ${((Number(node.prepare_elapsed_ms) || 0) / 1000).toFixed(1)}s · 本机 ${((node.demo_elapsed_ms || 0) / 1000).toFixed(2)}s`
+                            : `${((node.demo_elapsed_ms || 0) / 1000).toFixed(2)}s`
                           : node.demo_status === "failed"
                             ? "生成失败"
                             : node.demo_status === "preparing"
@@ -1782,7 +2232,16 @@ export default function UnifiedMediaStudioPanel({
         customerCount={templates.filter((t) => Boolean(t.is_customer_skill)).length}
         onClose={() => setPickerOpen(false)}
         onConfirm={(item) => {
-          setSelectedSkillId(String(item.id));
+          const nextId = String(item.id);
+          setSelectedSkillId(nextId);
+          const { variant } = splitTemplateId(nextId);
+          const eng = inferSelectedEngine(nextId);
+          if (eng === "pixel" && variant) setPixelVariant(variant);
+          if (eng === "lanshu" && variant) setLanshuVariant(variant);
+          if (eng === "framevideo" && audioProvider === "custom_audio") {
+            setAudioProvider("minimax");
+            setVoiceChoice("minimax");
+          }
           setPickerOpen(false);
         }}
       />

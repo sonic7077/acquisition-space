@@ -829,6 +829,161 @@ def normalize_layer(layer):
     return [color, result]
 
 
+def sanitize_motion_track(track):
+    """Deterministically normalize LLM-authored motion keyframes into valid check_motion_track bounds.
+
+    Preserves artistic motion intent while eliminating brittle float/clamp/start-frame/spacing rejections.
+    """
+    fallback = [[0, 0, 0, 0], [800, 0, -5, 0]]
+    if not isinstance(track, list) or not track:
+        return fallback
+
+    frames = []
+    for k in track:
+        if not isinstance(k, (list, tuple)) or len(k) != 4:
+            continue
+        try:
+            t_ms = int(round(float(k[0])))
+            dx = int(round(float(k[1])))
+            dy = int(round(float(k[2])))
+            rot = int(round(float(k[3])))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        frames.append([
+            max(0, min(4000, t_ms)),
+            max(-15, min(15, dx)),
+            max(-15, min(15, dy)),
+            max(-35, min(35, rot)),
+        ])
+
+    if not frames:
+        return fallback
+
+    frames.sort(key=lambda f: f[0])
+
+    # Ensure keyframe 0 is strictly [0, 0, 0, 0]
+    if frames[0] != [0, 0, 0, 0]:
+        if frames[0][0] == 0:
+            # Preserve the model's pose by shifting it forward by 150ms
+            frames = [[0, 0, 0, 0]] + [[min(4000, f[0] + 150), f[1], f[2], f[3]] for f in frames]
+        else:
+            frames = [[0, 0, 0, 0]] + frames
+
+    # Downsample to <= 6 frames while preserving start & end keyframes
+    if len(frames) > 6:
+        mid = frames[1:-1]
+        picks = [mid[int(round(i * (len(mid) - 1) / 3.0))] for i in range(4)]
+        frames = [frames[0], *picks, frames[-1]]
+
+    # Enforce >= 100ms spacing between consecutive keyframes within [0, 4000]
+    dedup = [frames[0]]
+    for f in frames[1:]:
+        prev_t = dedup[-1][0]
+        next_t = max(f[0], prev_t + 100)
+        dedup.append([next_t, f[1], f[2], f[3]])
+    frames = dedup
+
+    if frames[-1][0] > 4000:
+        max_t = float(frames[-1][0])
+        rescaled = [frames[0]]
+        for idx_f, f in enumerate(frames[1:], 1):
+            scaled_t = int(round(f[0] * 4000.0 / max_t))
+            min_t = rescaled[-1][0] + 100
+            max_allowed = 4000 - (len(frames) - 1 - idx_f) * 100
+            t_final = max(min_t, min(max_allowed, scaled_t))
+            rescaled.append([t_final, f[1], f[2], f[3]])
+        frames = rescaled
+
+    if len(frames) < 2:
+        frames.append([800, 0, -5, 0])
+
+    # Ensure at least one frame has non-zero motion
+    if not any(any(k[1:]) for k in frames):
+        frames[1][2] = -5
+
+    return frames
+
+
+def sanitize_component(item):
+    """Deterministically normalize LLM-authored vector component parts/tracks before strict validation."""
+    if not isinstance(item, dict):
+        return item
+    out = dict(item)
+    layers = out.get("layers")
+    if isinstance(layers, list) and len(layers) > 12:
+        out["layers"] = layers[:12]
+        layers = out["layers"]
+    n_layers = len(layers) if isinstance(layers, list) else 0
+
+    # Resolve mutual exclusion between `parts` and top-level `track`
+    has_parts = "parts" in out
+    has_track = "track" in out
+    if has_parts and has_track:
+        raw_parts = out.get("parts")
+        if isinstance(raw_parts, list) and len(raw_parts) > 0:
+            out.pop("track", None)
+            has_track = False
+        else:
+            out.pop("parts", None)
+            has_parts = False
+
+    if has_parts:
+        raw_parts = out.get("parts")
+        if isinstance(raw_parts, list):
+            used: set[int] = set()
+            clean_parts = []
+            for p in raw_parts:
+                if not isinstance(p, dict):
+                    continue
+                raw_ids = p.get("layers")
+                if not isinstance(raw_ids, list):
+                    continue
+                ids = []
+                for j in raw_ids:
+                    try:
+                        ji = int(round(float(j)))
+                    except (TypeError, ValueError):
+                        continue
+                    if 1 <= ji <= n_layers and ji not in used and ji not in ids:
+                        ids.append(ji)
+                if not ids:
+                    continue
+                used.update(ids)
+                raw_pivot = p.get("pivot")
+                if isinstance(raw_pivot, (list, tuple)) and len(raw_pivot) == 2:
+                    try:
+                        px = max(0, min(100, int(round(float(raw_pivot[0])))))
+                        py = max(0, min(100, int(round(float(raw_pivot[1])))))
+                    except (TypeError, ValueError):
+                        px, py = 50, 50
+                else:
+                    px, py = 50, 50
+                clean_parts.append({
+                    "layers": ids,
+                    "pivot": [px, py],
+                    "track": sanitize_motion_track(p.get("track")),
+                })
+            if len(clean_parts) > 4:
+                # Keep the 4 parts controlling the most layers, preserving original order
+                top4_idx = sorted(
+                    range(len(clean_parts)),
+                    key=lambda i: (-len(clean_parts[i]["layers"]), i),
+                )[:4]
+                top4_set = set(top4_idx)
+                clean_parts = [p for i, p in enumerate(clean_parts) if i in top4_set]
+            if clean_parts:
+                out["parts"] = clean_parts
+            else:
+                out.pop("parts", None)
+        else:
+            out.pop("parts", None)
+
+    if "track" in out and "parts" not in out:
+        out["track"] = sanitize_motion_track(out["track"])
+
+    return out
+
+
 def check_motion_track(track):
     """A reusable part animation: milliseconds, local X/Y and rotation. No executable input."""
     if (not isinstance(track, list) or not 2 <= len(track) <= 6

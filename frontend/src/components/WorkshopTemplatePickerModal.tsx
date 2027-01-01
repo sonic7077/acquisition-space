@@ -146,6 +146,7 @@ export default function WorkshopTemplatePickerModal({
   const [inputFilter, setInputFilter] = useState(initialInputFilter);
   const [outputFilter, setOutputFilter] = useState("all");
   const [sourceTab, setSourceTab] = useState<"all" | "mine">("all");
+  const [groupTab, setGroupTab] = useState<string>("all");
   const [studioStatusTab, setStudioStatusTab] = useState<"all" | "published" | "pending">("all");
   const [inspectId, setInspectId] = useState(initialInspectId || selectedId || "");
   const [detailSlideIdx, setDetailSlideIdx] = useState(0);
@@ -156,6 +157,7 @@ export default function WorkshopTemplatePickerModal({
     setInputFilter(initialInputFilter || "all");
     setOutputFilter("all");
     setSourceTab("all");
+    setGroupTab("all");
     setStudioStatusTab("all");
     setQuery("");
     setInspectId(initialInspectId || selectedId || String(items[0]?.id || ""));
@@ -175,21 +177,33 @@ export default function WorkshopTemplatePickerModal({
     return () => window.removeEventListener("keydown", onKey);
   }, [open, lightbox, onClose]);
 
+  const effectGroups = useMemo(() => {
+    if (isStudio) return [] as Array<{ name: string; count: number }>;
+    const counts = new Map<string, number>();
+    for (const t of items) {
+      const g = String(t.template_group || "").trim();
+      if (!g) continue;
+      counts.set(g, (counts.get(g) || 0) + 1);
+    }
+    return Array.from(counts.entries()).map(([name, count]) => ({ name, count }));
+  }, [items, isStudio]);
+
   const filteredItems: Row[] = useMemo(() => {
     const q = query.trim().toLowerCase();
     return items.filter((t) => {
       if (!isStudio && sourceTab === "mine" && !t.is_customer_skill) return false;
+      if (!isStudio && groupTab !== "all" && String(t.template_group || "") !== groupTab) return false;
       if (isStudio && studioStatusTab === "published" && t.status !== "lab_published") return false;
       if (isStudio && studioStatusTab === "pending" && t.status === "lab_published") return false;
       if (!matchesInputType(t, inputFilter)) return false;
       if (!matchesOutputType(t, outputFilter)) return false;
       if (q) {
-        const hay = `${cleanDisplayName(t.name, !isStudio)} ${t.id || ""} ${t.description || ""} ${(t.required_packs || []).join(" ")} ${(t.tags?.target_channels || []).map((c: string) => CHANNEL_LABELS[c] || c).join(" ")}`.toLowerCase();
+        const hay = `${cleanDisplayName(t.name, !isStudio)} ${t.id || ""} ${t.template_group || ""} ${t.summary || ""} ${t.description || ""} ${(t.required_packs || []).join(" ")} ${(t.tags?.target_channels || []).map((c: string) => CHANNEL_LABELS[c] || c).join(" ")}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [items, isStudio, sourceTab, studioStatusTab, inputFilter, outputFilter, query]);
+  }, [items, isStudio, sourceTab, groupTab, studioStatusTab, inputFilter, outputFilter, query]);
 
   const inspectedItem: Row | null = useMemo(() => {
     return (
@@ -335,6 +349,38 @@ export default function WorkshopTemplatePickerModal({
             </div>
           </div>
 
+          {/* Effect Group Tabs (1-to-1 legacy scheme/style categories: 像素风(3) / 信息图(10) / 平涂矢量 / 思维导图 / 数字人口播) */}
+          {!isStudio && effectGroups.length > 1 && (
+            <div className="wc-modal-filters" style={{ paddingTop: 0, borderTop: "none" }}>
+              <div className="wc-filter-group" style={{ flexWrap: "wrap" }}>
+                <span className="wc-filter-label">效果分类：</span>
+                <button
+                  type="button"
+                  className={`wc-filter-pill ${groupTab === "all" ? "active" : ""}`}
+                  onClick={() => {
+                    setGroupTab("all");
+                    setDetailSlideIdx(0);
+                  }}
+                >
+                  全部 ({items.length})
+                </button>
+                {effectGroups.map((g) => (
+                  <button
+                    key={g.name}
+                    type="button"
+                    className={`wc-filter-pill ${groupTab === g.name ? "active" : ""}`}
+                    onClick={() => {
+                      setGroupTab(g.name);
+                      setDetailSlideIdx(0);
+                    }}
+                  >
+                    {g.name} ({g.count})
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Split Body: Left Demo-Photo Gallery | Right Large Detail & Demo Viewer */}
           <div className="wc-modal-body">
             <div className="wc-gallery-col">
@@ -393,6 +439,13 @@ export default function WorkshopTemplatePickerModal({
                               {tpl.execution_mode === "cloud_only" ? "纯云端" : "端云协同"}
                             </span>
                           )}
+                          {!isStudio &&
+                            Array.isArray(tpl.input_schema?.required_badges) &&
+                            (tpl.input_schema.required_badges as string[]).slice(0, 2).map((b: string) => (
+                              <span key={b} className="wc-chip amber" style={{ fontSize: 10.5 }}>
+                                {b}
+                              </span>
+                            ))}
                           {(tpl.tags?.target_channels || []).slice(0, 2).map((ch: string) => (
                             <span key={ch} className="wc-chip" style={{ fontSize: 10.5 }}>
                               {CHANNEL_LABELS[ch] || ch}
@@ -443,6 +496,13 @@ export default function WorkshopTemplatePickerModal({
                         </>
                       )}
                       {!isStudio && inspectedItem.is_customer_skill && <span className="wc-chip amber">我的常用模板</span>}
+                      {!isStudio &&
+                        Array.isArray(inspectedItem.input_schema?.required_badges) &&
+                        (inspectedItem.input_schema.required_badges as string[]).map((b: string) => (
+                          <span key={b} className="wc-chip amber">
+                            入参：{b}
+                          </span>
+                        ))}
                       <span className="wc-chip cyan">输入：{inputLabels(inspectedItem).join(" / ")}</span>
                       <span className="wc-chip green">输出：{primaryOutputLabel(inspectedItem)}</span>
                       {(inspectedItem.tags?.target_channels || []).map((ch: string) => (

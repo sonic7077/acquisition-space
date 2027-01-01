@@ -33,6 +33,9 @@ DEFAULT_RUNTIME_POLICY: dict[str, Any] = {
     "cdp_max_chunks": 0,
     "job_timeout_sec": 1800,
     "presenter_enhanced_default": True,
+    "segmented_director_enabled": True,
+    "segmented_director_threshold_sec": 60,
+    "segmented_director_max_workers": 3,
 }
 
 PACK_TO_TOOL_ID: dict[str, str] = {
@@ -936,6 +939,8 @@ def _normalize_runtime_policy_fields(raw: dict[str, Any] | None) -> dict[str, An
             out[k] = str(val).strip() or default_val
     # Guard minimum idle seconds to avoid thrashing restarts
     out["idle_upgrade_seconds"] = max(10, min(3600, int(out.get("idle_upgrade_seconds", 60))))
+    out["segmented_director_threshold_sec"] = max(30, min(300, int(out.get("segmented_director_threshold_sec", 60))))
+    out["segmented_director_max_workers"] = max(1, min(5, int(out.get("segmented_director_max_workers", 3))))
     out["policy_version"] = _compute_runtime_policy_version(out)
     return out
 

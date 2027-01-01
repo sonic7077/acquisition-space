@@ -1,0 +1,235 @@
+"""Regression tests for:
+1. Windows Errno 22 media_cache filename sanitization + timeline_bundle__ dual-prefix compatibility.
+2. AI Director 4-layer hardening (L1 sanitize_motion_track/sanitize_component, L2 single-beat chart degrade, L4 caption window splitting & runtime_policy).
+3. Unified Media Studio 17 video + 4 card effect template 1-to-1 parity & input_schema contracts.
+4. Queue stale/zombie auto-closure & pixel_media ready/attached status mapping.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from executor.vcat_agent import VcatAgentRunner
+from scripts.content_objects import validate_and_sync_beat_objects
+from scripts.flat_runtime import (
+    check_component,
+    check_motion_track,
+    sanitize_component,
+    sanitize_motion_track,
+)
+from backend.app.video_director import (
+    _degrade_beat_to_text_layout,
+    _split_captions_into_windows,
+)
+from backend.app.local_workshop.tool_landscape import DEFAULT_RUNTIME_POLICY, _normalize_runtime_policy_fields
+from backend.app.local_workshop.presenter_pipeline import build_presenter_dispatch_payload
+
+
+# ---------------------------------------------------------------------------
+# 1. Windows Errno 22 cross-platform media_cache filename safety
+# ---------------------------------------------------------------------------
+
+def test_safe_cache_stem_strips_windows_illegal_chars_and_bounds_length():
+    bad_id = 'timeline_bundle:348d16b9ade2429c8b8032:timeline-bundle.tar.gz'
+    stem = VcatAgentRunner._safe_cache_stem(bad_id)
+    for ch in '<>:"/\\|?*':
+        assert ch not in stem
+    assert len(stem) <= 72
+    assert "timeline_bundle" in stem
+
+    very_long = "timeline_bundle:" + ("a" * 160) + ":narration.mp3"
+    long_stem = VcatAgentRunner._safe_cache_stem(very_long)
+    assert ":" not in long_stem
+    assert len(long_stem) <= 72
+
+
+def test_presenter_pipeline_emits_windows_safe_timeline_bundle_asset_ids(tmp_path: Path):
+    work = tmp_path / "pm-win-01"
+    work.mkdir()
+    (work / "narration.mp3").write_bytes(b"fake-mp3")
+    (work / "explainer-source.mp4").write_bytes(b"fake-mp4")
+
+    plan, refs = build_presenter_dispatch_payload(
+        data_dir=tmp_path,
+        job_id="ws-win-01",
+        pm_id="pm-win-01",
+        work_dir=work,
+        title="Windows 兼容测试",
+        body="家庭医疗险三条底线：保证续保、外购药、健康告知。",
+        has_explainer_transition=True,
+    )
+    assert plan["packaging_mode"] == "enhanced"
+    assert len(refs) == 3
+    for ref in refs:
+        aid = str(ref["asset_id"])
+        assert aid.startswith("timeline_bundle__pm-win-01__")
+        assert ":" not in aid
+
+
+# ---------------------------------------------------------------------------
+# 2. AI Director L1 deterministic lossless sanitization (replaying exact prod bugs)
+# ---------------------------------------------------------------------------
+
+def test_sanitize_motion_track_fixes_prod_pixel_error_cases():
+    # Exact failure patterns observed in prod: floats, missing [0,0,0,0], dx=22>15, rot=48>35, <100ms gap, >6 frames
+    dirty_track = [
+        [0.0, 2.4, -1.0, 0.0],
+        [50, 22, -19, 48],
+        [80, 10, 5, -42],
+        [200, 12, 4, 15],
+        [500, -18, 16, -20],
+        [1200, 8, 2, 10],
+        [2400, 0, 0, 0],
+    ]
+    cleaned = sanitize_motion_track(dirty_track)
+    assert check_motion_track(cleaned) == cleaned
+    assert cleaned[0] == [0, 0, 0, 0]
+    assert 2 <= len(cleaned) <= 6
+    assert all(all(type(v) is int for v in frame) for frame in cleaned)
+    assert all(abs(f[1]) <= 15 and abs(f[2]) <= 15 and abs(f[3]) <= 35 for f in cleaned)
+
+
+def test_sanitize_component_fixes_prod_lanshu_parts_track_and_count_cases():
+    # Exact failure observed in prod Lanshu run: both `parts` and `track` present + 5 parts + overlapping layers + float pivot
+    dirty_comp = {
+        "layers": [
+            ["ink", "M 10 10 L 90 10 L 90 90 L 10 90 Z"],
+            ["teal", "M 20 20 L 80 20 L 80 80 L 20 80 Z"],
+            ["gold", "M 30 30 L 70 30 L 70 70 L 30 70 Z"],
+            ["coral", "M 35 35 L 65 35 L 65 65 L 35 65 Z"],
+            ["sky", "M 40 40 L 60 40 L 60 60 L 40 60 Z"],
+            ["white", "M 45 45 L 55 45 L 55 55 L 45 55 Z"],
+        ],
+        "track": [[0, 0, 0, 0], [500, 5, 0, 0]],  # mutually exclusive with parts!
+        "parts": [
+            {"layers": [1, 2], "pivot": [50.4, 120], "track": [[0, 0, 0, 0], [400, 20, 0, 40]]},
+            {"layers": [3], "pivot": [50, 50], "track": [[100, 5, 0, 0]]},
+            {"layers": [4], "pivot": [-5, 50], "track": [[0, 0, 0, 0], [50, 0, 0, 0]]},
+            {"layers": [5], "pivot": [50, 50], "track": [[0, 0, 0, 0], [500, 0, -8, 12]]},
+            {"layers": [6], "pivot": [50, 50], "track": [[0, 0, 0, 0], [600, 4, 4, 0]]},
+        ],
+    }
+    cleaned = sanitize_component(dirty_comp)
+    assert "track" not in cleaned
+    assert len(cleaned["parts"]) == 4
+    checked = check_component(cleaned)
+    assert len(checked["parts"]) == 4
+
+
+def test_validate_and_sync_beat_objects_succeeds_after_lossless_sanitization():
+    captions = [
+        {"start": 0.0, "end": 4.0, "text": "先看保证续保年限，再看外购药责任。"},
+    ]
+    raw_objects = [
+        {
+            "label": "保证续保合同",
+            "anchor": "保证续保",
+            "motion": "invalid_motion",
+            "layers": [
+                ["ink", "M 10 10 L 80 10 L 80 90 L 10 90 Z"],
+                ["teal", "M 20 30 L 70 30 L 70 50 L 20 50 Z"],
+            ],
+            "track": [[0, 0, 0, 0], [40, 25, -20, 50]],
+            "parts": [{"layers": [2], "pivot": [50, 50], "track": [[0, 0, 0, 0], [300, 18, 0, 0]]}],
+            "link_to": 2,
+        },
+        {
+            "label": "院外特药清单",
+            "anchor": "外购药",
+            "motion": "pulse",
+            "layers": [
+                ["gold", "M 15 15 L 85 15 L 85 85 L 15 85 Z"],
+                ["coral", "M 30 30 L 70 30 L 70 70 L 30 70 Z"],
+            ],
+            "track": [[0, 2, 0, 0], [500, 16, 0, 45]],
+        },
+    ]
+    synced = validate_and_sync_beat_objects(raw_objects, captions, 0.0, 4.0, min_items=2, max_items=3)
+    assert len(synced) == 2
+    assert synced[0]["motion"] == "rise"
+    assert synced[0]["link_to"] == 2
+    assert "track" not in synced[0]  # kept finer `parts`
+
+
+# ---------------------------------------------------------------------------
+# 3. AI Director L2 single-beat metric degrade & L4 segmented windowing + runtime_policy
+# ---------------------------------------------------------------------------
+
+def test_degrade_beat_to_text_layout_clears_hallucinated_chart_fields():
+    beat = {
+        "start": 4.0,
+        "end": 9.0,
+        "layout": "bars",
+        "text": "单件佣金可能就几十到几百",
+        "bars": [{"label": "医疗险", "value": 500, "value_text": "500元"}],
+    }
+    _degrade_beat_to_text_layout(beat, beat["text"], "图表数值与当前口播不符")
+    assert beat["layout"] == "quote"
+    assert "bars" not in beat
+    assert beat["headline"]
+
+
+def test_split_captions_into_windows_and_runtime_policy_defaults():
+    # 140s script with 28 captions -> splits into 3 balanced contiguous windows
+    caps = [[i * 5.0, (i + 1) * 5.0, f"第{i + 1}句测试口播内容。"] for i in range(28)]
+    windows = _split_captions_into_windows(caps, max_windows=3, target_window_sec=48.0)
+    assert len(windows) == 3
+    flattened = [c for w in windows for c in w]
+    assert flattened == caps
+
+    norm = _normalize_runtime_policy_fields({"segmented_director_enabled": True, "segmented_director_max_workers": 99})
+    assert DEFAULT_RUNTIME_POLICY["segmented_director_enabled"] is True
+    assert norm["segmented_director_max_workers"] == 5
+    assert norm["segmented_director_threshold_sec"] == 60
+
+
+# ---------------------------------------------------------------------------
+# 4. 1-to-1 Legacy Template Expansion (17 Video + 4 Card) & Input Schema
+# ---------------------------------------------------------------------------
+
+def test_unified_templates_expand_1_to_1_with_legacy_schemes(tmp_path: Path, monkeypatch):
+    from backend.app.local_workshop import media_tree
+    from scripts.video_schemes import LANSHU_STYLES, PIXEL_STYLES
+
+    fake_studio = [
+        {"id": "copy-pixel-explainer", "name": "像素风", "compiler_kind": "pixel_jaycen", "tags": {"output_modalities": ["video"]}},
+        {"id": "copy-lanshu-explainer", "name": "蓝书", "compiler_kind": "timeline_lanshu", "tags": {"output_modalities": ["video"]}},
+        {"id": "copy-framevideo-compositor", "name": "数字人", "compiler_kind": "framevideo_polish", "tags": {"output_modalities": ["video"]}},
+        {"id": "copy-guizang-social-card", "name": "归藏", "compiler_kind": "guizang_html_card", "tags": {"output_modalities": ["image"]}},
+    ]
+    monkeypatch.setattr(media_tree, "list_studio_skills", lambda db, only_published=True: fake_studio)
+    monkeypatch.setattr(media_tree, "ensure_default_demos", lambda *a, **kw: {})
+    monkeypatch.setattr(media_tree, "list_visible_customer_skills", lambda *a, **kw: [])
+
+    fake_app = SimpleNamespace(state=SimpleNamespace(data_dir=tmp_path))
+    fake_user = SimpleNamespace(id="u-test", role="user")
+
+    video_tpls = media_tree._list_unified_templates(fake_app, None, fake_user, "video")
+    pixel_ids = [t["id"] for t in video_tpls if t.get("template_group") == "像素风"]
+    lanshu_ids = [t["id"] for t in video_tpls if t.get("template_group") == "信息图"]
+    assert len(pixel_ids) == len(PIXEL_STYLES) == 3
+    assert len(lanshu_ids) == len(LANSHU_STYLES) == 10
+    # 3 pixel + 10 lanshu + 1 flat + 1 markmap + 1 framevideo + 1 ffmpeg_local = 17 video templates
+    assert len(video_tpls) == 17
+    # Verify input_schema contracts
+    fv_tpl = next(t for t in video_tpls if t["base_skill_id"] == "copy-framevideo-compositor")
+    assert fv_tpl["input_schema"]["requires_audio"] is True
+    assert fv_tpl["input_schema"]["allow_custom_audio"] is False
+    assert fv_tpl["input_schema"]["digital_human_mode"] == "presenter"
+
+    px_tpl = next(t for t in video_tpls if t["id"] == "copy-pixel-explainer:arcade")
+    assert px_tpl["name"] == "像素风 · 街机闯关"
+    assert px_tpl["input_schema"]["supported_aspects"] == ["16:9"]
+    assert px_tpl["input_schema"]["allow_custom_audio"] is True
+
+    card_tpls = media_tree._list_unified_templates(fake_app, None, fake_user, "card")
+    card_groups = {t.get("template_group") for t in card_tpls}
+    assert {"杂志留白", "商务网格", "朋友圈", "公众号"}.issubset(card_groups)
