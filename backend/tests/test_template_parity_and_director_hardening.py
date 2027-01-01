@@ -238,7 +238,7 @@ def test_unified_templates_expand_1_to_1_with_legacy_schemes(tmp_path: Path, mon
             ordered_groups.append(g)
     assert ordered_groups == ["像素风", "信息图", "思维导图", "平涂矢量", "数字人口播", "本机快速合片"]
 
-    # Every Server-engine video template MUST attach its real Server MP4 demo URL (never text fallback)
+    # Every Server-engine video template MUST attach its real Server MP4 demo URL AND cached poster_url
     for t in video_tpls:
         eng = t.get("engine_scheme")
         if eng in ("pixel", "lanshu", "markmap", "flat"):
@@ -246,6 +246,7 @@ def test_unified_templates_expand_1_to_1_with_legacy_schemes(tmp_path: Path, mon
             outs = dd.get("outputs") or []
             assert outs and outs[0]["modality"] == "video"
             assert outs[0]["asset_url"].startswith(f"/api/assets/pixel/demos/{eng}/{t['default_variant']}")
+            assert outs[0]["poster_url"].startswith(f"/api/assets/pixel/demos/{eng}/{t['default_variant']}/poster")
 
     card_tpls = media_tree._list_unified_templates(fake_app, None, fake_user, "card")
     card_groups = {t.get("template_group") for t in card_tpls}
@@ -282,3 +283,53 @@ def test_builtin_official_video_baselines_work_without_db_publish(tmp_path: Path
     )
     assert tpl_lbl == "信息图 · 黑板报"
     assert voice_lbl == "蝉镜音频"
+
+
+def test_style_demo_poster_extraction_and_disk_cache(tmp_path: Path):
+    """ensure_style_demo_poster extracts a <=480px JPEG from MP4 and reuses cache until MP4 mtime advances."""
+    import os
+    import time
+    import av
+    import numpy as np
+    from PIL import Image
+    from scripts.style_demos import ensure_style_demo_poster
+
+    demo_dir = tmp_path / "video-style-demos" / "pixel"
+    demo_dir.mkdir(parents=True)
+    mp4_path = demo_dir / "arcade.mp4"
+
+    # Generate a tiny 640x360 1s solid-color MP4 via PyAV
+    with av.open(str(mp4_path), mode="w") as container:
+        stream = container.add_stream("libx264", rate=10)
+        stream.width = 640
+        stream.height = 360
+        stream.pix_fmt = "yuv420p"
+        arr = np.zeros((360, 640, 3), dtype=np.uint8)
+        arr[:, :, 0] = 32
+        arr[:, :, 1] = 128
+        arr[:, :, 2] = 220
+        for _ in range(10):
+            frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            for pkt in stream.encode(frame):
+                container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+
+    poster1 = ensure_style_demo_poster(tmp_path, "pixel", "arcade", mp4_path=mp4_path)
+    assert poster1 is not None and poster1.is_file()
+    with Image.open(poster1) as img:
+        assert img.format == "JPEG"
+        assert img.width == 480
+        assert img.height == 270
+    mtime1 = poster1.stat().st_mtime
+
+    # Second call hits disk cache without rewriting
+    poster2 = ensure_style_demo_poster(tmp_path, "pixel", "arcade", mp4_path=mp4_path)
+    assert poster2 == poster1
+    assert poster2.stat().st_mtime == mtime1
+
+    # Advancing MP4 mtime invalidates and refreshes poster
+    future_ts = time.time() + 10
+    os.utime(mp4_path, (future_ts, future_ts))
+    poster3 = ensure_style_demo_poster(tmp_path, "pixel", "arcade", mp4_path=mp4_path)
+    assert poster3 is not None and poster3.stat().st_mtime != mtime1

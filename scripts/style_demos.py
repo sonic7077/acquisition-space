@@ -89,6 +89,115 @@ def _demo_paths(data_dir: Path, scheme: str, variant: str) -> tuple[Path, Path]:
     return demo_dir / f'{variant}.mp4', demo_dir / f'{variant}.meta.json'
 
 
+def demo_poster_path(data_dir: Path, scheme: str, variant: str) -> Path:
+    return Path(data_dir) / 'video-style-demos' / scheme / f'{variant}.poster.jpg'
+
+
+def ensure_style_demo_poster(
+    data_dir: Path,
+    scheme: str,
+    variant: str,
+    *,
+    mp4_path: Path | None = None,
+    width: int = 480,
+    target_sec: float = 2.0,
+) -> Path | None:
+    """Extract and disk-cache a lightweight JPEG poster frame (~15-25 KB) next to a style demo MP4.
+
+    Reuses the cached JPEG whenever it is at least as new as the source MP4; invalidates automatically
+    when the MP4 is regenerated. Uses PyAV + Pillow first, with ffmpeg CLI fallback.
+    """
+    src_mp4 = Path(mp4_path) if mp4_path is not None else _demo_paths(data_dir, scheme, variant)[0]
+    if not src_mp4.is_file():
+        return None
+    poster = demo_poster_path(data_dir, scheme, variant)
+    try:
+        if poster.is_file() and poster.stat().st_size > 1000:
+            if poster.stat().st_mtime >= src_mp4.stat().st_mtime:
+                return poster
+    except OSError:
+        pass
+
+    poster.parent.mkdir(parents=True, exist_ok=True)
+    tmp_poster = poster.with_name(f'.{poster.stem}.{os.getpid()}.tmp.jpg')
+    extracted = False
+
+    # Fast path: PyAV decode single representative frame around target_sec
+    try:
+        import av
+        from PIL import Image
+
+        with av.open(str(src_mp4)) as container:
+            vstream = next((s for s in container.streams if s.type == 'video'), None)
+            if vstream is not None:
+                dur = float(container.duration) / float(av.time_base) if container.duration else 0.0
+                seek_sec = min(target_sec, dur * 0.35) if dur > 0.6 else 0.0
+                if seek_sec > 0.1:
+                    try:
+                        container.seek(int(seek_sec * av.time_base), any_frame=False, backward=True)
+                    except Exception:
+                        pass
+                chosen_img = None
+                for frame in container.decode(vstream):
+                    t = float(frame.time) if frame.time is not None else 0.0
+                    chosen_img = frame.to_image()
+                    if t >= max(0.0, seek_sec - 0.15):
+                        break
+                if chosen_img is None:
+                    container.seek(0)
+                    for frame in container.decode(vstream):
+                        chosen_img = frame.to_image()
+                        break
+                if chosen_img is not None:
+                    img = chosen_img.convert('RGB')
+                    if img.width > width:
+                        new_h = max(2, round(img.height * width / img.width) // 2 * 2)
+                        img = img.resize((width, new_h), Image.Resampling.LANCZOS)
+                    img.save(str(tmp_poster), format='JPEG', quality=82, optimize=True)
+                    if tmp_poster.is_file() and tmp_poster.stat().st_size > 500:
+                        os.replace(tmp_poster, poster)
+                        extracted = True
+    except Exception as exc:
+        LOG.debug('PyAV poster extract fallback for %s/%s: %s', scheme, variant, exc)
+    finally:
+        if not extracted:
+            tmp_poster.unlink(missing_ok=True)
+
+    if extracted:
+        return poster
+
+    # Fallback: ffmpeg single-frame grab
+    try:
+        import shutil
+        import subprocess
+
+        ff = shutil.which('ffmpeg')
+        if ff:
+            for ss in (str(target_sec), '0.2'):
+                proc = subprocess.run(
+                    [
+                        ff, '-y', '-v', 'error', '-nostdin',
+                        '-ss', ss, '-i', str(src_mp4),
+                        '-frames:v', '1',
+                        '-vf', f'scale=min({width}\\,iw):-2',
+                        '-q:v', '5',
+                        str(tmp_poster),
+                    ],
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+                if proc.returncode == 0 and tmp_poster.is_file() and tmp_poster.stat().st_size > 500:
+                    os.replace(tmp_poster, poster)
+                    return poster
+                tmp_poster.unlink(missing_ok=True)
+    except Exception as exc:
+        LOG.warning('ffmpeg poster extract failed for %s/%s: %s', scheme, variant, exc)
+        tmp_poster.unlink(missing_ok=True)
+
+    return poster if poster.is_file() else None
+
+
 def read_demo_meta(data_dir: Path, scheme: str, variant: str) -> dict | None:
     _, meta_path = _demo_paths(data_dir, scheme, variant)
     if not meta_path.is_file():

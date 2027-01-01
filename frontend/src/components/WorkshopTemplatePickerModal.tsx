@@ -96,21 +96,35 @@ function inputLabels(tpl: Row): string[] {
   return out.size > 0 ? Array.from(out) : ["文字"];
 }
 
-function getDemoCover(tpl: Row, stripCopyLabel: boolean): { kind: "image" | "video" | "text"; url: string; title: string; text: string } {
+function getDemoCover(tpl: Row, stripCopyLabel: boolean): { kind: "image" | "video" | "text"; url: string; isVideo: boolean; title: string; text: string } {
   const demo = tpl.default_demo || (Array.isArray(tpl.demos) && tpl.demos[0]) || null;
   const outs: Row[] = Array.isArray(demo?.outputs) ? demo.outputs : [];
   const isVideoTpl = primaryOutputLabel(tpl) === "视频";
   const vid = outs.find((o) => o.modality === "video" && o.asset_url);
   const img = outs.find((o) => o.modality === "image" && o.asset_url);
   if (isVideoTpl && vid) {
-    return { kind: "video", url: String(vid.asset_url), title: String(demo?.title || cleanDisplayName(tpl.name, stripCopyLabel)), text: "" };
+    const posterUrl = String(vid.poster_url || vid.thumb_url || "").trim();
+    if (posterUrl) {
+      return { kind: "image", url: posterUrl, isVideo: true, title: String(demo?.title || cleanDisplayName(tpl.name, stripCopyLabel)), text: "" };
+    }
+    if (img) {
+      return { kind: "image", url: String(img.asset_url), isVideo: true, title: String(demo?.title || cleanDisplayName(tpl.name, stripCopyLabel)), text: "" };
+    }
+    return { kind: "video", url: String(vid.asset_url), isVideo: true, title: String(demo?.title || cleanDisplayName(tpl.name, stripCopyLabel)), text: "" };
   }
-  if (img) return { kind: "image", url: String(img.asset_url), title: String(demo?.title || cleanDisplayName(tpl.name, stripCopyLabel)), text: "" };
-  if (vid) return { kind: "video", url: String(vid.asset_url), title: String(demo?.title || cleanDisplayName(tpl.name, stripCopyLabel)), text: "" };
+  if (img) return { kind: "image", url: String(img.asset_url), isVideo: false, title: String(demo?.title || cleanDisplayName(tpl.name, stripCopyLabel)), text: "" };
+  if (vid) {
+    const posterUrl = String(vid.poster_url || vid.thumb_url || "").trim();
+    if (posterUrl) {
+      return { kind: "image", url: posterUrl, isVideo: true, title: String(demo?.title || cleanDisplayName(tpl.name, stripCopyLabel)), text: "" };
+    }
+    return { kind: "video", url: String(vid.asset_url), isVideo: true, title: String(demo?.title || cleanDisplayName(tpl.name, stripCopyLabel)), text: "" };
+  }
   const txt = outs.find((o) => o.text);
   return {
     kind: "text",
     url: "",
+    isVideo: false,
     title: String(demo?.title || cleanDisplayName(tpl.name, stripCopyLabel)),
     text: String(txt?.text || demo?.summary || tpl.description || "生成专业业务内容"),
   };
@@ -413,23 +427,34 @@ export default function WorkshopTemplatePickerModal({
                     >
                       <div className="wc-tpl-card-cover">
                         {cover.kind === "image" && cover.url ? (
-                          <img src={cover.url} alt={displayName} loading="lazy" />
+                          <>
+                            <img src={cover.url} alt={displayName} loading="lazy" decoding="async" />
+                            {cover.isVideo && (
+                              <span
+                                style={{
+                                  position: "absolute",
+                                  right: 8,
+                                  bottom: 8,
+                                  padding: "2px 7px",
+                                  borderRadius: 999,
+                                  background: "rgba(15, 23, 42, 0.72)",
+                                  color: "#fff",
+                                  fontSize: 10.5,
+                                  fontWeight: 700,
+                                  pointerEvents: "none",
+                                }}
+                              >
+                                ▶ 样片
+                              </span>
+                            )}
+                          </>
                         ) : cover.kind === "video" && cover.url ? (
                           <>
                             <video
                               src={cover.url.includes("#") ? cover.url : `${cover.url}#t=0.5`}
                               muted
-                              loop
                               playsInline
                               preload="metadata"
-                              onMouseEnter={(e) => {
-                                const el = e.currentTarget;
-                                el.play().catch(() => {});
-                              }}
-                              onMouseLeave={(e) => {
-                                const el = e.currentTarget;
-                                el.pause();
-                              }}
                             />
                             <span
                               style={{
@@ -566,6 +591,7 @@ export default function WorkshopTemplatePickerModal({
                         <video
                           key={String(activeDetailOut.asset_url)}
                           src={String(activeDetailOut.asset_url)}
+                          poster={activeDetailOut.poster_url ? String(activeDetailOut.poster_url) : undefined}
                           controls
                           autoPlay
                           muted

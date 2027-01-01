@@ -1427,6 +1427,7 @@ def _build_server_style_video_demo(
 
     ver = demo_version_for(scheme)
     asset_url = f"/api/assets/pixel/demos/{scheme}/{variant}?v={ver}"
+    poster_url = f"/api/assets/pixel/demos/{scheme}/{variant}/poster?v={ver}"
     return {
         "demo_id": f"server-style-demo-{scheme}-{variant}",
         "title": f"{display_name} · 真实视频效果 Demo",
@@ -1438,6 +1439,7 @@ def _build_server_style_video_demo(
                 "modality": "video",
                 "title": f"{display_name}（真实演示视频）",
                 "asset_url": asset_url,
+                "poster_url": poster_url,
                 "mime_type": "video/mp4",
                 "filename": f"{scheme}_{variant}.mp4",
             }
