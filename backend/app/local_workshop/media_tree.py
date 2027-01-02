@@ -842,6 +842,12 @@ def _prepare_media_tree_timeline_plan(
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     """Build or reuse a browser-timeline bundle + Execution Plan for Unified Media Studio."""
     from .render_profiles import DEMO_PROFILE_SPEC
+    from .reusable_artifacts import (
+        BUNDLE_BINARY_FILENAMES,
+        BUNDLE_TEXT_FILENAMES,
+        record_reusable_scope,
+        restore_scope_files_from_store,
+    )
     from .timeline_bundler import build_timeline_dispatch_payload, prepare_workshop_timeline_inputs
 
     ov = dict(style_overlay or {})
@@ -856,6 +862,22 @@ def _prepare_media_tree_timeline_plan(
             raise HTTPException(409, "旧版小样无法确认分镜来源，请先按当前文案重新生成小样")
         b_arch = Path(str(existing_timeline_bundle.get("bundle_archive") or ""))
         b_aud = Path(str(existing_timeline_bundle.get("audio_file") or ""))
+        prev_jid = str(existing_timeline_bundle.get("bundle_job_id") or "").strip()
+        if prev_jid and (not b_arch.is_file() or not b_aud.is_file()):
+            prev_dir = Path(app.state.data_dir) / "pixel-media" / prev_jid
+            needed = [n for n in (b_arch.name, b_aud.name, "narration.wav", "captions.json") if n]
+            restore_scope_files_from_store(
+                app,
+                db,
+                scope_kind="bundle",
+                scope_id=prev_jid,
+                work_dir=prev_dir,
+                filenames=needed,
+            )
+            if not b_arch.is_file() and b_arch.name and (prev_dir / b_arch.name).is_file():
+                b_arch = prev_dir / b_arch.name
+            if not b_aud.is_file() and b_aud.name and (prev_dir / b_aud.name).is_file():
+                b_aud = prev_dir / b_aud.name
         if not b_arch.is_file() or not b_aud.is_file():
             raise HTTPException(409, "小样动画工程或配音已丢失，请重新生成小样")
         bundle_info = {
@@ -885,6 +907,16 @@ def _prepare_media_tree_timeline_plan(
                         "markmap_storyboard_plan.json",
                         "whisper_words.json",
                     ])
+                # Auto-restore missing text scripts from SQLite DB and binary audio from COS
+                if any(not (prev_dir / fn).is_file() for fn in reusable_files):
+                    restore_scope_files_from_store(
+                        app,
+                        db,
+                        scope_kind="bundle",
+                        scope_id=prev_jid,
+                        work_dir=prev_dir,
+                        filenames=reusable_files,
+                    )
                 for reusable in reusable_files:
                     src_f = prev_dir / reusable
                     if src_f.is_file() and not (tl_work / reusable).is_file():
@@ -923,6 +955,22 @@ def _prepare_media_tree_timeline_plan(
             progress_cb=progress_cb,
         )
         bundle_job_id = job_id
+        try:
+            record_reusable_scope(
+                app,
+                db,
+                scope_kind="bundle",
+                scope_id=bundle_job_id,
+                work_dir=tl_work,
+                text_filenames=BUNDLE_TEXT_FILENAMES,
+                binary_filenames=BUNDLE_BINARY_FILENAMES,
+                engine=scheme,
+                stage_fingerprints=bundle_info.get("stage_fingerprints") if isinstance(bundle_info, dict) else None,
+                async_cos=True,
+            )
+            db.commit()
+        except Exception:
+            LOG.warning("记录时间轴可重用产物索引失败: bundle_job_id=%s", bundle_job_id, exc_info=True)
 
     max_demo_dur: float | None = None
     if tier == "demo" and ov.get("max_duration_sec"):
@@ -1716,6 +1764,25 @@ def _ensure_transition_presenter_source(
     work_presenter = tl_work / "presenter-source.mp4"
 
     with _get_transition_cache_lock(cache_key):
+        from .reusable_artifacts import (
+            TRANSITION_BINARY_FILENAMES,
+            TRANSITION_TEXT_FILENAMES,
+            record_reusable_scope,
+            restore_scope_files_from_store,
+        )
+
+        # Auto-restore persisted transition presenter-source.mp4 from COS if server local cache was cleaned
+        if not (cached_mp4.is_file() and cached_mp4.stat().st_size > 1024):
+            with app.state.Session() as rdb:
+                restore_scope_files_from_store(
+                    app,
+                    rdb,
+                    scope_kind="transition",
+                    scope_id=cache_key,
+                    work_dir=cache_dir,
+                    filenames=TRANSITION_TEXT_FILENAMES + TRANSITION_BINARY_FILENAMES,
+                )
+
         if cached_mp4.is_file() and cached_mp4.stat().st_size > 1024:
             if not work_presenter.is_file() or work_presenter.stat().st_size != cached_mp4.stat().st_size:
                 tl_work.mkdir(parents=True, exist_ok=True)
@@ -1736,6 +1803,16 @@ def _ensure_transition_presenter_source(
             }
 
         narration_wav = tl_work / "narration.wav"
+        if not narration_wav.is_file():
+            with app.state.Session() as rdb:
+                restore_scope_files_from_store(
+                    app,
+                    rdb,
+                    scope_kind="bundle",
+                    scope_id=tl_work.name,
+                    work_dir=tl_work,
+                    filenames=("narration.wav", "captions.json"),
+                )
         if not narration_wav.is_file():
             raise RuntimeError("缺少小样配音文件 narration.wav，无法生成数字人转场")
         with _wave.open(str(narration_wav), "rb") as wf:
@@ -1817,6 +1894,24 @@ def _ensure_transition_presenter_source(
             "created_at": now(),
         }
         meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            with app.state.Session() as adb:
+                record_reusable_scope(
+                    app,
+                    adb,
+                    scope_kind="transition",
+                    scope_id=cache_key,
+                    work_dir=cache_dir,
+                    text_filenames=TRANSITION_TEXT_FILENAMES,
+                    binary_filenames=TRANSITION_BINARY_FILENAMES,
+                    draft_id=draft_id,
+                    engine="transition",
+                    stage_fingerprints={"tts": tts_fp},
+                    async_cos=True,
+                )
+                adb.commit()
+        except Exception:
+            LOG.warning("记录数字人转场原片 COS 归档索引失败: cache_key=%s", cache_key, exc_info=True)
         if progress_cb:
             progress_cb("presenting", 55, "数字人转场原片已留存，准备本机合片…")
         return {
@@ -2434,7 +2529,14 @@ def _list_classic_projected_nodes(app, db, draft_id: str, draft_version: int) ->
         eff_skill_id, skill_name = CLASSIC_SCHEME_TO_SKILL.get(scheme, ("copy-pixel-explainer", "经典短视频"))
         work = job_root(app, r.id)
         has_video = (work / "video.mp4").is_file()
-        has_presenter_source = (work / "presenter-source.mp4").is_file()
+        from .reusable_artifacts import has_reusable_binary
+        has_presenter_source = has_reusable_binary(
+            db,
+            scope_kind="classic_presenter",
+            scope_id=r.id,
+            filename="presenter-source.mp4",
+            local_path=work / "presenter-source.mp4",
+        )
         ver_qs = f"?v={r.updated_at or r.created_at or ''}"
         ready_covers: list[str] = []
         demo_outputs: list[dict[str, Any]] = []
@@ -2572,9 +2674,17 @@ def _list_draft_tree_nodes(
                 tp = str(ov.get("transition_person") or "").strip().lower()
                 tl_b = item.get("timeline_bundle") if isinstance(item.get("timeline_bundle"), dict) else None
                 if tp in ("public", "self") and tl_b and tl_b.get("bundle_job_id"):
+                    from .reusable_artifacts import has_reusable_binary
+
                     tts_fp = str((tl_b.get("stage_fingerprints") or {}).get("tts") or tl_b["bundle_job_id"])
                     ck = _compute_transition_cache_key(str(draft_id), tts_fp, ov)
-                    cached = (_transition_cache_dir(app.state.data_dir, ck) / "presenter-source.mp4").is_file()
+                    cached = has_reusable_binary(
+                        db,
+                        scope_kind="transition",
+                        scope_id=ck,
+                        filename="presenter-source.mp4",
+                        local_path=_transition_cache_dir(app.state.data_dir, ck) / "presenter-source.mp4",
+                    )
                     item["transition_source_cached"] = cached
                     item["transition_cache_key"] = ck
             matched.append(item)
@@ -4460,9 +4570,17 @@ def register_media_tree_routes(app, get_db, current, audit):
                 tl_bundle = p.get("timeline_bundle") if isinstance(p.get("timeline_bundle"), dict) else None
                 if not tl_bundle or not tl_bundle.get("bundle_job_id"):
                     raise HTTPException(409, "未找到小样动画工程，请先重新生成小样")
+                from .reusable_artifacts import has_reusable_binary
+
                 tts_fp = str((tl_bundle.get("stage_fingerprints") or {}).get("tts") or tl_bundle["bundle_job_id"])
                 cache_key = _compute_transition_cache_key(str(p.get("draft_id") or ""), tts_fp, node_overlay)
-                has_cached_presenter = (_transition_cache_dir(app.state.data_dir, cache_key) / "presenter-source.mp4").is_file()
+                has_cached_presenter = has_reusable_binary(
+                    db,
+                    scope_kind="transition",
+                    scope_id=cache_key,
+                    filename="presenter-source.mp4",
+                    local_path=_transition_cache_dir(app.state.data_dir, cache_key) / "presenter-source.mp4",
+                )
                 entry = {
                     "export_id": export_id,
                     "preset_id": preset_key,

@@ -1217,6 +1217,32 @@ class PlatformOssDemoStorageAdapter:
             "content_type": str(meta.get("content_type") or ""),
         }
 
+    def download_to_file(self, object_key: str, dest_path: Path, *, timeout: int = 180) -> bool:
+        key = self._qualify_key(object_key)
+        if hasattr(self._client, "download_file"):
+            try:
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                self._client.download_file(key, dest_path)
+                return dest_path.is_file() and dest_path.stat().st_size > 0
+            except Exception as exc:
+                LOG.warning("Platform OSS download_file fallback to presign GET key=%s err=%s", key, exc)
+        url = self.presign_get_url(key, expires_in=max(300, int(timeout) + 60))
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest_path.with_suffix(dest_path.suffix + f".{os.getpid()}.cosdl.tmp")
+        try:
+            req = urllib.request.Request(url, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout) as resp, tmp.open("wb") as fh:
+                shutil.copyfileobj(resp, fh, length=1024 * 1024)
+            if not tmp.is_file() or tmp.stat().st_size <= 0:
+                tmp.unlink(missing_ok=True)
+                return False
+            tmp.replace(dest_path)
+            return True
+        except Exception as exc:
+            tmp.unlink(missing_ok=True)
+            LOG.warning("Platform OSS download_to_file failed key=%s err=%s", key, exc)
+            return False
+
     def put_bytes(self, skill_id: str, filename: str, data: bytes, *, content_type: str = "") -> dict[str, Any]:
         key = self.make_object_key(skill_id, filename)
         ct = content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"

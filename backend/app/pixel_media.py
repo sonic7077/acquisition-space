@@ -2486,6 +2486,21 @@ def register(app, get_db, current, audit):
         work = job_root(app, row.id)
         src_video = work / 'presenter-source.mp4'
         if not src_video.is_file():
+            from .local_workshop.reusable_artifacts import (
+                CLASSIC_PRESENTER_BINARY_FILENAMES,
+                CLASSIC_PRESENTER_TEXT_FILENAMES,
+                restore_scope_files_from_store,
+            )
+
+            restore_scope_files_from_store(
+                app,
+                db,
+                scope_kind='classic_presenter',
+                scope_id=row.id,
+                work_dir=work,
+                filenames=CLASSIC_PRESENTER_TEXT_FILENAMES + CLASSIC_PRESENTER_BINARY_FILENAMES,
+            )
+        if not src_video.is_file():
             raise HTTPException(409, '该任务未保留原始数字人底片 (presenter-source.mp4)，无法零成本重新包装对比')
 
         req_mode = normalize_packaging_mode(body.get('packaging_mode'), default='enhanced')
@@ -3148,6 +3163,30 @@ def _dispatch_presenter_to_thick_client(
 
 def compose_framevideo(work, payload, stage, *, app=None):
     stage('rendering', 75)
+    if app is not None and (work / 'presenter-source.mp4').is_file():
+        try:
+            from .local_workshop.reusable_artifacts import (
+                CLASSIC_PRESENTER_BINARY_FILENAMES,
+                CLASSIC_PRESENTER_TEXT_FILENAMES,
+                record_reusable_scope,
+            )
+
+            with app.state.Session() as adb:
+                record_reusable_scope(
+                    app,
+                    adb,
+                    scope_kind='classic_presenter',
+                    scope_id=work.name,
+                    work_dir=work,
+                    text_filenames=CLASSIC_PRESENTER_TEXT_FILENAMES,
+                    binary_filenames=CLASSIC_PRESENTER_BINARY_FILENAMES,
+                    draft_id=str(payload.get('draft_id') or ''),
+                    engine=str(payload.get('scheme') or 'framevideo'),
+                    async_cos=True,
+                )
+                adb.commit()
+        except Exception:
+            pass
     # Prefer user's online thick client for Stage 2 post-production (0 server CPU, supports classic + enhanced modes)
     if app is not None and str(payload.get('render_mode') or 'auto') != 'cloud_only' and payload.get('requested_by'):
         with app.state.Session() as db:
@@ -3229,6 +3268,30 @@ def recover_transition(work, payload, stage, credentials, *, app=None):
 
 
 def compose_transition(work, payload, stage, *, app=None):
+    if app is not None and (work / 'presenter-source.mp4').is_file():
+        try:
+            from .local_workshop.reusable_artifacts import (
+                CLASSIC_PRESENTER_BINARY_FILENAMES,
+                CLASSIC_PRESENTER_TEXT_FILENAMES,
+                record_reusable_scope,
+            )
+
+            with app.state.Session() as adb:
+                record_reusable_scope(
+                    app,
+                    adb,
+                    scope_kind='classic_presenter',
+                    scope_id=work.name,
+                    work_dir=work,
+                    text_filenames=CLASSIC_PRESENTER_TEXT_FILENAMES,
+                    binary_filenames=CLASSIC_PRESENTER_BINARY_FILENAMES,
+                    draft_id=str(payload.get('draft_id') or ''),
+                    engine=str(payload.get('scheme') or 'transition'),
+                    async_cos=True,
+                )
+                adb.commit()
+        except Exception:
+            pass
     # Explainer + digital-human transition (`markmap` / `pixel` / `lanshu` / `flat` + `使用数字人转场`)
     # MUST preserve the full explainer animation canvas and composite the presenter as a
     # split-column -> circular corner badge via `scripts/chanjing_transition.py`.

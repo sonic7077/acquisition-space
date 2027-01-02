@@ -835,8 +835,6 @@ def register_agent_routes(app):
                 ):
                     raise HTTPException(403, "非法的时间轴舞台包文件名")
                 path = (app.state.data_dir / "pixel-media" / pm_id / bname).resolve()
-                if not path.is_file():
-                    raise HTTPException(404, "时间轴舞台包文件未就绪")
                 timeline_target = (pm_id, bname, path, str(matched_ref.get("sha256") or ""))
             elif asset_id.startswith("pixel_media:") or asset_id.startswith("pixel_media__"):
                 sep = ":" if asset_id.startswith("pixel_media:") else "__"
@@ -865,8 +863,79 @@ def register_agent_routes(app):
                     raise HTTPException(409, "本机路径资产不支持从服务端下载")
                 filename = asset_payload.get("filename") or f"{asset_id}.bin"
         if timeline_target is not None:
+            from ..local_workshop.reusable_artifacts import (
+                resolve_indexed_cos_download,
+                restore_scope_files_from_store,
+            )
+
             pm_id, bname, path, ref_sha256 = timeline_target
+            local_exists = path.is_file()
+            if not local_exists:
+                with app.state.Session() as rdb:
+                    if supports_redirect:
+                        indexed = resolve_indexed_cos_download(
+                            app,
+                            rdb,
+                            scope_kinds=("bundle", "classic_presenter"),
+                            scope_id=pm_id,
+                            filename=bname,
+                            ref_sha256=ref_sha256,
+                        )
+                        if indexed is not None:
+                            return RedirectResponse(
+                                url=indexed["url"],
+                                status_code=302,
+                                headers={
+                                    "X-Storage-Mode": "oss",
+                                    "X-Cos-Object-Key": indexed["cos_object_key"],
+                                    "X-File-Sha256": indexed["sha256"],
+                                    "X-Recovered-From": "cos_index",
+                                    "Cache-Control": "no-store",
+                                },
+                            )
+                    # Fallback for legacy agents without redirect support: restore from COS onto local disk
+                    for sk in ("bundle", "classic_presenter"):
+                        res_map = restore_scope_files_from_store(
+                            app,
+                            rdb,
+                            scope_kind=sk,
+                            scope_id=pm_id,
+                            work_dir=path.parent,
+                            filenames=(bname,),
+                        )
+                        if res_map.get(bname) in ("local", "cos") and path.is_file():
+                            local_exists = True
+                            break
+                if not local_exists:
+                    raise HTTPException(404, "时间轴舞台包文件未就绪")
+
             if supports_redirect:
+                try:
+                    fsize = path.stat().st_size
+                except OSError:
+                    fsize = 0
+                if fsize > _resolve_timeline_cos_min_bytes():
+                    with app.state.Session() as rdb:
+                        indexed = resolve_indexed_cos_download(
+                            app,
+                            rdb,
+                            scope_kinds=("bundle", "classic_presenter"),
+                            scope_id=pm_id,
+                            filename=bname,
+                            ref_sha256=ref_sha256,
+                        )
+                    if indexed is not None:
+                        return RedirectResponse(
+                            url=indexed["url"],
+                            status_code=302,
+                            headers={
+                                "X-Storage-Mode": "oss",
+                                "X-Cos-Object-Key": indexed["cos_object_key"],
+                                "X-File-Sha256": indexed["sha256"],
+                                "X-Recovered-From": "cos_index",
+                                "Cache-Control": "no-store",
+                            },
+                        )
                 redirect_resp = _maybe_redirect_timeline_bundle_to_cos(
                     path,
                     pm_id=pm_id,

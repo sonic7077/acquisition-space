@@ -1568,44 +1568,53 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   if (active) classicTabParts.push("生成中");
   else if (job?.recoverable) classicTabParts.push("可恢复");
   const classicTabSuffix = classicTabParts.length > 0 ? ` · ${classicTabParts.join(" · ")}` : "";
+  const hasTreeRecords = treeStats.nodeCount > 0 || studioView === "tree";
+  const hasClassicRecords = Boolean(job || versions.length > 0 || studioView === "classic");
+  const showTopViewSwitcher = initialViewResolved && (hasTreeRecords || hasClassicRecords);
   const activeStudioTemplate = studioTemplates.find((t) => String(t.id) === (selectedTemplateId || mapSchemeVariantToStudioSkillId(scheme.id, variant.id)));
   const selectedTemplateDisplayName = activeStudioTemplate?.name
     ? String(activeStudioTemplate.name).replace(/[（(]副本[^）)]*[）)]/g, "")
     : `${scheme.name} · ${variant.name}`;
 
   return <section ref={sectionRef} className="pixel-media" aria-label="根据文案生成视频">
-    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 10 }}>
-      <strong style={{ fontSize: 13 }}>短视频制作</strong>
-      <div className="ums-seg-group" role="tablist" aria-label="视频工作台视图切换">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={studioView === "form"}
-          className={`ums-seg-btn${studioView === "form" ? " is-active" : ""}`}
-          onClick={() => switchStudioView("form")}
-        >
-          ✨ 配置并新建
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={studioView === "tree"}
-          className={`ums-seg-btn${studioView === "tree" ? " is-active" : ""}`}
-          onClick={() => switchStudioView("tree")}
-        >
-          ⚡ Demo 版本树{unifiedTabSuffix}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={studioView === "classic"}
-          className={`ums-seg-btn${studioView === "classic" ? " is-active" : ""}`}
-          onClick={() => switchStudioView("classic")}
-        >
-          ☁️ 云端 / 经典详情{classicTabSuffix}
-        </button>
+    {showTopViewSwitcher && (
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 10 }}>
+        <strong style={{ fontSize: 13 }}>短视频制作</strong>
+        <div className="ums-seg-group" role="tablist" aria-label="视频工作台视图切换">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={studioView === "form"}
+            className={`ums-seg-btn${studioView === "form" ? " is-active" : ""}`}
+            onClick={() => switchStudioView("form")}
+          >
+            ✨ 新建版本
+          </button>
+          {hasTreeRecords && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={studioView === "tree"}
+              className={`ums-seg-btn${studioView === "tree" ? " is-active" : ""}`}
+              onClick={() => switchStudioView("tree")}
+            >
+              🎬 版本与正片{unifiedTabSuffix}
+            </button>
+          )}
+          {hasClassicRecords && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={studioView === "classic"}
+              className={`ums-seg-btn${studioView === "classic" ? " is-active" : ""}`}
+              onClick={() => switchStudioView("classic")}
+            >
+              ☁️ 云端详情{classicTabSuffix}
+            </button>
+          )}
+        </div>
       </div>
-    </div>
+    )}
     {!initialViewResolved && !loadError ? (
       <CartoonLoading compact text="正在加载短视频工作台，请稍等…" />
     ) : studioView === "tree" ? (
