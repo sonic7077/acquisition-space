@@ -1,5 +1,5 @@
-import { CheckCircle2, Clock, Download, ExternalLink, FileText, Film, Loader2, Paperclip, RefreshCw, SlidersHorizontal, Sparkles, Volume2, X } from "lucide-react";
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { CheckCircle2, Clock, Columns2, Download, ExternalLink, FileText, Film, Loader2, Paperclip, Pause, Play, Plus, RefreshCw, RotateCcw, SlidersHorizontal, Volume2, X } from "lucide-react";
+import { useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react";
 import { api, post, type Row } from "../api";
 import AdaptiveSelect from "../components/AdaptiveSelect";
 import ChanjingAudioPlayer, { preloadChanjingPreview } from "../components/ChanjingAudioPlayer";
@@ -238,7 +238,112 @@ type PronunciationCalibration = {
   glossary?: { term: string; reading: string; minimax_rule?: string; tip: string }[];
   minimax_tone_rules?: string[];
 };
-type JobState = { job: PixelJob | null; previous?: PixelJob; versions?: PixelJob[]; pronunciation_calibration?: PronunciationCalibration };
+type JobState = {
+  job: PixelJob | null;
+  previous?: PixelJob;
+  versions?: PixelJob[];
+  script_chars?: number;
+  estimated_duration_sec?: number;
+  pronunciation_calibration?: PronunciationCalibration;
+};
+
+function formatEtaRange(minMinutes: number, maxMinutes: number): string {
+  const fmt = (v: number) => (v % 1 === 0 ? String(v) : v.toFixed(1).replace(/\.0$/, ""));
+  const a = Math.max(0.5, Math.round(minMinutes * 2) / 2);
+  const b = Math.max(a + 0.5, Math.round(maxMinutes * 2) / 2);
+  return `${fmt(a)}–${fmt(b)} 分钟`;
+}
+
+function estimateGenerationInfo(
+  schemeId: string,
+  quality: "ai" | "refined",
+  markmapStyle: "clean" | "rich",
+  estimatedAudioSec = 0,
+): { etaText: string; thinkingLabel: string; thinkingBadge: string } {
+  const durScale = estimatedAudioSec > 0 ? Math.max(0.75, Math.min(2.6, estimatedAudioSec / 90)) : 1;
+  if (schemeId === "framevideo") {
+    return {
+      etaText: formatEtaRange(2.0 * durScale, 4.5 * durScale),
+      thinkingLabel: "云端数字人合成",
+      thinkingBadge: "云端数字人 + 后期包装",
+    };
+  }
+  if (schemeId === "flat") {
+    if (quality === "refined") {
+      return {
+        etaText: formatEtaRange(3.5 * durScale, 6.5 * durScale),
+        thinkingLabel: "深度高推理 (high) + 5 帧视觉质检",
+        thinkingBadge: "深度思考 · 高推理",
+      };
+    }
+    return {
+      etaText: formatEtaRange(1.5 * durScale, 3.0 * durScale),
+      thinkingLabel: "标准推理 (medium)",
+      thinkingBadge: "标准思考 · 中等推理",
+    };
+  }
+  if (schemeId === "lanshu") {
+    if (quality === "refined") {
+      return {
+        etaText: formatEtaRange(2.5 * durScale, 4.5 * durScale),
+        thinkingLabel: "深度高推理 (high) + 专属动效脚本",
+        thinkingBadge: "深度思考 · 高推理",
+      };
+    }
+    return {
+      etaText: formatEtaRange(1.0 * durScale, 2.5 * durScale),
+      thinkingLabel: "标准推理 (medium)",
+      thinkingBadge: "标准思考 · 中等推理",
+    };
+  }
+  if (schemeId === "markmap") {
+    if (markmapStyle === "rich") {
+      return {
+        etaText: formatEtaRange(2.5 * durScale, 4.5 * durScale),
+        thinkingLabel: "标准推理 (medium) + 关键帧视觉审片",
+        thinkingBadge: "标准思考 + 视觉审片",
+      };
+    }
+    return {
+      etaText: formatEtaRange(2.0 * durScale, 3.5 * durScale),
+      thinkingLabel: "标准推理 (medium) + 关键帧视觉审片",
+      thinkingBadge: "标准思考 + 视觉审片",
+    };
+  }
+  // pixel (Jaycen v5)
+  return {
+    etaText: formatEtaRange(1.5 * durScale, 3.0 * durScale),
+    thinkingLabel: "标准推理 (medium) + 像素逐帧渲染",
+    thinkingBadge: "标准思考 · 中等推理",
+  };
+}
+
+function estimateStyleOptionSuffix(schemeId: string, estimatedAudioSec = 0): string {
+  if (schemeId === "flat") {
+    const ai = estimateGenerationInfo("flat", "ai", "clean", estimatedAudioSec).etaText;
+    const ref = estimateGenerationInfo("flat", "refined", "clean", estimatedAudioSec).etaText;
+    return `（标准 ${ai} / 精修 ${ref}）`;
+  }
+  if (schemeId === "lanshu") {
+    const ai = estimateGenerationInfo("lanshu", "ai", "clean", estimatedAudioSec).etaText;
+    return `（标准约 ${ai}）`;
+  }
+  const info = estimateGenerationInfo(schemeId, "ai", "clean", estimatedAudioSec);
+  return `（约 ${info.etaText}）`;
+}
+
+function versionStyleTitle(ver: PixelJob, schemes: Scheme[]): string {
+  const sc = schemes.find((s) => s.id === ver.scheme);
+  const vr = sc?.variants.find((v) => v.id === ver.variant);
+  const name = vr?.name || sc?.name || ver.variant || ver.scheme || "短视频";
+  if (ver.scheme === "markmap") {
+    return `${name}·${ver.markmap_style === "rich" ? "丰富批注" : "极简白板"}`;
+  }
+  if (ver.scheme === "flat" || ver.scheme === "lanshu") {
+    return `${name}·${ver.quality === "refined" ? "深度精修" : "标准"}`;
+  }
+  return name;
+}
 type PixelConfig = {
   schemes?: Scheme[];
   enabled: boolean;
@@ -421,6 +526,11 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [previous, setPrevious] = useState<PixelJob>();
   const [versions, setVersions] = useState<PixelJob[]>([]);
   const [selectedVersionId, setSelectedVersionId] = useState("");
+  const [compareSplitMode, setCompareSplitMode] = useState(false);
+  const [compareLeftId, setCompareLeftId] = useState("");
+  const [compareRightId, setCompareRightId] = useState("");
+  const [scriptChars, setScriptChars] = useState(0);
+  const [estimatedAudioSec, setEstimatedAudioSec] = useState(0);
   const [calibratingOpen, setCalibratingOpen] = useState(false);
   const [calibrationFeedback, setCalibrationFeedback] = useState("");
   const [calibrationKeepAudio, setCalibrationKeepAudio] = useState(true);
@@ -429,6 +539,8 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [calibrationDuration, setCalibrationDuration] = useState(0);
   const [diagnosisExpanded, setDiagnosisExpanded] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const compareLeftRef = useRef<HTMLVideoElement>(null);
+  const compareRightRef = useRef<HTMLVideoElement>(null);
   const calibrationInputRef = useRef<HTMLTextAreaElement>(null);
   const [editing, setEditing] = useState(false);
   const [schemeId, setSchemeId] = useState("pixel");
@@ -438,7 +550,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [transition, setTransition] = useState(false);
   const [digitalPerson, setDigitalPerson] = useState<DigitalPerson>("public");
   const [demoOpen, setDemoOpen] = useState(false);
-  const [prompt, setPrompt] = useState("");
   const [audioProvider, setAudioProvider] = useState<AudioProvider>("");
   const [voice, setVoice] = useState<Voice | "">("");
   const [cloneSource, setCloneSource] = useState<CloneSource>("saved");
@@ -465,16 +576,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [markmapBadgeEnabled, setMarkmapBadgeEnabled] = useState(false);
   const [markmapBadgeOrg, setMarkmapBadgeOrg] = useState("");
   const [markmapBadgeLicense, setMarkmapBadgeLicense] = useState("");
-  const [customOutlineMd, setCustomOutlineMd] = useState("");
-  const [outlinePreviewOpen, setOutlinePreviewOpen] = useState(false);
-  const [outlinePreviewBusy, setOutlinePreviewBusy] = useState(false);
-  const [outlinePreviewError, setOutlinePreviewError] = useState("");
-  const [outlinePreviewMeta, setOutlinePreviewMeta] = useState<{
-    source?: string;
-    node_count?: number;
-    chapter_count?: number;
-    two_sided?: boolean;
-  } | null>(null);
   const [reference, setReference] = useState("");
   const [authorized, setAuthorized] = useState(false);
   const [coverRatios, setCoverRatios] = useState<Cover[]>(allCovers);
@@ -614,9 +715,19 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       setRuntimeSetup(settings.runtime_setup ?? null);
       setJob(result.job);
       setPrevious(result.previous);
-      setVersions(Array.isArray(result.versions) ? result.versions : []);
+      const nextVersions = Array.isArray(result.versions) ? result.versions : [];
+      setVersions(nextVersions);
+      setScriptChars(Number(result.script_chars || 0));
+      setEstimatedAudioSec(Number(result.estimated_duration_sec || 0));
       if (result.job && (result.job.status === "ready" || result.job.status === "attached")) {
         setSelectedVersionId(result.job.id);
+      } else if (nextVersions.length > 0) {
+        const attachedVer = nextVersions.find((v) => v.status === "attached");
+        setSelectedVersionId(attachedVer?.id || nextVersions[nextVersions.length - 1].id);
+      }
+      if (nextVersions.length >= 2) {
+        setCompareLeftId((cur) => (nextVersions.some((v) => v.id === cur) ? cur : nextVersions[nextVersions.length - 2].id));
+        setCompareRightId((cur) => (nextVersions.some((v) => v.id === cur) ? cur : nextVersions[nextVersions.length - 1].id));
       }
       setPronCalibration(result.pronunciation_calibration ?? null);
       const firstScheme = settings.schemes?.find(item => item.variants.some(style => style.available !== false));
@@ -631,7 +742,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       setAudioProvider(providerForVoice(jobVoice));
       setVoice(jobVoice);
       setChanjingAuditionError("");
-      setPrompt(result.job?.prompt ?? "");
       setMarkmapStyle(result.job?.markmap_style === "rich" ? "rich" : "clean");
       setMarkmapBadgeEnabled(Boolean(result.job?.markmap_badge_enabled));
       setMarkmapBadgeOrg(result.job?.markmap_badge_org ?? settings.owner_persona?.org ?? "");
@@ -755,38 +865,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     setCustomAudioPreviewUrl(url);
     return () => URL.revokeObjectURL(url);
   }, [customAudioFile]);
-
-  async function previewMarkmapOutline() {
-    if (outlinePreviewBusy) return;
-    setOutlinePreviewBusy(true);
-    setOutlinePreviewError("");
-    setOutlinePreviewOpen(true);
-    try {
-      const res = (await post("/assets/pixel/markmap-outline-preview", {
-        draft_id: draftId,
-        version,
-        prompt: prompt.trim(),
-        markmap_style: markmapStyle,
-      })) as {
-        outline_md: string;
-        source?: string;
-        node_count?: number;
-        chapter_count?: number;
-        two_sided?: boolean;
-      };
-      setCustomOutlineMd(res.outline_md || "");
-      setOutlinePreviewMeta({
-        source: res.source,
-        node_count: res.node_count,
-        chapter_count: res.chapter_count,
-        two_sided: res.two_sided,
-      });
-    } catch (failure) {
-      setOutlinePreviewError(getError(failure));
-    } finally {
-      setOutlinePreviewBusy(false);
-    }
-  }
 
   async function auditionSavedCloneVoice() {
     if (!activeSavedVoiceId || cloneAuditionBusy) return;
@@ -913,7 +991,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       payload.append("markmap_badge_enabled", markmapBadgeEnabled ? "true" : "false");
       if (markmapBadgeOrg.trim()) payload.append("markmap_badge_org", markmapBadgeOrg.trim());
       if (markmapBadgeLicense.trim()) payload.append("markmap_badge_license", markmapBadgeLicense.trim());
-      if (customOutlineMd.trim()) payload.append("custom_outline_md", customOutlineMd.trim());
     }
     if (usingCustomAudio && customAudioFile) {
       payload.append("custom_audio", customAudioFile);
@@ -934,7 +1011,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       if (job?.status === "ready" || job?.status === "attached") setPrevious(job);
       setJob(next);
       setEditing(false);
-      setPrompt("");
+      setCompareSplitMode(false);
       setAudio(undefined);
       setCustomAudioFile(undefined);
       setCustomSrtFile(undefined);
@@ -1055,10 +1132,17 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     }
   }
 
-  async function attach(overrideCovers?: Cover[]) {
-    const target = activePreview ?? job;
+  async function attach(overrideCovers?: Cover[], explicitTarget?: PixelJob) {
+    const target = explicitTarget ?? activePreview ?? job;
     if (!target || target.status !== "ready" || busy) return;
-    const coversToAttach = overrideCovers ?? selectedCovers.filter(item => generatedCovers.includes(item));
+    const targetCovRatios: Cover[] = target.cover_ratios !== undefined
+      ? allCovers.filter(item => target.cover_ratios!.includes(item))
+      : allCovers;
+    const coversToAttach = overrideCovers ?? (
+      explicitTarget
+        ? targetCovRatios
+        : selectedCovers.filter(item => generatedCovers.includes(item))
+    );
     setError("");
     setBusy(true);
     try {
@@ -1069,10 +1153,20 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           setError(getError(failure));
           throw failure;
         }
-      }, coversToAttach.length ? "已关联生成的视频和封面" : "已关联生成的视频");
+      }, coversToAttach.length ? "已选用该版本并关联视频和封面" : "已选用该版本并关联视频");
       if (result) {
-        if (!job || result.id === job.id) setJob(result);
-        setVersions((prev) => prev.map((item) => (item.id === result.id ? { ...item, ...result } : item)));
+        if (!job || result.id === job.id) {
+          setJob(result);
+        } else if (job.status === "attached") {
+          setJob({ ...job, status: "ready" });
+        }
+        setVersions((prev) =>
+          prev.map((item) => {
+            if (item.id === result.id) return { ...item, ...result };
+            if (item.status === "attached") return { ...item, status: "ready" };
+            return item;
+          }),
+        );
         if (result.status === "attached") onAttached();
       }
     } finally {
@@ -1097,11 +1191,22 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
 
   const accessReady = config && job !== undefined;
   const previewReady = job?.status === "ready" || job?.status === "attached";
-  const selectedVersion = previewReady && selectedVersionId
+  const hasAnyCompletedVersion = previewReady || versions.length > 0;
+  const selectedVersion = hasAnyCompletedVersion && selectedVersionId
     ? versions.find((item) => item.id === selectedVersionId)
     : undefined;
-  const activePreview = previewReady ? (selectedVersion ?? job ?? undefined) : undefined;
-  const preview = previewReady ? activePreview : previous;
+  const activePreview = previewReady
+    ? (selectedVersion ?? job ?? undefined)
+    : (!active && versions.length > 0 ? (selectedVersion ?? versions[versions.length - 1]) : undefined);
+  const preview = activePreview ?? previous;
+  const canOperateOnActivePreview = Boolean(activePreview && !active);
+  const currentEta = estimateGenerationInfo(scheme.id, quality, markmapStyle, estimatedAudioSec);
+  const flatAiEta = estimateGenerationInfo("flat", "ai", markmapStyle, estimatedAudioSec);
+  const flatRefinedEta = estimateGenerationInfo("flat", "refined", markmapStyle, estimatedAudioSec);
+  const lanshuAiEta = estimateGenerationInfo("lanshu", "ai", markmapStyle, estimatedAudioSec);
+  const lanshuRefinedEta = estimateGenerationInfo("lanshu", "refined", markmapStyle, estimatedAudioSec);
+  const markmapCleanEta = estimateGenerationInfo("markmap", "ai", "clean", estimatedAudioSec);
+  const markmapRichEta = estimateGenerationInfo("markmap", "ai", "rich", estimatedAudioSec);
   const generatedCovers: Cover[] = activePreview?.cover_ratios !== undefined
     ? allCovers.filter(item => activePreview.cover_ratios!.includes(item))
     : allCovers;
@@ -1151,7 +1256,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     return () => window.cancelAnimationFrame(raf);
   }, [active]);
 
-  const formVisible = Boolean(accessReady && config?.enabled && (!previewReady || editing) && !active && !job?.recoverable);
+  const formVisible = Boolean(accessReady && config?.enabled && ((!previewReady && !job?.recoverable) || editing) && !active);
   const failedJobMatchesSelection = Boolean(
     job?.status === "failed"
     && (!job.scheme || job.scheme === scheme.id)
@@ -1213,12 +1318,33 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       {!active && <button type="button" onClick={() => setReload(attempt => attempt + 1)}>重新读取</button>}
     </div>}
     {!formVisible && activeErrorText && <p role="alert" className="error-text">{activeErrorText}</p>}
-    {job?.recoverable && <div>
-      <p>数字人已生成视频（任务 {job.video_task_id}），可以继续用原素材制作成片和封面。</p>
+    {job?.recoverable && !editing && <div
+      style={{
+        marginBottom: 10,
+        padding: "10px 12px",
+        borderRadius: 10,
+        border: "1px solid #bfdbfe",
+        background: "#eff6ff",
+      }}
+    >
+      <p style={{ margin: "0 0 8px" }}>数字人已生成视频（任务 {job.video_task_id}），可以继续用原素材制作成片和封面，或直接重新生成其他版本对比。</p>
       <div className="pixel-media-actions">
         <button type="button" className="primary" disabled={busy} onClick={recoverVideo}>
           {busy ? "正在恢复…" : "恢复已生成视频"}
         </button>
+        {config?.enabled && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setError("");
+              setCalibratingOpen(false);
+              setEditing(true);
+            }}
+          >
+            <Plus size={14} /> 重新生成 / 生成其他风格
+          </button>
+        )}
       </div>
     </div>}
     {accessReady && (pronCalibration?.hit_count ?? 0) > 0 && (
@@ -1323,7 +1449,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                   options={animationSchemes.flatMap((group) =>
                     group.variants.map((item) => ({
                       value: `${group.id}:${item.id}`,
-                      label: `${item.name}${item.available === false ? "（暂不可用）" : ""}`,
+                      label: `${item.name}${item.available === false ? "（暂不可用）" : estimateStyleOptionSuffix(group.id, estimatedAudioSec)}`,
                       disabled: item.available === false,
                     })),
                   )}
@@ -1360,7 +1486,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                 disabled={busy}
                 options={activeVariants.map((item) => ({
                   value: item.id,
-                  label: `${item.name}${item.available === false ? "（暂不可用）" : ""}`,
+                  label: `${item.name}${item.available === false ? "（暂不可用）" : estimateStyleOptionSuffix(scheme.id, estimatedAudioSec)}`,
                   disabled: item.available === false,
                 }))}
                 onChange={(nextVariant) => {
@@ -1384,7 +1510,20 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       </div>
       <p className="muted pixel-scheme-note">
         <span className="badge" style={{ marginRight: 6 }}>画幅 16:9</span>
-        {variant.description}
+        <span
+          className="badge"
+          style={{ marginRight: 6, background: "#eef2ff", color: "#3730a3", borderColor: "#c7d2fe" }}
+        >
+          {currentEta.thinkingBadge}
+        </span>
+        <span
+          className="badge"
+          style={{ marginRight: 6, background: "#fef3c7", color: "#92400e", borderColor: "#fde68a" }}
+        >
+          预计耗时 {currentEta.etaText}
+          {scriptChars > 0 ? `（按当前 ${scriptChars} 字 / 约 ${estimatedAudioSec} 秒口播估算）` : ""}
+        </span>
+        <span style={{ display: "block", marginTop: 4 }}>{variant.description}</span>
       </p>
       {!isFramevideo && (
         <>
@@ -1411,7 +1550,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                     checked={markmapStyle === "clean"}
                     onChange={() => setMarkmapStyle("clean")}
                   />
-                  极简讲课白板（推荐 · 卡内黄荧光/红波浪/克制红圈，对标高赞样片）
+                  极简讲课白板（推荐 · 卡内黄荧光/红波浪/克制红圈 · 预计 {markmapCleanEta.etaText}）
                 </label>
                 <label>
                   <input
@@ -1420,7 +1559,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                     checked={markmapStyle === "rich"}
                     onChange={() => setMarkmapStyle("rich")}
                   />
-                  丰富手绘批注（10 种混搭 · 含便签、大括号、箭头与序号）
+                  丰富手绘批注（10 种混搭 · 含便签、大括号、箭头与序号 · 预计 {markmapRichEta.etaText}）
                 </label>
               </div>
               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -1432,16 +1571,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                   />
                   左下角常驻经纪人资质名片（姓名头衔 / 所属机构 / 执业证号）
                 </label>
-                <button
-                  type="button"
-                  className="secondary-button"
-                  style={{ fontSize: 12, padding: "4px 10px", display: "inline-flex", alignItems: "center", gap: 4 }}
-                  disabled={busy || outlinePreviewBusy}
-                  onClick={() => void previewMarkmapOutline()}
-                >
-                  {outlinePreviewBusy ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-                  {outlinePreviewBusy ? "正在提炼导图大纲…" : customOutlineMd ? "重新提炼大纲" : "生成前预览 / 微调导图大纲"}
-                </button>
               </div>
               {markmapBadgeEnabled && (
                 <div className="pixel-form-row" style={{ marginTop: 2 }}>
@@ -1465,63 +1594,31 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                   </Field>
                 </div>
               )}
-              {outlinePreviewOpen && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 2 }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 12 }}>
-                    <span className="muted">
-                      {outlinePreviewMeta
-                        ? `已提炼 ${outlinePreviewMeta.chapter_count ?? 0} 章 / ${outlinePreviewMeta.node_count ?? 0} 节点${outlinePreviewMeta.two_sided ? " · 双向排版" : ""}（可直接修改后提交渲染）`
-                        : "可直接编辑下方 Markdown 大纲，提交时将优先按此结构生成思维导图与视频"}
-                    </span>
-                    <div style={{ display: "flex", gap: 8 }}>
-                      {customOutlineMd && (
-                        <button type="button" className="text-button" onClick={() => { setCustomOutlineMd(""); setOutlinePreviewMeta(null); }}>
-                          清空改回自动提炼
-                        </button>
-                      )}
-                      <button type="button" className="text-button" onClick={() => setOutlinePreviewOpen(false)}>
-                        收起
-                      </button>
-                    </div>
-                  </div>
-                  {outlinePreviewError && <p role="alert" className="error-text" style={{ margin: 0, fontSize: 12 }}>{outlinePreviewError}</p>}
-                  <textarea
-                    rows={8}
-                    value={customOutlineMd}
-                    placeholder="# 中心主题&#10;## 章节一&#10;### 核心要点&#10;- 精炼结论（4-14字）"
-                    style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12, lineHeight: 1.5 }}
-                    onChange={(e) => setCustomOutlineMd(e.target.value)}
-                  />
-                </div>
-              )}
-              <p className="muted pixel-scheme-note" style={{ margin: 0 }}>
-                成片前检查时间轴和关键帧，配置视觉模型后还会逐帧抽检排版，完成后同步交付 MP4 成片、离线交互导图 HTML、高清全览大图 PNG 与 SRT 字幕。
-              </p>
             </fieldset>
           )}
           {(scheme.id === "lanshu" || scheme.id === "flat") && (
             <fieldset className="field" disabled={busy}>
-              <legend>导演编排模式</legend>
+              <legend>导演编排与思考模式</legend>
               <div className="media-mode-options">
                 <label>
                   <input type="radio" name="video-quality" checked={quality === "ai"}
                     onChange={() => setQuality("ai")} />
                   {scheme.id === "flat"
-                    ? "标准智能编排（推荐 · 5 套氛围世界 + 人物表演 + 计量格/票据/托盘与自绘实物）"
-                    : "标准智能编排（推荐 · 省时稳定，适合日常出片）"}
+                    ? `标准智能编排（中等思考 · 预计 ${flatAiEta.etaText} · 5 套氛围世界 + 人物表演 + 自绘实物）`
+                    : `标准智能编排（中等思考 · 预计 ${lanshuAiEta.etaText} · 省时稳定，适合日常出片）`}
                 </label>
                 <label>
                   <input type="radio" name="video-quality" checked={quality === "refined"}
                     onChange={() => setQuality("refined")} />
                   {scheme.id === "flat"
-                    ? "深度定制画布（单集精修 · 高推理导演编剧 + 专属 Canvas 2D 动画 + 5 帧视觉质检返修）"
-                    : "深度定制动效（单集精修 · 多耗时约 1–2 分钟，适合重点爆款）"}
+                    ? `深度定制画布（高强度思考 · 预计 ${flatRefinedEta.etaText} · 专属 Canvas 2D + 5 帧视觉质检）`
+                    : `深度定制动效（高强度思考 · 预计 ${lanshuRefinedEta.etaText} · 专属动效脚本，适合重点爆款）`}
                 </label>
               </div>
               <p className="muted pixel-scheme-note" style={{ marginTop: 6, marginBottom: 0 }}>
                 {scheme.id === "flat"
-                  ? "说明：两种模式扣除积分相同；深度定制画布由高推理 AI 导演先规划全片统一视觉隐喻与微镜头，再编写沙箱隔离的 Canvas 2D 专属动画并在真实浏览器中完成 5 帧视觉抽检。"
-                  : "说明：两种模式扣除积分相同，均由 AI 自动编排视觉节奏与图表；深度定制会额外编写本集专属动效脚本，若脚本或渲染校验未通过，将停止生成并提示原因。"}
+                  ? "说明：两种模式扣除积分相同；深度定制画布采用高推理强度先规划全片视觉隐喻，再生成专属 Canvas 2D 动画并完成 5 帧视觉抽检。"
+                  : "说明：两种模式扣除积分相同；深度定制采用高推理强度额外编写专属动效脚本，耗时略长但节奏更细腻。"}
               </p>
             </fieldset>
           )}
@@ -2149,11 +2246,16 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       <div className="pixel-media-actions">
         {editing && <button type="button" disabled={busy} onClick={() => {
           setEditing(false);
-          setPrompt("");
         }}>取消</button>}
         <button className="primary" type="submit"
           disabled={busy || needsDirector || !canGenerateWithVoice || !canGenerateWithPerson || variant.available === false}>
-          {busy ? "正在提交…" : job ? "提交重新生成" : coverRatios.length ? "生成视频和封面" : "生成视频"}
+          {busy
+            ? "正在提交…"
+            : versions.length > 0
+              ? `生成第 ${versions.length + 1} 版用于对比`
+              : job
+                ? "提交重新生成"
+                : coverRatios.length ? "生成视频和封面" : "生成视频"}
         </button>
       </div>
     </form>}
@@ -2192,45 +2294,181 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       </div>;
     })()}
     {preview && <div className="pixel-media-result">
-      {!previewReady && <p className="muted">
+      {!canOperateOnActivePreview && <p className="muted">
         {job?.calibration_of ? `校准参考视频（上一版 · 第 ${Math.max(1, (job.calibration_round ?? 1))} 轮校准进行中）` : "上一版预览"}
       </p>}
-      {previewReady && versions.length > 1 && (
-        <div className="video-version-bar" role="tablist" aria-label="生成版本切换">
-          <span className="video-version-label"><Film size={13} /> 版本对比</span>
-          <div className="video-version-pills">
-            {versions.map((ver, idx) => {
-              const vNo = ver.version_index ?? idx + 1;
-              const isSelected = activePreview?.id === ver.id;
-              const round = ver.calibration_round ?? 0;
-              return (
-                <button
-                  key={ver.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={isSelected}
-                  className={`video-version-pill${isSelected ? " active" : ""}`}
-                  onClick={() => {
-                    setSelectedVersionId(ver.id);
-                    setDiagnosisExpanded(false);
-                    const ratios = ver.cover_ratios !== undefined
-                      ? allCovers.filter((c) => ver.cover_ratios!.includes(c))
-                      : allCovers;
-                    setSelectedCovers(
-                      ver.covers !== undefined
-                        ? allCovers.filter((c) => ver.covers!.includes(c))
-                        : ver.cover ? [ver.cover] : ratios,
-                    );
-                  }}
-                >
-                  <span>{round > 0 ? `第 ${vNo} 版 · 校准${round}` : `第 ${vNo} 版 · 初版`}</span>
-                  {ver.status === "attached" && <em className="video-version-tag">已关联</em>}
-                </button>
-              );
-            })}
+      {canOperateOnActivePreview && versions.length > 0 && (
+        <div className="video-version-bar" role="tablist" aria-label="生成版本对比切换" style={{ justifyContent: "space-between" }}>
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, flex: 1 }}>
+            <span className="video-version-label"><Film size={13} /> 已生成 {versions.length} 版（支持多风格对比选用）</span>
+            <div className="video-version-pills">
+              {versions.map((ver, idx) => {
+                const vNo = ver.version_index ?? idx + 1;
+                const isSelected = !compareSplitMode && activePreview?.id === ver.id;
+                const round = ver.calibration_round ?? 0;
+                const styleTag = versionStyleTitle(ver, schemes);
+                return (
+                  <button
+                    key={ver.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    className={`video-version-pill${isSelected ? " active" : ""}`}
+                    onClick={() => {
+                      setCompareSplitMode(false);
+                      setSelectedVersionId(ver.id);
+                      setDiagnosisExpanded(false);
+                      const ratios = ver.cover_ratios !== undefined
+                        ? allCovers.filter((c) => ver.cover_ratios!.includes(c))
+                        : allCovers;
+                      setSelectedCovers(
+                        ver.covers !== undefined
+                          ? allCovers.filter((c) => ver.covers!.includes(c))
+                          : ver.cover ? [ver.cover] : ratios,
+                      );
+                    }}
+                  >
+                    <span>{`第 ${vNo} 版 · ${styleTag}${round > 0 ? ` · 校准${round}` : ""}`}</span>
+                    {ver.status === "attached" && <em className="video-version-tag">当前选用</em>}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            {versions.length >= 2 && (
+              <button
+                type="button"
+                className={compareSplitMode ? "primary" : "secondary-button"}
+                style={{ fontSize: 12, padding: "4px 10px", display: "inline-flex", alignItems: "center", gap: 4 }}
+                onClick={() => {
+                  const nextSplit = !compareSplitMode;
+                  if (nextSplit) {
+                    if (!compareLeftId || !versions.some((v) => v.id === compareLeftId)) {
+                      setCompareLeftId(versions[versions.length - 2].id);
+                    }
+                    if (!compareRightId || !versions.some((v) => v.id === compareRightId)) {
+                      setCompareRightId(versions[versions.length - 1].id);
+                    }
+                  }
+                  setCompareSplitMode(nextSplit);
+                }}
+              >
+                <Columns2 size={13} />
+                {compareSplitMode ? "返回单屏预览" : "双屏并排对比"}
+              </button>
+            )}
+            {config?.enabled && !editing && (
+              <button
+                type="button"
+                className="secondary-button"
+                style={{ fontSize: 12, padding: "4px 10px", display: "inline-flex", alignItems: "center", gap: 4 }}
+                disabled={busy}
+                onClick={() => {
+                  setCalibratingOpen(false);
+                  setCompareSplitMode(false);
+                  setEditing(true);
+                }}
+              >
+                <Plus size={13} /> 再生成一版对比
+              </button>
+            )}
           </div>
         </div>
       )}
+      {canOperateOnActivePreview && compareSplitMode && versions.length >= 2 ? (() => {
+        const leftVer = versions.find((v) => v.id === compareLeftId) ?? versions[versions.length - 2];
+        const rightVer = versions.find((v) => v.id === compareRightId) ?? versions[versions.length - 1];
+        const syncPlayBoth = () => {
+          void compareLeftRef.current?.play().catch(() => {});
+          void compareRightRef.current?.play().catch(() => {});
+        };
+        const syncPauseBoth = () => {
+          compareLeftRef.current?.pause();
+          compareRightRef.current?.pause();
+        };
+        const syncResetBoth = () => {
+          if (compareLeftRef.current) compareLeftRef.current.currentTime = 0;
+          if (compareRightRef.current) compareRightRef.current.currentTime = 0;
+        };
+        const renderCompareSlot = (
+          sideLabel: string,
+          ver: PixelJob,
+          otherId: string,
+          setId: (id: string) => void,
+          refObj: RefObject<HTMLVideoElement | null>,
+        ) => {
+          const vNo = ver.version_index ?? (versions.indexOf(ver) + 1);
+          return (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: 10, borderRadius: 10, border: "1px solid #e2e8f0", background: "#f8fafc" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                <strong style={{ fontSize: 12.5 }}>{sideLabel}</strong>
+                <select
+                  aria-label={`${sideLabel}选择`}
+                  value={ver.id}
+                  style={{ flex: 1, minWidth: 160, fontSize: 12, padding: "4px 8px" }}
+                  onChange={(e) => setId(e.target.value)}
+                >
+                  {versions.map((item, i) => (
+                    <option key={item.id} value={item.id} disabled={item.id === otherId && versions.length > 2}>
+                      {`第 ${item.version_index ?? i + 1} 版 · ${versionStyleTitle(item, schemes)}${item.status === "attached" ? "（当前选用）" : ""}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <video
+                ref={refObj}
+                key={`cmp-${ver.id}`}
+                controls
+                playsInline
+                preload="metadata"
+                src={`/api/assets/pixel/${ver.id}/video`}
+                style={{ width: "100%", borderRadius: 8, background: "#000" }}
+              />
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 12 }}>
+                <span className="muted">
+                  第 {vNo} 版 · {versionStyleTitle(ver, schemes)}
+                  {typeof ver.render_metrics?.elapsed_sec === "number" ? ` · 耗时 ${ver.render_metrics.elapsed_sec}s` : ""}
+                </span>
+                {ver.status === "attached" ? (
+                  <span className="badge good">当前已选用发布</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="primary"
+                    style={{ fontSize: 12, padding: "4px 10px" }}
+                    disabled={busy}
+                    onClick={() => void attach(undefined, ver)}
+                  >
+                    选用此版发布
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        };
+        return (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 6 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <button type="button" className="secondary-button" style={{ fontSize: 12, padding: "4px 10px", display: "inline-flex", alignItems: "center", gap: 4 }} onClick={syncPlayBoth}>
+                <Play size={13} /> 同步播放对比
+              </button>
+              <button type="button" className="secondary-button" style={{ fontSize: 12, padding: "4px 10px", display: "inline-flex", alignItems: "center", gap: 4 }} onClick={syncPauseBoth}>
+                <Pause size={13} /> 同步暂停
+              </button>
+              <button type="button" className="secondary-button" style={{ fontSize: 12, padding: "4px 10px", display: "inline-flex", alignItems: "center", gap: 4 }} onClick={syncResetBoth}>
+                <RotateCcw size={13} /> 同步回到开头
+              </button>
+              <span className="muted" style={{ fontSize: 12 }}>提示：并排播放时可按需将一侧静音，对比画面与节奏后直接点击「选用此版发布」。</span>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 12 }}>
+              {renderCompareSlot("左侧版本", leftVer, rightVer.id, setCompareLeftId, compareLeftRef)}
+              {renderCompareSlot("右侧版本", rightVer, leftVer.id, setCompareRightId, compareRightRef)}
+            </div>
+          </div>
+        );
+      })() : (
+      <>
       {preview.director_mode && (
         <p className="muted" style={{ margin: "0 0 6px", fontSize: 12 }}>
           {preview.director_mode.startsWith("rule_") ? "历史版本 · 规则分镜"
@@ -2761,7 +2999,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           </div>
         </form>
       )}
-      {previewReady && activePreview && <>
+      {canOperateOnActivePreview && activePreview && <>
         {needsAutoCover ? (
           <p role="status" className="muted">正在自动生成高清封面…</p>
         ) : coverFailed ? (
@@ -2790,8 +3028,8 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         {activePreview.status !== "ready" && (
           <p role="status" className="pixel-media-status">
             {attachedCovers.length
-              ? `已关联视频和 ${attachedCovers.map(item => coverLabels[item]).join("、")}。`
-              : "已关联视频（未附带封面）。"}
+              ? `当前已选用此版本并关联视频和 ${attachedCovers.map(item => coverLabels[item]).join("、")}。`
+              : "当前已选用此版本并关联视频（未附带封面）。"}
           </p>
         )}
         {((coverFailed && config?.image_cover_enabled) || (config?.enabled && !editing) || (activePreview.status === "ready" && !needsAutoCover)) && (
@@ -2799,9 +3037,9 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             {config?.enabled && !editing &&
               <button type="button" disabled={busy} onClick={() => {
                 setCalibratingOpen(false);
-                setPrompt(activePreview.prompt ?? "");
+                setCompareSplitMode(false);
                 setEditing(true);
-              }}>重新生成</button>}
+              }}>+ 生成新版本对比</button>}
             {config?.enabled && !editing && activePreview.can_calibrate !== false && !calibratingOpen && (
               <button
                 type="button"
@@ -2821,12 +3059,13 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             {activePreview.status === "ready" && !needsAutoCover && (
               <button type="button" className="primary" disabled={busy}
                 onClick={() => attach(coverFailed ? [] : undefined)}>
-                {busy ? "正在关联…" : !coverFailed && effectiveCovers.length ? "关联视频和所选封面" : "仅关联视频"}
+                {busy ? "正在选用…" : !coverFailed && effectiveCovers.length ? "选用此版并关联视频和封面" : "选用此版并关联视频"}
               </button>
             )}
           </div>
         )}
       </>}
+      </>)}
     </div>}
     </>)}
   </section>;

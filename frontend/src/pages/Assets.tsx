@@ -838,9 +838,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                     parent.latest_child_approved_at &&
                       (!parent.approved_at || String(parent.latest_child_approved_at) > String(parent.approved_at)),
                   );
-                  const showParentMediaActions = Boolean(
-                    parent.publish_derivative || (parentChildren.length === 0 && parent.needs_media !== false),
-                  );
+                  const showParentMediaActions = Boolean(parent.publish_derivative);
                   return (
                     <Fragment key={parent.id}>
                       <tr

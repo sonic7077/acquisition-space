@@ -1210,11 +1210,21 @@ def register(app, get_db, current, audit):
     @app.get('/api/assets/pixel')
     def status(draft_id: str, version: int, user=Depends(current), db=Depends(get_db)):
         from .integrations.writing_skills import prepare_tts_pronunciation
+        from .writing import spoken_length
         draft = draft_for(db, user, draft_id, version)
-        calibration = prepare_tts_pronunciation(str((draft.payload or {}).get('body') or ''))
+        body_text = str((draft.payload or {}).get('body') or '')
+        script_chars = spoken_length(body_text)
+        estimated_duration_sec = max(15, round(script_chars / 4.2)) if script_chars > 0 else 0
+        calibration = prepare_tts_pronunciation(body_text)
         row = current_job(db, draft_id, version)
         if not row:
-            return {'job': None, 'versions': [], 'pronunciation_calibration': calibration}
+            return {
+                'job': None,
+                'versions': [],
+                'script_chars': script_chars,
+                'estimated_duration_sec': estimated_duration_sec,
+                'pronunciation_calibration': calibration,
+            }
         job = job_view(row, db=db, viewer=user, app=app)
         if row.payload['status'] == 'attached' and not package_assets(db, app, user, draft, row):
             job = {**job, 'status': 'failed', 'error': '已关联媒体已被删除，可以重新生成'}
@@ -1227,7 +1237,7 @@ def register(app, get_db, current, audit):
             Record.payload['draft_id'].as_string() == draft_id,
             Record.payload['version'].as_integer() == version,
             Record.payload['status'].as_string().in_(('ready', 'attached')),
-        ).order_by(Record.created_at.desc(), Record.id.desc()).limit(12)))
+        ).order_by(Record.created_at.desc(), Record.id.desc()).limit(20)))
         completed_rows.reverse()
         versions = []
         for idx, vrow in enumerate(completed_rows, start=1):
@@ -1238,6 +1248,8 @@ def register(app, get_db, current, audit):
         return {
             'job': job,
             'versions': versions,
+            'script_chars': script_chars,
+            'estimated_duration_sec': estimated_duration_sec,
             'pronunciation_calibration': calibration,
             **({'previous': job_view(previous, app=app)} if previous else {}),
         }
@@ -2056,9 +2068,23 @@ def register(app, get_db, current, audit):
                     'mime': mime, 'bytes': source.stat().st_size, 'hash': digest, 'source_type': 'ai_generated',
                     **oss_meta,
                 }))
+            # Demote previously attached sibling versions back to `ready` so all generated
+            # versions stay previewable/comparable and users can switch chosen versions freely.
+            prev_attached = list(db.scalars(jobs().where(
+                Record.id != row.id,
+                Record.payload['draft_id'].as_string() == draft.id,
+                Record.payload['version'].as_integer() == p['version'],
+                Record.payload['status'].as_string() == 'attached',
+            )))
+            now_iso = now()
+            for sib in prev_attached:
+                sib_p = {k: v for k, v in (sib.payload or {}).items() if k != 'asset_ids'}
+                sib_p['status'] = 'ready'
+                sib.payload = sib_p
+                sib.updated_at = now_iso
             row.payload = {**p, 'status': 'attached', 'cover': selected_covers[0] if selected_covers else None,
                            'covers': selected_covers, 'asset_ids': [aid for aid, _, _ in written]}
-            row.updated_at = now()
+            row.updated_at = now_iso
             if manual_media(draft):
                 draft.payload = {key: value for key, value in draft.payload.items() if key != 'manual_media_version'}
             audit(db, user, '预览并关联视频与封面' if selected_covers else '预览并关联视频', draft.id)

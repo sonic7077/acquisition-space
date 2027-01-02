@@ -554,3 +554,113 @@ def test_narration_synthesis_and_inspect_have_no_5min_or_10min_duration_cap(tmp_
     inspected_dur, digest = pixel_media._inspect_narration(long_wav)
     assert inspected_dur == pytest.approx(660.0, abs=0.1)
     assert len(digest) == 64
+
+
+def test_multi_version_compare_switch_and_script_duration_estimate(env, monkeypatch):
+    from backend.app import pixel_media
+
+    app, client, ip, _ = env
+    monkeypatch.setattr(pixel_media, 'render_ready', lambda: True)
+    monkeypatch.setattr(pixel_media, 'jaycen_pixel_ready', lambda: True)
+    monkeypatch.setattr(pixel_media, 'markmap_runtime_ready', lambda: True)
+    monkeypatch.setattr(pixel_media, 'lanshu_runtime_ready', lambda: True)
+    assert client.put('/api/settings', json={'minimax_tts': UNIFIED_AUDIO_SETTINGS}).is_success
+
+    body = '个人养老金急用时能不能取，关键看三个法定条件和提前支取规则。' * 12
+    draft = client.post('/api/drafts', json={
+        'ip_id': ip['id'],
+        'skill': 'original-video-writer',
+        'title': '个人养老金急用时能取吗',
+        'body': body,
+    }).json()
+    assert client.post(f"/api/drafts/{draft['id']}/approve", json={'version': draft['version']}).is_success
+
+    # Before any job exists, status returns script_chars & estimated_duration_sec for ETA display
+    initial = client.get('/api/assets/pixel', params={'draft_id': draft['id'], 'version': draft['version']}).json()
+    assert initial['job'] is None
+    assert initial['versions'] == []
+    assert initial['script_chars'] > 200
+    assert initial['estimated_duration_sec'] >= 45
+
+    def mark_job_ready(job_id: str, marker: bytes):
+        work = pixel_media.job_root(app, job_id)
+        work.mkdir(parents=True, exist_ok=True)
+        (work / 'video.mp4').write_bytes(b'ftypmp42' + marker)
+        (work / 'cover-portrait.png').write_bytes(b'\x89PNG' + marker)
+        (work / 'cover-landscape.png').write_bytes(b'\x89PNG' + marker)
+        with app.state.Session.begin() as db:
+            row = db.get(Record, job_id)
+            row.payload = {**row.payload, 'status': 'ready', 'progress': 100}
+
+    # Generate v1 (pixel/arcade), complete & attach it
+    v1 = client.post('/api/assets/pixel', data={
+        'draft_id': draft['id'],
+        'version': str(draft['version']),
+        'scheme': 'pixel',
+        'variant': 'arcade',
+        'voice': 'male',
+        'cover_ratios': 'portrait,landscape',
+    }).json()
+    mark_job_ready(v1['id'], b'v1-pixel')
+    att1 = client.post(f"/api/assets/pixel/{v1['id']}/attach", json={'covers': ['portrait', 'landscape']})
+    assert att1.is_success, att1.text
+    assert att1.json()['status'] == 'attached'
+
+    # Generate v2 (markmap) on the exact same draft & version for side-by-side comparison
+    v2 = client.post('/api/assets/pixel', data={
+        'draft_id': draft['id'],
+        'version': str(draft['version']),
+        'scheme': 'markmap',
+        'variant': 'mindmap',
+        'voice': 'male',
+        'cover_ratios': 'portrait,landscape',
+        'replace_job_id': v1['id'],
+    }).json()
+    assert v2['id'] != v1['id']
+    mark_job_ready(v2['id'], b'v2-markmap')
+
+    state_after_v2 = client.get('/api/assets/pixel', params={'draft_id': draft['id'], 'version': draft['version']}).json()
+    assert state_after_v2['script_chars'] == initial['script_chars']
+    assert state_after_v2['estimated_duration_sec'] == initial['estimated_duration_sec']
+    assert [item['id'] for item in state_after_v2['versions']] == [v1['id'], v2['id']]
+    assert [item['status'] for item in state_after_v2['versions']] == ['attached', 'ready']
+    assert client.get(f"/api/assets/pixel/{v1['id']}/video").content == b'ftypmp42v1-pixel'
+    assert client.get(f"/api/assets/pixel/{v2['id']}/video").content == b'ftypmp42v2-markmap'
+
+    # Switching chosen version to v2 demotes v1 back to ready while preserving v1 preview
+    att2 = client.post(f"/api/assets/pixel/{v2['id']}/attach", json={'covers': ['portrait', 'landscape']})
+    assert att2.is_success, att2.text
+    assert att2.json()['status'] == 'attached'
+    with app.state.Session() as db:
+        drow = db.get(Record, draft['id'])
+        pkg = pixel_media.package_for(db, drow)
+        assert pkg is not None and pkg.id == v2['id']
+        v1_row = db.get(Record, v1['id'])
+        assert v1_row.payload['status'] == 'ready'
+        assert 'asset_ids' not in v1_row.payload
+
+    # User can switch back to v1 cleanly at any time
+    att1_again = client.post(f"/api/assets/pixel/{v1['id']}/attach", json={'covers': ['portrait', 'landscape']})
+    assert att1_again.is_success, att1_again.text
+    assert att1_again.json()['status'] == 'attached'
+    with app.state.Session() as db:
+        drow = db.get(Record, draft['id'])
+        pkg = pixel_media.package_for(db, drow)
+        assert pkg is not None and pkg.id == v1['id']
+        v2_row = db.get(Record, v2['id'])
+        assert v2_row.payload['status'] == 'ready'
+
+    # Generating a 3rd version referencing head job (v2) still works seamlessly
+    v3 = client.post('/api/assets/pixel', data={
+        'draft_id': draft['id'],
+        'version': str(draft['version']),
+        'scheme': 'lanshu',
+        'variant': 'drafting',
+        'quality': 'refined',
+        'voice': 'male',
+        'cover_ratios': 'portrait,landscape',
+        'replace_job_id': v2['id'],
+    })
+    assert v3.is_success, v3.text
+    assert v3.json()['status'] == 'queued'
+
