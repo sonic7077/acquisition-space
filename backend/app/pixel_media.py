@@ -1742,6 +1742,29 @@ def register(app, get_db, current, audit):
             row.payload = {**payload, 'cancel_requested': True, 'cancel_message': message,
                            'cancel_by': user.id}
             row.updated_at = now()
+        # Also send immediate skill_plan_cancel to any active thick-client AgentCommand for this job
+        try:
+            from .db import AgentCommand
+            from .local_workshop.service import enqueue_agent_workshop_command
+
+            active_cmds = db.scalars(
+                select(AgentCommand).where(
+                    (AgentCommand.action_id.like(f'pm-timeline-{key}-%'))
+                    | (AgentCommand.action_id.like(f'pm-presenter-{key}-%')),
+                    AgentCommand.status.in_(('queued', 'leased')),
+                )
+            ).all()
+            for c_row in active_cmds:
+                enqueue_agent_workshop_command(
+                    app,
+                    db,
+                    node_id=c_row.node_id,
+                    action_id=f'cancel-{c_row.action_id}',
+                    tool_name='skill_plan_cancel',
+                    arguments={'job_id': key, 'action_id': c_row.action_id},
+                )
+        except Exception:
+            pass
         audit(db, user, '终止视频生成任务', payload.get('draft_id') or key)
         db.commit()
         credits_svc = getattr(app.state, 'credits', None)
@@ -2337,9 +2360,20 @@ def register(app, get_db, current, audit):
         db.commit()
         return {**res, 'job': job_view(row, viewer=user, app=app)}
 
+    def _cancel_job_from_studio(key: str, user, db, *, force_immediate_fail: bool = False):
+        res = cancel(key, user=user, db=db)
+        if force_immediate_fail:
+            row = db.get(Record, key)
+            if live_record(row, KIND) and str((row.payload or {}).get('status') or '') in (RUNNING | {'queued'}):
+                fail_job(row, job_root(app, key), '任务已手动终止，准备重新提交')
+                db.commit()
+                res = job_view(row, db=db, viewer=user, app=app)
+        return res
+
     app.state.pixel_media_ops = {
         'create_from_studio': _create_from_studio,
         'retry': _retry_failed_job,
+        'cancel': _cancel_job_from_studio,
         'attach': lambda key, covers, user, db: attach(key, AttachInput(covers=covers), user=user, db=db),
         'dismiss_in_tree': _dismiss_job_in_tree,
         'repackage_presenter': _repackage_presenter_from_studio,

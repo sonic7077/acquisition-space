@@ -1082,6 +1082,124 @@ def test_animation_transition_scheme_a_demo_zero_chanjing_and_cached_export(tmp_
     assert prep_started[0]["direct_transition_export"]["export_id"] == direct_node["final_exports"][0]["export_id"]
 
 
+def test_media_tree_cancel_force_retry_and_stale_preparing_auto_recovery(tmp_path, monkeypatch):
+    """Verify:
+    1) Active/stuck `preparing` demo node can be cancelled via `/cancel-demo` and force-retried via `/retry-demo`;
+    2) Active/stuck formal export can be cancelled via `/exports/{id}/cancel` and force-retried;
+    3) Orphaned `preparing` demo node (older than grace period, no live prep thread) auto-converges to `failed` on tree read."""
+    from datetime import datetime, timedelta, timezone
+    from fastapi.testclient import TestClient
+    from backend.app.db import Record, now
+    from backend.app.local_workshop import media_tree as mt_mod
+    from backend.app.main import create_app
+
+    app = create_app(tmp_path)
+    client = TestClient(app)
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "admin"}).is_success
+    team = client.post("/api/teams", json={"name": "取消与强制重试测试团队"}).json()
+    ip = client.post("/api/ips", json={"name": "取消测试IP", "team_id": team["id"]}).json()
+    draft = client.post(
+        "/api/drafts",
+        json={"ip_id": ip["id"], "title": "卡住任务取消与重试测试", "body": "验证取消、强制重试与重启僵尸任务自动收敛。"},
+    ).json()
+    assert client.post(f"/api/drafts/{draft['id']}/approve", json={"version": draft["version"]}).is_success
+
+    prep_calls = []
+    monkeypatch.setattr(mt_mod, "_start_async_timeline_node_prep", lambda *a, **k: prep_calls.append(k))
+    tr_calls = []
+    monkeypatch.setattr(mt_mod, "_start_async_transition_final_export", lambda *a, **k: tr_calls.append(k))
+
+    # Create a preparing demo node
+    res = client.post(
+        f"/api/media-studio/drafts/{draft['id']}/nodes",
+        json={
+            "modality": "video",
+            "draft_version": draft["version"],
+            "skill_id": "copy-pixel-explainer",
+            "style_overlay": {"variant": "arcade", "voice": "female"},
+            "force_server_fallback": True,
+        },
+    )
+    assert res.status_code == 200, res.text
+    node_id = res.json()["node"]["node_id"]
+    assert len(prep_calls) == 1
+
+    # 1) Cancel active preparing demo node
+    cancel_res = client.post(f"/api/media-studio/nodes/{node_id}/cancel-demo")
+    assert cancel_res.status_code == 200, cancel_res.text
+    assert cancel_res.json()["node"]["demo_status"] == "cancelled"
+
+    # 2) Retry cancelled node -> restarts preparing
+    retry_res = client.post(f"/api/media-studio/nodes/{node_id}/retry-demo", json={"force_cloud": True})
+    assert retry_res.status_code == 200, retry_res.text
+    assert retry_res.json()["node"]["demo_status"] == "preparing"
+    assert len(prep_calls) == 2
+
+    # 3) Force-retry while STILL preparing (1-click cancel + restart!)
+    force_res = client.post(
+        f"/api/media-studio/nodes/{node_id}/retry-demo",
+        json={"force_cloud": True, "force_cancel_running": True},
+    )
+    assert force_res.status_code == 200, force_res.text
+    assert force_res.json()["node"]["demo_status"] == "preparing"
+    assert len(prep_calls) == 3
+
+    # 4) Cancel & force-retry an active transition formal export
+    exp_id = "exp-cancel-test-01"
+    with app.state.Session.begin() as db:
+        nrow = db.get(Record, node_id)
+        np = dict(nrow.payload or {})
+        np["demo_status"] = "succeeded"
+        np["final_exports"] = [
+            {
+                "export_id": exp_id,
+                "preset_id": "channels_landscape_1080p",
+                "preset_label": "视频号横屏",
+                "platform": "视频号",
+                "render_spec": {"width": 1920, "height": 1080, "fps": 30},
+                "transition_enabled": True,
+                "execution_mode": "server_fallback",
+                "job_id": "",
+                "status": "preparing",
+                "stage": "presenting",
+                "percent": 35,
+                "detail": "正在合成数字人转场…",
+                "created_at": now(),
+            }
+        ]
+        nrow.payload = np
+
+    ce_res = client.post(f"/api/media-studio/nodes/{node_id}/exports/{exp_id}/cancel")
+    assert ce_res.status_code == 200, ce_res.text
+    assert ce_res.json()["export"]["status"] == "cancelled"
+
+    re_res = client.post(
+        f"/api/media-studio/nodes/{node_id}/exports/{exp_id}/retry",
+        json={"force_cancel_running": True},
+    )
+    assert re_res.status_code == 200, re_res.text
+    assert re_res.json()["export"]["status"] == "preparing"
+    assert len(tr_calls) == 1
+
+    # 5) Stale/orphaned `preparing` node (updated 5 min ago, no active thread) auto-converges to `failed`
+    old_ts = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+    with app.state.Session.begin() as db:
+        nrow = db.get(Record, node_id)
+        np = dict(nrow.payload or {})
+        np["demo_status"] = "preparing"
+        np["demo_stage"] = "preparing"
+        np["demo_percent"] = 50
+        np["updated_at"] = old_ts
+        nrow.payload = np
+        nrow.updated_at = old_ts
+
+    tree_after = client.get(f"/api/media-studio/drafts/{draft['id']}/tree?modality=video&version={draft['version']}").json()
+    matched = next(n for n in tree_after["nodes"] if n["node_id"] == node_id)
+    assert matched["demo_status"] == "failed"
+    assert "中断" in str(matched["demo_error"])
+
+
+
 
 
 

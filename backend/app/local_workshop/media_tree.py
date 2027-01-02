@@ -1297,6 +1297,59 @@ def _dispatch_plan_to_local_agent(
 
 
 _PREP_SEMAPHORE = threading.Semaphore(4)
+_ACTIVE_PREP_LOCK = threading.Lock()
+_ACTIVE_PREP_NODE_IDS: set[str] = set()
+_ACTIVE_EXPORT_PREP_IDS: set[str] = set()
+_CANCELLED_PREP_NODE_IDS: set[str] = set()
+_CANCELLED_EXPORT_IDS: set[str] = set()
+_STALE_PREPARING_GRACE_SEC = 45.0
+
+
+def _iso_age_seconds(ts_raw: Any) -> float | None:
+    if not ts_raw:
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        dt = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - dt).total_seconds())
+    except Exception:
+        return None
+
+
+def _cancel_workshop_job_if_active(app, db, job_id: str) -> None:
+    """Cancel an active workshop_job record and enqueue `skill_plan_cancel` onto its thick client."""
+    clean_jid = str(job_id or "").strip()
+    if not clean_jid:
+        return
+    jrow = db.get(Record, clean_jid)
+    if not jrow or jrow.kind != JOB_KIND:
+        return
+    jp = dict(jrow.payload or {})
+    if jp.get("status") in ("succeeded", "failed", "cancelled"):
+        return
+    agent_nid = str(jp.get("node_id") or "")
+    if agent_nid:
+        try:
+            enqueue_agent_workshop_command(
+                app,
+                db,
+                node_id=agent_nid,
+                action_id=f"ws-cancel-{uid()[:10]}",
+                tool_name="skill_plan_cancel",
+                arguments={"job_id": clean_jid, "action_id": jp.get("action_id") or ""},
+            )
+        except Exception:
+            LOG.warning("下发本机取消指令失败: job_id=%s node_id=%s", clean_jid, agent_nid, exc_info=True)
+    jp["status"] = "cancelled"
+    jp["stage"] = "cancelled"
+    jp["detail"] = "用户已取消任务"
+    jp["finished_at"] = now()
+    jrow.payload = jp
+    flag_modified(jrow, "payload")
+    jrow.updated_at = jp["finished_at"]
 
 
 def _pick_best_online_agent(db, user: User, *, relay_bus=None) -> ExecutorNode | None:
@@ -1307,14 +1360,20 @@ def _pick_best_online_agent(db, user: User, *, relay_bus=None) -> ExecutorNode |
     return db.get(ExecutorNode, best["id"])
 
 
-def _update_tree_node_fields(app, node_id: str, patch: dict[str, Any]) -> None:
+def _update_tree_node_fields(app, node_id: str, patch: dict[str, Any], *, ignore_if_cancelled: bool = False) -> None:
     """Apply a short-lived transactional update onto a media tree node record."""
+    if ignore_if_cancelled:
+        with _ACTIVE_PREP_LOCK:
+            if node_id in _CANCELLED_PREP_NODE_IDS:
+                return
     try:
         with app.state.Session() as bg_db:
             row = bg_db.get(Record, node_id)
             if not row or row.kind != TREE_NODE_KIND:
                 return
             cur = dict(row.payload or {})
+            if ignore_if_cancelled and cur.get("demo_status") == "cancelled":
+                return
             cur.update(patch)
             ts = now()
             cur["updated_at"] = ts
@@ -1355,7 +1414,8 @@ def _start_async_timeline_node_prep(
     """Run cloud TTS / AI storyboard / timeline bundling & dispatch asynchronously in a background thread."""
 
     def _worker() -> None:
-        with _PREP_SEMAPHORE:
+        try:
+          with _PREP_SEMAPHORE:
             t_prep_start = time.monotonic()
             last_prog_ts = [0.0]
             last_prog_pct = [-1]
@@ -1375,6 +1435,7 @@ def _start_async_timeline_node_prep(
                             "demo_stage_label": label,
                             "demo_percent": clean_pct,
                         },
+                        ignore_if_cancelled=True,
                     )
 
             try:
@@ -1645,6 +1706,14 @@ def _start_async_timeline_node_prep(
                             "demo_error": err_msg,
                         },
                     )
+
+        finally:
+            with _ACTIVE_PREP_LOCK:
+                _ACTIVE_PREP_NODE_IDS.discard(node_id)
+
+    with _ACTIVE_PREP_LOCK:
+        _CANCELLED_PREP_NODE_IDS.discard(node_id)
+        _ACTIVE_PREP_NODE_IDS.add(node_id)
 
     t = threading.Thread(
         target=_worker,
@@ -2277,6 +2346,13 @@ def _start_async_transition_final_export(
                         "error_message": str(exc)[:400],
                     },
                 )
+            finally:
+                with _ACTIVE_PREP_LOCK:
+                    _ACTIVE_EXPORT_PREP_IDS.discard(export_id)
+
+    with _ACTIVE_PREP_LOCK:
+        _CANCELLED_EXPORT_IDS.discard(export_id)
+        _ACTIVE_EXPORT_PREP_IDS.add(export_id)
 
     th = threading.Thread(target=_worker, daemon=True, name=f"media-tree-tr-{export_id[:10]}")
     tracked = getattr(app.state, "_media_tree_prep_threads", None)
@@ -2295,6 +2371,19 @@ def _sync_tree_node_state(db, row: Record) -> dict[str, Any]:
     changed = False
 
     demo_job_id = str(p.get("demo_job_id") or "")
+    # Auto-converge orphaned `preparing` demo nodes (e.g. stranded after a server restart or dead prep thread)
+    if p.get("demo_status") == "preparing":
+        nid = str(p.get("node_id") or row.id)
+        with _ACTIVE_PREP_LOCK:
+            still_running = nid in _ACTIVE_PREP_NODE_IDS
+        if not still_running:
+            age = _iso_age_seconds(p.get("updated_at") or row.updated_at or row.created_at)
+            if age is not None and age > _STALE_PREPARING_GRACE_SEC:
+                p["demo_status"] = "failed"
+                p["demo_stage"] = "failed"
+                p["demo_stage_label"] = "后台准备已中断"
+                p["demo_error"] = "云端准备任务已中断（可能因服务重启或超时），请点击「重试」继续"
+                changed = True
     if demo_job_id and p.get("demo_status") in ("queued", "running"):
         jrow = db.get(Record, demo_job_id)
         if jrow and jrow.kind == JOB_KIND:
@@ -2348,6 +2437,18 @@ def _sync_tree_node_state(db, row: Record) -> dict[str, Any]:
     exports = list(p.get("final_exports") or [])
     for exp in exports:
         ejid = str(exp.get("job_id") or "")
+        if not ejid and exp.get("status") == "preparing" and p.get("demo_status") != "preparing":
+            eid = str(exp.get("export_id") or "")
+            with _ACTIVE_PREP_LOCK:
+                exp_running = eid in _ACTIVE_EXPORT_PREP_IDS
+            if not exp_running:
+                e_age = _iso_age_seconds(p.get("updated_at") or exp.get("created_at") or row.updated_at)
+                if e_age is not None and e_age > _STALE_PREPARING_GRACE_SEC:
+                    exp["status"] = "failed"
+                    exp["stage"] = "failed"
+                    exp["detail"] = "正片准备已中断"
+                    exp["error_message"] = "正片后台准备已中断（可能因服务重启或超时），请点击「重新导出」继续（已留存的数字人原片将 0 蝉镜费用复用）"
+                    changed = True
         if ejid and exp.get("status") in ("queued", "running", "paused_preempted"):
             jrow = db.get(Record, ejid)
             if jrow and jrow.kind == JOB_KIND:
@@ -3201,6 +3302,7 @@ class RetryMediaReq(BaseModel):
     ignore_cache: bool = False
     force_cloud: bool = False
     force_new: bool = False
+    force_cancel_running: bool = False
 
 
 class AttachClassicNodeReq(BaseModel):
@@ -5103,6 +5205,64 @@ def register_media_tree_routes(app, get_db, current, audit):
             "nodes": _list_draft_tree_nodes(db, draft_id, draft_version, modality, app=app) if draft_id else [],
         }
 
+    @app.post("/api/media-studio/nodes/{node_id}/cancel-demo")
+    def cancel_media_tree_demo(
+        node_id: str,
+        user: User = Depends(current),
+        db=Depends(get_db),
+    ):
+        """Cancel an active/stuck demo node (native OR projected classic record)."""
+        if str(node_id).startswith("classic:"):
+            ops = getattr(app.state, "pixel_media_ops", None) or {}
+            cancel_fn = ops.get("cancel")
+            if not cancel_fn:
+                raise HTTPException(500, "经典模式取消服务未就绪")
+            classic_id = node_id.split(":", 1)[1]
+            cancelled_job = cancel_fn(classic_id, user, db, force_immediate_fail=True)
+            draft_id = str(cancelled_job.get("draft_id") or "")
+            ver = int(cancelled_job.get("version") or 1)
+            nodes = _list_draft_tree_nodes(db, draft_id, ver, "video", app=app)
+            matched = next((n for n in nodes if n.get("node_id") == node_id), None)
+            return {"node": matched, "job": cancelled_job, "nodes": nodes}
+
+        row = _ensure_tree_node_access(db, user, node_id)
+        p = _sync_tree_node_state(db, row)
+        st_now = str(p.get("demo_status") or "")
+        if st_now in ("preparing", "queued", "running", "paused_preempted"):
+            with _ACTIVE_PREP_LOCK:
+                _CANCELLED_PREP_NODE_IDS.add(node_id)
+            if p.get("demo_job_id"):
+                _cancel_workshop_job_if_active(app, db, str(p["demo_job_id"]))
+            ts = now()
+            p["demo_status"] = "cancelled"
+            p["demo_stage"] = "cancelled"
+            p["demo_stage_label"] = "已手动取消任务"
+            p["demo_percent"] = 0
+            p["demo_error"] = "任务已手动取消，可随时点击「按原参数重试」重新发起"
+            # Also cancel any waiting direct-parallel formal export tied to this prep
+            exports = list(p.get("final_exports") or [])
+            for exp in exports:
+                if exp.get("direct_parallel_final") and exp.get("status") in ("preparing", "queued", "running"):
+                    with _ACTIVE_PREP_LOCK:
+                        _CANCELLED_EXPORT_IDS.add(str(exp.get("export_id") or ""))
+                    if exp.get("job_id"):
+                        _cancel_workshop_job_if_active(app, db, str(exp["job_id"]))
+                    exp["status"] = "cancelled"
+                    exp["stage"] = "cancelled"
+                    exp["detail"] = "已随主任务取消"
+                    exp["error_message"] = "已手动取消该任务，可随时点击「重试」重新发起"
+            p["final_exports"] = exports
+            p["updated_at"] = ts
+            row.payload = p
+            flag_modified(row, "payload")
+            row.updated_at = ts
+            db.commit()
+            audit(db, user, f"手动取消小样任务 ({p.get('version_label')})", node_id)
+        return {
+            "node": p,
+            "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"], app=app),
+        }
+
     @app.post("/api/media-studio/nodes/{node_id}/retry-demo")
     def retry_media_tree_demo(
         node_id: str,
@@ -5110,15 +5270,18 @@ def register_media_tree_routes(app, get_db, current, audit):
         user: User = Depends(current),
         db=Depends(get_db),
     ):
-        """Retry a failed/cancelled demo node (native OR projected classic record)."""
+        """Retry a failed/cancelled (or force-cancelled running/stuck) demo node (native OR projected classic record)."""
         from .service import retry_workshop_job
 
         if str(node_id).startswith("classic:"):
             ops = getattr(app.state, "pixel_media_ops", None) or {}
             retry_fn = ops.get("retry")
+            cancel_fn = ops.get("cancel")
             if not retry_fn:
                 raise HTTPException(500, "经典模式重试服务未就绪")
             classic_id = node_id.split(":", 1)[1]
+            if req.force_cancel_running and cancel_fn:
+                cancel_fn(classic_id, user, db, force_immediate_fail=True)
             retried_job = retry_fn(
                 classic_id,
                 user,
@@ -5137,6 +5300,15 @@ def register_media_tree_routes(app, get_db, current, audit):
         p = _sync_tree_node_state(db, row)
         demo_job_id = str(p.get("demo_job_id") or "")
         st_now = str(p.get("demo_status") or "")
+        if st_now in ("preparing", "queued", "running") and req.force_cancel_running:
+            with _ACTIVE_PREP_LOCK:
+                _CANCELLED_PREP_NODE_IDS.add(node_id)
+            if demo_job_id:
+                _cancel_workshop_job_if_active(app, db, demo_job_id)
+            p["demo_status"] = "cancelled"
+            p["demo_job_id"] = ""
+            demo_job_id = ""
+            st_now = "cancelled"
         if st_now not in ("failed", "cancelled", "expired", "paused_preempted"):
             raise HTTPException(409, "当前小样状态不支持重试")
 
@@ -5286,6 +5458,48 @@ def register_media_tree_routes(app, get_db, current, audit):
             "nodes": _list_draft_tree_nodes(db, draft_id, eff_ver, mod, app=app),
         }
 
+    @app.post("/api/media-studio/nodes/{node_id}/exports/{export_id}/cancel")
+    def cancel_media_tree_export(
+        node_id: str,
+        export_id: str,
+        user: User = Depends(current),
+        db=Depends(get_db),
+    ):
+        """Cancel an active/stuck formal export task (and notify thick client if already dispatched)."""
+        row = _ensure_tree_node_access(db, user, node_id)
+        p = _sync_tree_node_state(db, row)
+        exports = list(p.get("final_exports") or [])
+        exp = next((e for e in exports if str(e.get("export_id") or "") == export_id), None)
+        if not exp:
+            raise HTTPException(404, "未找到对应的正式成品任务")
+        if str(exp.get("status") or "") in ("preparing", "queued", "running", "paused_preempted"):
+            with _ACTIVE_PREP_LOCK:
+                _CANCELLED_EXPORT_IDS.add(export_id)
+            if exp.get("job_id"):
+                _cancel_workshop_job_if_active(app, db, str(exp["job_id"]))
+            ts = now()
+            exp["status"] = "cancelled"
+            exp["stage"] = "cancelled"
+            exp["detail"] = "已手动取消正片导出"
+            exp["error_message"] = (
+                "已手动取消正片导出（如已留存数字人原片，重试时将 0 蝉镜费用复用）"
+                if exp.get("transition_enabled")
+                else "已手动取消正片导出，可随时点击「断点续跑 / 重新导出」"
+            )
+            exp["finished_at"] = ts
+            p["final_exports"] = exports
+            p["updated_at"] = ts
+            row.payload = p
+            flag_modified(row, "payload")
+            row.updated_at = ts
+            db.commit()
+            audit(db, user, f"手动取消正式成品导出 ({export_id})", node_id)
+        return {
+            "export": exp,
+            "node": dict(row.payload or {}),
+            "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"], app=app),
+        }
+
     @app.post("/api/media-studio/nodes/{node_id}/exports/{export_id}/retry")
     def retry_media_tree_export(
         node_id: str,
@@ -5294,7 +5508,7 @@ def register_media_tree_routes(app, get_db, current, audit):
         user: User = Depends(current),
         db=Depends(get_db),
     ):
-        """Retry a failed formal export (reusing master plan + local checkpoint) and restore blocked pre-publishes."""
+        """Retry a failed/cancelled (or force-cancelled running) formal export and restore blocked pre-publishes."""
         from .pre_publish import reactivate_blocked_publishes_for_retry
         from .service import retry_workshop_job
 
@@ -5305,6 +5519,15 @@ def register_media_tree_routes(app, get_db, current, audit):
         if not exp:
             raise HTTPException(404, "未找到对应的正式成品任务")
         ejid = str(exp.get("job_id") or "")
+        if str(exp.get("status") or "") in ("preparing", "queued", "running") and req.force_cancel_running:
+            with _ACTIVE_PREP_LOCK:
+                _CANCELLED_EXPORT_IDS.add(export_id)
+            if ejid:
+                _cancel_workshop_job_if_active(app, db, ejid)
+            exp["status"] = "cancelled"
+            if exp.get("transition_enabled"):
+                exp["job_id"] = ""
+                ejid = ""
         if exp.get("transition_enabled") and not ejid:
             relay_bus = getattr(app.state, "relay_bus", None)
             force_fb = str(exp.get("execution_mode") or "") == "server_fallback"

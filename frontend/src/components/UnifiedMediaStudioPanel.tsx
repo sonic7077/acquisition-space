@@ -77,6 +77,21 @@ function isClassicProjectedNode(node: TreeNode | null | undefined): boolean {
   return Boolean(node && (node.source_origin === "classic" || String(node.node_id || "").startsWith("classic:")));
 }
 
+function getElapsedSecondsFromIso(isoRaw: unknown): number {
+  if (!isoRaw) return 0;
+  const ts = Date.parse(String(isoRaw));
+  if (!Number.isFinite(ts)) return 0;
+  return Math.max(0, Math.floor((Date.now() - ts) / 1000));
+}
+
+function formatDurationZh(sec: number): string {
+  if (sec < 60) return `${sec}秒`;
+  const mins = Math.floor(sec / 60);
+  if (mins < 60) return `${mins}分${sec % 60}秒`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}小时${mins % 60}分`;
+}
+
 type LocalBrokenInfo = {
   kind: "ticket" | "deleted" | "offline" | "unknown";
   detail?: string;
@@ -991,9 +1006,26 @@ export default function UnifiedMediaStudioPanel({
     }
   }
 
+  async function handleCancelDemo(targetNode: TreeNode | null = selectedNode) {
+    if (!targetNode || busyAction) return;
+    if (!window.confirm(`确定取消任务「${targetNode.version_label}」吗？取消后可随时按原参数重新发起。`)) return;
+    setBusyAction("cancel_demo");
+    setError("");
+    setNotice("");
+    try {
+      const res = await post(`/media-studio/nodes/${encodeURIComponent(targetNode.node_id)}/cancel-demo`, {});
+      if (Array.isArray(res?.nodes)) setNodes(res.nodes);
+      setNotice(`⏹ 已取消任务 ${targetNode.version_label}（如已派发本机执行端已同步下发终止信号）`);
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
   async function handleRetryDemo(
     targetOrIgnore: TreeNode | boolean | null = false,
-    opts?: { ignoreCache?: boolean; forceCloud?: boolean; forceNew?: boolean },
+    opts?: { ignoreCache?: boolean; forceCloud?: boolean; forceNew?: boolean; forceCancelRunning?: boolean },
   ) {
     const targetNode =
       targetOrIgnore && typeof targetOrIgnore === "object" ? (targetOrIgnore as TreeNode) : selectedNode;
@@ -1001,6 +1033,13 @@ export default function UnifiedMediaStudioPanel({
     const ignoreCache = typeof targetOrIgnore === "boolean" ? targetOrIgnore : Boolean(opts?.ignoreCache);
     const forceCloud = Boolean(opts?.forceCloud);
     const forceNew = Boolean(opts?.forceNew);
+    const forceCancelRunning = Boolean(opts?.forceCancelRunning);
+    if (
+      forceCancelRunning &&
+      !window.confirm(`确定强制终止当前任务「${targetNode.version_label}」并按原参数立即重跑吗？`)
+    ) {
+      return;
+    }
     const isClassic = isClassicProjectedNode(targetNode);
     setBusyAction("retry_demo");
     setError("");
@@ -1009,14 +1048,17 @@ export default function UnifiedMediaStudioPanel({
       const res = await post(`/media-studio/nodes/${encodeURIComponent(targetNode.node_id)}/retry-demo`, {
         ignore_cache: ignoreCache,
         force_cloud: forceCloud,
-        force_new: forceNew,
+        force_new: forceNew || forceCancelRunning,
+        force_cancel_running: forceCancelRunning,
       });
       if (Array.isArray(res?.nodes)) setNodes(res.nodes);
       if (res?.node?.node_id) {
         setSelectedNodeId(String(res.node.node_id));
         setPreviewTab("demo");
       }
-      if (isClassic) {
+      if (forceCancelRunning) {
+        setNotice(`🔄 已强制终止并按原参数重新发起 ${targetNode.version_label}`);
+      } else if (isClassic) {
         setNotice(
           targetNode.classic_recoverable && !forceNew && !forceCloud
             ? "⚡ 已发起数字人视频恢复（0 蝉豆复用已生成底片）"
@@ -1084,24 +1126,47 @@ export default function UnifiedMediaStudioPanel({
     }
   }
 
-  async function handleRetryExport(exportId: string, ignoreCache = false) {
+  async function handleCancelExport(nodeId: string, exportId: string) {
+    if (!nodeId || !exportId || busyAction) return;
+    if (!window.confirm("确定取消当前正片导出任务吗？已留存的数字人原片仍会保留，后续可 0 蝉镜费用重试。")) return;
+    setBusyAction("cancel_export");
+    setError("");
+    setNotice("");
+    try {
+      const res = await post(
+        `/media-studio/nodes/${encodeURIComponent(nodeId)}/exports/${encodeURIComponent(exportId)}/cancel`,
+        {},
+      );
+      if (Array.isArray(res?.nodes)) setNodes(res.nodes);
+      setNotice("⏹ 已取消该正式成品导出任务");
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handleRetryExport(exportId: string, ignoreCache = false, forceCancelRunning = false) {
     if (!selectedNode || busyAction) return;
+    if (forceCancelRunning && !window.confirm("确定强制终止当前正片导出并立即重新发起吗？")) return;
     setBusyAction("retry_export");
     setError("");
     setNotice("");
     try {
       const res = await post(
         `/media-studio/nodes/${encodeURIComponent(selectedNode.node_id)}/exports/${encodeURIComponent(exportId)}/retry`,
-        { ignore_cache: ignoreCache },
+        { ignore_cache: ignoreCache, force_cancel_running: forceCancelRunning },
       );
       if (Array.isArray(res?.nodes)) setNodes(res.nodes);
       const restored = Number(res?.restored_publishes || 0);
       setNotice(
-        restored > 0
-          ? `⚡ 已发起正片断点续跑，并自动恢复 ${restored} 项预配发布等待状态`
-          : ignoreCache
-            ? "已发起正式成品强制重做"
-            : "⚡ 已发起正式成品断点续跑（复用母版与已完成分片）",
+        forceCancelRunning
+          ? "🔄 已强制终止并重新发起正式成品导出"
+          : restored > 0
+            ? `⚡ 已发起正片断点续跑，并自动恢复 ${restored} 项预配发布等待状态`
+            : ignoreCache
+              ? "已发起正式成品强制重做"
+              : "⚡ 已发起正式成品断点续跑（复用母版与已完成分片）",
       );
     } catch (err) {
       setError(getError(err));
@@ -1870,31 +1935,42 @@ export default function UnifiedMediaStudioPanel({
                 const firstOut = (node.demo_outputs || [])[0];
                 const thumbSrc = firstOut ? resolveOutputSrc(firstOut, node.agent_local_port, localTicket) : "";
                 const readyFinals = (node.final_exports || []).filter((e: Row) => e.status === "succeeded").length;
+                const runningExport = (node.final_exports || []).find((e: Row) =>
+                  ["preparing", "queued", "running"].includes(String(e.status || "")),
+                );
                 const isFailed = node.demo_status === "failed";
+                const isCancelled = node.demo_status === "cancelled";
                 const isSucceeded = node.demo_status === "succeeded";
+                const isRunningDemo = ["preparing", "queued", "running"].includes(String(node.demo_status || ""));
+                const staleSec = isRunningDemo ? getElapsedSecondsFromIso(node.updated_at || node.created_at) : 0;
+                const isSuspectedStuck = isRunningDemo && staleSec >= 600;
                 const { title: nodeHeadline, subtitle: nodeSub } = resolveTreeNodeHeadline(node);
                 const clockStr = formatShortClock(node.created_at);
                 const elapsedLabel = isSucceeded
-                  ? node.prepare_elapsed_ms
-                    ? `云端 ${((Number(node.prepare_elapsed_ms) || 0) / 1000).toFixed(1)}s · 本机 ${((node.demo_elapsed_ms || 0) / 1000).toFixed(1)}s`
-                    : Number(node.demo_elapsed_ms || 0) > 0
-                      ? `${node.agent_node_name ? "本机" : "耗时"} ${((node.demo_elapsed_ms || 0) / 1000).toFixed(1)}s`
-                      : "已完成"
-                  : isFailed
-                    ? node.classic_recoverable
-                      ? "可恢复底片"
-                      : "生成失败"
-                    : node.demo_status === "preparing"
-                      ? `${node.demo_stage_label || "云端准备中"} (${node.demo_percent || 5}%)`
-                      : `${node.demo_stage_label || "渲染中"} (${node.demo_percent || 10}%)…`;
+                  ? runningExport
+                    ? `导出正片中 (${runningExport.percent || 10}%)`
+                    : node.prepare_elapsed_ms
+                      ? `云端 ${((Number(node.prepare_elapsed_ms) || 0) / 1000).toFixed(1)}s · 本机 ${((node.demo_elapsed_ms || 0) / 1000).toFixed(1)}s`
+                      : Number(node.demo_elapsed_ms || 0) > 0
+                        ? `${node.agent_node_name ? "本机" : "耗时"} ${((node.demo_elapsed_ms || 0) / 1000).toFixed(1)}s`
+                        : "已完成"
+                  : isCancelled
+                    ? "已手动取消"
+                    : isFailed
+                      ? node.classic_recoverable
+                        ? "可恢复底片"
+                        : "生成失败"
+                      : node.demo_status === "preparing"
+                        ? `${node.demo_stage_label || "云端准备中"} (${node.demo_percent || 5}%)`
+                        : `${node.demo_stage_label || "渲染中"} (${node.demo_percent || 10}%)…`;
                 return (
                   <div
                     key={node.node_id}
                     role="button"
                     tabIndex={0}
-                    className={`ums-tree-node${isSelected ? " is-selected" : ""}${isFailed ? " is-failed" : ""}`}
+                    className={`ums-tree-node${isSelected ? " is-selected" : ""}${isFailed || isCancelled ? " is-failed" : ""}`}
                     style={{ marginLeft: depth * 12 }}
-                    title={isFailed && node.demo_error ? `失败原因：${node.demo_error}` : nodeHeadline}
+                    title={(isFailed || isCancelled) && node.demo_error ? `状态说明：${node.demo_error}` : nodeHeadline}
                     onClick={() => {
                       setSelectedNodeId(node.node_id);
                       setPreviewTab("demo");
@@ -1910,8 +1986,31 @@ export default function UnifiedMediaStudioPanel({
                     <div className="ums-tree-node-top">
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                         <span className="ums-ver-tag">{node.version_label}</span>
-                        <span className={`ums-status-dot ${isSucceeded ? "is-ok" : isFailed ? "is-fail" : "is-run"}`}>
-                          {isSucceeded ? "成功" : isFailed ? "失败" : "进行中"}
+                        <span
+                          className={`ums-status-dot ${
+                            isSucceeded && !runningExport
+                              ? "is-ok"
+                              : isFailed || isCancelled
+                                ? "is-fail"
+                                : "is-run"
+                          }`}
+                          style={
+                            isSuspectedStuck
+                              ? { background: "#fef3c7", color: "#b45309" }
+                              : isCancelled
+                                ? { background: "#f1f5f9", color: "#64748b" }
+                                : undefined
+                          }
+                        >
+                          {isSucceeded
+                            ? (runningExport ? "导出中" : "成功")
+                            : isCancelled
+                              ? "已取消"
+                              : isFailed
+                                ? "失败"
+                                : isSuspectedStuck
+                                  ? "疑似卡住"
+                                  : "进行中"}
                         </span>
                       </div>
                       <span
@@ -1948,7 +2047,7 @@ export default function UnifiedMediaStudioPanel({
                         </div>
                       ) : isSucceeded && thumbSrc ? (
                         <img className="ums-tree-thumb" src={thumbSrc} alt={node.version_label} />
-                      ) : isFailed ? (
+                      ) : isFailed || isCancelled ? (
                         <div className={`ums-tree-thumb is-failed${modality === "video" ? " is-video" : ""}`}>
                           <AlertTriangle size={15} />
                         </div>
@@ -1960,7 +2059,7 @@ export default function UnifiedMediaStudioPanel({
                       )}
                       <div className="ums-tree-info">
                         <span className="ums-tree-title">{nodeHeadline}</span>
-                        {isFailed && node.demo_error ? (
+                        {(isFailed || isCancelled) && node.demo_error ? (
                           <span className="ums-tree-err">{String(node.demo_error)}</span>
                         ) : (
                           nodeSub && <span className="ums-tree-sub">{nodeSub}</span>
@@ -1969,28 +2068,100 @@ export default function UnifiedMediaStudioPanel({
                     </div>
                     <div className="ums-tree-meta">
                       <span>{clockStr ? `${clockStr} · ${elapsedLabel}` : elapsedLabel}</span>
-                      {isFailed && (
-                        <button
-                          type="button"
-                          className="ums-tree-retry-btn"
-                          disabled={Boolean(busyAction)}
-                          title={node.classic_recoverable ? "0 蝉豆复用已生成数字人底片恢复后期包装" : "按原参数直接重试该失败记录"}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelectedNodeId(node.node_id);
-                            void handleRetryDemo(node);
-                          }}
-                        >
-                          <RefreshCw size={10} />
-                          {node.classic_recoverable ? "恢复" : "重试"}
-                        </button>
-                      )}
                       {isClassic && node.classic_attached && (
                         <span style={{ color: "#15803d", fontWeight: 700 }}>已关联</span>
                       )}
                       {readyFinals > 0 && <span style={{ color: "#15803d", fontWeight: 700 }}>已出 {readyFinals} 正片</span>}
                       {node.saved_template_id && <span style={{ color: "#b45309" }}>★ 已收藏</span>}
                     </div>
+                    {(isRunningDemo || Boolean(runningExport) || isFailed || isCancelled) && (
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "flex-end",
+                          gap: 10,
+                          marginTop: 6,
+                          paddingTop: 5,
+                          borderTop: "1px solid #eef2f7",
+                          fontSize: 11.5,
+                        }}
+                      >
+                        {isRunningDemo ? (
+                          <>
+                            <button
+                              type="button"
+                              className="text-button"
+                              style={{ fontSize: 11.5, color: "#dc2626", padding: 0 }}
+                              disabled={Boolean(busyAction)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedNodeId(node.node_id);
+                                void handleCancelDemo(node);
+                              }}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              className="text-button"
+                              style={{ fontSize: 11.5, color: "#2563eb", padding: 0, fontWeight: 600 }}
+                              disabled={Boolean(busyAction)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedNodeId(node.node_id);
+                                void handleRetryDemo(node, { forceCancelRunning: true });
+                              }}
+                            >
+                              强制重试
+                            </button>
+                          </>
+                        ) : runningExport ? (
+                          <button
+                            type="button"
+                            className="text-button"
+                            style={{ fontSize: 11.5, color: "#dc2626", padding: 0 }}
+                            disabled={Boolean(busyAction)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedNodeId(node.node_id);
+                              void handleCancelExport(node.node_id, String(runningExport.export_id));
+                            }}
+                          >
+                            取消导出
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="text-button"
+                              style={{ fontSize: 11.5, color: "#2563eb", padding: 0, fontWeight: 600 }}
+                              disabled={Boolean(busyAction)}
+                              title={node.classic_recoverable ? "0 蝉豆复用已生成数字人底片恢复后期包装" : "按原参数直接重试该记录"}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedNodeId(node.node_id);
+                                void handleRetryDemo(node);
+                              }}
+                            >
+                              {node.classic_recoverable ? "恢复" : "重试"}
+                            </button>
+                            <button
+                              type="button"
+                              className="text-button"
+                              style={{ fontSize: 11.5, color: "#64748b", padding: 0 }}
+                              disabled={Boolean(busyAction)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleDeleteNode(node.node_id);
+                              }}
+                            >
+                              移除
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -2197,13 +2368,30 @@ export default function UnifiedMediaStudioPanel({
                               ⚠ 预计完工时间接近或晚于发布前 20 分钟缓冲红线，系统已自动提升优先级
                             </div>
                           )}
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-                            <span className="muted" style={{ fontSize: 11.5 }}>
-                              无需等待渲染完成，可直接配置发布计划（默认推送草稿箱，勾选后自动发布）。
-                            </span>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, paddingTop: 4, borderTop: "1px solid #dbeafe" }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                              <button
+                                type="button"
+                                className="primary"
+                                style={{ fontSize: 12, padding: "4px 10px" }}
+                                disabled={Boolean(busyAction)}
+                                onClick={() => void handleRetryExport(String(activePreviewExport.export_id), false, true)}
+                              >
+                                <RefreshCw size={12} /> 强制重试导出
+                              </button>
+                              <button
+                                type="button"
+                                className="secondary"
+                                style={{ fontSize: 12, padding: "4px 10px", color: "#dc2626", borderColor: "#fecaca" }}
+                                disabled={Boolean(busyAction)}
+                                onClick={() => void handleCancelExport(selectedNode.node_id, String(activePreviewExport.export_id))}
+                              >
+                                取消导出
+                              </button>
+                            </div>
                             <button
                               type="button"
-                              className="primary"
+                              className="secondary"
                               style={{ fontSize: 12, padding: "4px 10px" }}
                               onClick={() => {
                                 setDeliverExportId(String(activePreviewExport.export_id));
@@ -2219,16 +2407,81 @@ export default function UnifiedMediaStudioPanel({
                   ) : !activePreviewExport &&
                     (selectedNode.demo_status === "preparing" ||
                     selectedNode.demo_status === "queued" ||
-                    selectedNode.demo_status === "running") ? (
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, padding: 14, fontSize: 12 }}>
-                      <Loader2 size={16} className="spin" />
-                      {selectedIsClassic
-                        ? `${selectedNode.demo_stage_label || "正在生成经典视频"}（${selectedNode.demo_percent || 10}%）…`
-                        : selectedNode.demo_status === "preparing"
-                          ? `${selectedNode.demo_stage_label || "正在云端准备配音、分镜与舞台资源"}（${selectedNode.demo_percent || 5}%）…`
-                          : `正在本机渲染小样（${selectedNode.demo_percent || 15}%）…`}
-                    </div>
-                  ) : selectedNode.demo_status === "failed" && activeOutputs.length === 0 ? (
+                    selectedNode.demo_status === "running") ? (() => {
+                    const runElapsedSec = getElapsedSecondsFromIso(selectedNode.created_at);
+                    const staleElapsedSec = getElapsedSecondsFromIso(selectedNode.updated_at || selectedNode.created_at);
+                    const suspectedStuck = staleElapsedSec >= 600;
+                    const pct = Number(selectedNode.demo_percent || (selectedNode.demo_status === "preparing" ? 5 : 15));
+                    const stageMsg = selectedIsClassic
+                      ? `${selectedNode.demo_stage_label || "正在生成经典视频"}`
+                      : selectedNode.demo_status === "preparing"
+                        ? `${selectedNode.demo_stage_label || "正在云端准备配音、分镜与舞台资源"}`
+                        : `${selectedNode.demo_stage_label || "正在本机渲染小样"}`;
+                    return (
+                      <div
+                        style={{
+                          display: "grid",
+                          gap: 10,
+                          padding: "14px 16px",
+                          borderRadius: 10,
+                          border: suspectedStuck ? "1px solid #fcd34d" : "1px solid #bfdbfe",
+                          background: suspectedStuck ? "#fffbeb" : "#f8fbff",
+                          fontSize: 12.5,
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600, color: "#0f172a" }}>
+                            <Loader2 size={16} className="spin" color={suspectedStuck ? "#d97706" : "#2563eb"} />
+                            <span>{stageMsg}</span>
+                          </div>
+                          <strong>{pct}%</strong>
+                        </div>
+                        <progress value={pct} max={100} style={{ width: "100%", height: 6 }} />
+                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, color: "#64748b", flexWrap: "wrap", gap: 6 }}>
+                          <span>
+                            开始时间：{formatShortClock(selectedNode.created_at) || "刚刚"}
+                            {runElapsedSec > 0 ? ` · 已耗时 ${formatDurationZh(runElapsedSec)}` : ""}
+                          </span>
+                          <span>当前节点：{selectedNode.version_label}</span>
+                        </div>
+                        {suspectedStuck && (
+                          <div
+                            style={{
+                              padding: "8px 10px",
+                              borderRadius: 8,
+                              border: "1px solid #fde68a",
+                              background: "#fef3c7",
+                              color: "#92400e",
+                              fontSize: 12,
+                              lineHeight: 1.5,
+                            }}
+                          >
+                            ⚠️ 该任务已超过 {formatDurationZh(staleElapsedSec)} 未更新进度（疑似因服务重启或网络中断卡住），可直接点击下方「强制重试」或「取消任务」。
+                          </div>
+                        )}
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", paddingTop: 6, borderTop: "1px solid #e2e8f0" }}>
+                          <button
+                            type="button"
+                            className="primary"
+                            style={{ fontSize: 12, padding: "5px 12px" }}
+                            disabled={Boolean(busyAction)}
+                            onClick={() => void handleRetryDemo(selectedNode, { forceCancelRunning: true })}
+                          >
+                            <RefreshCw size={12} /> 强制重试（终止并按原参数重跑）
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary"
+                            style={{ fontSize: 12, padding: "5px 12px", color: "#dc2626", borderColor: "#fecaca" }}
+                            disabled={Boolean(busyAction)}
+                            onClick={() => void handleCancelDemo(selectedNode)}
+                          >
+                            取消任务
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })() : (selectedNode.demo_status === "failed" || selectedNode.demo_status === "cancelled") && activeOutputs.length === 0 ? (
                     <div
                       role="alert"
                       style={{
@@ -2244,11 +2497,13 @@ export default function UnifiedMediaStudioPanel({
                       }}
                     >
                       <strong style={{ fontSize: 13 }}>
-                        {selectedIsClassic
-                          ? selectedNode.classic_recoverable
-                            ? "数字人底片已生成，后期包装未完成（可 0 蝉豆恢复）"
-                            : "经典模式视频生成未完成"
-                          : "本次小样生成未完成"}
+                        {selectedNode.demo_status === "cancelled"
+                          ? "任务已手动取消"
+                          : selectedIsClassic
+                            ? selectedNode.classic_recoverable
+                              ? "数字人底片已生成，后期包装未完成（可 0 蝉豆恢复）"
+                              : "经典模式视频生成未完成"
+                            : "本次小样生成未完成"}
                       </strong>
                       <span>
                         {String(selectedNode.demo_error || "").includes("Object reference chain is too long")
