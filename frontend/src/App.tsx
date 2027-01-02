@@ -1274,8 +1274,13 @@ export default function App() {
                                     : isLocalUnpaired
                                       ? "当前电脑待配对"
                                       : "本机发布端异常"}{" "}
-                            · {hasOtherTeamNodes && execViewScope === "all" ? "团队在线" : "我的设备在线"}{" "}
-                            {scopedOnlineCount}/{scopedExecNodes.length}
+                            · {hasOtherTeamNodes && execViewScope === "all"
+                              ? `团队在线 ${scopedOnlineCount}/${scopedExecNodes.length}`
+                              : localNodeId
+                                ? isLocalReady
+                                  ? "当前本机在线"
+                                  : "当前本机异常"
+                                : `我的设备在线 ${scopedOnlineCount}/${scopedExecNodes.length}`}
                           </small>
                         </div>
                         <button
@@ -1372,19 +1377,36 @@ export default function App() {
                         </div>
                       )}
                       {(() => {
+                        const isCurrentLocal = (n: Row) => Boolean(localNodeId && n.id === localNodeId);
                         const isStaleOffline = (n: Row) => {
-                          if (localNodeId && n.id === localNodeId) return false;
+                          if (isCurrentLocal(n)) return false;
                           if (n.status === "online" || n.agent_online === true) return false;
                           const age = Number(n.heartbeat_age_sec);
                           return Number.isFinite(age) && age >= 86400;
                         };
-                        const activeNodes = sortedPopoverNodes.filter((n) => !isStaleOffline(n));
-                        const staleOfflineNodes = sortedPopoverNodes.filter((n) => isStaleOffline(n));
-                        const primaryList = activeNodes.length > 0 ? activeNodes : sortedPopoverNodes;
-                        const collapsedStale = activeNodes.length > 0 ? staleOfflineNodes : [];
+                        const onlyShowCurrentLocal = Boolean(
+                          localNodeId &&
+                          (!hasOtherTeamNodes || execViewScope === "mine") &&
+                          sortedPopoverNodes.some((n) => isCurrentLocal(n))
+                        );
+                        let primaryList: Row[];
+                        let collapsedExtra: Row[];
+                        let collapsedLabel: string;
+                        if (onlyShowCurrentLocal) {
+                          primaryList = sortedPopoverNodes.filter((n) => isCurrentLocal(n));
+                          collapsedExtra = sortedPopoverNodes.filter((n) => !isCurrentLocal(n));
+                          collapsedLabel = `同账号其他电脑（${collapsedExtra.length} 台）`;
+                        } else {
+                          const activeNodes = sortedPopoverNodes.filter((n) => !isStaleOffline(n));
+                          const staleOfflineNodes = sortedPopoverNodes.filter((n) => isStaleOffline(n));
+                          primaryList = activeNodes.length > 0 ? activeNodes : sortedPopoverNodes;
+                          collapsedExtra = activeNodes.length > 0 ? staleOfflineNodes : [];
+                          collapsedLabel = `历史离线设备（${collapsedExtra.length} 台 · 离线超过 24 小时）`;
+                        }
 
                         const renderNodeRow = (n: Row, allowRemove = false) => {
                           const nodeIsOnline = n.status === "online" || n.agent_online === true;
+                          const rowIsLocal = isCurrentLocal(n);
                           return (
                             <div className="exec-popover-node" key={n.id}>
                               <div className="exec-popover-node-main">
@@ -1396,12 +1418,12 @@ export default function App() {
                                 <div>
                                   <div className="exec-node-name">
                                     <strong>{n.name}</strong>
-                                    {localNodeId && n.id === localNodeId && (
+                                    {rowIsLocal && (
                                       <span className="badge good">当前本机</span>
                                     )}
                                     {n.is_default && <span className="badge">默认定时</span>}
-                                    {n.owner_user_id === me.id && (!localNodeId || n.id !== localNodeId) && (
-                                      <span className="badge">我的设备</span>
+                                    {n.owner_user_id === me.id && !rowIsLocal && (
+                                      <span className="badge">其他电脑</span>
                                     )}
                                     {n.owner_user_id !== me.id && n.owner_name && (
                                       <span className="badge">{n.owner_name}</span>
@@ -1410,7 +1432,8 @@ export default function App() {
                                   </div>
                                   <small className="muted">
                                     Agent {n.agent_version ? `v${n.agent_version}` : "旧版"} ·{" "}
-                                    {channelLabel(n.channel)} · 127.0.0.1:{n.local_port || 18899} ·{" "}
+                                    {channelLabel(n.channel)}
+                                    {rowIsLocal ? ` · 127.0.0.1:${n.local_port || 18899}` : ""} ·{" "}
                                     {n.active_poll
                                       ? `长轮询连线中 · ${formatHeartbeatAge(n.heartbeat_age_sec)}`
                                       : formatHeartbeatAge(n.heartbeat_age_sec)}{" "}
@@ -1466,7 +1489,7 @@ export default function App() {
                             ) : (
                               <p className="muted">尚未在任何电脑部署本机执行端</p>
                             )}
-                            {collapsedStale.length > 0 && (
+                            {collapsedExtra.length > 0 && (
                               <div
                                 style={{
                                   marginTop: 6,
@@ -1487,13 +1510,11 @@ export default function App() {
                                   }}
                                   onClick={() => setShowStaleOfflineNodes((v) => !v)}
                                 >
-                                  <span>
-                                    历史离线设备（{collapsedStale.length} 台 · 离线超过 24 小时）
-                                  </span>
-                                  <span>{showStaleOfflineNodes ? "收起 ▴" : "展开 / 清理 ▾"}</span>
+                                  <span>{collapsedLabel}</span>
+                                  <span>{showStaleOfflineNodes ? "收起 ▴" : "展开 / 管理 ▾"}</span>
                                 </button>
                                 {showStaleOfflineNodes &&
-                                  collapsedStale.map((n: Row) => renderNodeRow(n, true))}
+                                  collapsedExtra.map((n: Row) => renderNodeRow(n, true))}
                               </div>
                             )}
                           </div>

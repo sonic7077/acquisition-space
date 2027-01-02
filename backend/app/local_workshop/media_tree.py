@@ -1068,23 +1068,29 @@ def _dispatch_plan_to_local_agent(
     media_refs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Dispatch an Execution Plan onto the user's online vcat_agent and track it in workshop_jobs (visible in global queue!)."""
-    from .packs import STANDARD_PACK_SPECS, ensure_pack_artifact
+    from .packs import STANDARD_PACK_SPECS, ensure_pack_artifact, installed_pack_satisfies
 
     node_info = serialize_workshop_node(node)
     catalog = load_pack_catalog(app.state.data_dir)
     installed_packs = node_info["installed_packs"] or {}
     plat_key = node_info["platform_key"] or catalog.get("host_platform") or ""
     needed_packs: list[dict[str, Any]] = []
-    for pack_id in list((plan.get("pack_requirements") or {}).keys()) + list(plan.get("optional_packs") or []):
-        is_required = pack_id in (plan.get("pack_requirements") or {})
-        if pack_id in installed_packs:
-            continue
+    req_map = plan.get("pack_requirements") or {}
+    for pack_id in list(req_map.keys()) + list(plan.get("optional_packs") or []):
+        is_required = pack_id in req_map
+        vspec = req_map.get(pack_id) if is_required else None
         pack_entry = (catalog.get("packs") or {}).get(pack_id) or {}
+        latest_ver = str(pack_entry.get("latest_version") or (STANDARD_PACK_SPECS.get(pack_id) or {}).get("default_version") or "")
+        if installed_pack_satisfies(installed_packs, pack_id, target_version=latest_ver or None, version_spec=vspec):
+            continue
         artifacts = pack_entry.get("artifacts") or {}
         art = artifacts.get(plat_key) or artifacts.get("noarch")
-        if not art and not (STANDARD_PACK_SPECS.get(pack_id) or {}).get("optional_only"):
+        art_outdated = bool(
+            art and latest_ver and not installed_pack_satisfies({pack_id: {"version": art.get("version")}}, pack_id, target_version=latest_ver, version_spec=vspec)
+        )
+        if (not art or art_outdated) and not (STANDARD_PACK_SPECS.get(pack_id) or {}).get("optional_only"):
             art = ensure_pack_artifact(app.state.data_dir, pack_id, plat_key)
-        if art:
+        if art and not installed_pack_satisfies(installed_packs, pack_id, target_version=str(art.get("version") or ""), version_spec=vspec):
             needed_packs.append({
                 "pack_id": pack_id,
                 "version": art["version"],

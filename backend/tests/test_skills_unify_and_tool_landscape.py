@@ -379,7 +379,7 @@ def test_tool_cos_artifacts_table3_no_runtime_build_and_local_prune(tmp_path: Pa
     )
     assert art_pj is not None
     assert art_pj["storage_mode"] == "oss"
-    assert art_pj["cos_object_key"].endswith("pack-pixel-jaycen-1.1.0-noarch.tar.gz")
+    assert art_pj["cos_object_key"].endswith("pack-pixel-jaycen-1.1.1-noarch.tar.gz")
     # Local .tar.gz must be pruned after COS upload; only catalog.json remains on server disk
     assert not (ws_packs.packs_root(data_dir) / art_pj["relative_path"]).exists()
     assert (ws_packs.packs_root(data_dir) / "catalog.json").is_file()

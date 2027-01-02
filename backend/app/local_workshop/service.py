@@ -17,7 +17,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from ..db import AgentCommand, ExecutorNode, Record, User, now, uid
 from ..knowledge import search_documents, verified_document, writer_knowledge_documents
 from ..operations.transport import classify_command_routing, sanitize_summary
-from .packs import STANDARD_PACK_SPECS, ensure_pack_artifact, load_pack_catalog
+from .packs import STANDARD_PACK_SPECS, ensure_pack_artifact, installed_pack_satisfies, load_pack_catalog
 from .render_profiles import (
     infer_plan_primary_modality,
     resolve_render_spec,
@@ -952,14 +952,19 @@ def create_hybrid_workshop_job(
 
     for pack_id in list(req_pack_map.keys()) + optional_packs:
         is_required = pack_id in req_pack_map
-        if pack_id in installed_packs:
-            continue
+        vspec = req_pack_map.get(pack_id) if is_required else None
         pack_entry = (catalog.get("packs") or {}).get(pack_id) or {}
+        latest_ver = str(pack_entry.get("latest_version") or (STANDARD_PACK_SPECS.get(pack_id) or {}).get("default_version") or "")
+        if installed_pack_satisfies(installed_packs, pack_id, target_version=latest_ver or None, version_spec=vspec):
+            continue
         artifacts = pack_entry.get("artifacts") or {}
         art = artifacts.get(plat_key) or artifacts.get("noarch")
-        if not art and not (STANDARD_PACK_SPECS.get(pack_id) or {}).get("optional_only"):
+        art_outdated = bool(
+            art and latest_ver and not installed_pack_satisfies({pack_id: {"version": art.get("version")}}, pack_id, target_version=latest_ver, version_spec=vspec)
+        )
+        if (not art or art_outdated) and not (STANDARD_PACK_SPECS.get(pack_id) or {}).get("optional_only"):
             art = ensure_pack_artifact(app.state.data_dir, pack_id, plat_key)
-        if art:
+        if art and not installed_pack_satisfies(installed_packs, pack_id, target_version=str(art.get("version") or ""), version_spec=vspec):
             needed_packs.append({
                 "pack_id": pack_id,
                 "version": art["version"],
@@ -969,7 +974,7 @@ def create_hybrid_workshop_job(
                 "download_path": art["download_path"],
                 "required": is_required,
             })
-        elif is_required:
+        elif is_required and not installed_pack_satisfies(installed_packs, pack_id, target_version=latest_ver or None, version_spec=vspec):
             if user.role == "admin":
                 msg = (
                     f"工具包 {pack_id}（目标平台 {plat_key or 'unknown'}）尚未预置到 COS（已禁止用户执行时在线现打），"
@@ -1530,14 +1535,19 @@ def render_final_from_job(
 
     for pack_id in list(req_pack_map.keys()) + optional_packs:
         is_required = pack_id in req_pack_map
-        if pack_id in installed_packs:
-            continue
+        vspec = req_pack_map.get(pack_id) if is_required else None
         pack_entry = (catalog.get("packs") or {}).get(pack_id) or {}
+        latest_ver = str(pack_entry.get("latest_version") or (STANDARD_PACK_SPECS.get(pack_id) or {}).get("default_version") or "")
+        if installed_pack_satisfies(installed_packs, pack_id, target_version=latest_ver or None, version_spec=vspec):
+            continue
         artifacts = pack_entry.get("artifacts") or {}
         art = artifacts.get(plat_key) or artifacts.get("noarch")
-        if not art and not (STANDARD_PACK_SPECS.get(pack_id) or {}).get("optional_only"):
+        art_outdated = bool(
+            art and latest_ver and not installed_pack_satisfies({pack_id: {"version": art.get("version")}}, pack_id, target_version=latest_ver, version_spec=vspec)
+        )
+        if (not art or art_outdated) and not (STANDARD_PACK_SPECS.get(pack_id) or {}).get("optional_only"):
             art = ensure_pack_artifact(app.state.data_dir, pack_id, plat_key)
-        if art:
+        if art and not installed_pack_satisfies(installed_packs, pack_id, target_version=str(art.get("version") or ""), version_spec=vspec):
             needed_packs.append({
                 "pack_id": pack_id,
                 "version": art["version"],
@@ -1547,7 +1557,7 @@ def render_final_from_job(
                 "download_path": art["download_path"],
                 "required": is_required,
             })
-        elif is_required:
+        elif is_required and not installed_pack_satisfies(installed_packs, pack_id, target_version=latest_ver or None, version_spec=vspec):
             if user.role == "admin":
                 msg = (
                     f"工具包 {pack_id}（目标平台 {plat_key or 'unknown'}）尚未预置到 COS（已禁止用户执行时在线现打），"

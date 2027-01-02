@@ -3259,7 +3259,7 @@ footer {
 .exec-dot.online { background:#27b07c; box-shadow:0 0 0 3px #27b07c26; }
 .exec-dot.offline { background:#d66565; box-shadow:0 0 0 3px #d665651f; }
 .exec-dot.idle { background:#94a3b8; }
-.exec-popover { position:absolute; top:calc(100% + 8px); right:0; width:min(780px, 94vw); background:#fff; border:1px solid #dfe6f2; border-radius:12px; box-shadow:0 16px 40px #1427481c; padding:14px 16px; z-index:40; }
+.exec-popover { position:fixed; top:58px; right:20px; width:min(760px, calc(100vw - 240px)); max-height:calc(100vh - 76px); overflow-y:auto; background:#fff; border:1px solid #dfe6f2; border-radius:12px; box-shadow:0 16px 40px #1427481c; padding:14px 16px; z-index:40; }
 .exec-popover-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; margin-bottom:10px; }
 .exec-popover-head strong { display:block; font-size:13px; color:#1d2e49; }
 .exec-popover-modes { margin-bottom:12px; }
@@ -3295,7 +3295,7 @@ footer {
   .header-divider { display:none; }
   .header-right { gap:5px; min-width:0; }
   .header-right select { min-width:68px; max-width:92px; padding:5px 6px; }
-  .exec-popover { width:min(340px, 88vw); right:-56px; }
+  .exec-popover { width:min(360px, calc(100vw - 24px)); right:12px; }
 }
 .deploy-tabs { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px; }
 .deploy-tab-content { display:grid; gap:12px; }

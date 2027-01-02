@@ -690,14 +690,14 @@ class PluginManager:
             if not isinstance(versions, dict) or not versions:
                 return None
             candidates: list[tuple[tuple[int, int, int], str, dict[str, Any]]] = []
-            want_major: int | None = None
+            want_caret: tuple[int, int, int] | None = None
             if version_spec and str(version_spec).strip().startswith("^"):
-                want_major = _parse_semver(str(version_spec).strip()[1:])[0]
+                want_caret = _parse_semver(str(version_spec).strip()[1:])
             for ver, meta in versions.items():
                 if not isinstance(meta, dict):
                     continue
                 sv = _parse_semver(ver)
-                if want_major is not None and sv[0] != want_major:
+                if want_caret is not None and (sv[0] != want_caret[0] or sv < want_caret):
                     continue
                 pdir = Path(str(meta.get("dir") or (self.plugins_dir / pack_id / ver)))
                 if pdir.is_dir() and (pdir / "manifest.json").is_file():
@@ -5240,6 +5240,7 @@ class SkillRunner:
             "pixel_video",
             "pixkit",
             "jaycen_bridge",
+            "content_objects",
             "video_schemes",
             "video_story",
             "video_validation",

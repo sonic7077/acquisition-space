@@ -174,8 +174,8 @@ STANDARD_PACK_SPECS: dict[str, dict[str, Any]] = {
     "pack-pixel-jaycen": {
         "pack_id": "pack-pixel-jaycen",
         "name": "Jaycen v5 像素精灵渲染灵魂包（noarch）",
-        "description": "跨平台 noarch 纯 Python 像素动画引擎签名包，完整打包 scripts/jaycen_upstream 及 pixel_jaycen_entry 签名入口，支持 plugin.run_signed 热更新与原版画质本地渲染。",
-        "default_version": "1.1.0",
+        "description": "跨平台 noarch 纯 Python 像素动画引擎签名包，完整打包 scripts/jaycen_upstream、content_objects 及 pixel_jaycen_entry 签名入口，支持 plugin.run_signed 热更新与原版画质本地渲染。",
+        "default_version": "1.1.1",
         "arch_scoped": False,
         "buildable": True,
         "optional_only": False,
@@ -374,6 +374,69 @@ def _semver_tuple(ver: str) -> tuple[int, ...]:
     return tuple(nums) if nums else (0,)
 
 
+def _extract_installed_pack_versions(installed_packs: dict[str, Any] | None, pack_id: str) -> list[str]:
+    if not isinstance(installed_packs, dict) or pack_id not in installed_packs:
+        return []
+    entry = installed_packs.get(pack_id)
+    found: list[str] = []
+    if isinstance(entry, str) and entry.strip():
+        found.append(entry.strip())
+    elif isinstance(entry, dict):
+        ver = str(entry.get("version") or "").strip()
+        if ver:
+            found.append(ver)
+        for v in entry.get("versions") or []:
+            sv = str(v or "").strip()
+            if sv and sv not in found:
+                found.append(sv)
+    elif isinstance(entry, (list, tuple)):
+        for v in entry:
+            sv = str(v or "").strip()
+            if sv and sv not in found:
+                found.append(sv)
+    return found
+
+
+def _version_satisfies_spec(ver: str, version_spec: str | None) -> bool:
+    spec = str(version_spec or "").strip()
+    if not spec or spec == "*":
+        return True
+    sv = _semver_tuple(ver)
+    if spec.startswith("^"):
+        want = _semver_tuple(spec[1:])
+        return len(sv) > 0 and len(want) > 0 and sv[0] == want[0] and sv >= want
+    if spec.startswith(">="):
+        return sv >= _semver_tuple(spec[2:])
+    return sv == _semver_tuple(spec)
+
+
+def installed_pack_satisfies(
+    installed_packs: dict[str, Any] | None,
+    pack_id: str,
+    *,
+    target_version: str | None = None,
+    version_spec: str | None = None,
+) -> bool:
+    """Return True iff the thick client already has an installed version of `pack_id`
+    that satisfies `version_spec` and is at least `target_version` (triggering auto-upgrade
+    whenever a newer COS hot-update pack such as 1.1.0 -> 1.1.1 is published).
+    """
+    if not isinstance(installed_packs, dict) or pack_id not in installed_packs:
+        return False
+    versions = _extract_installed_pack_versions(installed_packs, pack_id)
+    if not versions:
+        # Legacy test payloads may use `{pack_id: {}}` without version string
+        return not target_version and not version_spec
+    target_t = _semver_tuple(target_version) if target_version else None
+    for v in versions:
+        if not _version_satisfies_spec(v, version_spec):
+            continue
+        if target_t is not None and _semver_tuple(v) < target_t:
+            continue
+        return True
+    return False
+
+
 def load_pack_catalog(data_dir: Path) -> dict[str, Any]:
     path = catalog_path(data_dir)
     raw: dict[str, Any] = {}
@@ -501,7 +564,10 @@ def hydrate_catalog_from_cos(
                         if not isinstance(rart, dict):
                             continue
                         if pk in target_arts and target_arts[pk].get("sha256"):
-                            continue
+                            cur_v = _semver_tuple(str(target_arts[pk].get("version") or "0"))
+                            rem_v = _semver_tuple(str(rart.get("version") or "0"))
+                            if cur_v >= rem_v:
+                                continue
                         ck = str(rart.get("cos_object_key") or "").strip()
                         if ck and rart.get("sha256") and int(rart.get("size_bytes") or 0) > 0:
                             ver = str(rart.get("version") or catalog["packs"][pid]["latest_version"])
@@ -524,7 +590,13 @@ def hydrate_catalog_from_cos(
         pack_entry = catalog["packs"][pack_id]
         ver = str(pack_entry.get("latest_version") or spec["default_version"])
         eff_plat = "noarch" if not spec.get("arch_scoped", True) else str(platform_key or current_host_platform_key())
-        if eff_plat not in (pack_entry.get("artifacts") or {}):
+        existing_art = (pack_entry.get("artifacts") or {}).get(eff_plat)
+        need_probe = (
+            not isinstance(existing_art, dict)
+            or not existing_art.get("sha256")
+            or _semver_tuple(str(existing_art.get("version") or "0")) < _semver_tuple(ver)
+        )
+        if need_probe:
             fname = f"{pack_id}-{ver}-{eff_plat}.tar.gz"
             rel = f"{pack_id}/{ver}/{fname}"
             obj_key = f"{_cos_pack_prefix()}/{pack_id}/{ver}/{eff_plat}/{fname}"
@@ -1482,6 +1554,7 @@ def _build_pixel_jaycen(
         "pixel_video.py",
         "pixkit.py",
         "jaycen_bridge.py",
+        "content_objects.py",
         "video_schemes.py",
         "video_story.py",
         "video_validation.py",
@@ -1798,30 +1871,35 @@ def ensure_pack_artifact(
         return None
     eff_plat = "noarch" if not spec.get("arch_scoped", True) else str(platform_key or current_host_platform_key())
 
-    # 1. Fast path: already in catalog
+    # 1. Fast path: already in catalog AND matches latest_version
     catalog = load_pack_catalog(data_dir)
-    arts = (catalog.get("packs") or {}).get(pack_id, {}).get("artifacts") or {}
+    pack_entry = (catalog.get("packs") or {}).get(pack_id) or {}
+    latest_ver = str(pack_entry.get("latest_version") or spec["default_version"])
+    arts = pack_entry.get("artifacts") or {}
     found = arts.get(eff_plat) or arts.get("noarch")
-    if found:
+    if found and _semver_tuple(str(found.get("version") or "0")) >= _semver_tuple(latest_ver):
         return found
 
     if spec.get("optional_only") or not spec.get("buildable", True):
-        return None
+        return found
 
     lock = _get_ensure_lock(data_dir, pack_id, eff_plat)
     with lock:
         # 2. Re-check inside lock
         catalog = load_pack_catalog(data_dir)
-        arts = (catalog.get("packs") or {}).get(pack_id, {}).get("artifacts") or {}
+        pack_entry = (catalog.get("packs") or {}).get(pack_id) or {}
+        latest_ver = str(pack_entry.get("latest_version") or spec["default_version"])
+        arts = pack_entry.get("artifacts") or {}
         found = arts.get(eff_plat) or arts.get("noarch")
-        if found:
+        if found and _semver_tuple(str(found.get("version") or "0")) >= _semver_tuple(latest_ver):
             return found
 
         # 3. Try hydrating metadata from COS (zero large-file downloads to server disk)
         catalog = hydrate_catalog_from_cos(data_dir, pack_id=pack_id, platform_key=eff_plat)
-        arts = (catalog.get("packs") or {}).get(pack_id, {}).get("artifacts") or {}
+        pack_entry = (catalog.get("packs") or {}).get(pack_id) or {}
+        arts = pack_entry.get("artifacts") or {}
         found = arts.get(eff_plat) or arts.get("noarch")
-        if found:
+        if found and _semver_tuple(str(found.get("version") or "0")) >= _semver_tuple(latest_ver):
             return found
 
         # 4. Guardrail: refuse runtime download/build when COS is active unless explicitly requested

@@ -23,6 +23,7 @@ from .packs import (
     STANDARD_PACK_SPECS,
     build_markmap_timeline_browser_js,
     ensure_pack_artifact,
+    installed_pack_satisfies,
     load_pack_catalog,
 )
 from .skills import audit_execution_plan
@@ -1192,7 +1193,7 @@ def build_timeline_dispatch_payload(
         }
         pack_reqs = {
             "pack-media-core": "^1.0.0",
-            "pack-pixel-jaycen": "^1.0.0",
+            "pack-pixel-jaycen": "^1.1.1",
         }
         optional_packs = ["pack-fonts-cjk"]
         installed_packs = node_info.get("installed_packs") or {}
@@ -1283,20 +1284,25 @@ def build_timeline_dispatch_payload(
         }
     audit_execution_plan(plan)
 
-    # Resolve missing packs for lazy auto-download on the thick client
+    # Resolve missing or outdated packs for lazy auto-download / hot-upgrade on the thick client
     catalog = load_pack_catalog(data_dir)
     plat_key = str(node_info.get("platform_key") or catalog.get("host_platform") or "")
     ensure_packs: list[dict[str, Any]] = []
     for pack_id in list(pack_reqs.keys()) + optional_packs:
         is_req = pack_id in pack_reqs
-        if pack_id in installed_packs:
-            continue
+        vspec = pack_reqs.get(pack_id) if is_req else None
         pack_entry = (catalog.get("packs") or {}).get(pack_id) or {}
+        latest_ver = str(pack_entry.get("latest_version") or (STANDARD_PACK_SPECS.get(pack_id) or {}).get("default_version") or "")
+        if installed_pack_satisfies(installed_packs, pack_id, target_version=latest_ver or None, version_spec=vspec):
+            continue
         arts = pack_entry.get("artifacts") or {}
         art = arts.get(plat_key) or arts.get("noarch")
-        if not art and not (STANDARD_PACK_SPECS.get(pack_id) or {}).get("optional_only"):
+        art_outdated = bool(
+            art and latest_ver and not installed_pack_satisfies({pack_id: {"version": art.get("version")}}, pack_id, target_version=latest_ver, version_spec=vspec)
+        )
+        if (not art or art_outdated) and not (STANDARD_PACK_SPECS.get(pack_id) or {}).get("optional_only"):
             art = ensure_pack_artifact(data_dir, pack_id, plat_key)
-        if art:
+        if art and not installed_pack_satisfies(installed_packs, pack_id, target_version=str(art.get("version") or ""), version_spec=vspec):
             ensure_packs.append({
                 "pack_id": pack_id,
                 "version": art["version"],
@@ -1306,11 +1312,11 @@ def build_timeline_dispatch_payload(
                 "download_path": art["download_path"],
                 "required": is_req,
             })
-        elif is_req:
+        elif is_req and not installed_pack_satisfies(installed_packs, pack_id, target_version=latest_ver or None, version_spec=vspec):
             from .demo_storage import get_workshop_cos_client
             if get_workshop_cos_client(data_dir) is not None:
                 raise RuntimeError(
-                    f"必需工具包 {pack_id}（平台 {plat_key or 'unknown'}）尚未预置到 COS，"
+                    f"必需工具包 {pack_id}@{latest_ver or 'latest'}（平台 {plat_key or 'unknown'}）尚未预置到 COS，"
                     "已禁止在用户执行任务时在线现打。请管理员提前构建并上传至 COS 后重试。"
                 )
 
