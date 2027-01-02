@@ -370,3 +370,205 @@ def test_action_error_feedback_relogin_reuse_schedule_accounts_precheck_and_prob
                 run_scheduler_once(app)
     finally:
         srv.shutdown()
+
+
+def test_idle_probe_not_starved_by_heartbeat_single_account_isolation_and_snapshot_sync(tmp_path: Path) -> None:
+    srv, mcp_url, mock_state = start_mock_mcp_server()
+    try:
+        app = create_app(tmp_path / "data")
+        with TestClient(app) as client:
+            _login_admin(client)
+            runner = _setup_paired_agent(app, client, tmp_path, mcp_url)
+            synced = _sync_accounts_via_agent(client, runner)
+            by_uid = {a["vendor_uid"]: a for a in synced}
+            dy_id = by_uid["dy_001"]["id"]
+            xhs_id = by_uid["xhs_001"]["id"]
+            ch_id = by_uid["ch_001"]["id"]
+
+            # Enable active probe (30 min interval)
+            save_set = client.put(
+                "/api/settings",
+                json={
+                    "executor": {
+                        "account_active_probe_enabled": True,
+                        "account_active_probe_interval_minutes": 30,
+                    }
+                },
+            )
+            assert save_set.status_code == 200, save_set.text
+
+            # 1. Fresh heartbeat updates login_checked_at to now(), but MUST NOT starve probe_idle_accounts()
+            runner._account_snapshot_interval_sec = 0.0
+            runner._account_snapshot_dirty = True
+            hb = runner.heartbeat_once()
+            assert hb["accounts_synced"] == 3
+            with app.state.Session() as db:
+                for aid in (dy_id, xhs_id, ch_id):
+                    row = db.get(PlatformAccount, aid)
+                    assert row is not None
+                    assert row.login_checked_at is not None
+                    assert row.last_active_probe_at is None
+
+            # Mark ch_001 as recently exercised by a real auth-sensitive platform call -> should be skipped by idle probe
+            ops_service = app.state.ops_service
+            with patch.object(ops_service.router, "transport_for") as mock_tf:
+                mock_tf.return_value.execute.return_value = VcatActionResult(
+                    action_id="recent-biz-1",
+                    ok=True,
+                    status="SUCCEEDED",
+                    payload={"comments": []},
+                )
+                ops_service._execute_mcp(
+                    actor=None,
+                    node_id=runner.node_id,
+                    account_id=ch_id,
+                    action_type="list_comments",
+                    tool_name="vcat_list_comments",
+                    arguments={"uid": "ch_001"},
+                    requires_rate_limit=False,
+                )
+            with app.state.Session() as db:
+                ch_row = db.get(PlatformAccount, ch_id)
+                assert ch_row is not None and ch_row.last_active_probe_at is not None
+
+            # 2. Single-account isolation + post-probe vcat_list_accounts silent expiry capture:
+            #    - dy_001: vcat_refresh_account_stats returns explicit login-expired error (even though vcat_list_accounts still caches valid)
+            #    - xhs_001: vcat_refresh_account_stats returns ok=True, while vcat.db silently flips xhs_001 to 登录失效
+            executed_cmds: list[tuple[str, dict]] = []
+
+            def _fake_execute(cmd):
+                executed_cmds.append((cmd.tool_name, dict(cmd.arguments or {})))
+                if cmd.tool_name == "vcat_refresh_account_stats":
+                    uids = list((cmd.arguments or {}).get("uids") or [])
+                    assert len(uids) == 1, f"Expected single-account probe, got {uids}"
+                    if uids[0] == "dy_001":
+                        return VcatActionResult(
+                            action_id=cmd.action_id,
+                            ok=False,
+                            status="FAILED",
+                            error_message="账号 Cookie 已过期，请重新扫码登录",
+                        )
+                    return VcatActionResult(
+                        action_id=cmd.action_id,
+                        ok=True,
+                        status="SUCCEEDED",
+                        payload={"ok": True},
+                    )
+                if cmd.tool_name == "vcat_list_accounts":
+                    return VcatActionResult(
+                        action_id=cmd.action_id,
+                        ok=True,
+                        status="SUCCEEDED",
+                        payload={
+                            "total": 3,
+                            "list": [
+                                {"uid": "dy_001", "platform": "Douyin", "nickname": "测试抖音号", "loginStatus": "登录有效"},
+                                {"uid": "xhs_001", "platform": "XiaoHongShu", "nickname": "测试小红书", "loginStatus": "登录失效"},
+                                {"uid": "ch_001", "platform": "Channels", "nickname": "测试视频号", "loginStatus": "登录有效"},
+                            ],
+                        },
+                    )
+                raise AssertionError(f"Unexpected tool: {cmd.tool_name}")
+
+            with patch.object(ops_service.router, "transport_for") as mock_tf:
+                mock_tf.return_value.execute.side_effect = _fake_execute
+                probed = ops_service.probe_idle_accounts()
+
+            assert probed == 2  # dy_001 and xhs_001 probed; ch_001 skipped due to recent business call
+            probed_uids = [args["uids"][0] for tool, args in executed_cmds if tool == "vcat_refresh_account_stats"]
+            assert sorted(probed_uids) == ["dy_001", "xhs_001"]
+            assert any(tool == "vcat_list_accounts" for tool, _ in executed_cmds)
+
+            with app.state.Session() as db:
+                dy_after = db.get(PlatformAccount, dy_id)
+                xhs_after = db.get(PlatformAccount, xhs_id)
+                ch_after = db.get(PlatformAccount, ch_id)
+                assert dy_after is not None and xhs_after is not None and ch_after is not None
+                # dy_001 stays expired despite stale vcat_list_accounts cache
+                assert dy_after.login_status == "登录失效"
+                assert dy_after.login_status_source == "active_probe"
+                assert dy_after.last_active_probe_at is not None
+                # xhs_001 silent expiry captured immediately via post-probe vcat_list_accounts
+                assert xhs_after.login_status == "登录失效"
+                assert xhs_after.login_status_source == "active_probe"
+                assert xhs_after.last_active_probe_at is not None
+                # ch_001 untouched and still valid
+                assert ch_after.login_status == "登录有效"
+
+            # 3. Verify NODE_OFFLINE does not advance last_active_probe_at and does not falsely expire account
+            stale_probe_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+            with app.state.Session() as db:
+                ch_row = db.get(PlatformAccount, ch_id)
+                assert ch_row is not None
+                ch_row.last_active_probe_at = stale_probe_ts
+                db.commit()
+
+            with patch.object(ops_service.router, "transport_for") as mock_tf:
+                mock_tf.return_value.execute.return_value = VcatActionResult(
+                    action_id="probe-offline",
+                    ok=False,
+                    status="NODE_OFFLINE",
+                    error_message="执行节点离线",
+                )
+                probed_offline = ops_service.probe_idle_accounts()
+            assert probed_offline == 0
+            with app.state.Session() as db:
+                ch_row = db.get(PlatformAccount, ch_id)
+                assert ch_row is not None
+                assert ch_row.login_status == "登录有效"
+                assert ch_row.last_active_probe_at == stale_probe_ts
+
+            # 4. Verify single-account failure does not contaminate a healthy sibling account on same node
+            with app.state.Session() as db:
+                dy_row = db.get(PlatformAccount, dy_id)
+                ch_row = db.get(PlatformAccount, ch_id)
+                assert dy_row is not None and ch_row is not None
+                dy_row.login_status = "登录有效"
+                dy_row.login_expired_at = None
+                dy_row.last_active_probe_at = stale_probe_ts
+                ch_row.last_active_probe_at = stale_probe_ts
+                db.commit()
+
+            def _fake_execute_mixed(cmd):
+                if cmd.tool_name == "vcat_refresh_account_stats":
+                    uids = list((cmd.arguments or {}).get("uids") or [])
+                    if uids == ["dy_001"]:
+                        return VcatActionResult(
+                            action_id=cmd.action_id,
+                            ok=False,
+                            status="FAILED",
+                            error_message="抖音登录已失效，请重新登录",
+                        )
+                    return VcatActionResult(
+                        action_id=cmd.action_id,
+                        ok=True,
+                        status="SUCCEEDED",
+                        payload={"ok": True},
+                    )
+                if cmd.tool_name == "vcat_list_accounts":
+                    return VcatActionResult(
+                        action_id=cmd.action_id,
+                        ok=True,
+                        status="SUCCEEDED",
+                        payload={
+                            "total": 2,
+                            "list": [
+                                {"uid": "dy_001", "platform": "Douyin", "nickname": "测试抖音号", "loginStatus": "登录失效"},
+                                {"uid": "ch_001", "platform": "Channels", "nickname": "测试视频号", "loginStatus": "登录有效"},
+                            ],
+                        },
+                    )
+                raise AssertionError(f"Unexpected tool: {cmd.tool_name}")
+
+            with patch.object(ops_service.router, "transport_for") as mock_tf:
+                mock_tf.return_value.execute.side_effect = _fake_execute_mixed
+                probed_mixed = ops_service.probe_idle_accounts()
+            assert probed_mixed == 2
+            with app.state.Session() as db:
+                dy_final = db.get(PlatformAccount, dy_id)
+                ch_final = db.get(PlatformAccount, ch_id)
+                assert dy_final is not None and ch_final is not None
+                assert dy_final.login_status == "登录失效"
+                assert ch_final.login_status == "登录有效"
+    finally:
+        srv.shutdown()

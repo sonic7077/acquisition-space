@@ -2710,9 +2710,25 @@ def _dispatch_presenter_to_thick_client(
         platform_key=platform_key,
     )
     cloud_upload = {
-        'job_id': pm_id,
-        'upload_base': f'/internal/agents/pixel-media/{pm_id}/artifact',
-        'roles': ['video', 'portrait', 'landscape', 'contact_sheet'],
+        'enabled': True,
+        'targets': {
+            'video': {
+                'server_path': f'/internal/agents/pixel-media/{pm_id}/artifact/video',
+                'content_type': 'video/mp4',
+            },
+            'portrait': {
+                'server_path': f'/internal/agents/pixel-media/{pm_id}/artifact/portrait',
+                'content_type': 'image/png',
+            },
+            'landscape': {
+                'server_path': f'/internal/agents/pixel-media/{pm_id}/artifact/landscape',
+                'content_type': 'image/png',
+            },
+            'contact_sheet': {
+                'server_path': f'/internal/agents/pixel-media/{pm_id}/artifact/contact_sheet',
+                'content_type': 'image/png',
+            },
+        },
     }
     with app.state.Session() as db:
         cmd = enqueue_agent_workshop_command(
@@ -2754,9 +2770,13 @@ def _dispatch_presenter_to_thick_client(
             c_status = str(cmd_row.status or '')
             c_prog = dict(cmd_row.progress_json or {})
             c_res = dict(cmd_row.result_json or {})
-        if callable(write_detail) and c_prog.get('message'):
-            write_detail(f'本机后期（{node_name}）· {c_prog["message"]}')
+        prog_msg = str(c_prog.get('detail') or c_prog.get('message') or '').strip()
+        if callable(write_detail) and prog_msg:
+            write_detail(f'本机后期（{node_name}）· {prog_msg}')
         if c_status == 'succeeded':
+            video_out = work / 'video.mp4'
+            if not video_out.is_file() or video_out.stat().st_size <= 0:
+                raise RenderError('本机数字人后期包装已完成，但未收到成片回传（video.mp4 缺失），请检查本机执行端状态后重试')
             res_payload = c_res.get('payload') if isinstance(c_res.get('payload'), dict) else {}
             metrics = res_payload.get('metrics') if isinstance(res_payload.get('metrics'), dict) else {}
             pkg_metrics = dict(metrics.get('packaging_metrics') or {})
@@ -2778,7 +2798,7 @@ def _dispatch_presenter_to_thick_client(
             stage('rendering', 98)
             return pkg_metrics
         if c_status in ('failed', 'cancelled', 'expired'):
-            err_msg = str(c_res.get('error') or '本机数字人后期包装执行失败')
+            err_msg = str(c_res.get('error_message') or c_res.get('error') or '本机数字人后期包装执行失败')
             raise RenderError(f'本机数字人后期包装失败: {err_msg}')
         if monotonic() - t0 > 900.0:
             raise RenderError('本机数字人后期包装超时，请检查本机执行端状态')

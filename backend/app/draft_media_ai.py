@@ -284,6 +284,7 @@ def _dispatch_legacy_social_cards_to_client(
                 'plan': plan,
                 'ensure_packs': [],
                 'cloud_upload': {
+                    'enabled': True,
                     'job_id': job_id,
                     'upload_base': f'/internal/agents/social-cards/{job_id}/artifact',
                     'upload_by_filename': True,

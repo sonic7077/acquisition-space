@@ -227,6 +227,7 @@ class PlatformAccount(Base):
     ip_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     login_status: Mapped[str] = mapped_column(String, default='未知')
     login_checked_at: Mapped[str | None] = mapped_column(String, nullable=True)
+    last_active_probe_at: Mapped[str | None] = mapped_column(String, nullable=True)
     login_status_source: Mapped[str] = mapped_column(String, default='')
     login_expired_at: Mapped[str | None] = mapped_column(String, nullable=True)
     last_login_sub_type: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -494,6 +495,7 @@ def database(path):
             ('platform_accounts', 'remark', "TEXT DEFAULT ''"),
             ('platform_accounts', 'fans_total', 'INTEGER'),
             ('platform_accounts', 'login_checked_at', 'TEXT'),
+            ('platform_accounts', 'last_active_probe_at', 'TEXT'),
             ('platform_accounts', 'login_status_source', "TEXT DEFAULT ''"),
             ('platform_accounts', 'login_expired_at', 'TEXT'),
             ('platform_accounts', 'last_login_sub_type', 'INTEGER'),

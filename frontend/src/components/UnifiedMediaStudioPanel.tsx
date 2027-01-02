@@ -10,13 +10,14 @@ import {
   Loader2,
   MessageSquarePlus,
   Palette,
+  RefreshCw,
   Send,
   Sparkles,
   Star,
   Wand2,
   Zap,
 } from "lucide-react";
-import { api, post, type Row } from "../api";
+import { api, del, post, type Row } from "../api";
 import type { Ctx } from "../context";
 import ImageLightbox from "./ImageLightbox";
 import WorkshopTemplatePickerModal from "./WorkshopTemplatePickerModal";
@@ -312,13 +313,15 @@ export default function UnifiedMediaStudioPanel({
   const [customHeight, setCustomHeight] = useState(modality === "video" ? 1920 : 1440);
   const [customFps, setCustomFps] = useState(30);
 
-  // Delivery & inline schedule publish
+  // Delivery & inline schedule / pre-publish (default: draft box, opt-in auto-publish)
   const [deliverExportId, setDeliverExportId] = useState("");
   const [publishOpen, setPublishOpen] = useState(false);
   const [scheduleAccounts, setScheduleAccounts] = useState<Row[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState("");
   const [publishMode, setPublishMode] = useState<"now" | "scheduled">("scheduled");
+  const [autoPublishChecked, setAutoPublishChecked] = useState(false);
   const [plannedAt, setPlannedAt] = useState(defaultScheduleDateTime);
+  const [quickPrePublishPresetId, setQuickPrePublishPresetId] = useState("");
 
   // Star as personal template
   const [starOpen, setStarOpen] = useState(false);
@@ -586,8 +589,10 @@ export default function UnifiedMediaStudioPanel({
     () =>
       nodes.some(
         (n) =>
-          ["preparing", "queued", "running"].includes(String(n.demo_status || "")) ||
-          (n.final_exports || []).some((e: Row) => ["preparing", "queued", "running"].includes(String(e.status || ""))),
+          ["preparing", "queued", "running", "paused_preempted"].includes(String(n.demo_status || "")) ||
+          (n.final_exports || []).some((e: Row) =>
+            ["preparing", "queued", "running", "paused_preempted"].includes(String(e.status || "")),
+          ),
       ),
     [nodes],
   );
@@ -606,23 +611,31 @@ export default function UnifiedMediaStudioPanel({
     [nodes, selectedNodeId],
   );
 
+  const allExports: Row[] = useMemo(() => (selectedNode?.final_exports || []) as Row[], [selectedNode]);
   const succeededExports = useMemo(
-    () => (selectedNode?.final_exports || []).filter((e: Row) => e.status === "succeeded"),
-    [selectedNode],
+    () => allExports.filter((e: Row) => e.status === "succeeded"),
+    [allExports],
+  );
+  const configurableExports = useMemo(
+    () => allExports.filter((e: Row) => !["failed", "cancelled", "expired"].includes(String(e.status || ""))),
+    [allExports],
   );
 
   useEffect(() => {
     if (selectedNode?.style_overlay?.brand_primary_color) {
       setCustomColor(String(selectedNode.style_overlay.brand_primary_color));
     }
-    if (succeededExports.length > 0) {
-      const stillExists = succeededExports.some((e: Row) => e.export_id === deliverExportId);
-      if (!stillExists) setDeliverExportId(String(succeededExports[0].export_id));
+    if (configurableExports.length > 0) {
+      const stillExists = configurableExports.some((e: Row) => e.export_id === deliverExportId);
+      if (!stillExists) setDeliverExportId(String(configurableExports[0].export_id));
     } else {
       setDeliverExportId("");
-      setPreviewTab("demo");
     }
-  }, [selectedNode, succeededExports, deliverExportId]);
+    if (previewTab.startsWith("export:")) {
+      const tabExists = allExports.some((e: Row) => `export:${e.export_id}` === previewTab);
+      if (!tabExists) setPreviewTab("demo");
+    }
+  }, [selectedNode, allExports, configurableExports, deliverExportId, previewTab]);
 
   useEffect(() => {
     if (!publishOpen) return;
@@ -632,8 +645,8 @@ export default function UnifiedMediaStudioPanel({
   }, [publishOpen]);
 
   const activeDeliverExport = useMemo(
-    () => succeededExports.find((e: Row) => e.export_id === deliverExportId) || succeededExports[0] || null,
-    [succeededExports, deliverExportId],
+    () => configurableExports.find((e: Row) => e.export_id === deliverExportId) || configurableExports[0] || null,
+    [configurableExports, deliverExportId],
   );
 
   const lockedPlatform = String(
@@ -887,12 +900,135 @@ export default function UnifiedMediaStudioPanel({
           : undefined,
       });
       if (Array.isArray(res?.nodes)) setNodes(res.nodes);
-      const firstReady = (res?.exports || []).find((e: Row) => e.status === "succeeded");
-      if (firstReady) {
-        setPreviewTab(`export:${firstReady.export_id}`);
-        setDeliverExportId(String(firstReady.export_id));
+      const firstCreated = (res?.exports || [])[0];
+      if (firstCreated) {
+        setPreviewTab(`export:${firstCreated.export_id}`);
+        setDeliverExportId(String(firstCreated.export_id));
       }
-      setNotice(`⚡ 0 AI 正式成品导出已提交（共 ${(res?.exports || []).length} 项，0 Token）`);
+      setNotice(`⚡ 0 AI 正式成品导出已提交（共 ${(res?.exports || []).length} 项，可在结果区查看任务进度并提前配置发布）`);
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handleRetryDemo(ignoreCache = false) {
+    if (!selectedNode || busyAction) return;
+    setBusyAction("retry_demo");
+    setError("");
+    setNotice("");
+    try {
+      const res = await post(`/media-studio/nodes/${encodeURIComponent(selectedNode.node_id)}/retry-demo`, {
+        ignore_cache: ignoreCache,
+      });
+      if (Array.isArray(res?.nodes)) setNodes(res.nodes);
+      setNotice(ignoreCache ? "已发起小样强制从头重做" : "⚡ 已发起小样断点续跑（复用已完成阶段）");
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handleRetryExport(exportId: string, ignoreCache = false) {
+    if (!selectedNode || busyAction) return;
+    setBusyAction("retry_export");
+    setError("");
+    setNotice("");
+    try {
+      const res = await post(
+        `/media-studio/nodes/${encodeURIComponent(selectedNode.node_id)}/exports/${encodeURIComponent(exportId)}/retry`,
+        { ignore_cache: ignoreCache },
+      );
+      if (Array.isArray(res?.nodes)) setNodes(res.nodes);
+      const restored = Number(res?.restored_publishes || 0);
+      setNotice(
+        restored > 0
+          ? `⚡ 已发起正片断点续跑，并自动恢复 ${restored} 项预配发布等待状态`
+          : ignoreCache
+            ? "已发起正式成品强制重做"
+            : "⚡ 已发起正式成品断点续跑（复用母版与已完成分片）",
+      );
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handlePrePublish(targetExport?: Row | null, shortcutPresetId?: string) {
+    if (!selectedNode || busyAction) return;
+    const exp = targetExport || activeDeliverExport;
+    const isShortcut = !exp && Boolean(shortcutPresetId);
+    if (!exp && !isShortcut) return;
+    const effPlatform = String(
+      exp?.platform ||
+        (presets.find((pr) => String(pr.id) === shortcutPresetId)?.platform_label) ||
+        lockedPlatform,
+    );
+    if (!selectedAccountId && effPlatform !== "朋友圈") {
+      setError(`当前尚未绑定「${effPlatform}」渠道账号，请先在「运营账号」授权`);
+      return;
+    }
+    const effMode = effPlatform === "公众号" ? "draft" : autoPublishChecked ? "publish" : "draft";
+    const effPlanned = publishMode === "now" ? null : new Date(plannedAt).toISOString();
+    setBusyAction("deliver_schedule");
+    setError("");
+    setNotice("");
+    try {
+      await run(async () => {
+        if (isShortcut && shortcutPresetId) {
+          const res = await post(`/media-studio/nodes/${encodeURIComponent(selectedNode.node_id)}/export-and-prepublish`, {
+            preset_id: shortcutPresetId,
+            platform: effPlatform,
+            account_id: selectedAccountId || null,
+            planned_at: effPlanned,
+            mode: effMode,
+          });
+          if (Array.isArray(res?.nodes)) setNodes(res.nodes);
+          if (res?.export?.export_id) {
+            setPreviewTab(`export:${res.export.export_id}`);
+            setDeliverExportId(String(res.export.export_id));
+          }
+        } else if (exp) {
+          const res = await post(
+            `/media-studio/nodes/${encodeURIComponent(selectedNode.node_id)}/exports/${encodeURIComponent(String(exp.export_id))}/pre-publish`,
+            {
+              platform: effPlatform,
+              account_id: selectedAccountId || null,
+              planned_at: effPlanned,
+              mode: effMode,
+            },
+          );
+          if (Array.isArray(res?.nodes)) setNodes(res.nodes);
+        }
+        await loadTree(true);
+        onAttached();
+      }, effMode === "draft" ? `已预配「${effPlatform}」草稿箱发布计划` : `已预配「${effPlatform}」自动发布计划`);
+      setPublishOpen(false);
+      setNotice(
+        effMode === "draft"
+          ? `✅ 已绑定正式成品并配置「${effPlatform}」发布计划（默认推送草稿箱，成片质检通过后自动执行）`
+          : `✅ 已绑定正式成品并配置「${effPlatform}」自动发布计划（成片质检通过后按计划自动发布）`,
+      );
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handleCancelPrePublish(exportId: string, targetId: string) {
+    if (!selectedNode || busyAction) return;
+    setBusyAction("cancel_prepub");
+    setError("");
+    try {
+      const res = await del(
+        `/media-studio/nodes/${encodeURIComponent(selectedNode.node_id)}/exports/${encodeURIComponent(exportId)}/pre-publish/${encodeURIComponent(targetId)}`,
+      );
+      if (Array.isArray(res?.nodes)) setNodes(res.nodes);
+      setNotice("已取消该预配置发布计划");
     } catch (err) {
       setError(getError(err));
     } finally {
@@ -902,42 +1038,28 @@ export default function UnifiedMediaStudioPanel({
 
   async function handleDeliver(alsoSchedule: boolean) {
     if (!selectedNode || !activeDeliverExport || busyAction) return;
-    if (alsoSchedule && !selectedAccountId && lockedPlatform !== "朋友圈") {
-      setError(`当前尚未绑定「${lockedPlatform}」渠道账号，请先在「运营账号」授权，或点击「仅关联到待发布任务」`);
+    if (alsoSchedule) {
+      // Unified publish engine: handles BOTH in-progress (WAITING_MEDIA) and succeeded exports cleanly
+      await handlePrePublish(activeDeliverExport);
       return;
     }
-    setBusyAction(alsoSchedule ? "deliver_schedule" : "deliver");
+    if (activeDeliverExport.status !== "succeeded") {
+      setError("仅已完成渲染的正式成品可直接关联资产，渲染中任务请使用「预配置发布」");
+      return;
+    }
+    setBusyAction("deliver");
     setError("");
     setNotice("");
     try {
       await run(async () => {
-        const delRes = await post(
+        await post(
           `/media-studio/nodes/${encodeURIComponent(selectedNode.node_id)}/exports/${encodeURIComponent(String(activeDeliverExport.export_id))}/deliver`,
           {},
         );
-        if (alsoSchedule) {
-          const isoTime =
-            publishMode === "now"
-              ? new Date(Date.now() + 2 * 60 * 1000).toISOString()
-              : new Date(plannedAt).toISOString();
-          await post("/schedules", {
-            draft_id: draftId,
-            draft_version: version,
-            platform: lockedPlatform,
-            ...(selectedAccountId ? { account_id: selectedAccountId } : { account: "朋友圈人工发布", mode: "manual" }),
-            planned_at: isoTime,
-            content_type: delRes?.content_type || (modality === "video" ? "video" : "image"),
-          });
-        }
         await loadTree(true);
         onAttached();
-      }, alsoSchedule ? `已关联高清正片并排入「${lockedPlatform}」发布队列` : "已将高清正片关联到当前待发布任务");
-      setPublishOpen(false);
-      setNotice(
-        alsoSchedule
-          ? `✅ 已关联 ${activeDeliverExport.preset_label} 并自动安排到「${lockedPlatform}」发布队列！`
-          : `✅ 已将 ${activeDeliverExport.preset_label} 关联到当前待发布任务。`,
-      );
+      }, "已将高清正片关联到当前待发布任务");
+      setNotice(`✅ 已将 ${activeDeliverExport.preset_label} 关联到当前待发布任务。`);
     } catch (err) {
       setError(getError(err));
     } finally {
@@ -965,9 +1087,9 @@ export default function UnifiedMediaStudioPanel({
     }
   }
 
-  // Active preview outputs
+  // Active preview object (Demo OR ANY formal export — succeeded, in-progress, paused, or failed)
   const activePreviewExport = previewTab.startsWith("export:")
-    ? succeededExports.find((e: Row) => `export:${e.export_id}` === previewTab) || null
+    ? allExports.find((e: Row) => `export:${e.export_id}` === previewTab) || null
     : null;
   const activeOutputs: Row[] = activePreviewExport
     ? activePreviewExport.outputs || []
@@ -1693,7 +1815,7 @@ export default function UnifiedMediaStudioPanel({
                   </span>
                 </div>
 
-                {/* Preview Switcher Tabs (Demo + Succeeded Formal Exports) */}
+                {/* Unified Result Object Switcher Tabs (Demo + ALL Created Formal Exports: running/queued/failed/succeeded) */}
                 <div className="ums-preview-tabs">
                   <button
                     type="button"
@@ -1702,29 +1824,174 @@ export default function UnifiedMediaStudioPanel({
                   >
                     快速预览小样 ({selectedNode.version_label})
                   </button>
-                  {succeededExports.map((exp: Row) => (
-                    <button
-                      key={String(exp.export_id)}
-                      type="button"
-                      className={`ums-preview-tab${previewTab === `export:${exp.export_id}` ? " is-active" : ""}`}
-                      onClick={() => {
-                        setPreviewTab(`export:${exp.export_id}`);
-                        setDeliverExportId(String(exp.export_id));
-                      }}
-                    >
-                      <CheckCircle2 size={13} color="#16a34a" />
-                      高清正片 · {exp.preset_label}
-                    </button>
-                  ))}
+                  {allExports.map((exp: Row) => {
+                    const est = String(exp.status || "queued");
+                    const isOk = est === "succeeded";
+                    const isFail = est === "failed" || est === "cancelled" || est === "expired";
+                    const preList: Row[] = Array.isArray(exp.pre_publish_targets) ? exp.pre_publish_targets : [];
+                    const activePre = preList.filter((x) => x.status !== "CANCELLED");
+                    const hasBlocked = activePre.some((x) => x.status === "BLOCKED_MEDIA_FAILED");
+                    return (
+                      <button
+                        key={String(exp.export_id)}
+                        type="button"
+                        className={`ums-preview-tab${previewTab === `export:${exp.export_id}` ? " is-active" : ""}`}
+                        onClick={() => {
+                          setPreviewTab(`export:${exp.export_id}`);
+                          if (!isFail) setDeliverExportId(String(exp.export_id));
+                        }}
+                      >
+                        {isOk ? (
+                          <CheckCircle2 size={13} color="#16a34a" />
+                        ) : isFail ? (
+                          <AlertTriangle size={13} color="#dc2626" />
+                        ) : (
+                          <Loader2 size={13} className="spin" color="#2563eb" />
+                        )}
+                        正片 · {exp.preset_label}
+                        {!isOk && !isFail && (
+                          <span style={{ fontSize: 10.5, color: "#2563eb", marginLeft: 3 }}>
+                            {est === "paused_preempted" ? "已礼让" : `${exp.percent || 10}%`}
+                          </span>
+                        )}
+                        {activePre.length > 0 && (
+                          <span
+                            style={{
+                              fontSize: 10,
+                              padding: "0 5px",
+                              borderRadius: 999,
+                              marginLeft: 4,
+                              background: hasBlocked ? "#fee2e2" : "#dcfce7",
+                              color: hasBlocked ? "#b91c1c" : "#15803d",
+                            }}
+                          >
+                            {hasBlocked ? "发布阻塞" : `已配发布(${activePre.length})`}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
 
                 {/* Step 1 Body: In video mode, split preview & timestamp comments side-by-side on wide screens */}
                 <div className={modality === "video" ? "ums-step1-body is-video-split" : "ums-step1-body"}>
-                {/* Preview Stage */}
+                {/* Preview / Task Detail Stage */}
                 <div className="ums-preview-stage">
-                  {selectedNode.demo_status === "preparing" ||
-                  selectedNode.demo_status === "queued" ||
-                  selectedNode.demo_status === "running" ? (
+                  {activePreviewExport && activePreviewExport.status !== "succeeded" ? (
+                    <div
+                      style={{
+                        display: "grid",
+                        gap: 10,
+                        padding: "14px 16px",
+                        borderRadius: 10,
+                        border:
+                          activePreviewExport.status === "failed" || activePreviewExport.status === "expired"
+                            ? "1px solid #fecaca"
+                            : "1px solid #bfdbfe",
+                        background:
+                          activePreviewExport.status === "failed" || activePreviewExport.status === "expired"
+                            ? "#fef2f2"
+                            : "#f8fbff",
+                        fontSize: 12.5,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          {activePreviewExport.status === "failed" || activePreviewExport.status === "expired" ? (
+                            <AlertTriangle size={16} color="#dc2626" />
+                          ) : (
+                            <Loader2 size={16} className="spin" color="#2563eb" />
+                          )}
+                          <strong>
+                            高清正片任务 · {activePreviewExport.preset_label}（{activePreviewExport.platform}）
+                          </strong>
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span
+                            style={{
+                              fontSize: 11,
+                              padding: "1px 7px",
+                              borderRadius: 999,
+                              background: activePreviewExport.queue_lane === "fast" ? "#ecfdf5" : "#fff7ed",
+                              color: activePreviewExport.queue_lane === "fast" ? "#047857" : "#c2410c",
+                              fontWeight: 600,
+                            }}
+                          >
+                            {activePreviewExport.queue_lane === "fast" ? "快队列" : "慢队列"}
+                          </span>
+                          {typeof activePreviewExport.estimated_render_sec === "number" && (
+                            <span className="muted" style={{ fontSize: 11 }}>
+                              预估 {Math.max(1, Math.round(activePreviewExport.estimated_render_sec / 60 * 10) / 10)} 分钟
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {activePreviewExport.status === "failed" ||
+                      activePreviewExport.status === "cancelled" ||
+                      activePreviewExport.status === "expired" ? (
+                        <>
+                          <p role="alert" style={{ margin: 0, color: "#991b1b" }}>
+                            {activePreviewExport.error_message || "正式成品渲染中断，可通过断点续跑复用已完成的阶段产物。"}
+                          </p>
+                          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                            <button
+                              type="button"
+                              className="primary"
+                              style={{ fontSize: 12, padding: "4px 10px" }}
+                              disabled={Boolean(busyAction)}
+                              onClick={() => void handleRetryExport(String(activePreviewExport.export_id), false)}
+                            >
+                              <RefreshCw size={13} /> 断点续跑（复用已完成阶段）
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary"
+                              style={{ fontSize: 12, padding: "4px 10px" }}
+                              disabled={Boolean(busyAction)}
+                              onClick={() => void handleRetryExport(String(activePreviewExport.export_id), true)}
+                            >
+                              忽略缓存从头重做
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div style={{ display: "grid", gap: 4 }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#334155" }}>
+                              <span>{activePreviewExport.detail || "正在本机异步渲染，可先在下方直接配置发布计划…"}</span>
+                              <strong>{activePreviewExport.percent || 10}%</strong>
+                            </div>
+                            <progress value={Number(activePreviewExport.percent || 10)} max={100} style={{ width: "100%", height: 6 }} />
+                          </div>
+                          {activePreviewExport.deadline_at_risk && (
+                            <div style={{ fontSize: 11.5, color: "#b91c1c", fontWeight: 600 }}>
+                              ⚠ 预计完工时间接近或晚于发布前 20 分钟缓冲红线，系统已自动提升优先级
+                            </div>
+                          )}
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                            <span className="muted" style={{ fontSize: 11.5 }}>
+                              无需等待渲染完成，可直接配置发布计划（默认推送草稿箱，勾选后自动发布）。
+                            </span>
+                            <button
+                              type="button"
+                              className="primary"
+                              style={{ fontSize: 12, padding: "4px 10px" }}
+                              onClick={() => {
+                                setDeliverExportId(String(activePreviewExport.export_id));
+                                setPublishOpen(true);
+                              }}
+                            >
+                              <Send size={12} /> 立即预配置发布
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  ) : !activePreviewExport &&
+                    (selectedNode.demo_status === "preparing" ||
+                    selectedNode.demo_status === "queued" ||
+                    selectedNode.demo_status === "running") ? (
                     <div style={{ display: "flex", alignItems: "center", gap: 8, padding: 14, fontSize: 12 }}>
                       <Loader2 size={16} className="spin" />
                       {selectedNode.demo_status === "preparing"
@@ -1763,9 +2030,20 @@ export default function UnifiedMediaStudioPanel({
                         </details>
                       )}
                       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", paddingTop: 2 }}>
+                        {selectedNode.demo_job_id && (
+                          <button
+                            type="button"
+                            className="primary"
+                            style={{ fontSize: 12, padding: "4px 10px" }}
+                            disabled={Boolean(busyAction)}
+                            onClick={() => void handleRetryDemo(false)}
+                          >
+                            <RefreshCw size={12} /> 断点续跑（复用已完成阶段）
+                          </button>
+                        )}
                         <button
                           type="button"
-                          className="primary"
+                          className={selectedNode.demo_job_id ? "secondary" : "primary"}
                           style={{ fontSize: 12, padding: "4px 10px" }}
                           disabled={Boolean(busyAction)}
                           onClick={() => void handleCreateRoot()}
@@ -2245,58 +2523,147 @@ export default function UnifiedMediaStudioPanel({
                 </div>
               </section>
 
-              {/* Step 3: Unified Dual-Exit Delivery (Guardrail: Demo CANNOT be published!) */}
+              {/* Step 3: Unified Delivery & Pre-Publish (Guardrail: Demo CANNOT be published directly!) */}
               <section className="ums-card">
                 <div className="ums-deliver-bar">
                   <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
                     <span className="ums-step-title">
                       <span className="ums-step-num">3</span>
-                      交付与发布
+                      交付与预配置发布
                     </span>
-                    {succeededExports.length > 0 ? (
+                    {configurableExports.length > 0 ? (
                       <select
                         value={deliverExportId}
                         onChange={(e) => setDeliverExportId(e.target.value)}
-                        style={{ minWidth: 210 }}
+                        style={{ minWidth: 230 }}
                       >
-                        {succeededExports.map((exp: Row) => (
+                        {configurableExports.map((exp: Row) => (
                           <option key={String(exp.export_id)} value={String(exp.export_id)}>
-                            {exp.preset_label}（目标渠道：{exp.platform}）
+                            {exp.preset_label}（{exp.platform} · {exp.status === "succeeded" ? "已就绪" : `生成中 ${exp.percent || 10}%`}）
                           </option>
                         ))}
                       </select>
                     ) : (
                       <span className="muted" style={{ fontSize: 12 }}>
-                        请先在第 2 步导出至少 1 项高清正式成品（小样禁止直接关联或发布）
+                        小样不可直接发布；可点击右侧「生成正片并配置发布」一键提交正式成品并预配发布
                       </span>
                     )}
                   </div>
 
                   <div className="ums-deliver-actions">
-                    <button
-                      type="button"
-                      className="secondary"
-                      disabled={!activeDeliverExport || Boolean(busyAction)}
-                      onClick={() => handleDeliver(false)}
-                    >
-                      仅关联到待发布任务
-                    </button>
-                    <button
-                      type="button"
-                      className="primary"
-                      disabled={!activeDeliverExport || Boolean(busyAction)}
-                      onClick={() => setPublishOpen((v) => !v)}
-                    >
-                      <Send size={13} />
-                      关联并安排发布
-                      {publishOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                    </button>
+                    {activeDeliverExport ? (
+                      <>
+                        <button
+                          type="button"
+                          className="secondary"
+                          disabled={activeDeliverExport.status !== "succeeded" || Boolean(busyAction)}
+                          title={activeDeliverExport.status !== "succeeded" ? "成片渲染完成后可直接关联资产" : undefined}
+                          onClick={() => handleDeliver(false)}
+                        >
+                          仅关联到待发布任务
+                        </button>
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={Boolean(busyAction)}
+                          onClick={() => setPublishOpen((v) => !v)}
+                        >
+                          <Send size={13} />
+                          {activeDeliverExport.status === "succeeded" ? "关联并安排发布" : "预配置发布（边生成边排期）"}
+                          {publishOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={Boolean(busyAction) || selectedNode.demo_status === "preparing" || presets.length === 0}
+                        onClick={() => {
+                          if (!quickPrePublishPresetId && presets[0]) {
+                            setQuickPrePublishPresetId(String(presets[0].id));
+                          }
+                          setPublishOpen((v) => !v);
+                        }}
+                      >
+                        <Send size={13} />
+                        生成正片并配置发布
+                        {publishOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                {publishOpen && activeDeliverExport && (
+                {/* Bound Pre-Publish Records Summary */}
+                {activeDeliverExport && Array.isArray(activeDeliverExport.pre_publish_targets) && activeDeliverExport.pre_publish_targets.length > 0 && (
+                  <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
+                    {(activeDeliverExport.pre_publish_targets as Row[]).map((pp: Row) => (
+                      <div
+                        key={String(pp.target_id)}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          padding: "6px 10px",
+                          borderRadius: 8,
+                          background: pp.status === "BLOCKED_MEDIA_FAILED" ? "#fef2f2" : "#f8fafc",
+                          border: pp.status === "BLOCKED_MEDIA_FAILED" ? "1px solid #fecaca" : "1px solid #e2e8f0",
+                          fontSize: 12,
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <strong>{pp.platform}</strong>
+                          <span>{pp.account_name || "默认账号"}</span>
+                          <span className="badge">
+                            {pp.mode === "publish" ? "自动发布" : "推送草稿箱"}
+                          </span>
+                          <span className={`badge ${pp.status === "QUEUED" ? "good" : pp.status === "BLOCKED_MEDIA_FAILED" ? "bad" : "warn"}`}>
+                            {pp.status === "WAITING_MEDIA"
+                              ? "等待成片就绪"
+                              : pp.status === "QUEUED"
+                                ? "已进入正式发布队列"
+                                : pp.status === "BLOCKED_MEDIA_FAILED"
+                                  ? "成片异常已阻塞"
+                                  : pp.status === "MISSED"
+                                    ? "超期未发"
+                                    : String(pp.status)}
+                          </span>
+                          {pp.blocked_reason && <small style={{ color: "#b91c1c" }}>{String(pp.blocked_reason)}</small>}
+                        </div>
+                        {(pp.status === "WAITING_MEDIA" || pp.status === "BLOCKED_MEDIA_FAILED") && (
+                          <button
+                            type="button"
+                            className="text-button danger"
+                            style={{ fontSize: 11.5 }}
+                            disabled={Boolean(busyAction)}
+                            onClick={() => void handleCancelPrePublish(String(activeDeliverExport.export_id), String(pp.target_id))}
+                          >
+                            取消预配
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {publishOpen && (activeDeliverExport || presets.length > 0) && (
                   <div className="ums-publish-drawer">
                     <div className="ums-publish-grid">
+                      {!activeDeliverExport && (
+                        <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
+                          <span>自动创建正式成品规格</span>
+                          <select
+                            value={quickPrePublishPresetId || String(presets[0]?.id || "")}
+                            onChange={(e) => setQuickPrePublishPresetId(e.target.value)}
+                          >
+                            {presets.map((pr: Row) => (
+                              <option key={String(pr.id)} value={String(pr.id)}>
+                                {pr.name}（{pr.width}×{pr.height}）
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
                       <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
                         <span>自动锁定发布渠道</span>
                         <input type="text" value={`${lockedPlatform}（按所选成品规格锁定）`} readOnly />
@@ -2322,15 +2689,11 @@ export default function UnifiedMediaStudioPanel({
                         </select>
                       </label>
                       <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
-                        <span>内容类型（自动带入）</span>
-                        <input type="text" value={modality === "video" ? "短视频 (video)" : "图文卡片 (image)"} readOnly />
-                      </label>
-                      <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
-                        <span>发布时间</span>
+                        <span>发布时间（影响渲染防迟到调度优先级）</span>
                         <div style={{ display: "flex", gap: 6 }}>
                           <select value={publishMode} onChange={(e) => setPublishMode(e.target.value as "now" | "scheduled")} style={{ width: 92 }}>
                             <option value="scheduled">定时</option>
-                            <option value="now">立即</option>
+                            <option value="now">就绪即发</option>
                           </select>
                           {publishMode === "scheduled" && (
                             <input type="datetime-local" value={plannedAt} onChange={(e) => setPlannedAt(e.target.value)} style={{ flex: 1 }} />
@@ -2338,7 +2701,29 @@ export default function UnifiedMediaStudioPanel({
                         </div>
                       </label>
                     </div>
-                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                    <label
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                        fontSize: 12,
+                        color: "#334155",
+                        marginTop: 6,
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={lockedPlatform === "公众号" ? false : autoPublishChecked}
+                        disabled={lockedPlatform === "公众号"}
+                        onChange={(e) => setAutoPublishChecked(e.target.checked)}
+                      />
+                      <span>
+                        {lockedPlatform === "公众号"
+                          ? "公众号固定推送草稿箱（并自动托管上传服务端资产）"
+                          : "成片自动质检通过后自动按计划发布（不勾选则默认安全推送至平台草稿箱）"}
+                      </span>
+                    </label>
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
                       <button type="button" className="secondary" onClick={() => setPublishOpen(false)}>
                         取消
                       </button>
@@ -2346,10 +2731,19 @@ export default function UnifiedMediaStudioPanel({
                         type="button"
                         className="primary"
                         disabled={Boolean(busyAction)}
-                        onClick={() => handleDeliver(true)}
+                        onClick={() =>
+                          void handlePrePublish(
+                            activeDeliverExport,
+                            !activeDeliverExport ? (quickPrePublishPresetId || String(presets[0]?.id || "")) : undefined,
+                          )
+                        }
                       >
                         {busyAction === "deliver_schedule" ? <Loader2 size={14} className="spin" /> : <Send size={13} />}
-                        确认关联并加入「{lockedPlatform}」发布队列
+                        {activeDeliverExport
+                          ? autoPublishChecked && lockedPlatform !== "公众号"
+                            ? `确认预配「${lockedPlatform}」自动发布`
+                            : `确认预配推送「${lockedPlatform}」草稿箱`
+                          : `生成正片并配置「${lockedPlatform}」${autoPublishChecked && lockedPlatform !== "公众号" ? "自动发布" : "草稿箱"}`}
                       </button>
                     </div>
                   </div>

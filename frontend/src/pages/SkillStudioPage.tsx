@@ -68,13 +68,16 @@ const ESCORT_ENGINE_LABEL: Record<string, string> = {
   security_and_env_guard: "安全与环境守卫",
 };
 
-function getSkillDemoCover(s: Row | null | undefined): { kind: "image" | "video" | "text"; url: string; title: string; text: string } {
+function getSkillDemoCover(s: Row | null | undefined): { kind: "image" | "text"; url: string; title: string; text: string } {
   const demo = s?.default_demo || (Array.isArray(s?.demos) && s.demos[0]) || null;
   const outs: Row[] = Array.isArray(demo?.outputs) ? demo.outputs : [];
+  const dedicatedCover = String(demo?.cover?.asset_url || "").trim();
+  if (dedicatedCover) return { kind: "image", url: dedicatedCover, title: String(demo?.title || s?.name || ""), text: "" };
+  const vid = outs.find((o) => o.modality === "video" && o.asset_url);
+  const posterUrl = String(vid?.poster_url || vid?.thumb_url || "").trim();
+  if (posterUrl) return { kind: "image", url: posterUrl, title: String(demo?.title || s?.name || ""), text: "" };
   const img = outs.find((o) => o.modality === "image" && o.asset_url);
   if (img) return { kind: "image", url: String(img.asset_url), title: String(demo?.title || s?.name || ""), text: "" };
-  const vid = outs.find((o) => o.modality === "video" && o.asset_url);
-  if (vid) return { kind: "video", url: String(vid.asset_url), title: String(demo?.title || s?.name || ""), text: "" };
   const txt = outs.find((o) => o.text);
   return {
     kind: "text",
@@ -123,6 +126,7 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
   const [demoInputText, setDemoInputText] = useState("");
   const [demoOutputText, setDemoOutputText] = useState("");
   const [demoFiles, setDemoFiles] = useState<File[]>([]);
+  const [demoCoverFile, setDemoCoverFile] = useState<File | null>(null);
   const [demoBusy, setDemoBusy] = useState(false);
 
   const loadAll = useCallback(async () => {
@@ -432,6 +436,8 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
     try {
       // Unified presign -> PUT -> commit flow (hits server today with auto WebP/360p compression; flips seamlessly to OSS tomorrow)
       const uploadedObjects = demoFiles.length > 0 ? await uploadFilesViaPresign(activeSkill.id, demoFiles) : [];
+      const uploadedCoverList = demoCoverFile ? await uploadFilesViaPresign(activeSkill.id, [demoCoverFile]) : [];
+      const coverObject = uploadedCoverList[0] || null;
       await post(`/admin/local-workshop/demos/${encodeURIComponent(activeSkill.id)}/commit-upload`, {
         title: demoTitle.trim(),
         summary: demoSummary.trim(),
@@ -439,6 +445,7 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
         input_text: demoInputText.trim(),
         output_text: demoOutputText.trim(),
         uploaded_objects: uploadedObjects,
+        ...(coverObject ? { cover_object: coverObject } : {}),
         replace_existing: false,
         source_type: "manual_upload",
       });
@@ -447,6 +454,7 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
       setDemoInputText("");
       setDemoOutputText("");
       setDemoFiles([]);
+      setDemoCoverFile(null);
       const savedMsg = uploadedObjects.some((u) => Number(u.saved_percent || 0) > 0)
         ? `（服务端已自动压缩为极轻 WebP/360p 样片）`
         : "";
@@ -904,8 +912,6 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
                     <div className="lw-selected-cover" onClick={openSkillPicker} style={{ cursor: "pointer" }} title="点击打开 Skill 选择器">
                       {cover.kind === "image" && cover.url ? (
                         <img src={cover.url} alt={String(activeSkill.name || "")} />
-                      ) : cover.kind === "video" && cover.url ? (
-                        <video src={cover.url} muted playsInline preload="metadata" />
                       ) : (
                         <div className="lw-cover-text">
                           <strong>{cover.title}</strong>
@@ -1333,6 +1339,19 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
                           </div>
                         )}
                         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                          {dm.cover?.asset_url &&
+                            !(dm.outputs || []).some(
+                              (o: Row) => o.modality === "image" && o.filename && o.filename === dm.cover?.filename,
+                            ) && (
+                              <div style={{ maxWidth: 140, display: "grid", gap: 4 }}>
+                                <img
+                                  src={dm.cover.asset_url}
+                                  alt="列表小图"
+                                  style={{ width: 120, height: 150, objectFit: "cover", borderRadius: 6, border: "1px dashed var(--accent, #2563eb)" }}
+                                />
+                                <span className="muted" style={{ fontSize: 10.5 }}>选择器列表小图</span>
+                              </div>
+                            )}
                           {(dm.outputs || []).map((o: Row, oIdx: number) => (
                             <div key={oIdx} style={{ maxWidth: o.modality === "text" ? "100%" : 180 }}>
                               {o.modality === "image" && o.asset_url && (
@@ -1345,6 +1364,7 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
                               {o.modality === "video" && o.asset_url && (
                                 <video
                                   src={o.asset_url}
+                                  poster={String(o.poster_url || dm.cover?.asset_url || "") || undefined}
                                   controls
                                   preload="metadata"
                                   style={{ width: 180, maxHeight: 160, borderRadius: 6, background: "#000" }}
@@ -1393,17 +1413,31 @@ export default function SkillStudioPage({ notify, go }: Ctx) {
                     value={demoOutputText}
                     onChange={(e) => setDemoOutputText(e.target.value)}
                   />
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <input
-                      type="file"
-                      multiple
-                      accept="image/png,image/jpeg,image/webp,video/mp4,video/webm"
-                      onChange={(e) => setDemoFiles(Array.from(e.target.files || []))}
-                      style={{ fontSize: 12 }}
-                    />
-                    <button type="button" className="primary" disabled={demoBusy} onClick={() => void handleUploadManualDemo()}>
-                      <Upload size={13} /> {demoBusy ? "上传中…" : "保存固定 Demo"}
-                    </button>
+                  <div style={{ display: "grid", gap: 8 }}>
+                    <label style={{ fontSize: 11.5, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <span className="muted">列表封面小图（选填，不传时上传视频将自动抽帧生成）：</span>
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        onChange={(e) => setDemoCoverFile((e.target.files && e.target.files[0]) || null)}
+                        style={{ fontSize: 12 }}
+                      />
+                    </label>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <label style={{ fontSize: 11.5, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span className="muted">真实 Demo 样片（图片/视频）：</span>
+                        <input
+                          type="file"
+                          multiple
+                          accept="image/png,image/jpeg,image/webp,video/mp4,video/webm"
+                          onChange={(e) => setDemoFiles(Array.from(e.target.files || []))}
+                          style={{ fontSize: 12 }}
+                        />
+                      </label>
+                      <button type="button" className="primary" disabled={demoBusy} onClick={() => void handleUploadManualDemo()}>
+                        <Upload size={13} /> {demoBusy ? "上传中…" : "保存固定 Demo"}
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>

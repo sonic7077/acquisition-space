@@ -17,7 +17,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from ..db import AgentCommand, ExecutorNode, Record, User, now, uid
 from ..knowledge import search_documents, verified_document, writer_knowledge_documents
 from ..operations.transport import classify_command_routing, sanitize_summary
-from .packs import STANDARD_PACK_SPECS, ensure_pack_artifact, load_pack_catalog
+from .packs import STANDARD_PACK_SPECS, ensure_pack_artifact, installed_pack_satisfies, load_pack_catalog
 from .render_profiles import (
     infer_plan_primary_modality,
     resolve_render_spec,
@@ -389,6 +389,8 @@ def run_text_kb_enrich_job(
     create_session: bool = True,
     render_tier: str = "final",
     initial_feedback: str = "",
+    ignore_cache: bool = False,
+    publish_deadline_at: str | None = None,
 ) -> dict[str, Any]:
     raw_text = str(source_text or "").strip()
     if not raw_text:
@@ -679,8 +681,15 @@ def enqueue_agent_workshop_command(
     tool_name: str,
     arguments: dict[str, Any],
     media_refs: list[dict[str, Any]] | None = None,
+    lane: str | None = None,
+    priority: int | None = None,
 ) -> AgentCommand:
-    lane, prio, ttl_sec, req_rl = classify_command_routing(tool_name, media_refs=media_refs)
+    eff_lane, prio, ttl_sec, req_rl = classify_command_routing(
+        tool_name,
+        media_refs=media_refs,
+        lane=lane,
+        priority=priority,
+    )
     ts = now()
     expires_at = (
         (datetime.now(timezone.utc) + timedelta(seconds=ttl_sec)).isoformat()
@@ -694,7 +703,7 @@ def enqueue_agent_workshop_command(
         tool_name=tool_name,
         arguments_json=arguments,
         media_refs_json=media_refs or [],
-        lane=lane,
+        lane=eff_lane,
         priority=prio,
         expires_at=expires_at,
         requires_rate_limit=req_rl,
@@ -706,8 +715,62 @@ def enqueue_agent_workshop_command(
     db.commit()
     relay_bus = getattr(app.state, "relay_bus", None)
     if relay_bus is not None:
-        relay_bus.notify_command(node_id, lane=lane)
+        relay_bus.notify_command(node_id, lane=eff_lane)
     return cmd
+
+
+def estimate_plan_render_duration(
+    db,
+    *,
+    node: ExecutorNode | None,
+    plan: dict[str, Any],
+    render_spec: dict[str, Any] | None,
+    primary_modality: str,
+) -> dict[str, Any]:
+    """Estimate render seconds for any Execution Plan (video uses EWMA history/hardware baseline)."""
+    from .deadline_scheduler import estimate_video_render_sec
+
+    spec = dict(render_spec or (plan.get("render_spec") or {}))
+    tier = str(spec.get("render_tier") or "final").strip().lower()
+    if str(primary_modality or "image").lower() != "video":
+        return {
+            "estimated_render_sec": 6 if tier == "demo" else 10,
+            "total_frames": 0,
+            "fps_rate_used": 0.0,
+            "rate_source": "image_fast_default",
+            "safety_factor": 1.0,
+        }
+    steps = plan.get("steps") or []
+    first_video_step = next(
+        (
+            s for s in steps
+            if isinstance(s, dict)
+            and str(s.get("op") or "") in (
+                "render.timeline_video",
+                "render.pixel_video",
+                "media.assemble_video",
+                "media.video_polish",
+            )
+        ),
+        None,
+    )
+    params = dict((first_video_step or {}).get("params") or {})
+    op_name = str((first_video_step or {}).get("op") or "")
+    engine = str(params.get("engine") or ("assemble" if op_name == "media.assemble_video" else "polish" if op_name == "media.video_polish" else "flat"))
+    dur = float(params.get("max_duration_sec") or params.get("duration_sec") or spec.get("duration_sec") or (12.0 if tier == "demo" else 45.0))
+    fps = int(params.get("fps") or spec.get("fps") or (12 if tier == "demo" else 30))
+    width = int(params.get("width") or spec.get("width") or (640 if tier == "demo" else 1920))
+    height = int(params.get("height") or spec.get("height") or (360 if tier == "demo" else 1080))
+    return estimate_video_render_sec(
+        db,
+        node=node,
+        engine=engine,
+        duration_sec=dur,
+        fps=fps,
+        width=width,
+        height=height,
+        render_tier=tier,
+    )
 
 
 def resolve_any_workshop_skill(db, skill_id: str) -> dict[str, Any] | None:
@@ -745,6 +808,8 @@ def create_hybrid_workshop_job(
     create_session: bool = True,
     render_tier: str = "final",
     initial_feedback: str = "",
+    ignore_cache: bool = False,
+    publish_deadline_at: str | None = None,
 ) -> dict[str, Any]:
     if skill_override is not None:
         skill = skill_override
@@ -882,6 +947,7 @@ def create_hybrid_workshop_job(
                 options=merged_options,
                 audio_source_path=audio_src_path,
                 node_info=node_info,
+                ignore_cache=ignore_cache,
             )
         except (RenderError, RuntimeError, ValueError) as tl_exc:
             raise HTTPException(422, str(tl_exc)[:240]) from None
@@ -952,14 +1018,19 @@ def create_hybrid_workshop_job(
 
     for pack_id in list(req_pack_map.keys()) + optional_packs:
         is_required = pack_id in req_pack_map
-        if pack_id in installed_packs:
-            continue
+        vspec = req_pack_map.get(pack_id) if is_required else None
         pack_entry = (catalog.get("packs") or {}).get(pack_id) or {}
+        latest_ver = str(pack_entry.get("latest_version") or (STANDARD_PACK_SPECS.get(pack_id) or {}).get("default_version") or "")
+        if installed_pack_satisfies(installed_packs, pack_id, target_version=latest_ver or None, version_spec=vspec):
+            continue
         artifacts = pack_entry.get("artifacts") or {}
         art = artifacts.get(plat_key) or artifacts.get("noarch")
-        if not art and not (STANDARD_PACK_SPECS.get(pack_id) or {}).get("optional_only"):
+        art_outdated = bool(
+            art and latest_ver and not installed_pack_satisfies({pack_id: {"version": art.get("version")}}, pack_id, target_version=latest_ver, version_spec=vspec)
+        )
+        if (not art or art_outdated) and not (STANDARD_PACK_SPECS.get(pack_id) or {}).get("optional_only"):
             art = ensure_pack_artifact(app.state.data_dir, pack_id, plat_key)
-        if art:
+        if art and not installed_pack_satisfies(installed_packs, pack_id, target_version=str(art.get("version") or ""), version_spec=vspec):
             needed_packs.append({
                 "pack_id": pack_id,
                 "version": art["version"],
@@ -969,7 +1040,7 @@ def create_hybrid_workshop_job(
                 "download_path": art["download_path"],
                 "required": is_required,
             })
-        elif is_required:
+        elif is_required and not installed_pack_satisfies(installed_packs, pack_id, target_version=latest_ver or None, version_spec=vspec):
             if user.role == "admin":
                 msg = (
                     f"工具包 {pack_id}（目标平台 {plat_key or 'unknown'}）尚未预置到 COS（已禁止用户执行时在线现打），"
@@ -984,10 +1055,31 @@ def create_hybrid_workshop_job(
 
     action_id = f"workshop-{job_id}"
     ts = now()
+    primary_mod = infer_plan_primary_modality(plan)
+    eff_tier_final = str((plan.get("render_spec") or {}).get("render_tier") or eff_render_tier)
+    est_info = estimate_plan_render_duration(
+        db,
+        node=node,
+        plan=plan,
+        render_spec=plan.get("render_spec") or {},
+        primary_modality=primary_mod,
+    )
+    from .deadline_scheduler import evaluate_and_apply_node_deadline_schedule, resolve_queue_routing
+
+    routing = resolve_queue_routing(
+        node,
+        render_tier=eff_tier_final,
+        primary_modality=primary_mod,
+        estimated_render_sec=est_info["estimated_render_sec"],
+        publish_deadline_at=publish_deadline_at,
+    )
     command_args = {
         "job_id": job_id,
         "plan": plan,
         "ensure_packs": needed_packs if auto_install_packs else [],
+        "queue_lane": routing["queue_lane"],
+        "estimated_render_sec": est_info["estimated_render_sec"],
+        "ignore_local_checkpoint": bool(ignore_cache),
     }
     cmd = enqueue_agent_workshop_command(
         app,
@@ -997,7 +1089,13 @@ def create_hybrid_workshop_job(
         tool_name="skill_plan_run",
         arguments=command_args,
         media_refs=media_refs,
+        lane=routing["effective_lane"],
+        priority=routing["priority"],
     )
+
+    reused_stages = list((bundle_info or {}).get("reused_stages") or []) if 'bundle_info' in locals() and isinstance(bundle_info, dict) else []
+    stage_fingerprints = dict((bundle_info or {}).get("stage_fingerprints") or {}) if 'bundle_info' in locals() and isinstance(bundle_info, dict) else {}
+    dirty_warnings = list((bundle_info or {}).get("dirty_cache_warnings") or []) if 'bundle_info' in locals() and isinstance(bundle_info, dict) else []
 
     job_payload = {
         "job_id": job_id,
@@ -1034,12 +1132,23 @@ def create_hybrid_workshop_job(
         "applied_overlay": active_overlay,
         "revision_session_id": revision_session_id or "",
         "revision_no": int(revision_no),
-        "render_tier": str((plan.get("render_spec") or {}).get("render_tier") or eff_render_tier),
+        "render_tier": eff_tier_final,
         "render_spec": plan.get("render_spec") or {},
         "master_plan": plan,
         "directed_timeline": str(plan.get("skill_id") or "").startswith("workshop-timeline-video-"),
         "master_media_refs": media_refs,
-        "primary_modality": infer_plan_primary_modality(plan),
+        "primary_modality": primary_mod,
+        "queue_lane": routing["queue_lane"],
+        "effective_lane": routing["effective_lane"],
+        "queue_priority": routing["priority"],
+        "routing_reason": routing["routing_reason"],
+        "estimated_render_sec": est_info["estimated_render_sec"],
+        "estimation_meta": est_info,
+        "publish_deadline_at": publish_deadline_at or None,
+        "reused_stages": reused_stages,
+        "stage_fingerprints": stage_fingerprints,
+        "dirty_cache_warnings": dirty_warnings,
+        "preempted_count": 0,
         "zero_ai_retarget": False,
         "parent_demo_job_id": "",
         "final_exports": [],
@@ -1059,6 +1168,10 @@ def create_hybrid_workshop_job(
     job_rec = Record(id=job_id, kind=JOB_KIND, owner_id=user.id, payload=job_payload, created_at=ts, updated_at=ts)
     db.add(job_rec)
     db.commit()
+    try:
+        evaluate_and_apply_node_deadline_schedule(app, db, node.id)
+    except Exception:
+        pass
 
     if create_session and not revision_session_id:
         sess = create_revision_session(
@@ -1159,6 +1272,19 @@ def sync_workshop_job(db, job_row: Record) -> dict[str, Any]:
             if not p.get("started_at"):
                 p["started_at"] = cmd.updated_at or now()
                 changed = True
+    elif cmd.status == "paused":
+        res = cmd.result_json if isinstance(cmd.result_json, dict) else {}
+        payload = res.get("payload") if isinstance(res.get("payload"), dict) else {}
+        cp = payload.get("checkpoint") if isinstance(payload.get("checkpoint"), dict) else {}
+        p["status"] = "paused_preempted"
+        p["stage"] = "paused_preempted"
+        p["percent"] = max(int(p.get("percent") or 0), int(cp.get("percent") or 0))
+        p["preempted_count"] = int(p.get("preempted_count") or 0) + 1
+        p["preempt_pause_requested"] = False
+        p["resume_from_job_id"] = str(payload.get("scratch_job_id") or p.get("resume_from_job_id") or job_row.id)
+        p["local_checkpoint"] = cp
+        p["detail"] = str(payload.get("summary") or "已礼让紧急发布任务，断点已保存，稍后自动续跑")
+        changed = True
     elif cmd.status in ("succeeded", "failed", "unknown", "expired"):
         res = cmd.result_json if isinstance(cmd.result_json, dict) else {}
         if cmd.status == "succeeded" and res.get("ok"):
@@ -1194,15 +1320,36 @@ def sync_workshop_job(db, job_row: Record) -> dict[str, Any]:
             p["status"] = "succeeded"
             p["stage"] = "completed"
             p["percent"] = 100
+            p["preempt_pause_requested"] = False
             p["detail"] = str(payload.get("summary") or f"本机执行完成，产出 {len(saved_outputs)} 个本地文件")
             p["outputs"] = saved_outputs
             p["runner_metrics"] = payload.get("metrics") or {}
             p["installed_packs_delta"] = payload.get("installed_packs") or []
             p["finished_at"] = cmd.finished_at or ts
+            # Record node EWMA rendering FPS for Phase 3 duration estimation self-calibration
+            rm = p["runner_metrics"] if isinstance(p["runner_metrics"], dict) else {}
+            if rm.get("avg_fps") and p.get("node_id"):
+                try:
+                    from .deadline_scheduler import record_node_render_perf
+
+                    spec = p.get("render_spec") or {}
+                    record_node_render_perf(
+                        db,
+                        node_id=str(p["node_id"]),
+                        engine=str(rm.get("engine") or "flat"),
+                        width=int(spec.get("width") or 1920),
+                        height=int(spec.get("height") or 1080),
+                        avg_fps=float(rm["avg_fps"]),
+                        render_elapsed_sec=float(rm.get("render_elapsed_sec") or 0.0),
+                        frame_count=int(rm.get("frame_count") or 0),
+                    )
+                except Exception:
+                    pass
             changed = True
         else:
             p["status"] = "expired" if cmd.status == "expired" else "failed"
             p["stage"] = "failed"
+            p["preempt_pause_requested"] = False
             p["error_message"] = sanitize_summary(str(res.get("error_message") or "本机执行失败"))
             p["detail"] = p["error_message"]
             p["finished_at"] = cmd.finished_at or now()
@@ -1530,14 +1677,19 @@ def render_final_from_job(
 
     for pack_id in list(req_pack_map.keys()) + optional_packs:
         is_required = pack_id in req_pack_map
-        if pack_id in installed_packs:
-            continue
+        vspec = req_pack_map.get(pack_id) if is_required else None
         pack_entry = (catalog.get("packs") or {}).get(pack_id) or {}
+        latest_ver = str(pack_entry.get("latest_version") or (STANDARD_PACK_SPECS.get(pack_id) or {}).get("default_version") or "")
+        if installed_pack_satisfies(installed_packs, pack_id, target_version=latest_ver or None, version_spec=vspec):
+            continue
         artifacts = pack_entry.get("artifacts") or {}
         art = artifacts.get(plat_key) or artifacts.get("noarch")
-        if not art and not (STANDARD_PACK_SPECS.get(pack_id) or {}).get("optional_only"):
+        art_outdated = bool(
+            art and latest_ver and not installed_pack_satisfies({pack_id: {"version": art.get("version")}}, pack_id, target_version=latest_ver, version_spec=vspec)
+        )
+        if (not art or art_outdated) and not (STANDARD_PACK_SPECS.get(pack_id) or {}).get("optional_only"):
             art = ensure_pack_artifact(app.state.data_dir, pack_id, plat_key)
-        if art:
+        if art and not installed_pack_satisfies(installed_packs, pack_id, target_version=str(art.get("version") or ""), version_spec=vspec):
             needed_packs.append({
                 "pack_id": pack_id,
                 "version": art["version"],
@@ -1547,7 +1699,7 @@ def render_final_from_job(
                 "download_path": art["download_path"],
                 "required": is_required,
             })
-        elif is_required:
+        elif is_required and not installed_pack_satisfies(installed_packs, pack_id, target_version=latest_ver or None, version_spec=vspec):
             if user.role == "admin":
                 msg = (
                     f"工具包 {pack_id}（目标平台 {plat_key or 'unknown'}）尚未预置到 COS（已禁止用户执行时在线现打），"
@@ -1563,6 +1715,21 @@ def render_final_from_job(
     action_id = f"workshop-{new_job_id}"
     ts = now()
     media_refs = list(src.get("master_media_refs") or [])
+    est_info = estimate_plan_render_duration(
+        db,
+        node=node,
+        plan=retargeted_plan,
+        render_spec=final_spec,
+        primary_modality=modality,
+    )
+    from .deadline_scheduler import evaluate_and_apply_node_deadline_schedule, resolve_queue_routing
+
+    routing = resolve_queue_routing(
+        node,
+        render_tier="final",
+        primary_modality=modality,
+        estimated_render_sec=est_info["estimated_render_sec"],
+    )
     cmd = enqueue_agent_workshop_command(
         app,
         db,
@@ -1573,8 +1740,12 @@ def render_final_from_job(
             "job_id": new_job_id,
             "plan": retargeted_plan,
             "ensure_packs": needed_packs if auto_install_packs else [],
+            "queue_lane": routing["queue_lane"],
+            "estimated_render_sec": est_info["estimated_render_sec"],
         },
         media_refs=media_refs,
+        lane=routing["effective_lane"],
+        priority=routing["priority"],
     )
 
     final_payload = {
@@ -1602,6 +1773,16 @@ def render_final_from_job(
         "directed_timeline": src.get("directed_timeline") is True,
         "master_media_refs": media_refs,
         "primary_modality": modality,
+        "queue_lane": routing["queue_lane"],
+        "effective_lane": routing["effective_lane"],
+        "queue_priority": routing["priority"],
+        "routing_reason": routing["routing_reason"],
+        "estimated_render_sec": est_info["estimated_render_sec"],
+        "estimation_meta": est_info,
+        "publish_deadline_at": None,
+        "reused_stages": ["master_plan_zero_ai"],
+        "stage_fingerprints": dict(src.get("stage_fingerprints") or {}),
+        "preempted_count": 0,
         "zero_ai_retarget": True,
         "parent_demo_job_id": str(src.get("parent_demo_job_id") or job_id),
         "final_exports": [],
@@ -1647,6 +1828,8 @@ STAGE_LABELS_ZH: dict[str, str] = {
     "queued": "排队等待本机处理",
     "installing_packs": "准备本机运行组件",
     "rendering": "正在本机渲染生成",
+    "yielded": "已礼让前台预览，稍后自动续跑",
+    "paused_preempted": "已礼让紧急发布任务，待自动续跑",
     "uploading": "同步预览结果",
     "completed": "已生成完成",
     "failed": "生成失败",
@@ -1864,8 +2047,21 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
                 "preset_label": spec.get("preset_label") or ("快速预览小样" if tier == "demo" else "正式成品"),
                 "platform_preset": spec.get("platform_preset") or "",
                 "primary_modality": j.get("primary_modality") or "image",
+                "queue_lane": str(j.get("queue_lane") or ("fast" if (tier == "demo" or (j.get("primary_modality") or "image") != "video") else "slow")),
+                "effective_lane": str(j.get("effective_lane") or getattr(cmd_obj, "lane", "") or "skill_exec"),
+                "queue_priority": int(j.get("queue_priority") or getattr(cmd_obj, "priority", 60) or 60),
+                "estimated_render_sec": j.get("estimated_render_sec"),
+                "publish_deadline_at": j.get("publish_deadline_at"),
+                "projected_finish_at": j.get("projected_finish_at"),
+                "deadline_at_risk": bool(j.get("deadline_at_risk", False)),
+                "deadline_unrecoverable_risk": bool(j.get("deadline_unrecoverable_risk", False)),
+                "preempted_count": int(j.get("preempted_count") or 0),
+                "reused_stages": list(j.get("reused_stages") or []),
+                "dirty_cache_warnings": list(j.get("dirty_cache_warnings") or []),
                 "queue_position": None,
-                "can_cancel": st in ("queued", "running"),
+                "lane_queue_position": None,
+                "can_cancel": st in ("queued", "running", "paused_preempted"),
+                "can_retry": st in ("failed", "cancelled", "expired"),
                 "parent_demo_job_id": j.get("parent_demo_job_id") or "",
                 "revision_session_id": j.get("revision_session_id") or "",
                 "revision_no": int(j.get("revision_no") or 0),
@@ -2194,17 +2390,34 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
         it["queue_position"] = 0
 
     queued_view = sorted(
-        [it for it in unified_items if it["status"] == "queued"],
-        key=lambda x: str(x.get("created_at") or ""),
+        [it for it in unified_items if it["status"] in ("queued", "paused_preempted")],
+        key=lambda x: (
+            0 if str(x.get("queue_lane") or "slow") == "fast" else 1,
+            int(x.get("queue_priority") or 60),
+            str(x.get("created_at") or ""),
+        ),
     )
+    lane_counters: dict[str, int] = {"fast": 0, "slow": 0}
     for idx, it in enumerate(queued_view, start=1):
         it["queue_position"] = idx
+        ql = "fast" if str(it.get("queue_lane") or ("fast" if it.get("render_tier") == "demo" or it.get("primary_modality") != "video" else "slow")) == "fast" else "slow"
+        it["queue_lane"] = ql
+        lane_counters[ql] += 1
+        it["lane_queue_position"] = lane_counters[ql]
+
+    for it in running_view:
+        if not it.get("queue_lane"):
+            it["queue_lane"] = "fast" if (it.get("render_tier") == "demo" or it.get("primary_modality") != "video") else "slow"
+        it["lane_queue_position"] = 0
 
     done_view = sorted(
         [it for it in unified_items if it["status"] in ("succeeded", "failed", "cancelled", "expired")],
         key=lambda x: str(x.get("finished_at") or x.get("created_at") or ""),
         reverse=True,
     )[:clamped_limit]
+    for it in done_view:
+        if not it.get("queue_lane"):
+            it["queue_lane"] = "fast" if (it.get("render_tier") == "demo" or it.get("primary_modality") != "video") else "slow"
 
     all_visible = [*running_view, *queued_view, *done_view]
     preparing_count = sum(1 for it in running_view if it.get("source_kind") == "media_tree_preparing")
@@ -2212,6 +2425,10 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
     failed_count = sum(1 for it in done_view if it["status"] in ("failed", "expired"))
     demo_count = sum(1 for it in all_visible if it.get("render_tier") == "demo")
     final_count = sum(1 for it in all_visible if it.get("render_tier") != "demo")
+    fast_running = [it for it in running_view if it.get("queue_lane") == "fast"]
+    fast_queued = [it for it in queued_view if it.get("queue_lane") == "fast"]
+    slow_running = [it for it in running_view if it.get("queue_lane") != "fast"]
+    slow_queued = [it for it in queued_view if it.get("queue_lane") != "fast"]
 
     return {
         "server_now": server_now_iso,
@@ -2219,6 +2436,8 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
             "active_total": len(running_view) + len(queued_view),
             "running_count": len(running_view),
             "queued_count": len(queued_view),
+            "fast_active_count": len(fast_running) + len(fast_queued),
+            "slow_active_count": len(slow_running) + len(slow_queued),
             "preparing_count": preparing_count,
             "unfinished_count": len(running_view) + len(queued_view),
             "completed_count": len(done_view),
@@ -2228,10 +2447,199 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
             "final_count": final_count,
             "total_count": len(all_visible),
         },
+        "lanes": {
+            "fast": {
+                "running": fast_running,
+                "queued": fast_queued,
+                "running_count": len(fast_running),
+                "queued_count": len(fast_queued),
+            },
+            "slow": {
+                "running": slow_running,
+                "queued": slow_queued,
+                "running_count": len(slow_running),
+                "queued_count": len(slow_queued),
+            },
+        },
         "running": running_view,
         "queued": queued_view,
         "recent_done": done_view,
     }
+
+
+def retry_workshop_job(
+    app,
+    db,
+    user: User,
+    *,
+    job_id: str,
+    ignore_cache: bool = False,
+) -> dict[str, Any]:
+    """Retry a failed/cancelled/paused workshop job, reusing its compiled master plan & local checkpoint by default."""
+    src_row = db.get(Record, job_id)
+    if not src_row or src_row.kind != JOB_KIND:
+        raise HTTPException(404, "指定的任务不存在")
+    if user.role != "admin" and src_row.owner_id != user.id:
+        raise HTTPException(403, "无权操作此任务")
+    src = sync_workshop_job(db, src_row)
+    if src.get("status") not in ("failed", "cancelled", "expired", "paused_preempted"):
+        raise HTTPException(409, "仅失败、已取消或已暂停的任务支持断点重试")
+
+    plan = copy.deepcopy(src.get("master_plan") or {})
+    if not plan or not plan.get("steps"):
+        raise HTTPException(409, "原任务缺少可复用的执行计划，请重新发起生成")
+
+    node_id = str(src.get("node_id") or "")
+    node = db.get(ExecutorNode, node_id) if node_id else None
+    if not node or node.status == "revoked":
+        raise HTTPException(409, "原执行节点不可用，请重新选择在线节点")
+
+    from .deadline_scheduler import evaluate_and_apply_node_deadline_schedule, resolve_queue_routing
+
+    resume_id = "" if ignore_cache else str(src.get("resume_from_job_id") or job_id)
+    new_action_id = f"workshop-{job_id}-r{uid()[:6]}"
+    ts = now()
+    routing = resolve_queue_routing(
+        node,
+        render_tier=str(src.get("render_tier") or "final"),
+        primary_modality=str(src.get("primary_modality") or "image"),
+        estimated_render_sec=src.get("estimated_render_sec"),
+        publish_deadline_at=src.get("publish_deadline_at"),
+    )
+    media_refs = list(src.get("master_media_refs") or [])
+    cmd = enqueue_agent_workshop_command(
+        app,
+        db,
+        node_id=node.id,
+        action_id=new_action_id,
+        tool_name="skill_plan_run",
+        arguments={
+            "job_id": job_id,
+            "plan": plan,
+            "ensure_packs": list(src.get("planned_packs") or []),
+            "resume_from_job_id": resume_id or None,
+            "queue_lane": routing["queue_lane"],
+            "estimated_render_sec": src.get("estimated_render_sec"),
+            "ignore_local_checkpoint": bool(ignore_cache),
+        },
+        media_refs=media_refs,
+        lane=routing["effective_lane"],
+        priority=routing["priority"],
+    )
+    updated = dict(src)
+    updated.update({
+        "action_id": new_action_id,
+        "command_id": cmd.id,
+        "status": "queued",
+        "stage": "queued",
+        "percent": int(src.get("percent") or 5) if resume_id else 5,
+        "queue_lane": routing["queue_lane"],
+        "effective_lane": routing["effective_lane"],
+        "queue_priority": routing["priority"],
+        "resume_from_job_id": resume_id,
+        "error_message": None,
+        "finished_at": None,
+        "preempt_pause_requested": False,
+        "detail": (
+            "已发起断点续跑（复用已完成 AI/分片产物）"
+            if not ignore_cache
+            else "已发起强制从头重做（忽略本地断点）"
+        ),
+    })
+    if not ignore_cache and "master_plan_reused" not in (updated.get("reused_stages") or []):
+        updated["reused_stages"] = [*list(updated.get("reused_stages") or []), "master_plan_reused"]
+    src_row.payload = updated
+    flag_modified(src_row, "payload")
+    src_row.updated_at = ts
+    db.commit()
+    try:
+        evaluate_and_apply_node_deadline_schedule(app, db, node.id)
+    except Exception:
+        pass
+    return updated
+
+
+def handle_workshop_command_finished(app, action_id: str) -> None:
+    """Reactive background finalizer when any `workshop-*` AgentCommand completes, fails, or pauses."""
+    from .deadline_scheduler import evaluate_and_apply_node_deadline_schedule, resolve_queue_routing
+    from .stage_cache import record_stage_render_outcome
+
+    with app.state.Session() as db:
+        rows = db.scalars(select(Record).where(Record.kind == JOB_KIND).order_by(Record.updated_at.desc()).limit(200)).all()
+        job_row = next((r for r in rows if str((r.payload or {}).get("action_id") or "") == action_id), None)
+        if not job_row:
+            return
+        synced = sync_workshop_job(db, job_row)
+        node_id = str(synced.get("node_id") or "")
+        st = str(synced.get("status") or "")
+        fps = synced.get("stage_fingerprints") if isinstance(synced.get("stage_fingerprints"), dict) else {}
+
+        if st == "succeeded":
+            if fps:
+                record_stage_render_outcome(app.state.data_dir, fps, succeeded=True)
+        elif st in ("failed", "expired"):
+            if fps:
+                record_stage_render_outcome(app.state.data_dir, fps, succeeded=False)
+        elif st == "paused_preempted" and node_id:
+            # Automatically re-enqueue preempted slow job back to slow lane with checkpoint resume
+            node = db.get(ExecutorNode, node_id)
+            if node and node.status != "revoked":
+                plan = copy.deepcopy(synced.get("master_plan") or {})
+                if plan and plan.get("steps"):
+                    resume_action = f"workshop-{job_row.id}-p{uid()[:6]}"
+                    routing = resolve_queue_routing(
+                        node,
+                        render_tier=str(synced.get("render_tier") or "final"),
+                        primary_modality=str(synced.get("primary_modality") or "video"),
+                        estimated_render_sec=synced.get("estimated_render_sec"),
+                        publish_deadline_at=synced.get("publish_deadline_at"),
+                    )
+                    cmd = enqueue_agent_workshop_command(
+                        app,
+                        db,
+                        node_id=node.id,
+                        action_id=resume_action,
+                        tool_name="skill_plan_run",
+                        arguments={
+                            "job_id": job_row.id,
+                            "plan": plan,
+                            "ensure_packs": list(synced.get("planned_packs") or []),
+                            "resume_from_job_id": str(synced.get("resume_from_job_id") or job_row.id),
+                            "queue_lane": routing["queue_lane"],
+                            "estimated_render_sec": synced.get("estimated_render_sec"),
+                        },
+                        media_refs=list(synced.get("master_media_refs") or []),
+                        lane=routing["effective_lane"],
+                        priority=routing["priority"],
+                    )
+                    re_p = dict(synced)
+                    re_p.update({
+                        "action_id": resume_action,
+                        "command_id": cmd.id,
+                        "status": "queued",
+                        "stage": "paused_preempted",
+                        "detail": "已礼让紧急发布任务并保存分片断点，排队等待自动续跑",
+                    })
+                    job_row.payload = re_p
+                    flag_modified(job_row, "payload")
+                    job_row.updated_at = now()
+                    db.commit()
+
+        # Sync linked media_tree node and trigger WAITING_MEDIA publish activation / failure blocking
+        tree_node_id = str(synced.get("tree_node_id") or "")
+        if tree_node_id and st in ("succeeded", "failed", "cancelled", "expired"):
+            try:
+                from .media_tree import on_workshop_job_settled
+
+                on_workshop_job_settled(app, db, job_id=job_row.id, tree_node_id=tree_node_id, job_payload=synced)
+            except Exception:
+                pass
+
+        if node_id:
+            try:
+                evaluate_and_apply_node_deadline_schedule(app, db, node_id)
+            except Exception:
+                pass
 
 
 def list_publish_targets(db, user: User) -> dict[str, Any]:
@@ -2269,85 +2677,11 @@ def schedule_workshop_job_publish(
     mode: str = "scheduled",
     content_type: str = "",
 ) -> dict[str, Any]:
-    """Create a scheduled publish task from a completed formal workshop job (rejects Demo previews)."""
-    job_row = db.get(Record, job_id)
-    if not job_row or job_row.kind != JOB_KIND:
-        raise HTTPException(404, "指定的生成任务不存在")
-    job = sync_workshop_job(db, job_row)
-    if job.get("status") != "succeeded":
-        raise HTTPException(409, "请等待内容生成完成后再安排定时发布")
-    if job.get("execution_mode") == "client_hybrid" and job.get("render_tier") == "demo":
-        raise HTTPException(409, "预览小样不可直接安排发布，请先在步骤 3 生成正式成品")
-
-    clean_platform = str(platform or "").strip().lower()
-    if clean_platform == "channels":
-        clean_platform = "wechat_channels"
-    valid_plats = {p["id"] for p in PUBLISH_PLATFORM_CATALOG}
-    if clean_platform not in valid_plats:
-        raise HTTPException(422, f"不支持的发布平台: {platform}")
-
-    clean_time = str(planned_at or "").strip()
-    if not clean_time:
-        raise HTTPException(422, "请选择定时发布时间")
-
-    plat_label = next((p["label"] for p in PUBLISH_PLATFORM_CATALOG if p["id"] == clean_platform), clean_platform)
-    outputs = list(job.get("outputs") or [])
-    first_text = next((str(o.get("text") or "") for o in outputs if o.get("modality") == "text" and o.get("text")), "")
-
-    # Auto-derive publish content_type from generated outputs when omitted
-    clean_ct = str(content_type or "").strip().lower()
-    if clean_ct not in ("video", "image_text", "article"):
-        if any(o.get("modality") == "video" for o in outputs):
-            clean_ct = "video"
-        elif any(o.get("modality") == "image" for o in outputs):
-            clean_ct = "image_text"
-        else:
-            clean_ct = "article"
-    ct_labels = {"video": "视频", "image_text": "图文", "article": "纯文本 / 文章"}
-
-    ts = now()
-    sched_id = f"wss-{uid()[:12]}"
-    payload = {
-        "schedule_id": sched_id,
-        "job_id": job_id,
-        "parent_demo_job_id": str(job.get("parent_demo_job_id") or ""),
-        "skill_id": job.get("skill_id") or "",
-        "skill_name": job.get("skill_name") or "",
-        "platform": clean_platform,
-        "platform_label": plat_label,
-        "content_type": clean_ct,
-        "content_type_label": ct_labels.get(clean_ct, clean_ct),
-        "account_id": str(account_id or "").strip(),
-        "planned_at": clean_time,
-        "mode": mode if mode in ("scheduled", "draft") else "scheduled",
-        "status": "scheduled",
-        "title": (title or job.get("title") or "定时发布内容").strip()[:120],
-        "caption": (caption or first_text or job.get("title") or "").strip()[:3000],
-        "tags": [str(t).strip()[:30] for t in (tags or []) if str(t).strip()][:12],
-        "render_tier": job.get("render_tier") or "final",
-        "preset_label": (job.get("render_spec") or {}).get("preset_label") or "",
-        "platform_preset": (job.get("render_spec") or {}).get("platform_preset") or "",
-        "outputs": [
-            {
-                "modality": o.get("modality"),
-                "title": o.get("title"),
-                "filename": o.get("filename"),
-                "local_path": o.get("local_path"),
-                "local_asset_id": o.get("local_asset_id"),
-                "local_port": o.get("local_port"),
-                "width": o.get("width"),
-                "height": o.get("height"),
-                "size_bytes": o.get("size_bytes"),
-            }
-            for o in outputs
-        ],
-        "created_by": user.id,
-        "created_at": ts,
-        "updated_at": ts,
-    }
-    db.add(Record(id=sched_id, kind=WORKSHOP_SCHEDULE_KIND, owner_id=user.id, payload=payload, created_at=ts, updated_at=ts))
-    db.commit()
-    return payload
+    """Deprecated legacy stub — all publishing is strictly unified on the standalone publish_service (/api/schedules)."""
+    raise HTTPException(
+        410,
+        "旧版内容创作独立排期入口已下线；全系统发布统一收口至正式发布服务（/api/schedules）",
+    )
 
 
 def list_workshop_scheduled_publishes(db, user: User, *, limit: int = 30) -> list[dict[str, Any]]:

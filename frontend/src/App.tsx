@@ -175,7 +175,6 @@ const MANAGEMENT_GROUPS = [
   {
     name: "管理",
     items: [
-      ["skill-studio", "Skill 准入中心", BrainCircuit],
       ["users", "用户管理", Users],
       ["credits", "积分管理", Coins],
       ["ai-usage", "功能消耗面板", Gauge],
@@ -185,12 +184,16 @@ const MANAGEMENT_GROUPS = [
     ],
   },
 ];
+// Planned deprecation entries: hidden from sidebar navigation without deleting underlying code/routes
+const HIDDEN_ROUTE_ITEMS = [
+  ["skill-studio", "Skill 准入中心", BrainCircuit],
+];
 const ALL = [
   ...SHARED_TOP_GROUPS,
   ...ACQUISITION_GROUPS,
   ...CRM_GROUPS,
   ...MANAGEMENT_GROUPS,
-].flatMap((g) => g.items);
+].flatMap((g) => g.items).concat(HIDDEN_ROUTE_ITEMS);
 
 const CRM_PAGE_IDS = new Set([
   "crm-overview",
@@ -891,6 +894,20 @@ export default function App() {
     }
   }
 
+  async function retryLocalRenderJob(jobId: string, ignoreCache = false) {
+    if (cancellingRenderId) return;
+    setCancellingRenderId(jobId);
+    try {
+      await post(`/admin/local-workshop/jobs/${encodeURIComponent(jobId)}/retry`, { ignore_cache: ignoreCache });
+      notify(ignoreCache ? "已发起强制从头重做" : "已发起断点续跑（复用已完成阶段）");
+      await loadLocalRenderQueue();
+    } catch (err) {
+      notify(`重试失败：${getError(err)}`);
+    } finally {
+      setCancellingRenderId("");
+    }
+  }
+
   async function removeOfflineExecNode(node: Row) {
     const nid = String(node?.id || "");
     if (!nid || removingNodeId) return;
@@ -1274,8 +1291,13 @@ export default function App() {
                                     : isLocalUnpaired
                                       ? "当前电脑待配对"
                                       : "本机发布端异常"}{" "}
-                            · {hasOtherTeamNodes && execViewScope === "all" ? "团队在线" : "我的设备在线"}{" "}
-                            {scopedOnlineCount}/{scopedExecNodes.length}
+                            · {hasOtherTeamNodes && execViewScope === "all"
+                              ? `团队在线 ${scopedOnlineCount}/${scopedExecNodes.length}`
+                              : localNodeId
+                                ? isLocalReady
+                                  ? "当前本机在线"
+                                  : "当前本机异常"
+                                : `我的设备在线 ${scopedOnlineCount}/${scopedExecNodes.length}`}
                           </small>
                         </div>
                         <button
@@ -1372,19 +1394,36 @@ export default function App() {
                         </div>
                       )}
                       {(() => {
+                        const isCurrentLocal = (n: Row) => Boolean(localNodeId && n.id === localNodeId);
                         const isStaleOffline = (n: Row) => {
-                          if (localNodeId && n.id === localNodeId) return false;
+                          if (isCurrentLocal(n)) return false;
                           if (n.status === "online" || n.agent_online === true) return false;
                           const age = Number(n.heartbeat_age_sec);
                           return Number.isFinite(age) && age >= 86400;
                         };
-                        const activeNodes = sortedPopoverNodes.filter((n) => !isStaleOffline(n));
-                        const staleOfflineNodes = sortedPopoverNodes.filter((n) => isStaleOffline(n));
-                        const primaryList = activeNodes.length > 0 ? activeNodes : sortedPopoverNodes;
-                        const collapsedStale = activeNodes.length > 0 ? staleOfflineNodes : [];
+                        const onlyShowCurrentLocal = Boolean(
+                          localNodeId &&
+                          (!hasOtherTeamNodes || execViewScope === "mine") &&
+                          sortedPopoverNodes.some((n) => isCurrentLocal(n))
+                        );
+                        let primaryList: Row[];
+                        let collapsedExtra: Row[];
+                        let collapsedLabel: string;
+                        if (onlyShowCurrentLocal) {
+                          primaryList = sortedPopoverNodes.filter((n) => isCurrentLocal(n));
+                          collapsedExtra = sortedPopoverNodes.filter((n) => !isCurrentLocal(n));
+                          collapsedLabel = `同账号其他电脑（${collapsedExtra.length} 台）`;
+                        } else {
+                          const activeNodes = sortedPopoverNodes.filter((n) => !isStaleOffline(n));
+                          const staleOfflineNodes = sortedPopoverNodes.filter((n) => isStaleOffline(n));
+                          primaryList = activeNodes.length > 0 ? activeNodes : sortedPopoverNodes;
+                          collapsedExtra = activeNodes.length > 0 ? staleOfflineNodes : [];
+                          collapsedLabel = `历史离线设备（${collapsedExtra.length} 台 · 离线超过 24 小时）`;
+                        }
 
                         const renderNodeRow = (n: Row, allowRemove = false) => {
                           const nodeIsOnline = n.status === "online" || n.agent_online === true;
+                          const rowIsLocal = isCurrentLocal(n);
                           return (
                             <div className="exec-popover-node" key={n.id}>
                               <div className="exec-popover-node-main">
@@ -1396,12 +1435,12 @@ export default function App() {
                                 <div>
                                   <div className="exec-node-name">
                                     <strong>{n.name}</strong>
-                                    {localNodeId && n.id === localNodeId && (
+                                    {rowIsLocal && (
                                       <span className="badge good">当前本机</span>
                                     )}
                                     {n.is_default && <span className="badge">默认定时</span>}
-                                    {n.owner_user_id === me.id && (!localNodeId || n.id !== localNodeId) && (
-                                      <span className="badge">我的设备</span>
+                                    {n.owner_user_id === me.id && !rowIsLocal && (
+                                      <span className="badge">其他电脑</span>
                                     )}
                                     {n.owner_user_id !== me.id && n.owner_name && (
                                       <span className="badge">{n.owner_name}</span>
@@ -1410,7 +1449,8 @@ export default function App() {
                                   </div>
                                   <small className="muted">
                                     Agent {n.agent_version ? `v${n.agent_version}` : "旧版"} ·{" "}
-                                    {channelLabel(n.channel)} · 127.0.0.1:{n.local_port || 18899} ·{" "}
+                                    {channelLabel(n.channel)}
+                                    {rowIsLocal ? ` · 127.0.0.1:${n.local_port || 18899}` : ""} ·{" "}
                                     {n.active_poll
                                       ? `长轮询连线中 · ${formatHeartbeatAge(n.heartbeat_age_sec)}`
                                       : formatHeartbeatAge(n.heartbeat_age_sec)}{" "}
@@ -1466,7 +1506,7 @@ export default function App() {
                             ) : (
                               <p className="muted">尚未在任何电脑部署本机执行端</p>
                             )}
-                            {collapsedStale.length > 0 && (
+                            {collapsedExtra.length > 0 && (
                               <div
                                 style={{
                                   marginTop: 6,
@@ -1487,13 +1527,11 @@ export default function App() {
                                   }}
                                   onClick={() => setShowStaleOfflineNodes((v) => !v)}
                                 >
-                                  <span>
-                                    历史离线设备（{collapsedStale.length} 台 · 离线超过 24 小时）
-                                  </span>
-                                  <span>{showStaleOfflineNodes ? "收起 ▴" : "展开 / 清理 ▾"}</span>
+                                  <span>{collapsedLabel}</span>
+                                  <span>{showStaleOfflineNodes ? "收起 ▴" : "展开 / 管理 ▾"}</span>
                                 </button>
                                 {showStaleOfflineNodes &&
-                                  collapsedStale.map((n: Row) => renderNodeRow(n, true))}
+                                  collapsedExtra.map((n: Row) => renderNodeRow(n, true))}
                               </div>
                             )}
                           </div>
@@ -1529,20 +1567,36 @@ export default function App() {
 
                         const renderTierTag = (job: Row) => {
                           const isDemo = String(job.render_tier || "final") === "demo";
+                          const isFast = String(job.queue_lane || (isDemo ? "fast" : "slow")) === "fast";
                           return (
-                            <span
-                              style={{
-                                fontSize: 10,
-                                fontWeight: 700,
-                                padding: "1px 6px",
-                                borderRadius: 999,
-                                flexShrink: 0,
-                                background: isDemo ? "#e0f2fe" : "#ede9fe",
-                                color: isDemo ? "#0369a1" : "#6d28d9",
-                                border: isDemo ? "1px solid #bae6fd" : "1px solid #ddd6fe",
-                              }}
-                            >
-                              {isDemo ? "Demo 小样" : "正式结果"}
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 700,
+                                  padding: "1px 5px",
+                                  borderRadius: 999,
+                                  background: isFast ? "#ecfdf5" : "#fff7ed",
+                                  color: isFast ? "#047857" : "#c2410c",
+                                  border: isFast ? "1px solid #a7f3d0" : "1px solid #fed7aa",
+                                }}
+                                title={isFast ? "快队列（交互优先）" : "慢队列（后台视频正片）"}
+                              >
+                                {isFast ? "快" : "慢"}
+                              </span>
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 700,
+                                  padding: "1px 5px",
+                                  borderRadius: 999,
+                                  background: isDemo ? "#e0f2fe" : "#ede9fe",
+                                  color: isDemo ? "#0369a1" : "#6d28d9",
+                                  border: isDemo ? "1px solid #bae6fd" : "1px solid #ddd6fe",
+                                }}
+                              >
+                                {isDemo ? "Demo" : "正式"}
+                              </span>
                             </span>
                           );
                         };
@@ -1551,7 +1605,7 @@ export default function App() {
                           <div
                             style={{
                               margin: "8px 12px 4px",
-                              padding: "10px",
+                              padding: "10px 12px",
                               borderRadius: 10,
                               background: "#f8fafc",
                               border: "1px solid #e2e8f0",
@@ -1559,69 +1613,63 @@ export default function App() {
                               gap: 8,
                             }}
                           >
-                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, fontSize: 12 }}>
-                              <strong>全局本机任务队列</strong>
-                              <span className="muted" style={{ fontSize: 11 }}>
-                                进行中 {qSummary.running_count ?? qRun.length} · 排队 {qSummary.queued_count ?? qWait.length} · 已完成 {doneCount}
-                              </span>
-                            </div>
-
-                            {/* Dual-Dimension Filters: Single-Row Status x Render Tier */}
-                            <div
-                              style={{
-                                display: "flex",
-                                flexWrap: "nowrap",
-                                gap: 8,
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                overflowX: "auto",
-                              }}
-                            >
-                              <div className="mode-switcher" role="group" aria-label="任务状态筛选" style={{ flexWrap: "nowrap", flexShrink: 0 }}>
-                                {(
-                                  [
-                                    { id: "all", label: `全部 (${allItems.length})` },
-                                    { id: "unfinished", label: `未完成 (${unfinishedCount})` },
-                                    { id: "done", label: `已完成 (${doneCount})` },
-                                  ] as const
-                                ).map((opt) => (
-                                  <button
-                                    key={opt.id}
-                                    type="button"
-                                    className={"mode-pill" + (queueStatusFilter === opt.id ? " active" : "")}
-                                    style={{ fontSize: 11, padding: "2px 8px", whiteSpace: "nowrap" }}
-                                    onClick={() => setQueueStatusFilter(opt.id)}
-                                  >
-                                    {opt.label}
-                                  </button>
-                                ))}
+                            {/* Header + 2 Filter Groups on ONE compact row */}
+                            <div className="exec-queue-toolbar">
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                                <strong style={{ fontSize: 12.5, whiteSpace: "nowrap" }}>全局本机任务队列</strong>
+                                <span className="muted" style={{ fontSize: 11, whiteSpace: "nowrap" }}>
+                                  快队列 {qSummary.fast_active_count ?? 0} · 慢队列 {qSummary.slow_active_count ?? 0} · 进行中{" "}
+                                  {qSummary.running_count ?? qRun.length} · 排队 {qSummary.queued_count ?? qWait.length}
+                                </span>
                               </div>
-                              <div className="mode-switcher" role="group" aria-label="产物类型筛选" style={{ flexWrap: "nowrap", flexShrink: 0 }}>
-                                {(
-                                  [
-                                    { id: "all", label: "全部类型" },
-                                    { id: "demo", label: `Demo (${demoCount})` },
-                                    { id: "final", label: `正式 (${finalCount})` },
-                                  ] as const
-                                ).map((opt) => (
-                                  <button
-                                    key={opt.id}
-                                    type="button"
-                                    className={"mode-pill" + (queueTierFilter === opt.id ? " active" : "")}
-                                    style={{ fontSize: 11, padding: "2px 8px", whiteSpace: "nowrap" }}
-                                    onClick={() => setQueueTierFilter(opt.id)}
-                                  >
-                                    {opt.label}
-                                  </button>
-                                ))}
+                              <div className="exec-queue-filters-row">
+                                <div className="mode-switcher" role="group" aria-label="任务状态筛选">
+                                  {(
+                                    [
+                                      { id: "all", label: `全部 (${allItems.length})` },
+                                      { id: "unfinished", label: `未完成 (${unfinishedCount})` },
+                                      { id: "done", label: `已完成 (${doneCount})` },
+                                    ] as const
+                                  ).map((opt) => (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      className={"mode-pill" + (queueStatusFilter === opt.id ? " active" : "")}
+                                      style={{ fontSize: 11, padding: "2px 7px", whiteSpace: "nowrap" }}
+                                      onClick={() => setQueueStatusFilter(opt.id)}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  ))}
+                                </div>
+                                <span className="exec-queue-filter-sep" aria-hidden="true" />
+                                <div className="mode-switcher" role="group" aria-label="产物类型筛选">
+                                  {(
+                                    [
+                                      { id: "all", label: "全部类型" },
+                                      { id: "demo", label: `Demo (${demoCount})` },
+                                      { id: "final", label: `正式 (${finalCount})` },
+                                    ] as const
+                                  ).map((opt) => (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      className={"mode-pill" + (queueTierFilter === opt.id ? " active" : "")}
+                                      style={{ fontSize: 11, padding: "2px 7px", whiteSpace: "nowrap" }}
+                                      onClick={() => setQueueTierFilter(opt.id)}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  ))}
+                                </div>
                               </div>
                             </div>
 
-                            {/* Scrollable Task List */}
+                            {/* Compact Single-Line Scrollable Task List */}
                             <div
                               style={{
                                 display: "grid",
-                                gap: 6,
+                                gap: 4,
                                 maxHeight: 340,
                                 overflowY: "auto",
                                 paddingRight: 2,
@@ -1637,13 +1685,15 @@ export default function App() {
                                 visibleItems.map((job: Row) => {
                                   const st = String(job.status || "");
                                   const isRunning = st === "running" || st === "preparing";
-                                  const isQueued = st === "queued";
+                                  const isQueued = st === "queued" || st === "paused_preempted";
                                   const isActive = isRunning || isQueued;
                                   const pct = Number(job.percent || 0);
                                   const rawStart = String(job.started_at || job.created_at || "");
                                   const startMs = rawStart ? Date.parse(rawStart) : NaN;
                                   const rawFinish = String(job.finished_at || "");
                                   const finishMs = rawFinish ? Date.parse(rawFinish) : NaN;
+                                  const rawDeadline = String(job.publish_deadline_at || "");
+                                  const deadlineMs = rawDeadline ? Date.parse(rawDeadline) : NaN;
                                   const elapsedSec = isRunning
                                     ? Number.isFinite(startMs)
                                       ? Math.max(0, Math.floor((serverNowMs - startMs) / 1000))
@@ -1661,101 +1711,27 @@ export default function App() {
                                     const rawEst = job.estimated_finish_at ? Date.parse(String(job.estimated_finish_at)) : NaN;
                                     if (Number.isFinite(rawEst)) {
                                       const displayEstMs = Math.max(queueNowMs + 1000, rawEst - queueServerOffsetMsRef.current);
-                                      estFinishText = `预计 ${formatClockHms(displayEstMs)} 完成`;
+                                      estFinishText = `约${formatClockHms(displayEstMs)}完`;
                                     } else if (elapsedSec !== null && elapsedSec >= 3 && pct >= 5 && pct < 100) {
                                       const remSec = Math.max(1, Math.round((elapsedSec * (100 - pct)) / pct));
-                                      estFinishText = `预计 ${formatClockHms(queueNowMs + remSec * 1000)} 完成`;
+                                      estFinishText = `约${formatClockHms(queueNowMs + remSec * 1000)}完`;
+                                    } else if (typeof job.estimated_render_sec === "number" && job.estimated_render_sec > 0) {
+                                      estFinishText = `预估${formatElapsedZh(job.estimated_render_sec)}`;
                                     } else {
-                                      estFinishText = "预计计算中…";
+                                      estFinishText = "计算中";
                                     }
                                   }
 
-                                  if (isActive) {
-                                    return (
-                                      <div
-                                        key={String(job.job_id)}
-                                        style={{
-                                          display: "grid",
-                                          gap: 4,
-                                          padding: "6px 10px",
-                                          borderRadius: 8,
-                                          background: "#fff",
-                                          border: isRunning ? "1px solid #93c5fd" : "1px solid #cbd5e1",
-                                          fontSize: 12,
-                                        }}
-                                      >
-                                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                                          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-                                            {renderTierTag(job)}
-                                            <strong
-                                              style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 12 }}
-                                              title={String(job.title || job.skill_name || "本机渲染任务")}
-                                            >
-                                              {job.title || job.skill_name || "本机渲染任务"}
-                                            </strong>
-                                            <span
-                                              className="muted"
-                                              style={{ fontSize: 11, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flexShrink: 1 }}
-                                            >
-                                              {job.stage_label || (isQueued ? "排队等待中" : "渲染中")}
-                                              {job.preset_label ? ` · ${job.preset_label}` : ""}
-                                            </span>
-                                          </div>
-                                          <div
-                                            style={{
-                                              display: "flex",
-                                              alignItems: "center",
-                                              gap: 8,
-                                              flexShrink: 0,
-                                              fontSize: 11,
-                                              fontVariantNumeric: "tabular-nums",
-                                              whiteSpace: "nowrap",
-                                            }}
-                                          >
-                                            {isRunning ? (
-                                              <>
-                                                <span style={{ color: "#64748b" }}>
-                                                  {Number.isFinite(startMs) ? `开始 ${formatClockHms(startMs)}` : "已开始"}
-                                                  {elapsedSec !== null ? ` · ${formatElapsedZh(elapsedSec)}` : ""}
-                                                </span>
-                                                <span style={{ color: "#0f766e", fontWeight: 600 }}>{estFinishText}</span>
-                                              </>
-                                            ) : (
-                                              <span style={{ color: "#64748b" }}>
-                                                {Number.isFinite(startMs) ? `提交 ${formatClockHms(startMs)}` : "已提交"} · 排队第 {job.queue_position || 1} 位
-                                              </span>
-                                            )}
-                                            <strong>{pct}%</strong>
-                                            {job.draft_id && (
-                                              <button
-                                                type="button"
-                                                className="text-button"
-                                                style={{ fontSize: 11, padding: "1px 4px" }}
-                                                onClick={() => {
-                                                  setExecOpen(false);
-                                                  go("assets", String(job.draft_id));
-                                                }}
-                                              >
-                                                稿件 →
-                                              </button>
-                                            )}
-                                            {job.can_cancel && (
-                                              <button
-                                                type="button"
-                                                className="text-button danger"
-                                                style={{ fontSize: 11, padding: "1px 5px" }}
-                                                disabled={cancellingRenderId === String(job.job_id)}
-                                                onClick={() => void cancelLocalRenderJob(String(job.job_id))}
-                                              >
-                                                取消
-                                              </button>
-                                            )}
-                                          </div>
-                                        </div>
-                                        <progress value={pct} max={100} style={{ width: "100%", height: 4 }} />
-                                      </div>
-                                    );
-                                  }
+                                  const lanePos = job.lane_queue_position || job.queue_position || 1;
+                                  const rowTitle = String(job.title || job.skill_name || "本机渲染任务");
+                                  const rowTooltip = [
+                                    rowTitle,
+                                    job.preset_label ? `规格: ${job.preset_label}` : "",
+                                    job.detail || job.stage_label || "",
+                                    job.error_message ? `失败原因: ${job.error_message}` : "",
+                                  ]
+                                    .filter(Boolean)
+                                    .join(" | ");
 
                                   const failTip =
                                     (st === "failed" || st === "expired") && job.error_message
@@ -1764,86 +1740,120 @@ export default function App() {
                                   return (
                                     <div
                                       key={String(job.job_id)}
-                                      style={{
-                                        display: "flex",
-                                        alignItems: "center",
-                                        justifyContent: "space-between",
-                                        gap: 10,
-                                        fontSize: 11.5,
-                                        padding: "5px 10px",
-                                        borderRadius: 7,
-                                        background: "#fff",
-                                        border: st === "failed" || st === "expired" ? "1px solid #fecaca" : "1px solid #e2e8f0",
-                                        minHeight: 30,
-                                      }}
-                                      title={`${String(job.title || job.skill_name || "")}${failTip}`}
+                                      className={`exec-queue-row${isRunning ? " is-running" : st === "failed" || st === "expired" ? " is-failed" : ""}`}
+                                      title={rowTooltip}
                                     >
-                                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-                                        <span style={{ flexShrink: 0 }}>
-                                          {st === "succeeded" ? "✅" : st === "cancelled" ? "⚪" : "⚠️"}
-                                        </span>
+                                      <div className="exec-queue-col-tags">
+                                        {!isActive && (
+                                          <span style={{ flexShrink: 0, fontSize: 11 }}>
+                                            {st === "succeeded" ? "✅" : st === "cancelled" ? "⚪" : "⚠️"}
+                                          </span>
+                                        )}
                                         {renderTierTag(job)}
-                                        <span
-                                          style={{
-                                            overflow: "hidden",
-                                            textOverflow: "ellipsis",
-                                            whiteSpace: "nowrap",
-                                            fontWeight: 600,
-                                            color: "#0f172a",
-                                          }}
-                                        >
-                                          {job.title || job.skill_name}
-                                        </span>
-                                        {(st === "failed" || st === "expired") && job.error_message && (
+                                      </div>
+
+                                      <div className="exec-queue-col-title">
+                                        <strong>{rowTitle}</strong>
+                                        {job.preset_label && <span className="exec-queue-spec">{job.preset_label}</span>}
+                                      </div>
+
+                                      <div className="exec-queue-col-progress">
+                                        {isActive ? (
+                                          <>
+                                            <progress value={pct} max={100} style={{ width: 68, height: 5, flexShrink: 0 }} />
+                                            <span className="exec-queue-pct">{pct}%</span>
+                                            <span className="exec-queue-stage">
+                                              {st === "paused_preempted"
+                                                ? "已礼让暂停"
+                                                : isQueued
+                                                  ? `排队#${lanePos}`
+                                                  : job.stage_label || "渲染中"}
+                                            </span>
+                                          </>
+                                        ) : (
                                           <span
-                                            style={{
-                                              fontSize: 10.5,
-                                              color: "#b91c1c",
-                                              overflow: "hidden",
-                                              textOverflow: "ellipsis",
-                                              whiteSpace: "nowrap",
-                                              maxWidth: 160,
-                                              flexShrink: 1,
-                                            }}
+                                            className="exec-queue-stage"
+                                            style={{ color: st === "failed" || st === "expired" ? "#b91c1c" : "#475569" }}
                                           >
-                                            ({String(job.error_message)})
+                                            {st === "failed" || st === "expired"
+                                              ? String(job.error_message || job.stage_label || "失败")
+                                              : String(job.stage_label || "已完成")}
                                           </span>
                                         )}
                                       </div>
-                                      <div
-                                        style={{
-                                          display: "flex",
-                                          alignItems: "center",
-                                          gap: 8,
-                                          flexShrink: 0,
-                                          fontSize: 10.5,
-                                          color: "#64748b",
-                                          fontVariantNumeric: "tabular-nums",
-                                          whiteSpace: "nowrap",
-                                        }}
-                                      >
-                                        <span>
-                                          {Number.isFinite(startMs) ? formatClockHms(startMs) : "-"}
-                                          {" → "}
-                                          {Number.isFinite(finishMs) ? formatClockHms(finishMs) : "-"}
-                                        </span>
-                                        <span style={{ color: "#334155", fontWeight: 600, minWidth: 42, textAlign: "right" }}>
-                                          {elapsedSec !== null ? formatElapsedZh(elapsedSec) : "-"}
-                                        </span>
-                                        {job.draft_id ? (
+
+                                      <div className="exec-queue-col-time">
+                                        {isRunning ? (
+                                          <>
+                                            <span>{elapsedSec !== null ? `已耗${formatElapsedZh(elapsedSec)}` : "运行中"}</span>
+                                            <span style={{ color: "#0f766e", fontWeight: 600 }}>{estFinishText}</span>
+                                          </>
+                                        ) : isQueued ? (
+                                          <span>
+                                            {typeof job.estimated_render_sec === "number" && job.estimated_render_sec > 0
+                                              ? `预估${formatElapsedZh(job.estimated_render_sec)}`
+                                              : Number.isFinite(startMs)
+                                                ? `提交 ${formatClockHms(startMs)}`
+                                                : "排队中"}
+                                          </span>
+                                        ) : (
+                                          <span>
+                                            {Number.isFinite(finishMs) ? formatClockHms(finishMs) : ""}
+                                            {elapsedSec !== null ? ` · ${formatElapsedZh(elapsedSec)}` : ""}
+                                          </span>
+                                        )}
+                                        {Number.isFinite(deadlineMs) && (
+                                          <span
+                                            style={{
+                                              fontSize: 10,
+                                              fontWeight: 700,
+                                              padding: "1px 5px",
+                                              borderRadius: 999,
+                                              background: job.deadline_at_risk ? "#fee2e2" : "#fef3c7",
+                                              color: job.deadline_at_risk ? "#b91c1c" : "#92400e",
+                                            }}
+                                            title={job.deadline_at_risk ? "预计完工可能晚于发布前20分钟红线" : "已绑定定时发布截止时间"}
+                                          >
+                                            {job.deadline_at_risk ? "⚠ 临期" : "发"} {formatClockHms(deadlineMs).slice(0, 5)}
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      <div className="exec-queue-col-actions">
+                                        {job.can_retry && (
                                           <button
                                             type="button"
                                             className="text-button"
-                                            style={{ fontSize: 11, padding: "1px 4px", whiteSpace: "nowrap" }}
+                                            style={{ fontSize: 11, padding: "1px 5px", color: "#0f766e" }}
+                                            disabled={cancellingRenderId === String(job.job_id)}
+                                            onClick={() => void retryLocalRenderJob(String(job.job_id), false)}
+                                          >
+                                            续跑
+                                          </button>
+                                        )}
+                                        {job.draft_id && (
+                                          <button
+                                            type="button"
+                                            className="text-button"
+                                            style={{ fontSize: 11, padding: "1px 4px" }}
                                             onClick={() => {
                                               setExecOpen(false);
                                               go("assets", String(job.draft_id));
                                             }}
                                           >
-                                            直达稿件 →
+                                            稿件 →
                                           </button>
-                                        ) : (
-                                          <span className="muted" style={{ fontSize: 10.5 }}>{job.stage_label}</span>
+                                        )}
+                                        {job.can_cancel && (
+                                          <button
+                                            type="button"
+                                            className="text-button danger"
+                                            style={{ fontSize: 11, padding: "1px 4px" }}
+                                            disabled={cancellingRenderId === String(job.job_id)}
+                                            onClick={() => void cancelLocalRenderJob(String(job.job_id))}
+                                          >
+                                            取消
+                                          </button>
                                         )}
                                       </div>
                                     </div>

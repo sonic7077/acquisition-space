@@ -321,6 +321,91 @@ def compress_demo_video_bytes(
         }
 
 
+def extract_demo_video_cover_bytes(
+    video_bytes: bytes,
+    orig_filename: str = "demo.mp4",
+    *,
+    target_sec: float = 1.5,
+) -> dict[str, Any] | None:
+    """Extract one representative frame from a Demo video at write time and compress it into a tiny static cover image."""
+    if not video_bytes:
+        return None
+    orig_ext = Path(orig_filename or "").suffix.lower()
+    if orig_ext not in (".mp4", ".webm", ".mov"):
+        orig_ext = ".mp4"
+
+    # Fast path: PyAV decode a single representative frame directly from memory
+    try:
+        import av
+
+        with av.open(io.BytesIO(video_bytes)) as container:
+            vstream = next((s for s in container.streams if s.type == "video"), None)
+            if vstream is not None:
+                dur = float(container.duration) / float(av.time_base) if container.duration else 0.0
+                seek_sec = min(target_sec, dur * 0.35) if dur > 0.6 else 0.0
+                if seek_sec > 0.1:
+                    try:
+                        container.seek(int(seek_sec * av.time_base), any_frame=False, backward=True)
+                    except Exception:
+                        pass
+                chosen_img = None
+                for frame in container.decode(vstream):
+                    t = float(frame.time) if frame.time is not None else 0.0
+                    chosen_img = frame.to_image()
+                    if t >= max(0.0, seek_sec - 0.15):
+                        break
+                if chosen_img is None:
+                    try:
+                        container.seek(0)
+                    except Exception:
+                        pass
+                    for frame in container.decode(vstream):
+                        chosen_img = frame.to_image()
+                        break
+                if chosen_img is not None:
+                    png_buf = io.BytesIO()
+                    chosen_img.convert("RGB").save(png_buf, format="PNG")
+                    return compress_demo_image_bytes(png_buf.getvalue(), "cover.png")
+    except Exception as exc:
+        LOG.debug("PyAV demo video cover extract fallback for %s: %s", orig_filename, exc)
+
+    # Fallback: ffmpeg CLI single-frame grab
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="ws-demo-vcover-") as tmpdir:
+            in_path = Path(tmpdir) / f"in{orig_ext}"
+            out_path = Path(tmpdir) / "cover.png"
+            in_path.write_bytes(video_bytes)
+            for ss in (str(target_sec), "0.2", "0"):
+                proc = subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-nostdin",
+                        "-ss",
+                        ss,
+                        "-i",
+                        str(in_path),
+                        "-frames:v",
+                        "1",
+                        str(out_path),
+                    ],
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+                if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 200:
+                    return compress_demo_image_bytes(out_path.read_bytes(), "cover.png")
+    except Exception as exc:
+        LOG.warning("ffmpeg demo video cover extract failed for %s: %s", orig_filename, exc)
+    return None
+
+
 # ---------- Pluggable Storage Backends (LocalDisk <-> Tencent COS / S3) ----------
 
 def _make_signed_server_token(secret: bytes, claims: dict[str, Any]) -> str:

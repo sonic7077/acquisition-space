@@ -307,3 +307,182 @@ def test_studio_verify_auto_demo_manual_upload_and_customer_skill_demo(tmp_path:
         cs2 = next(c for c in ov3["customer_skills"] if c["id"] == saved_no_demo["id"])
         assert cs2["default_demo"] is not None
         assert cs2["default_demo"].get("inherited_from_parent") is True
+
+
+def _make_sample_mp4_bytes(color=(30, 120, 210)) -> bytes:
+    import av
+    import numpy as np
+
+    buf = io.BytesIO()
+    with av.open(buf, mode="w", format="mp4") as container:
+        stream = container.add_stream("libx264", rate=10)
+        stream.width = 320
+        stream.height = 180
+        stream.pix_fmt = "yuv420p"
+        arr = np.full((180, 320, 3), color, dtype=np.uint8)
+        for _ in range(10):
+            frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            for pkt in stream.encode(frame):
+                container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+    return buf.getvalue()
+
+
+def test_demo_dedicated_cover_upload_presign_backfill_and_cos_hydration(tmp_path: Path, monkeypatch):
+    from sqlalchemy.orm.attributes import flag_modified
+    from app.local_workshop.demos import DEMO_RECORD_KIND, _demo_record_id, _hydrate_demo_urls
+
+    app = create_app(tmp_path / "data")
+    _seed(app)
+
+    mp4_bytes = _make_sample_mp4_bytes((24, 96, 180))
+    cover_png = _make_sample_png_bytes((210, 75, 40))
+
+    with TestClient(app) as client:
+        _login(client)
+
+        # 1. Preset video & image demos automatically carry persistent static `cover`
+        ov = client.get("/api/admin/local-workshop/overview").json()
+        skills_by_id = {s["id"]: s for s in ov["skills"]}
+        vid_demo = skills_by_id["workshop-media-video-local"]["default_demo"]
+        assert vid_demo["cover"] is not None
+        assert vid_demo["cover"]["modality"] == "image"
+        assert client.get(vid_demo["cover"]["asset_url"]).status_code == 200
+        card_demo = skills_by_id["workshop-social-card-local"]["default_demo"]
+        assert card_demo["cover"] is not None
+        assert card_demo["cover"]["asset_url"] == card_demo["outputs"][0]["asset_url"]
+
+        # 2. Manual upload: video WITH explicit cover_file keeps cover separate from outputs & cleans up on delete
+        up_manual = client.post(
+            "/api/admin/local-workshop/demos/workshop-media-video-local/upload",
+            data={"title": "人工封面+真实视频Demo", "summary": "独立小图测试"},
+            files=[
+                ("files", ("real-demo.mp4", mp4_bytes, "video/mp4")),
+                ("cover_file", ("thumb.png", cover_png, "image/png")),
+            ],
+        )
+        assert up_manual.status_code == 200, up_manual.text
+        dm_manual = up_manual.json()["demo"]
+        assert len(dm_manual["outputs"]) == 1
+        assert dm_manual["outputs"][0]["modality"] == "video"
+        assert dm_manual["cover"]["source"] == "manual_cover"
+        assert dm_manual["cover"]["modality"] == "image"
+        assert dm_manual["outputs"][0]["poster_url"] == dm_manual["cover"]["asset_url"]
+        assert client.get(dm_manual["cover"]["asset_url"]).status_code == 200
+        assert client.get(dm_manual["outputs"][0]["asset_url"]).status_code == 200
+
+        # Deleting the demo cleans up BOTH video and dedicated cover file
+        del_r = client.delete(f"/api/admin/local-workshop/demos/workshop-media-video-local/{dm_manual['demo_id']}")
+        assert del_r.status_code == 200
+        assert client.get(dm_manual["cover"]["asset_url"]).status_code == 404
+        assert client.get(dm_manual["outputs"][0]["asset_url"]).status_code == 404
+
+        # 3. Manual upload: video WITHOUT cover_file auto-extracts a static cover at write time
+        up_auto = client.post(
+            "/api/admin/local-workshop/demos/workshop-media-video-local/upload",
+            data={"title": "无封面自动抽帧视频Demo"},
+            files=[("files", ("auto-demo.mp4", mp4_bytes, "video/mp4"))],
+        )
+        assert up_auto.status_code == 200, up_auto.text
+        dm_auto = up_auto.json()["demo"]
+        assert len(dm_auto["outputs"]) == 1
+        assert dm_auto["cover"]["source"] == "auto_video_frame"
+        assert dm_auto["outputs"][0]["poster_url"] == dm_auto["cover"]["asset_url"]
+        assert client.get(dm_auto["cover"]["asset_url"]).status_code == 200
+
+        # 4. Presign -> PUT direct-upload -> commit-upload:
+        #    (a) Video PUT automatically returns extracted cover; commit attaches it cleanly
+        ps_v = client.post(
+            "/api/admin/local-workshop/demos/workshop-media-video-local/presign-upload",
+            json={"filename": "presign-demo.mp4", "content_type": "video/mp4", "size_bytes": len(mp4_bytes)},
+        )
+        assert ps_v.status_code == 200, ps_v.text
+        put_v = client.put(ps_v.json()["upload_url"], content=mp4_bytes, headers={"Content-Type": "video/mp4"})
+        assert put_v.status_code == 200, put_v.text
+        v_obj = put_v.json()
+        assert v_obj["modality"] == "video"
+        assert isinstance(v_obj.get("cover"), dict) and v_obj["cover"]["asset_url"]
+        assert v_obj.get("poster_url") == v_obj["cover"]["asset_url"]
+
+        cm_auto = client.post(
+            "/api/admin/local-workshop/demos/workshop-media-video-local/commit-upload",
+            json={"title": "预签名视频自动封面", "uploaded_objects": [v_obj]},
+        )
+        assert cm_auto.status_code == 200, cm_auto.text
+        dm_ps_auto = cm_auto.json()["demo"]
+        assert dm_ps_auto["cover"]["asset_url"] == v_obj["cover"]["asset_url"]
+        assert dm_ps_auto["outputs"][0]["poster_url"] == v_obj["cover"]["asset_url"]
+
+        #    (b) Video PUT + explicit cover_object overrides auto cover without polluting outputs
+        ps_c = client.post(
+            "/api/admin/local-workshop/demos/workshop-media-video-local/presign-upload",
+            json={"filename": "custom-cover.png", "content_type": "image/png", "size_bytes": len(cover_png)},
+        )
+        assert ps_c.status_code == 200, ps_c.text
+        put_c = client.put(ps_c.json()["upload_url"], content=cover_png, headers={"Content-Type": "image/png"})
+        assert put_c.status_code == 200, put_c.text
+        c_obj = put_c.json()
+        cm_explicit = client.post(
+            "/api/admin/local-workshop/demos/workshop-media-video-local/commit-upload",
+            json={"title": "预签名视频+独立手动小图", "uploaded_objects": [v_obj], "cover_object": c_obj},
+        )
+        assert cm_explicit.status_code == 200, cm_explicit.text
+        dm_ps_exp = cm_explicit.json()["demo"]
+        assert len(dm_ps_exp["outputs"]) == 1
+        assert dm_ps_exp["cover"]["asset_url"] == c_obj["asset_url"]
+        assert dm_ps_exp["cover"]["source"] == "manual_cover"
+        assert dm_ps_exp["outputs"][0]["poster_url"] == c_obj["asset_url"]
+
+        # 5. Legacy DB video Demo missing `cover` is automatically backfilled once by bootstrap/overview
+        with app.state.Session.begin() as db:
+            row = db.get(Record, _demo_record_id("workshop-media-video-local"))
+            assert row is not None and row.kind == DEMO_RECORD_KIND
+            p = dict(row.payload or {})
+            for d in p.get("demos") or []:
+                d.pop("cover", None)
+                for o in d.get("outputs") or []:
+                    o.pop("poster_url", None)
+            row.payload = p
+            flag_modified(row, "payload")
+
+        bs = client.post("/api/admin/local-workshop/demos/bootstrap", json={"force": False})
+        assert bs.status_code == 200, bs.text
+        assert bs.json()["covers_backfilled"] >= 1
+        after_demos = client.get("/api/admin/local-workshop/demos/workshop-media-video-local").json()["demos"]
+        for d in after_demos:
+            assert d.get("cover") and d["cover"]["asset_url"]
+            assert client.get(d["cover"]["asset_url"]).status_code == 200
+
+        # 6. COS URL hydration refreshes BOTH cover.asset_url and video.poster_url
+        class _FakeCos:
+            def presign_get_url(self, key: str, expires_in: int = 3600) -> str:
+                return f"https://cos.example.test/{key}?exp={expires_in}"
+
+        monkeypatch.setattr("app.local_workshop.demos.get_workshop_cos_client", lambda *_a, **_kw: _FakeCos())
+        hydrated = _hydrate_demo_urls(
+            [
+                {
+                    "demo_id": "d-cos",
+                    "cover": {
+                        "modality": "image",
+                        "filename": "c.webp",
+                        "object_key": "demos/sk/c.webp",
+                        "storage_mode": "oss",
+                        "asset_url": "https://old.example/c.webp",
+                    },
+                    "outputs": [
+                        {
+                            "modality": "video",
+                            "filename": "v.mp4",
+                            "object_key": "demos/sk/v.mp4",
+                            "storage_mode": "oss",
+                            "asset_url": "https://old.example/v.mp4",
+                        }
+                    ],
+                }
+            ]
+        )
+        assert hydrated[0]["cover"]["asset_url"] == "https://cos.example.test/demos/sk/c.webp?exp=3600"
+        assert hydrated[0]["outputs"][0]["asset_url"] == "https://cos.example.test/demos/sk/v.mp4?exp=3600"
+        assert hydrated[0]["outputs"][0]["poster_url"] == "https://cos.example.test/demos/sk/c.webp?exp=3600"

@@ -393,6 +393,7 @@ ALLOWED_AGENT_TOOLS = {
     "local_asset_probe",
     "skill_plan_run",
     "skill_plan_cancel",
+    "skill_plan_pause",
     "vcat_list_accounts",
     "vcat_get_account_stats",
     "vcat_get_publish_options",
@@ -2352,6 +2353,16 @@ class VcatAgentRunner:
         return {
             **self._cached_host_caps,
             "installed_packs": self.plugin_manager.list_installed(),
+            "supported_lanes": [
+                "instant_read",
+                "throttled",
+                "heavy_publish",
+                "skill_fast",
+                "skill_slow",
+                "skill_exec",
+            ],
+            "supports_deadline_pause": True,
+            "supports_step_checkpoint": True,
         }
 
     def _handle_workshop_tool(self, action_id: str, tool_name: str, cmd: dict[str, Any]) -> dict[str, Any]:
@@ -2399,6 +2410,12 @@ class VcatAgentRunner:
         if tool_name == "skill_plan_cancel":
             cancelled = self.skill_runner.cancel_job(str(raw_args.get("job_id") or "").strip())
             return {"cancelled": cancelled}
+        if tool_name == "skill_plan_pause":
+            paused = self.skill_runner.pause_job(
+                str(raw_args.get("job_id") or "").strip(),
+                reason=str(raw_args.get("reason") or "deadline_preempt"),
+            )
+            return {"paused": paused}
         if tool_name == "skill_plan_run":
             with self._active_skill_jobs_lock:
                 self._active_skill_jobs += 1
@@ -2462,10 +2479,18 @@ class VcatAgentRunner:
                     ensure_packs=ensure_packs,
                     download_pack_fn=self._download_pack_from_server,
                     progress_cb=_wrapped_progress,
+                    resume_from_job_id=str(raw_args.get("resume_from_job_id") or "").strip() or None,
+                    queue_lane=str(cmd.get("lane") or raw_args.get("queue_lane") or "slow"),
+                    ignore_local_checkpoint=bool(raw_args.get("ignore_local_checkpoint", False)),
                 )
-                cloud_upload = raw_args.get("cloud_upload")
-                if isinstance(cloud_upload, dict) and cloud_upload.get("enabled"):
-                    res["cloud_uploads"] = self._upload_workshop_artifacts(action_id, res, cloud_upload)
+                if not res.get("paused_preempted"):
+                    cloud_upload = raw_args.get("cloud_upload")
+                    if isinstance(cloud_upload, dict) and (
+                        cloud_upload.get("enabled")
+                        or cloud_upload.get("upload_base")
+                        or cloud_upload.get("targets")
+                    ):
+                        res["cloud_uploads"] = self._upload_workshop_artifacts(action_id, res, cloud_upload)
                 if res.get("installed_packs"):
                     self.wake_heartbeat()
                 return res
@@ -2486,9 +2511,67 @@ class VcatAgentRunner:
     ) -> dict[str, Any]:
         """Upload locally rendered workshop/timeline outputs to server or presigned COS URLs."""
         targets = cloud_upload.get("targets") if isinstance(cloud_upload.get("targets"), dict) else {}
+        upload_base = str(cloud_upload.get("upload_base") or "").strip().rstrip("/")
+        upload_by_filename = bool(cloud_upload.get("upload_by_filename", False))
+        outputs = run_result.get("outputs") if isinstance(run_result.get("outputs"), list) else []
+
+        if not targets and upload_base.startswith("/internal/agents/"):
+            if upload_by_filename:
+                uploaded: dict[str, Any] = {}
+                upload_started = time.monotonic()
+                for out in outputs:
+                    if not isinstance(out, dict):
+                        continue
+                    fpath = Path(str(out.get("local_path") or ""))
+                    if not fpath.is_file():
+                        continue
+                    fname = str(out.get("filename") or fpath.name).strip()
+                    if not fname or "/" in fname or "\\" in fname or fname in (".", ".."):
+                        continue
+                    ctype = str(out.get("mime_type") or "application/octet-stream")
+                    file_size = fpath.stat().st_size
+                    server_path = f"{upload_base}/{fname}"
+                    self._report_progress(
+                        action_id,
+                        "uploading",
+                        message=f"正在回传成片素材 ({fname}, {file_size / (1024 * 1024):.1f} MB)...",
+                        percent=97,
+                        extend_lease_sec=600,
+                    )
+                    url = server_path if self._server_client is not None else f"{self.server_url}{server_path}"
+                    headers = {
+                        **self._srv_headers(),
+                        "Content-Type": ctype,
+                        "X-Action-Id": action_id,
+                        "X-File-Sha256": _skill_runtime._sha256_file(fpath),
+                    }
+                    if self._server_client is not None:
+                        resp = self._server_client.put(url, content=fpath.read_bytes(), headers=headers, timeout=300.0)
+                    else:
+                        with httpx.Client(timeout=httpx.Timeout(connect=15.0, read=300.0, write=300.0, pool=15.0)) as hc:
+                            with fpath.open("rb") as fh:
+                                resp = hc.put(url, content=fh, headers=headers)
+                    _raise_for_status(resp)
+                    payload = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+                    uploaded[fname] = {
+                        "ok": True,
+                        "mode": "server",
+                        "size_bytes": file_size,
+                        "response": payload,
+                    }
+                if isinstance(run_result.get("metrics"), dict):
+                    run_result["metrics"]["upload_elapsed_sec"] = round(time.monotonic() - upload_started, 2)
+                return uploaded
+            roles = cloud_upload.get("roles") if isinstance(cloud_upload.get("roles"), list) else []
+            if roles:
+                targets = {
+                    str(r): {"server_path": f"{upload_base}/{r}"}
+                    for r in roles
+                    if isinstance(r, str) and r.strip()
+                }
+
         if not targets:
             return {}
-        outputs = run_result.get("outputs") if isinstance(run_result.get("outputs"), list) else []
         by_role: dict[str, dict[str, Any]] = {}
         for out in outputs:
             if not isinstance(out, dict):
@@ -3929,7 +4012,15 @@ class VcatAgentRunner:
         arguments: dict[str, Any],
         media_refs: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        ref_by_token = {f"$ASSET:{ref['asset_id']}": ref for ref in media_refs if isinstance(ref, dict) and ref.get("asset_id")}
+        ref_by_token: dict[str, dict[str, Any]] = {}
+        for ref in media_refs:
+            if not isinstance(ref, dict) or not ref.get("asset_id"):
+                continue
+            ref_by_token[f"$ASSET:{ref['asset_id']}"] = ref
+            for alias_key in ("token", "placeholder"):
+                alias = str(ref.get(alias_key) or "").strip()
+                if alias:
+                    ref_by_token[alias] = ref
         staged_cache: dict[str, str] = {}
 
         def _walk(obj: Any, *, key_name: str = "") -> Any:
@@ -4176,10 +4267,19 @@ class VcatAgentRunner:
             "local_asset_probe",
             "skill_plan_run",
             "skill_plan_cancel",
+            "skill_plan_pause",
         }:
             try:
                 payload = self._handle_workshop_tool(action_id, tool_name, cmd)
-                res = {"ok": True, "status": "SUCCEEDED", "payload": payload, "error_message": None}
+                if isinstance(payload, dict) and payload.get("paused_preempted"):
+                    res = {
+                        "ok": False,
+                        "status": "PAUSED_PREEMPTED",
+                        "payload": payload,
+                        "error_message": None,
+                    }
+                else:
+                    res = {"ok": True, "status": "SUCCEEDED", "payload": payload, "error_message": None}
             except Exception as exc:
                 res = {"ok": False, "status": "FAILED", "payload": None, "error_message": str(exc)}
             if cmd_lane != "instant_read":
@@ -5479,7 +5579,12 @@ def run_agent_forever(
         )
         t.start()
         worker_threads.append(t)
-    for w_name, l_param in (("throttled", "throttled"), ("heavy-publish", "heavy_publish"), ("skill-exec", "skill_exec")):
+    for w_name, l_param in (
+        ("throttled", "throttled"),
+        ("heavy-publish", "heavy_publish"),
+        ("skill-fast", "skill_fast"),
+        ("skill-slow", "skill_slow,skill_exec"),
+    ):
         t = threading.Thread(
             target=_lane_worker,
             args=(w_name, l_param),
@@ -5755,7 +5860,12 @@ class MultiProfileWorkerHost:
                 )
                 t.start()
                 threads.append(t)
-            for w_name, l_param in (("throttled", "throttled"), ("heavy-publish", "heavy_publish"), ("skill-exec", "skill_exec")):
+            for w_name, l_param in (
+        ("throttled", "throttled"),
+        ("heavy-publish", "heavy_publish"),
+        ("skill-fast", "skill_fast"),
+        ("skill-slow", "skill_slow,skill_exec"),
+    ):
                 t = threading.Thread(
                     target=_lane_worker,
                     args=(w_name, l_param),

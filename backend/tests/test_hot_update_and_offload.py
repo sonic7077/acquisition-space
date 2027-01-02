@@ -299,7 +299,7 @@ def test_signed_noarch_packs_build_and_execute_via_plugin_run_signed(tmp_path: P
     data_dir.mkdir(parents=True, exist_ok=True)
     catalog = ws_packs.load_pack_catalog(data_dir)
     assert catalog["packs"]["pack-web-render"]["latest_version"] == "1.3.0"
-    assert catalog["packs"]["pack-pixel-jaycen"]["latest_version"] == "1.1.0"
+    assert catalog["packs"]["pack-pixel-jaycen"]["latest_version"] == "1.1.1"
 
     st_w, info_w = ws_packs._build_web_render(data_dir, catalog, force=True)
     assert st_w == "built"
@@ -354,6 +354,159 @@ def test_signed_noarch_packs_build_and_execute_via_plugin_run_signed(tmp_path: P
         progress_cb=lambda *_a: None,
     )
     assert res["metrics"]["step_count"] == 2
+
+
+def test_pack_pixel_jaycen_isolated_unpack_renders_object_scene(tmp_path: Path):
+    """Extract built pack-pixel-jaycen@1.1.1 into an isolated directory with repo paths stripped
+    and verify Jaycen v5 `object_scene` preflight/render succeeds without missing sibling modules
+    (regression guard for Windows/Mac clean thick-client ModuleNotFoundError: content_objects).
+    """
+    import subprocess
+    import tarfile
+
+    from backend.app.local_workshop import packs as ws_packs
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    catalog = ws_packs.load_pack_catalog(data_dir)
+    st_p, _ = ws_packs._build_pixel_jaycen(data_dir, catalog, force=True)
+    assert st_p == "built"
+
+    pj_art = catalog["packs"]["pack-pixel-jaycen"]["artifacts"]["noarch"]
+    assert pj_art["version"] == "1.1.1"
+    pj_archive = ws_packs.packs_root(data_dir) / pj_art["relative_path"]
+    assert pj_archive.is_file()
+
+    unpack_dir = tmp_path / "clean_agent_plugin"
+    unpack_dir.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(pj_archive, "r:gz") as tf:
+        names = tf.getnames()
+        assert "scripts/content_objects.py" in names
+        assert "scripts/jaycen_bridge.py" in names
+        assert "scripts/pixel_video.py" in names
+        tf.extractall(unpack_dir, filter="data")
+
+    scripts_dir = unpack_dir / "scripts"
+    upstream_dir = scripts_dir / "jaycen_upstream"
+    smoke_code = f"""
+import sys
+# Strip repo source roots (preserving venv site-packages) so imports resolve strictly from unpacked pack-pixel-jaycen
+sys.path = [p for p in sys.path if ("acquisition-space" not in p) or ("site-packages" in p) or ("dist-packages" in p)]
+sys.path.insert(0, {str(upstream_dir)!r})
+sys.path.insert(0, {str(scripts_dir)!r})
+
+import pixel_video
+import jaycen_bridge
+import content_objects
+
+sample_obj = {{
+    "label": "医疗保单",
+    "anchor": "医疗险",
+    "at": 0.0,
+    "motion": "rise",
+    "layers": [
+        ["white", "M 20 15 L 80 15 L 80 85 L 20 85 Z"],
+        ["teal", "M 30 35 L 70 35 L 70 45 L 30 45 Z"],
+    ],
+}}
+sprite = content_objects.render_pixel_object_sprite(sample_obj, 64, 0.5, variant="arcade")
+assert sprite.size == (64, 64), f"unexpected sprite size {{sprite.size}}"
+
+beat = {{
+    "start": 0.0,
+    "end": 4.0,
+    "layout": "object_scene",
+    "visual": "object_scene",
+    "title": "医疗险三要点",
+    "narration": "家庭医疗险看三处",
+    "objects": [sample_obj],
+}}
+for var in ("arcade", "console", "quest"):
+    frame = jaycen_bridge.render_jaycen_frame(
+        var,
+        "object_scene",
+        "night_city",
+        0.5,
+        0.0,
+        4.0,
+        0.2,
+        beat,
+        (246, 198, 72),
+        title="隔离解包冒烟",
+    )
+    assert isinstance(frame, dict) and frame.get("lo") is not None and frame["lo"].size == (480, 270), f"bad bundle for {{var}}: {{frame}}"
+print("ISOLATED_PIXEL_PACK_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", smoke_code],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"Isolated pack smoke failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "ISOLATED_PIXEL_PACK_OK" in proc.stdout
+
+
+def test_stale_installed_pack_110_triggers_auto_upgrade_to_111(tmp_path: Path):
+    """Verify an existing Windows/Mac client with broken pack-pixel-jaycen@1.1.0 automatically
+    receives ensure_packs for 1.1.1 on dispatch (and stops upgrading once 1.1.1 is installed).
+    """
+    from backend.app.local_workshop import packs as ws_packs
+    from backend.app.local_workshop.timeline_bundler import build_timeline_dispatch_payload
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    catalog = ws_packs.load_pack_catalog(data_dir)
+    ws_packs._build_pixel_jaycen(data_dir, catalog, force=True)
+    ws_packs.save_pack_catalog(data_dir, catalog)
+
+    bundle_tar = tmp_path / "pixel_bundle.tar.gz"
+    bundle_tar.write_bytes(b"fake-tar")
+    audio_wav = tmp_path / "narration.wav"
+    audio_wav.write_bytes(b"fake-wav")
+    bundle_info = {
+        "engine": "pixel",
+        "bundle_archive": bundle_tar,
+        "audio_file": audio_wav,
+        "duration_sec": 8.0,
+        "aspect_ratio": "16:9",
+    }
+
+    # Case 1: Client already has stale 1.1.0 -> MUST emit ensure_packs for 1.1.1
+    out_stale = build_timeline_dispatch_payload(
+        data_dir=data_dir,
+        job_id="job_pixel_upgrade",
+        bundle_info=bundle_info,
+        node_info={
+            "platform_key": "windows_x64",
+            "installed_packs": {
+                "pack-media-core": {"version": "1.0.0"},
+                "pack-pixel-jaycen": {"version": "1.1.0", "versions": ["1.1.0"]},
+                "pack-fonts-cjk": {"version": "1.0.0"},
+            },
+        },
+    )
+    ensured_stale = {p["pack_id"]: p["version"] for p in out_stale["ensure_packs"]}
+    assert ensured_stale.get("pack-pixel-jaycen") == "1.1.1"
+    assert out_stale["plan"]["pack_requirements"]["pack-pixel-jaycen"] == "^1.1.1"
+
+    # Case 2: Once client has 1.1.1 -> MUST NOT re-download pack-pixel-jaycen
+    out_fresh = build_timeline_dispatch_payload(
+        data_dir=data_dir,
+        job_id="job_pixel_fresh",
+        bundle_info=bundle_info,
+        node_info={
+            "platform_key": "windows_x64",
+            "installed_packs": {
+                "pack-media-core": {"version": "1.0.0"},
+                "pack-pixel-jaycen": {"version": "1.1.1", "versions": ["1.1.0", "1.1.1"]},
+                "pack-fonts-cjk": {"version": "1.0.0"},
+            },
+        },
+    )
+    ensured_fresh = {p["pack_id"]: p["version"] for p in out_fresh["ensure_packs"]}
+    assert "pack-pixel-jaycen" not in ensured_fresh
 
 
 def test_presenter_package_classic_vs_enhanced_and_zero_cost_compare(tmp_path: Path, monkeypatch):

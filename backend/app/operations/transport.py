@@ -40,6 +40,7 @@ ALLOWED_TOOLS = {
     "local_asset_probe",
     "skill_plan_run",
     "skill_plan_cancel",
+    "skill_plan_pause",
     # Read-only tools
     "vcat_list_accounts",
     "vcat_get_overview",
@@ -100,7 +101,7 @@ ALLOWED_TOOLS = {
     "vcat_create_update_visible_single_task",
 }
 
-VALID_COMMAND_LANES: tuple[str, ...] = ("instant_read", "throttled", "heavy_publish", "skill_exec")
+VALID_COMMAND_LANES: tuple[str, ...] = ("instant_read", "throttled", "heavy_publish", "skill_fast", "skill_slow", "skill_exec")
 
 # Empirical vcat 3.1.0 classification:
 # Class A (instant_read): 3-16ms true concurrent local queries on 127.0.0.1:3199/mcp, zero 3s server throttle.
@@ -110,6 +111,7 @@ INSTANT_READ_TOOLS = frozenset({
     "plugin_inspect",
     "local_asset_probe",
     "skill_plan_cancel",
+    "skill_plan_pause",
     "vcat_list_accounts",
     "vcat_list_publish_tasks",
     "vcat_get_publish_task_stat",
@@ -176,7 +178,8 @@ def classify_command_routing(
     """Return (lane, priority, ttl_sec, requires_rate_limit) for a command."""
     has_media = bool(media_refs)
     if tool_name in SKILL_EXEC_TOOLS:
-        def_lane, def_prio, def_ttl, def_rl = "skill_exec", 60, None, False
+        def_prio = 25 if tool_name.startswith("plugin_") else 60
+        def_lane, def_ttl, def_rl = "skill_exec", None, False
     elif has_media or tool_name in HEAVY_PUBLISH_TOOLS:
         def_lane, def_prio, def_ttl, def_rl = "heavy_publish", 50, None, True
     elif tool_name in INSTANT_READ_TOOLS:
@@ -196,7 +199,7 @@ def classify_command_routing(
         eff_rl = bool(requires_rate_limit)
     else:
         eff_rl = def_rl
-    if eff_lane in ("instant_read", "skill_exec"):
+    if eff_lane in ("instant_read", "skill_exec", "skill_fast", "skill_slow"):
         eff_rl = False
     return eff_lane, eff_prio, eff_ttl, eff_rl
 
@@ -408,7 +411,8 @@ class RelayEventBus:
             raw_waiters = list(self._async_cmd_waiters.get(node_id) or ())
         for loop, event, waiter_lanes in raw_waiters:
             if lane and waiter_lanes is not None and lane not in waiter_lanes:
-                continue
+                if not (waiter_lanes == ("skill_exec",) and lane in ("skill_fast", "skill_slow")):
+                    continue
             try:
                 loop.call_soon_threadsafe(event.set)
             except RuntimeError:

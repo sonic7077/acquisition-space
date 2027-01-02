@@ -1472,6 +1472,7 @@ export default function LocalWorkshopPage({ notify }: Ctx) {
                             <video
                               key={v.asset_url}
                               src={v.asset_url}
+                              poster={String(v.poster_url || activeDemo.cover?.asset_url || "") || undefined}
                               controls
                               preload="metadata"
                               style={{ width: "100%", maxHeight: 320, borderRadius: 8, background: "#000" }}

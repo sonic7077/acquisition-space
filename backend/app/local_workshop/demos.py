@@ -35,6 +35,7 @@ from .demo_storage import (
     DEMO_COMPRESS_DEFAULTS,
     compress_demo_image_bytes,
     compress_demo_video_bytes,
+    extract_demo_video_cover_bytes,
     get_demo_storage,
     get_workshop_cos_client,
 )
@@ -49,6 +50,7 @@ LOG = logging.getLogger("acquisition.local_workshop.demos")
 
 DEMO_RECORD_KIND = "workshop_skill_demos"
 ALLOWED_DEMO_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".mp4", ".webm", ".mov"})
+ALLOWED_COVER_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 
 
 def demos_root(data_dir: Path) -> Path:
@@ -649,11 +651,252 @@ def _generate_preset_demos_for_skill(data_dir: Path, skill: dict[str, Any]) -> l
     return [_build_realistic_cloud_writer_demo(skill)]
 
 
+def _build_cover_dict(
+    stored: dict[str, Any],
+    comp: dict[str, Any],
+    *,
+    source: str,
+) -> dict[str, Any]:
+    return {
+        "modality": "image",
+        "filename": stored["filename"],
+        "object_key": stored["object_key"],
+        "storage_mode": stored["storage_mode"],
+        "asset_url": stored["asset_url"],
+        "mime_type": comp["mime_type"],
+        "width": comp.get("width"),
+        "height": comp.get("height"),
+        "size_bytes": comp["size_bytes"],
+        "source": source,
+    }
+
+
+def _store_demo_cover_bytes(
+    data_dir: Path,
+    skill_id: str,
+    cover_stem: str,
+    image_bytes: bytes,
+    orig_name: str = "cover.png",
+    *,
+    source: str = "manual_cover",
+) -> dict[str, Any]:
+    comp = compress_demo_image_bytes(image_bytes, orig_name)
+    fname = _safe_filename(f"{cover_stem}{comp['ext']}", default_ext=comp["ext"])
+    storage = get_demo_storage(data_dir)
+    stored = storage.put_bytes(skill_id, fname, comp["bytes"], content_type=comp["mime_type"])
+    if storage.storage_mode == "oss":
+        try:
+            dest_dir = demos_root(data_dir) / _safe_segment(skill_id)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            (dest_dir / fname).write_bytes(comp["bytes"])
+        except OSError:
+            pass
+    return _build_cover_dict(stored, comp, source=source)
+
+
+def _cover_from_image_output(img_out: dict[str, Any], *, source: str = "first_image_output") -> dict[str, Any]:
+    return {
+        "modality": "image",
+        "filename": str(img_out.get("filename") or ""),
+        "object_key": str(img_out.get("object_key") or ""),
+        "storage_mode": str(img_out.get("storage_mode") or "local_server"),
+        "asset_url": str(img_out.get("asset_url") or ""),
+        "mime_type": str(img_out.get("mime_type") or "image/webp"),
+        "width": img_out.get("width"),
+        "height": img_out.get("height"),
+        "size_bytes": img_out.get("size_bytes"),
+        "source": source,
+    }
+
+
+def _normalize_cover_object(
+    storage: Any,
+    skill_id: str,
+    cover_obj: dict[str, Any] | None,
+    *,
+    default_source: str = "manual_cover",
+) -> dict[str, Any] | None:
+    if not isinstance(cover_obj, dict):
+        return None
+    raw_url = str(cover_obj.get("asset_url") or "").strip()
+    raw_fname = str(cover_obj.get("filename") or "").strip()
+    raw_key = str(cover_obj.get("object_key") or "").strip()
+    if not raw_url and not raw_fname and not raw_key:
+        return None
+    fname = Path(raw_fname or raw_key or "cover.webp").name
+    obj_key = raw_key or storage.make_object_key(skill_id, fname)
+    storage_mode = str(cover_obj.get("storage_mode") or storage.storage_mode)
+    asset_url = raw_url or storage.get_read_url(skill_id, fname, object_key=obj_key)
+    return {
+        "modality": "image",
+        "filename": fname,
+        "object_key": obj_key,
+        "storage_mode": storage_mode,
+        "asset_url": asset_url,
+        "mime_type": str(cover_obj.get("mime_type") or "image/webp"),
+        "width": cover_obj.get("width"),
+        "height": cover_obj.get("height"),
+        "size_bytes": cover_obj.get("size_bytes"),
+        "source": str(cover_obj.get("source") or default_source),
+    }
+
+
+def _sync_video_poster_from_cover(demo_entry: dict[str, Any]) -> None:
+    cover = demo_entry.get("cover")
+    cover_url = str(cover.get("asset_url") or "").strip() if isinstance(cover, dict) else ""
+    if not cover_url:
+        return
+    for o in demo_entry.get("outputs") or []:
+        if isinstance(o, dict) and o.get("modality") == "video":
+            o["poster_url"] = cover_url
+
+
+def _has_valid_demo_cover(data_dir: Path, skill_id: str, demo_entry: dict[str, Any]) -> bool:
+    cover = demo_entry.get("cover")
+    if not isinstance(cover, dict):
+        return False
+    if not str(cover.get("asset_url") or "").strip():
+        return False
+    if cover.get("storage_mode") == "oss" and cover.get("object_key"):
+        return True
+    fname = str(cover.get("filename") or "").strip()
+    if fname:
+        return (demos_root(data_dir) / _safe_segment(skill_id) / fname).is_file()
+    return True
+
+
+def ensure_demo_entry_cover(
+    data_dir: Path,
+    skill_id: str,
+    demo_entry: dict[str, Any],
+    *,
+    video_bytes_by_filename: dict[str, bytes] | None = None,
+    allow_remote_cos_fetch: bool = False,
+) -> bool:
+    """Guarantee a static image `cover` for any video/image Demo entry (write-time / 1-time backfill)."""
+    if _has_valid_demo_cover(data_dir, skill_id, demo_entry):
+        _sync_video_poster_from_cover(demo_entry)
+        return False
+
+    outputs = [o for o in (demo_entry.get("outputs") or []) if isinstance(o, dict)]
+    vid = next((o for o in outputs if o.get("modality") == "video" and o.get("asset_url")), None)
+    img = next((o for o in outputs if o.get("modality") == "image" and o.get("asset_url")), None)
+
+    if vid is not None:
+        v_fname = str(vid.get("filename") or "").strip()
+        v_bytes: bytes | None = None
+        if video_bytes_by_filename and v_fname and v_fname in video_bytes_by_filename:
+            v_bytes = video_bytes_by_filename[v_fname]
+        if v_bytes is None and v_fname:
+            local_v = demos_root(data_dir) / _safe_segment(skill_id) / v_fname
+            if local_v.is_file():
+                try:
+                    v_bytes = local_v.read_bytes()
+                except OSError:
+                    v_bytes = None
+        if v_bytes is None and allow_remote_cos_fetch and vid.get("storage_mode") == "oss" and vid.get("object_key"):
+            cos = get_workshop_cos_client(data_dir)
+            if cos is not None:
+                try:
+                    import urllib.request
+
+                    req_url = cos.presign_get_url(str(vid["object_key"]), expires_in=300)
+                    with urllib.request.urlopen(req_url, timeout=20) as resp:
+                        v_bytes = resp.read()
+                except Exception as exc:
+                    LOG.debug("Remote COS video fetch for cover backfill failed (%s): %s", skill_id, exc)
+        if v_bytes:
+            comp = extract_demo_video_cover_bytes(v_bytes, v_fname or "demo.mp4")
+            if comp is not None:
+                stem_base = _safe_segment(str(demo_entry.get("demo_id") or Path(v_fname or "demo").stem), "demo")
+                cover_fname = _safe_filename(f"{stem_base}-cover{comp['ext']}", default_ext=comp["ext"])
+                storage = get_demo_storage(data_dir)
+                stored = storage.put_bytes(skill_id, cover_fname, comp["bytes"], content_type=comp["mime_type"])
+                if storage.storage_mode == "oss":
+                    try:
+                        dest_dir = demos_root(data_dir) / _safe_segment(skill_id)
+                        dest_dir.mkdir(parents=True, exist_ok=True)
+                        (dest_dir / cover_fname).write_bytes(comp["bytes"])
+                    except OSError:
+                        pass
+                demo_entry["cover"] = _build_cover_dict(stored, comp, source="auto_video_frame")
+                _sync_video_poster_from_cover(demo_entry)
+                return True
+        if img is not None:
+            demo_entry["cover"] = _cover_from_image_output(img, source="first_image_output")
+            _sync_video_poster_from_cover(demo_entry)
+            return True
+        return False
+
+    if img is not None:
+        demo_entry["cover"] = _cover_from_image_output(img, source="first_image_output")
+        return True
+    return False
+
+
+def ensure_skill_demos_covers(
+    data_dir: Path,
+    db,
+    owner_id: str,
+    skill_id: str,
+    *,
+    allow_remote_cos_fetch: bool = False,
+) -> list[dict[str, Any]]:
+    """Backfill missing static covers for a single skill's Demos once and return hydrated list."""
+    row = db.get(Record, _demo_record_id(skill_id))
+    if not row or row.kind != DEMO_RECORD_KIND:
+        return []
+    raw_demos = copy.deepcopy(list((row.payload or {}).get("demos") or []))
+    changed = False
+    for d in raw_demos:
+        if isinstance(d, dict) and ensure_demo_entry_cover(
+            data_dir, skill_id, d, allow_remote_cos_fetch=allow_remote_cos_fetch
+        ):
+            changed = True
+    if changed:
+        saved = _save_skill_demos_record(db, owner_id, skill_id, raw_demos)
+        return _hydrate_demo_urls(saved, data_dir=data_dir)
+    return _hydrate_demo_urls(raw_demos, data_dir=data_dir)
+
+
+def backfill_missing_demo_covers(
+    data_dir: Path,
+    db,
+    *,
+    allow_remote_cos_fetch: bool = False,
+) -> dict[str, int]:
+    """Backfill persistent static `cover` thumbnails onto all existing DB video/image Demo records."""
+    rows = db.scalars(select(Record).where(Record.kind == DEMO_RECORD_KIND)).all()
+    updated_demos = 0
+    updated_skills = 0
+    for row in rows:
+        payload = copy.deepcopy(row.payload or {})
+        sid = str(payload.get("skill_id") or "")
+        if not sid:
+            continue
+        demos = list(payload.get("demos") or [])
+        changed = False
+        for d in demos:
+            if isinstance(d, dict) and ensure_demo_entry_cover(
+                data_dir, sid, d, allow_remote_cos_fetch=allow_remote_cos_fetch
+            ):
+                updated_demos += 1
+                changed = True
+        if changed:
+            payload["demos"] = demos
+            payload["updated_at"] = now()
+            row.payload = payload
+            flag_modified(row, "payload")
+            row.updated_at = payload["updated_at"]
+            updated_skills += 1
+    if updated_skills > 0:
+        db.commit()
+    return {"updated_skills": updated_skills, "updated_demos": updated_demos}
+
+
 def _hydrate_demo_urls(demos: list[dict[str, Any]], *, data_dir: Path | None = None) -> list[dict[str, Any]]:
-    """Refresh short-lived COS Presigned GET URLs for Demo outputs so browsers load directly from COS."""
+    """Refresh short-lived COS Presigned GET URLs for Demo cover & outputs so browsers load directly from COS."""
     cos = get_workshop_cos_client(data_dir)
-    if cos is None:
-        return demos
     hydrated: list[dict[str, Any]] = []
     for d in demos:
         d_copy = copy.deepcopy(d)
@@ -661,10 +904,24 @@ def _hydrate_demo_urls(demos: list[dict[str, Any]], *, data_dir: Path | None = N
         for o in d_copy.get("outputs") or []:
             o_copy = dict(o)
             obj_key = str(o_copy.get("object_key") or "").strip()
-            if o_copy.get("storage_mode") == "oss" and obj_key:
+            if cos is not None and o_copy.get("storage_mode") == "oss" and obj_key:
                 o_copy["asset_url"] = cos.presign_get_url(obj_key, expires_in=3600)
             outs.append(o_copy)
         d_copy["outputs"] = outs
+
+        cover = d_copy.get("cover")
+        if isinstance(cover, dict):
+            c_copy = dict(cover)
+            c_key = str(c_copy.get("object_key") or "").strip()
+            if cos is not None and c_copy.get("storage_mode") == "oss" and c_key:
+                c_copy["asset_url"] = cos.presign_get_url(c_key, expires_in=3600)
+            d_copy["cover"] = c_copy
+        else:
+            first_img = next((o for o in outs if o.get("modality") == "image" and o.get("asset_url")), None)
+            if first_img is not None:
+                d_copy["cover"] = _cover_from_image_output(first_img, source="first_image_output")
+
+        _sync_video_poster_from_cover(d_copy)
         hydrated.append(d_copy)
     return hydrated
 
@@ -678,46 +935,69 @@ def get_skill_demos(db, skill_id: str, *, data_dir: Path | None = None) -> list[
 
 
 def sync_demos_to_cos(data_dir: Path, db) -> dict[str, Any]:
-    """Upload any existing local-disk Demo media files to Tencent COS and update their records."""
+    """Backfill missing covers and upload local-disk Demo media & covers to Tencent COS."""
     cos = get_workshop_cos_client(data_dir)
     if cos is None:
-        return {"ok": False, "cos_enabled": False, "uploaded": 0, "skipped": 0}
+        return {"ok": False, "cos_enabled": False, "uploaded": 0, "skipped": 0, "covers_backfilled": 0}
+    bf = backfill_missing_demo_covers(data_dir, db, allow_remote_cos_fetch=True)
     rows = db.scalars(select(Record).where(Record.kind == DEMO_RECORD_KIND)).all()
     uploaded = 0
     skipped = 0
+
+    def _upload_item_if_local(sid: str, item: dict[str, Any]) -> bool:
+        nonlocal uploaded, skipped
+        fname = str(item.get("filename") or "").strip()
+        if not fname:
+            return False
+        if item.get("storage_mode") == "oss" and item.get("object_key"):
+            skipped += 1
+            return False
+        local_file = demos_root(data_dir) / _safe_segment(sid) / fname
+        if not local_file.is_file():
+            return False
+        raw = local_file.read_bytes()
+        ct = str(item.get("mime_type") or mimetypes.guess_type(fname)[0] or "application/octet-stream")
+        key = cos.make_object_key(sid, fname)
+        existing_meta = cos.head_object(key)
+        if existing_meta and existing_meta.get("size_bytes") == len(raw):
+            stored_key = key
+            skipped += 1
+        else:
+            res = cos.put_bytes(sid, fname, raw, content_type=ct)
+            stored_key = res["object_key"]
+            uploaded += 1
+        item["object_key"] = stored_key
+        item["storage_mode"] = "oss"
+        item["asset_url"] = cos.presign_get_url(stored_key, expires_in=3600)
+        return True
+
     for row in rows:
         payload = copy.deepcopy(row.payload or {})
         sid = str(payload.get("skill_id") or "")
         demos = list(payload.get("demos") or [])
         changed = False
         for d in demos:
+            uploaded_by_fname: dict[str, dict[str, Any]] = {}
             for o in d.get("outputs") or []:
                 if o.get("modality") == "text":
                     continue
-                fname = str(o.get("filename") or "").strip()
-                if not fname:
-                    continue
-                if o.get("storage_mode") == "oss" and o.get("object_key"):
-                    skipped += 1
-                    continue
-                local_file = demos_root(data_dir) / _safe_segment(sid) / fname
-                if not local_file.is_file():
-                    continue
-                raw = local_file.read_bytes()
-                ct = str(o.get("mime_type") or mimetypes.guess_type(fname)[0] or "application/octet-stream")
-                key = cos.make_object_key(sid, fname)
-                existing_meta = cos.head_object(key)
-                if existing_meta and existing_meta.get("size_bytes") == len(raw):
-                    stored_key = key
-                    skipped += 1
-                else:
-                    res = cos.put_bytes(sid, fname, raw, content_type=ct)
-                    stored_key = res["object_key"]
-                    uploaded += 1
-                o["object_key"] = stored_key
-                o["storage_mode"] = "oss"
-                o["asset_url"] = cos.presign_get_url(stored_key, expires_in=3600)
-                changed = True
+                if _upload_item_if_local(sid, o):
+                    changed = True
+                if o.get("filename") and o.get("storage_mode") == "oss":
+                    uploaded_by_fname[str(o["filename"])] = o
+            cover = d.get("cover")
+            if isinstance(cover, dict) and cover.get("filename"):
+                cfn = str(cover["filename"])
+                if cfn in uploaded_by_fname:
+                    src_o = uploaded_by_fname[cfn]
+                    if cover.get("storage_mode") != "oss" or cover.get("object_key") != src_o.get("object_key"):
+                        cover["object_key"] = src_o["object_key"]
+                        cover["storage_mode"] = "oss"
+                        cover["asset_url"] = src_o["asset_url"]
+                        changed = True
+                elif _upload_item_if_local(sid, cover):
+                    changed = True
+            _sync_video_poster_from_cover(d)
         if changed:
             payload["demos"] = demos
             payload["updated_at"] = now()
@@ -725,7 +1005,13 @@ def sync_demos_to_cos(data_dir: Path, db) -> dict[str, Any]:
             flag_modified(row, "payload")
             row.updated_at = payload["updated_at"]
     db.commit()
-    return {"ok": True, "cos_enabled": True, "uploaded": uploaded, "skipped": skipped}
+    return {
+        "ok": True,
+        "cos_enabled": True,
+        "uploaded": uploaded,
+        "skipped": skipped,
+        "covers_backfilled": bf["updated_demos"],
+    }
 
 
 def get_default_demo(db, skill_id: str) -> dict[str, Any] | None:
@@ -779,10 +1065,14 @@ def ensure_default_demos(
                     files_ok = False
                     break
         if existing and files_ok and not force:
-            result[sid] = existing
+            # One-time persistent cover backfill for legacy DB video/image demos
+            result[sid] = ensure_skill_demos_covers(data_dir, db, owner_id, sid)
             continue
         generated = _generate_preset_demos_for_skill(data_dir, sk)
         if generated:
+            for d in generated:
+                if isinstance(d, dict):
+                    ensure_demo_entry_cover(data_dir, sid, d)
             saved = _save_skill_demos_record(db, owner_id, sid, generated)
             result[sid] = _hydrate_demo_urls(saved, data_dir=data_dir)
         else:
@@ -826,6 +1116,7 @@ def snapshot_job_as_demo(
     dest_dir.mkdir(parents=True, exist_ok=True)
     demo_id = f"demo-{uid()[:10]}"
     demo_outputs: list[dict[str, Any]] = []
+    video_bytes_map: dict[str, bytes] = {}
     missing_local_files = 0
 
     for idx, out in enumerate(raw_outputs, start=1):
@@ -847,7 +1138,14 @@ def snapshot_job_as_demo(
             else:
                 comp = compress_demo_image_bytes(raw_bytes, lpath.name)
             fname = _safe_filename(f"{demo_id}-{idx:02d}{comp['ext']}", default_ext=comp["ext"])
-            stored = storage.put_bytes(skill_id, fname, comp["bytes"]) if hasattr(storage, "put_bytes") else None
+            stored = storage.put_bytes(skill_id, fname, comp["bytes"], content_type=comp["mime_type"]) if hasattr(storage, "put_bytes") else None
+            if storage.storage_mode == "oss":
+                try:
+                    (dest_dir / fname).write_bytes(comp["bytes"])
+                except OSError:
+                    pass
+            if mod == "video":
+                video_bytes_map[fname] = comp["bytes"]
             asset_url = stored["asset_url"] if stored else storage.get_read_url(skill_id, fname)
             demo_outputs.append({
                 "modality": mod,
@@ -903,6 +1201,7 @@ def snapshot_job_as_demo(
         "created_at": ts,
         "updated_at": ts,
     }
+    ensure_demo_entry_cover(data_dir, skill_id, entry, video_bytes_by_filename=video_bytes_map)
 
     if replace_existing:
         demos = [entry]
@@ -930,6 +1229,7 @@ def upsert_manual_demo(
     input_modality: str = "text",
     output_text: str = "",
     uploaded_files: list[tuple[str, bytes, str]] | None = None,
+    cover_file: tuple[str, bytes, str] | None = None,
     recommended_options: dict[str, Any] | None = None,
     replace_existing: bool = False,
     demo_id: str | None = None,
@@ -946,6 +1246,7 @@ def upsert_manual_demo(
 
     target_demo_id = demo_id or f"demo-{uid()[:10]}"
     outputs: list[dict[str, Any]] = []
+    video_bytes_map: dict[str, bytes] = {}
 
     if str(output_text or "").strip():
         outputs.append({
@@ -969,7 +1270,14 @@ def upsert_manual_demo(
             else compress_demo_image_bytes(content, orig_name)
         )
         fname = _safe_filename(f"{target_demo_id}-{idx:02d}{comp['ext']}", default_ext=comp["ext"])
-        stored = storage.put_bytes(skill_id, fname, comp["bytes"]) if hasattr(storage, "put_bytes") else None
+        stored = storage.put_bytes(skill_id, fname, comp["bytes"], content_type=comp["mime_type"]) if hasattr(storage, "put_bytes") else None
+        if storage.storage_mode == "oss":
+            try:
+                (dest_dir / fname).write_bytes(comp["bytes"])
+            except OSError:
+                pass
+        if mod == "video":
+            video_bytes_map[fname] = comp["bytes"]
         asset_url = stored["asset_url"] if stored else storage.get_read_url(skill_id, fname)
         outputs.append({
             "modality": mod,
@@ -990,6 +1298,22 @@ def upsert_manual_demo(
     if not outputs:
         raise HTTPException(422, "请至少提供输出样片文本，或上传至少一张样图 / 一段样片视频")
 
+    explicit_cover: dict[str, Any] | None = None
+    if cover_file is not None:
+        c_name, c_bytes, _ = cover_file
+        if c_bytes:
+            c_ext = Path(c_name or "cover.png").suffix.lower()
+            if c_ext not in ALLOWED_COVER_EXTS:
+                raise HTTPException(422, f"列表封面小图仅支持 PNG/JPG/WEBP 格式: {c_name}")
+            explicit_cover = _store_demo_cover_bytes(
+                data_dir,
+                skill_id,
+                f"{target_demo_id}-cover",
+                c_bytes,
+                c_name or "cover.png",
+                source="manual_cover",
+            )
+
     ts = now()
     existing = [copy.deepcopy(d) for d in get_skill_demos(db, skill_id)]
 
@@ -1008,6 +1332,12 @@ def upsert_manual_demo(
                     "text": input_text or old.get("input_sample", {}).get("text", ""),
                 }
             old["outputs"] = outputs
+            if explicit_cover is not None:
+                old["cover"] = explicit_cover
+                _sync_video_poster_from_cover(old)
+            else:
+                old.pop("cover", None)
+                ensure_demo_entry_cover(data_dir, skill_id, old, video_bytes_by_filename=video_bytes_map)
             old["needs_client_asset_upload"] = False
             if recommended_options is not None:
                 old["recommended_options"] = dict(recommended_options)
@@ -1031,6 +1361,11 @@ def upsert_manual_demo(
         "created_at": ts,
         "updated_at": ts,
     }
+    if explicit_cover is not None:
+        entry["cover"] = explicit_cover
+        _sync_video_poster_from_cover(entry)
+    else:
+        ensure_demo_entry_cover(data_dir, skill_id, entry, video_bytes_by_filename=video_bytes_map)
 
     if replace_existing:
         demos = [entry]
@@ -1057,6 +1392,7 @@ def commit_presigned_demo(
     input_modality: str = "text",
     output_text: str = "",
     uploaded_objects: list[dict[str, Any]] | None = None,
+    cover_object: dict[str, Any] | None = None,
     recommended_options: dict[str, Any] | None = None,
     replace_existing: bool = False,
     demo_id: str | None = None,
@@ -1068,6 +1404,7 @@ def commit_presigned_demo(
         raise HTTPException(422, "请填写 Demo 标题")
     storage = get_demo_storage(data_dir)
     outputs: list[dict[str, Any]] = []
+    auto_extracted_cover: dict[str, Any] | None = None
     if str(output_text or "").strip():
         outputs.append({
             "modality": "text",
@@ -1078,7 +1415,7 @@ def commit_presigned_demo(
         fname = Path(str(obj.get("filename") or obj.get("object_key") or f"demo-{idx}")).name
         obj_key = str(obj.get("object_key") or storage.make_object_key(skill_id, fname))
         mod = str(obj.get("modality") or ("video" if Path(fname).suffix.lower() in (".mp4", ".webm", ".mov") else "image"))
-        outputs.append({
+        out_item: dict[str, Any] = {
             "modality": mod,
             "title": str(obj.get("title") or Path(fname).stem[:60] or f"样片 {idx}"),
             "filename": fname,
@@ -1092,9 +1429,21 @@ def commit_presigned_demo(
             "size_bytes": obj.get("size_bytes"),
             "original_size_bytes": obj.get("original_size_bytes"),
             "saved_percent": obj.get("saved_percent"),
-        })
+        }
+        if obj.get("poster_url"):
+            out_item["poster_url"] = str(obj["poster_url"])
+        if auto_extracted_cover is None and isinstance(obj.get("cover"), dict):
+            auto_extracted_cover = _normalize_cover_object(
+                storage, skill_id, obj.get("cover"), default_source="auto_video_frame"
+            )
+        outputs.append(out_item)
     if not outputs:
         raise HTTPException(422, "提交 Demo 需要至少包含一个已上传媒体对象或文本效果")
+
+    resolved_cover = (
+        _normalize_cover_object(storage, skill_id, cover_object, default_source="manual_cover")
+        or auto_extracted_cover
+    )
 
     ts = now()
     existing = [copy.deepcopy(d) for d in get_skill_demos(db, skill_id)]
@@ -1106,6 +1455,12 @@ def commit_presigned_demo(
             if summary:
                 old["summary"] = summary.strip()[:240]
             old["outputs"] = outputs
+            if resolved_cover is not None:
+                old["cover"] = resolved_cover
+                _sync_video_poster_from_cover(old)
+            else:
+                old.pop("cover", None)
+                ensure_demo_entry_cover(data_dir, skill_id, old)
             old["needs_client_asset_upload"] = False
             old["updated_at"] = ts
             _save_skill_demos_record(db, owner_id, skill_id, existing)
@@ -1127,6 +1482,11 @@ def commit_presigned_demo(
         "created_at": ts,
         "updated_at": ts,
     }
+    if resolved_cover is not None:
+        entry["cover"] = resolved_cover
+        _sync_video_poster_from_cover(entry)
+    else:
+        ensure_demo_entry_cover(data_dir, skill_id, entry)
     if replace_existing:
         demos = [entry]
     else:
@@ -1153,20 +1513,33 @@ def delete_skill_demo(data_dir: Path, db, owner_id: str, skill_id: str, demo_id:
     if not target:
         raise HTTPException(404, "指定的固定 Demo 不存在")
     remaining = [d for d in demos if d.get("demo_id") != demo_id]
-    # Remove orphaned files on disk
+    # Remove orphaned files on disk (outputs + dedicated cover image)
     still_used = {
         o.get("filename")
         for d in remaining
         for o in (d.get("outputs") or [])
         if o.get("filename")
     }
+    for d in remaining:
+        cov = d.get("cover")
+        if isinstance(cov, dict) and cov.get("filename"):
+            still_used.add(cov["filename"])
     safe_sid = _safe_segment(skill_id)
     storage = get_demo_storage(data_dir)
-    for o in target.get("outputs") or []:
-        fname = o.get("filename")
-        if fname and fname not in still_used:
+    to_remove: list[tuple[str, str | None]] = [
+        (str(o.get("filename")), o.get("object_key"))
+        for o in (target.get("outputs") or [])
+        if o.get("filename")
+    ]
+    t_cov = target.get("cover")
+    if isinstance(t_cov, dict) and t_cov.get("filename"):
+        to_remove.append((str(t_cov.get("filename")), t_cov.get("object_key")))
+    removed_fnames: set[str] = set()
+    for fname, obj_key in to_remove:
+        if fname and fname not in still_used and fname not in removed_fnames:
+            removed_fnames.add(fname)
             try:
-                storage.delete_object(skill_id, fname, object_key=o.get("object_key"))
+                storage.delete_object(skill_id, fname, object_key=obj_key)
             except Exception:
                 pass
             fpath = demos_root(data_dir) / safe_sid / fname

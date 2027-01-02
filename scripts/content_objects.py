@@ -13,19 +13,33 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw
 
-try:
-    from .flat_runtime import (
-        AnchorResolutionError,
-        _fit_track_to_remaining,
-        check_component,
-        check_motion_track,
-        normalize_layer,
-        resolve_spoken_anchors,
-        sanitize_component,
-        sanitize_motion_track,
-    )
-except ImportError:
-    from flat_runtime import (  # type: ignore
+def _load_flat_validators():
+    """Lazy-load flat_runtime storyboard validators so thick clients can import
+    `render_pixel_object_sprite` from standalone `pack-pixel-jaycen` without `flat_runtime`.
+    """
+    try:
+        from .flat_runtime import (
+            AnchorResolutionError,
+            _fit_track_to_remaining,
+            check_component,
+            check_motion_track,
+            normalize_layer,
+            resolve_spoken_anchors,
+            sanitize_component,
+            sanitize_motion_track,
+        )
+    except ImportError:
+        from flat_runtime import (  # type: ignore
+            AnchorResolutionError,
+            _fit_track_to_remaining,
+            check_component,
+            check_motion_track,
+            normalize_layer,
+            resolve_spoken_anchors,
+            sanitize_component,
+            sanitize_motion_track,
+        )
+    return (
         AnchorResolutionError,
         _fit_track_to_remaining,
         check_component,
@@ -79,6 +93,16 @@ def validate_and_sync_beat_objects(
     fallback_pacing: bool = False,
 ) -> list[dict[str, Any]]:
     """Validate bespoke copy-drawn objects and bind each object's `at` offset to its spoken anchor."""
+    (
+        AnchorResolutionError,
+        _fit_track_to_remaining,
+        check_component,
+        check_motion_track,
+        _normalize_layer,
+        resolve_spoken_anchors,
+        sanitize_component,
+        sanitize_motion_track,
+    ) = _load_flat_validators()
     if not isinstance(raw_objects, list) or not min_items <= len(raw_objects) <= max_items:
         raise ValueError(f"object_scene 需要 {min_items} 至 {max_items} 个有原文依据的绘制物件")
 

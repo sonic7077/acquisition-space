@@ -232,7 +232,7 @@ def test_admin_role_queue_batch_final_and_scheduled_publish(tmp_path: Path):
     q3 = c_adm.get("/api/admin/local-workshop/queue").json()
     assert q3["summary"]["queued_count"] == 3
 
-    # 6. Run a cloud_only job (succeeds immediately) and schedule publish + cancel
+    # 6. Legacy workshop-only schedule-publish stub is deprecated (410) in favor of unified /api/schedules
     cj = c_adm.post(
         "/api/admin/local-workshop/jobs",
         json={
@@ -252,31 +252,11 @@ def test_admin_role_queue_batch_final_and_scheduled_publish(tmp_path: Path):
             "title": "圣诞重疾险干货",
         },
     )
-    assert sp.status_code == 200, sp.text
-    sched_id = sp.json()["schedule_id"]
-    assert sp.json()["status"] == "scheduled"
-    assert sp.json()["content_type"] == "article"
-    assert sp.json()["content_type_label"] == "纯文本 / 文章"
+    assert sp.status_code == 410, sp.text
 
-    # 7. Demo preview jobs cannot be scheduled for publishing (returns 409)
-    from app.db import Record
-    with app.state.Session.begin() as db:
-        j1_row = db.get(Record, j1_id)
-        payload = dict(j1_row.payload or {})
-        payload["status"] = "succeeded"
-        j1_row.payload = payload
-    sp_demo = c_adm.post(
-        f"/api/admin/local-workshop/jobs/{j1_id}/schedule-publish",
-        json={
-            "platform": "xiaohongshu",
-            "planned_at": "2026-12-25T10:00",
-            "title": "不应允许发布预览小样",
-        },
-    )
-    assert sp_demo.status_code == 409, sp_demo.text
-
-    listed = c_adm.get("/api/admin/local-workshop/scheduled-publishes").json()["items"]
-    assert any(x["schedule_id"] == sched_id for x in listed)
-
-    cancelled = c_adm.post(f"/api/admin/local-workshop/scheduled-publishes/{sched_id}/cancel").json()
-    assert cancelled["status"] == "cancelled"
+    # 7. Dual-queue lane summary is exposed on /api/admin/local-workshop/queue
+    q_dual = c_adm.get("/api/admin/local-workshop/queue").json()
+    assert "lanes" in q_dual
+    assert "fast" in q_dual["lanes"] and "slow" in q_dual["lanes"]
+    assert q_dual["summary"]["fast_active_count"] >= 0
+    assert q_dual["summary"]["slow_active_count"] >= 0
