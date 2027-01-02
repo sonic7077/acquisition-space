@@ -608,6 +608,139 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+class PausePreemptedError(RuntimeError):
+    """Raised when a running slow job cleanly yields at a chunk boundary for a higher-priority job."""
+
+    def __init__(self, reason: str = "deadline_preempt", checkpoint: dict[str, Any] | None = None) -> None:
+        super().__init__(f"任务已安全暂停礼让: {reason}")
+        self.reason = reason
+        self.checkpoint = dict(checkpoint or {})
+
+
+HEAVY_VIDEO_OPS = frozenset({
+    "render.timeline_video",
+    "render.pixel_video",
+    "media.assemble_video",
+    "media.video_polish",
+    "media.presenter_package",
+})
+
+
+class _LocalRenderGate:
+    """Process-wide (and cross-profile via optional file lock) hardware concurrency controller.
+
+    - Lightweight image/probe jobs run concurrently up to 2 without interrupting slow video jobs.
+    - Heavy video jobs:
+      * High-spec host (RAM >= 24GB and CPU >= 10 cores): up to 2 concurrent (slow capped to 1 chunk).
+      * Standard host: max 1 heavy video at a time; when a fast heavy video arrives, it signals
+        active slow video job(s) to cooperatively yield at chunk boundary, runs fast video at full
+        speed, then releases the gate so slow video resumes automatically.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._light_active = 0
+        self._heavy_active = 0
+        self._fast_heavy_waiting = 0
+        self._slow_yield_events: dict[str, threading.Event] = {}
+
+    @staticmethod
+    def is_high_spec_host() -> bool:
+        cores = os.cpu_count() or 4
+        ram = _detect_total_ram_gb()
+        return cores >= 10 and (ram is not None and ram >= 24.0)
+
+    def max_heavy_slots(self) -> int:
+        return 2 if self.is_high_spec_host() else 1
+
+    def acquire_light(self, cancel_ev: threading.Event | None = None) -> None:
+        with self._cond:
+            while self._light_active >= 2:
+                if cancel_ev and cancel_ev.is_set():
+                    raise RuntimeError("任务已被取消")
+                self._cond.wait(timeout=0.3)
+            self._light_active += 1
+
+    def release_light(self) -> None:
+        with self._cond:
+            self._light_active = max(0, self._light_active - 1)
+            self._cond.notify_all()
+
+    def acquire_heavy(
+        self,
+        job_id: str,
+        *,
+        is_fast: bool,
+        yield_ev: threading.Event | None = None,
+        cancel_ev: threading.Event | None = None,
+    ) -> int:
+        """Acquire a heavy video render slot. Returns recommended max_chunks cap for this run."""
+        with self._cond:
+            max_slots = self.max_heavy_slots()
+            if is_fast:
+                self._fast_heavy_waiting += 1
+                if max_slots <= 1:
+                    for ev in self._slow_yield_events.values():
+                        ev.set()
+            try:
+                while self._heavy_active >= max_slots or (not is_fast and self._fast_heavy_waiting > 0):
+                    if cancel_ev and cancel_ev.is_set():
+                        raise RuntimeError("任务已被取消")
+                    self._cond.wait(timeout=0.25)
+                self._heavy_active += 1
+                if not is_fast and yield_ev is not None:
+                    self._slow_yield_events[job_id] = yield_ev
+                if not is_fast and max_slots > 1 and self._heavy_active > 1:
+                    return 1
+                return 0
+            finally:
+                if is_fast:
+                    self._fast_heavy_waiting = max(0, self._fast_heavy_waiting - 1)
+                    if self._fast_heavy_waiting == 0:
+                        for ev in self._slow_yield_events.values():
+                            ev.clear()
+                    self._cond.notify_all()
+
+    def release_heavy(self, job_id: str) -> None:
+        with self._cond:
+            self._heavy_active = max(0, self._heavy_active - 1)
+            self._slow_yield_events.pop(job_id, None)
+            self._cond.notify_all()
+
+    def wait_through_yield(
+        self,
+        job_id: str,
+        yield_ev: threading.Event,
+        *,
+        cancel_ev: threading.Event | None = None,
+        pause_ev: threading.Event | None = None,
+        on_yield: Callable[[], None] | None = None,
+    ) -> None:
+        """Temporarily release the heavy slot while a fast video Demo runs, then re-acquire."""
+        if not yield_ev.is_set():
+            return
+        if on_yield:
+            try:
+                on_yield()
+            except Exception:
+                pass
+        with self._cond:
+            self._heavy_active = max(0, self._heavy_active - 1)
+            self._cond.notify_all()
+            while self._fast_heavy_waiting > 0 or self._heavy_active >= self.max_heavy_slots():
+                if cancel_ev and cancel_ev.is_set():
+                    raise RuntimeError("任务已被取消")
+                if pause_ev and pause_ev.is_set():
+                    raise PausePreemptedError("deadline_preempt")
+                self._cond.wait(timeout=0.25)
+            yield_ev.clear()
+            self._heavy_active += 1
+
+
+_GLOBAL_RENDER_GATE = _LocalRenderGate()
+
+
 class PluginManager:
     """Version-isolated plugin pack manager under `<state_dir>/plugins/`."""
 
@@ -619,9 +752,19 @@ class PluginManager:
         self.downloads_dir = self.plugins_dir / ".downloads"
         self.ledger_path = self.plugins_dir / "installed.json"
         self._lock = threading.RLock()
+        self._pack_locks: dict[str, threading.Lock] = {}
+        self._pack_locks_guard = threading.Lock()
         self._ref_counts: dict[str, int] = {}
         for d in (self.plugins_dir, self.models_dir, self.libs_cache_dir, self.downloads_dir):
             d.mkdir(parents=True, exist_ok=True)
+
+    def _get_pack_lock(self, pack_id: str) -> threading.Lock:
+        with self._pack_locks_guard:
+            lk = self._pack_locks.get(pack_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._pack_locks[pack_id] = lk
+            return lk
 
     def _load_ledger(self) -> dict[str, Any]:
         if not self.ledger_path.is_file():
@@ -843,6 +986,43 @@ class PluginManager:
         progress_cb: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         """Download a plugin pack from the server with HTTP Range resume, verify SHA-256, and extract isolated."""
+        safe_pid = re.sub(r"[^A-Za-z0-9_.-]", "_", str(pack_id or "pack"))[:64]
+        locks_dir = self.downloads_dir / ".locks"
+        locks_dir.mkdir(parents=True, exist_ok=True)
+        lock_file = locks_dir / f"install-{safe_pid}.lock"
+        pack_thread_lock = self._get_pack_lock(pack_id)
+        try:
+            import fcntl as _fcntl
+        except ImportError:
+            _fcntl = None
+
+        with pack_thread_lock:
+            with lock_file.open("a+") as lfh:
+                if _fcntl is not None:
+                    _fcntl.flock(lfh.fileno(), _fcntl.LOCK_EX)
+                try:
+                    return self._install_pack_locked(
+                        pack_id=pack_id,
+                        version=version,
+                        download_path=download_path,
+                        expected_sha256=expected_sha256,
+                        download_fn=download_fn,
+                        progress_cb=progress_cb,
+                    )
+                finally:
+                    if _fcntl is not None:
+                        _fcntl.flock(lfh.fileno(), _fcntl.LOCK_UN)
+
+    def _install_pack_locked(
+        self,
+        *,
+        pack_id: str,
+        version: str,
+        download_path: str,
+        expected_sha256: str,
+        download_fn: Callable[[str, dict[str, str]], Any],
+        progress_cb: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
         existing = self.resolve_pack_dir(pack_id)
         if existing and existing[0] == version and existing[2].get("sha256") == expected_sha256:
             return {
@@ -976,7 +1156,7 @@ class PluginManager:
             self._save_ledger(ledger)
         return {"pack_id": pack_id, "removed": removed}
 
-    def prune_cache(self, *, max_scratch_age_days: int = 7) -> dict[str, Any]:
+    def prune_cache(self, *, max_scratch_age_days: float = 2.0) -> dict[str, Any]:
         scratch_root = self.state_dir / "workspace" / "scratch"
         cutoff = time.time() - max(0, int(max_scratch_age_days)) * 86400
         removed_dirs = 0
@@ -2518,6 +2698,8 @@ class SkillRunner:
         self.assets = assets
         self._cancel_lock = threading.Lock()
         self._cancel_events: dict[str, threading.Event] = {}
+        self._pause_events: dict[str, threading.Event] = {}
+        self._pause_reasons: dict[str, str] = {}
 
     def cancel_job(self, job_id: str) -> bool:
         with self._cancel_lock:
@@ -2526,6 +2708,62 @@ class SkillRunner:
                 ev.set()
                 return True
         return False
+
+    def pause_job(self, job_id: str, *, reason: str = "deadline_preempt") -> bool:
+        """Signal an in-flight slow job to cleanly pause at its next chunk boundary and save checkpoint."""
+        with self._cancel_lock:
+            ev = self._pause_events.get(job_id)
+            if ev is not None:
+                self._pause_reasons[job_id] = str(reason or "deadline_preempt")
+                ev.set()
+                return True
+        return False
+
+    def _load_checkpoint(self, scratch_dir: Path) -> dict[str, Any]:
+        cp_path = scratch_dir / "checkpoint.json"
+        if not cp_path.is_file():
+            return {}
+        try:
+            data = json.loads(cp_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_checkpoint(self, scratch_dir: Path, data: dict[str, Any]) -> None:
+        cp_path = scratch_dir / "checkpoint.json"
+        tmp_path = scratch_dir / "checkpoint.json.tmp"
+        payload = {**data, "updated_at": _now_iso()}
+        try:
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_path.replace(cp_path)
+        except OSError:
+            pass
+
+    def quality_check_outputs(
+        self,
+        outputs: list[dict[str, Any]],
+        *,
+        expected_duration_sec: float | None = None,
+        expect_audio: bool = True,
+    ) -> dict[str, Any]:
+        """Automated quality gate on locally rendered outputs (non-empty, duration tolerance, audio stream)."""
+        issues: list[str] = []
+        if not outputs:
+            return {"ok": False, "issues": ["产物列表为空"]}
+        for item in outputs:
+            lp = Path(str(item.get("local_path") or ""))
+            if not lp.is_file() or lp.stat().st_size <= 0:
+                issues.append(f"文件缺失或为空: {lp.name or item.get('filename')}")
+                continue
+            if item.get("modality") == "video":
+                probe = self._op_media_probe({"input_file": str(lp)})
+                dur = probe.get("duration_sec")
+                if dur is not None and expected_duration_sec and expected_duration_sec > 1.0:
+                    if abs(float(dur) - float(expected_duration_sec)) > max(2.5, float(expected_duration_sec) * 0.15):
+                        issues.append(f"视频时长偏差过大（实测 {dur}s vs 预期 {expected_duration_sec:.1f}s）")
+                if expect_audio and probe.get("has_audio") is False:
+                    issues.append("成片缺少有效音轨")
+        return {"ok": len(issues) == 0, "issues": issues}
 
     def _check_cancelled(self, cancel_ev: threading.Event) -> None:
         if cancel_ev.is_set():
@@ -2547,11 +2785,18 @@ class SkillRunner:
         ensure_packs: list[dict[str, Any]],
         download_pack_fn: Callable[[str, dict[str, str]], Any],
         progress_cb: Callable[[str, int, str], None],
+        resume_from_job_id: str | None = None,
+        queue_lane: str = "slow",
+        ignore_local_checkpoint: bool = False,
     ) -> dict[str, Any]:
         started = time.monotonic()
         cancel_ev = threading.Event()
+        pause_ev = threading.Event()
+        yield_ev = threading.Event()
         with self._cancel_lock:
             self._cancel_events[job_id] = cancel_ev
+            self._pause_events[job_id] = pause_ev
+            self._pause_reasons.pop(job_id, None)
 
         acquired_refs: list[tuple[str, str]] = []
         installed_delta: list[dict[str, Any]] = []
@@ -2559,8 +2804,28 @@ class SkillRunner:
         safe_id = re.sub(r"[^A-Za-z0-9_-]", "", job_id)[:32] or secrets.token_hex(6)
         scratch_dir = self.assets.scratch_dir / safe_id
         output_dir = self.assets.outputs_dir / safe_id
+        if resume_from_job_id and not ignore_local_checkpoint:
+            safe_resume = re.sub(r"[^A-Za-z0-9_-]", "", str(resume_from_job_id))[:32]
+            prev_scratch = self.assets.scratch_dir / safe_resume
+            if safe_resume and safe_resume != safe_id and prev_scratch.is_dir():
+                scratch_dir = prev_scratch
         scratch_dir.mkdir(parents=True, exist_ok=True)
         output_dir.mkdir(parents=True, exist_ok=True)
+
+        checkpoint = {} if ignore_local_checkpoint else self._load_checkpoint(scratch_dir)
+        reused_steps: list[str] = []
+        reused_chunks_total = 0
+        steps_list = plan.get("steps") or []
+        has_heavy_video = any(
+            isinstance(s, dict) and str(s.get("op") or "").strip() in HEAVY_VIDEO_OPS
+            for s in steps_list
+        )
+        is_fast_lane = str(queue_lane or "").strip().lower() in ("fast", "skill_fast")
+        gate_mode = "heavy" if has_heavy_video else "light"
+        gate_acquired = False
+        heavy_chunk_cap = 0
+        completed_cleanly = False
+        paused_cleanly = False
 
         try:
             # Disk space guard (< 0.5 GB refuse heavy media run)
@@ -2570,6 +2835,17 @@ class SkillRunner:
                     raise RuntimeError(f"本机可用磁盘空间不足（仅剩 {free_gb:.2f} GB），请先清理缓存")
             except OSError:
                 pass
+
+            if gate_mode == "heavy":
+                heavy_chunk_cap = _GLOBAL_RENDER_GATE.acquire_heavy(
+                    job_id,
+                    is_fast=is_fast_lane,
+                    yield_ev=None if is_fast_lane else yield_ev,
+                    cancel_ev=cancel_ev,
+                )
+            else:
+                _GLOBAL_RENDER_GATE.acquire_light(cancel_ev=cancel_ev)
+            gate_acquired = True
 
             # Stage 1: Lazy-load any missing required/optional packs
             if ensure_packs:
@@ -2620,9 +2896,17 @@ class SkillRunner:
 
             step_outputs: dict[str, dict[str, Any]] = {}
             registered_outputs: list[dict[str, Any]] = []
+            saved_steps_cp = dict(checkpoint.get("completed_steps") or {}) if isinstance(checkpoint.get("completed_steps"), dict) else {}
 
             for s_idx, step in enumerate(steps):
                 self._check_cancelled(cancel_ev)
+                if pause_ev.is_set():
+                    p_reason = self._pause_reasons.get(job_id, "deadline_preempt")
+                    checkpoint["completed_steps"] = saved_steps_cp
+                    checkpoint["paused_reason"] = p_reason
+                    self._save_checkpoint(scratch_dir, checkpoint)
+                    raise PausePreemptedError(p_reason, checkpoint)
+
                 sid = str(step.get("step_id") or f"step_{s_idx + 1}")
                 op = str(step.get("op") or "").strip()
                 if op not in ALLOWED_ATOMIC_OPS:
@@ -2631,6 +2915,26 @@ class SkillRunner:
                     k: self._resolve_step_ref(v, step_outputs)
                     for k, v in (step.get("params") or {}).items()
                 }
+
+                # Reuse previously completed step from local checkpoint when output files remain intact
+                prev_step = saved_steps_cp.get(sid)
+                if isinstance(prev_step, dict) and prev_step.get("op") == op and isinstance(prev_step.get("output"), dict):
+                    prev_out = prev_step["output"]
+                    prev_regs = prev_out.get("registered_outputs") or []
+                    files_ok = True
+                    for reg in prev_regs:
+                        lp = str(reg.get("local_path") or "")
+                        if lp and not Path(lp).is_file():
+                            files_ok = False
+                            break
+                    if prev_out.get("video_path") and not Path(str(prev_out["video_path"])).is_file():
+                        files_ok = False
+                    if files_ok:
+                        step_outputs[sid] = prev_out
+                        registered_outputs.extend(prev_regs)
+                        reused_steps.append(sid)
+                        continue
+
                 pct = 40 + int(s_idx * 55 / max(1, len(steps)))
                 progress_cb("rendering", pct, f"本机执行步骤 ({s_idx + 1}/{len(steps)}): {op}")
 
@@ -2650,8 +2954,18 @@ class SkillRunner:
                     step_outputs[sid] = out
                 elif op == "render.timeline_video":
                     out = self._op_render_timeline_video(
-                        job_id, params, scratch_dir, output_dir, cancel_ev, progress_cb=progress_cb
+                        job_id,
+                        params,
+                        scratch_dir,
+                        output_dir,
+                        cancel_ev,
+                        progress_cb=progress_cb,
+                        pause_ev=pause_ev,
+                        yield_ev=None if is_fast_lane else yield_ev,
+                        chunk_cap=heavy_chunk_cap,
+                        ignore_checkpoint=ignore_local_checkpoint,
                     )
+                    reused_chunks_total += int(out.get("reused_chunks") or 0)
                     step_outputs[sid] = out
                     registered_outputs.extend(out.get("registered_outputs") or [])
                 elif op == "render.pixel_video":
@@ -2707,6 +3021,10 @@ class SkillRunner:
                             if out.get("height"):
                                 reg["height"] = out["height"]
 
+                saved_steps_cp[sid] = {"op": op, "output": step_outputs.get(sid)}
+                checkpoint["completed_steps"] = saved_steps_cp
+                self._save_checkpoint(scratch_dir, checkpoint)
+
             elapsed = round(time.monotonic() - started, 2)
             timeline_metrics: dict[str, Any] = {}
             for sout in step_outputs.values():
@@ -2718,6 +3036,7 @@ class SkillRunner:
                         "frame_count": sout.get("frame_count"),
                         "fps": sout.get("fps"),
                         "chunks": sout.get("chunks"),
+                        "reused_chunks": int(sout.get("reused_chunks") or 0),
                         "gpu_accelerated": sout.get("gpu_accelerated"),
                         "browser_kind": sout.get("browser_kind"),
                         "render_elapsed_sec": sout.get("render_elapsed_sec"),
@@ -2728,6 +3047,7 @@ class SkillRunner:
                         "preprocess_elapsed_sec": sout.get("preprocess_elapsed_sec"),
                     }
                     break
+            completed_cleanly = True
             progress_cb("completed", 100, f"本机执行完成（耗时 {elapsed}s）")
             return {
                 "job_id": job_id,
@@ -2736,18 +3056,55 @@ class SkillRunner:
                 "metrics": {
                     "elapsed_sec": elapsed,
                     "step_count": len(steps),
+                    "reused_steps": reused_steps,
+                    "reused_chunks": reused_chunks_total,
                     "platform_key": current_platform_key(),
                     **timeline_metrics,
                 },
                 "summary": f"本机执行完成，共生成 {len(registered_outputs)} 个本地成品（耗时 {elapsed}s）",
             }
+        except PausePreemptedError as pexc:
+            paused_cleanly = True
+            elapsed = round(time.monotonic() - started, 2)
+            progress_cb("paused_preempted", int(pexc.checkpoint.get("percent") or 50), "已礼让紧急发布任务，断点已保存，稍后自动续跑")
+            return {
+                "job_id": job_id,
+                "status": "PAUSED_PREEMPTED",
+                "paused_preempted": True,
+                "pause_reason": pexc.reason,
+                "checkpoint": pexc.checkpoint,
+                "scratch_job_id": scratch_dir.name,
+                "outputs": [],
+                "installed_packs": installed_delta,
+                "metrics": {
+                    "elapsed_sec": elapsed,
+                    "reused_steps": reused_steps,
+                    "reused_chunks": reused_chunks_total,
+                },
+                "summary": "已安全礼让紧急发布任务，已完成分片已保存，稍后自动断点续跑",
+            }
+        except Exception as exc:
+            if not cancel_ev.is_set():
+                checkpoint["failed_at"] = _now_iso()
+                checkpoint["last_error"] = str(exc)[:300]
+                self._save_checkpoint(scratch_dir, checkpoint)
+            raise
         finally:
+            if gate_acquired:
+                if gate_mode == "heavy":
+                    _GLOBAL_RENDER_GATE.release_heavy(job_id)
+                else:
+                    _GLOBAL_RENDER_GATE.release_light()
             for pid, pver in acquired_refs:
                 self.plugin_mgr.release_ref(pid, pver)
             with self._cancel_lock:
                 self._cancel_events.pop(job_id, None)
-            # Clean scratch directory right away to keep disk tidy
-            shutil.rmtree(scratch_dir, ignore_errors=True)
+                self._pause_events.pop(job_id, None)
+                self._pause_reasons.pop(job_id, None)
+            # Clean scratch directory ONLY on clean completion or explicit user cancellation;
+            # retain on failure or deadline preemption (auto-pruned by 48h TTL) for checkpoint resume.
+            if completed_cleanly or (cancel_ev.is_set() and not paused_cleanly):
+                shutil.rmtree(scratch_dir, ignore_errors=True)
 
     def _save_card_image(
         self,
@@ -4616,6 +4973,10 @@ class SkillRunner:
         cancel_ev: threading.Event,
         *,
         progress_cb: Callable[[str, int, str], None] | None = None,
+        pause_ev: threading.Event | None = None,
+        yield_ev: threading.Event | None = None,
+        chunk_cap: int = 0,
+        ignore_checkpoint: bool = False,
     ) -> dict[str, Any]:
         """Render a deterministic 1920x1080@30fps web timeline (flat / markmap / lanshu) via pure-Python Chrome CDP -> FFmpeg pipe."""
         engine = str(params.get("engine") or "flat").strip().lower()
@@ -4860,6 +5221,21 @@ class SkillRunner:
                 n_chunks = max(1, min(4, req_chunks)) if frame_count >= 120 else 1
             else:
                 n_chunks = 2 if (frame_count > 1200 and cpu_cores >= 8 and (ram_gb is None or ram_gb >= 12.0)) else 1
+            if chunk_cap and chunk_cap > 0:
+                n_chunks = min(n_chunks, int(chunk_cap))
+
+            # For resumable / preemptible final renders, split long timelines into bounded segments
+            # so pause/yield happens smoothly at a chunk boundary without discarding finished work.
+            seg_count = n_chunks
+            if not is_demo and frame_count >= 240:
+                seg_count = max(n_chunks, min(24, math.ceil(frame_count / 300)))
+            reused_chunks = 0
+            tl_cp_data = {} if ignore_checkpoint else self._load_checkpoint(scratch_dir)
+            tl_cp = dict(tl_cp_data.get("timeline_chunks") or {}) if isinstance(tl_cp_data.get("timeline_chunks"), dict) else {}
+            cp_sig = f"{engine}:{out_w}x{out_h}@{fps}:{req_from}-{req_to}:{seg_count}"
+            if tl_cp.get("sig") != cp_sig:
+                tl_cp = {"sig": cp_sig, "done": []}
+            done_chunk_set: set[int] = set(int(x) for x in (tl_cp.get("done") or []) if isinstance(x, int))
 
             progress_lock = threading.Lock()
             chunk_done: dict[int, int] = {}
@@ -5021,29 +5397,76 @@ class SkillRunner:
                 if last_exc:
                     raise last_exc
 
-            if n_chunks == 1:
+            if seg_count == 1:
                 _render_chunk(0, req_from, req_to, out_mp4, audio_path)
             else:
-                step_size = math.ceil(frame_count / n_chunks)
+                step_size = math.ceil(frame_count / seg_count)
                 chunk_specs: list[tuple[int, int, int, Path]] = []
-                for ci in range(n_chunks):
+                for ci in range(seg_count):
                     a = req_from + ci * step_size
                     b = min(req_to, a + step_size)
                     if a < b:
                         chunk_specs.append((ci, a, b, scratch_dir / f"chunk_{ci:02d}.mp4"))
-                pool = ThreadPoolExecutor(max_workers=len(chunk_specs))
-                futs = [
-                    pool.submit(_render_chunk, ci, a, b, c_mp4, None)
-                    for ci, a, b, c_mp4 in chunk_specs
-                ]
-                try:
-                    for fut in as_completed(futs):
-                        fut.result()
-                except BaseException:
-                    abort_ev.set()
-                    raise
-                finally:
-                    pool.shutdown(wait=True, cancel_futures=True)
+
+                # Pre-credit already completed chunks from checkpoint
+                pending_specs: list[tuple[int, int, int, Path]] = []
+                for ci, a, b, c_mp4 in chunk_specs:
+                    if ci in done_chunk_set and c_mp4.is_file() and c_mp4.stat().st_size > 0:
+                        reused_chunks += 1
+                        chunk_done[ci] = b - a
+                    else:
+                        pending_specs.append((ci, a, b, c_mp4))
+
+                if reused_chunks > 0 and progress_cb:
+                    _report_frames(chunk_specs[0][0], chunk_done.get(chunk_specs[0][0], 0))
+
+                max_workers = max(1, min(n_chunks, len(pending_specs) or 1))
+                idx_cursor = 0
+                while idx_cursor < len(pending_specs):
+                    self._check_cancelled(cancel_ev)
+                    if pause_ev is not None and pause_ev.is_set():
+                        tl_cp["done"] = sorted(done_chunk_set)
+                        tl_cp_data["timeline_chunks"] = tl_cp
+                        tl_cp_data["percent"] = min(94, 42 + int(sum(chunk_done.values()) * 50 / max(1, frame_count)))
+                        self._save_checkpoint(scratch_dir, tl_cp_data)
+                        raise PausePreemptedError(self._pause_reasons.get(job_id, "deadline_preempt"), tl_cp_data)
+                    if yield_ev is not None and yield_ev.is_set():
+                        _GLOBAL_RENDER_GATE.wait_through_yield(
+                            job_id,
+                            yield_ev,
+                            cancel_ev=cancel_ev,
+                            pause_ev=pause_ev,
+                            on_yield=lambda: progress_cb(
+                                "yielded",
+                                min(94, 42 + int(sum(chunk_done.values()) * 50 / max(1, frame_count))),
+                                "已礼让前台预览任务，稍后自动续跑…",
+                            ) if progress_cb else None,
+                        )
+                    batch = pending_specs[idx_cursor : idx_cursor + max_workers]
+                    idx_cursor += len(batch)
+                    if len(batch) == 1:
+                        ci, a, b, c_mp4 = batch[0]
+                        _render_chunk(ci, a, b, c_mp4, None)
+                        done_chunk_set.add(ci)
+                    else:
+                        pool = ThreadPoolExecutor(max_workers=len(batch))
+                        futs = {
+                            pool.submit(_render_chunk, ci, a, b, c_mp4, None): ci
+                            for ci, a, b, c_mp4 in batch
+                        }
+                        try:
+                            for fut in as_completed(futs):
+                                fut.result()
+                                done_chunk_set.add(futs[fut])
+                        except BaseException:
+                            abort_ev.set()
+                            raise
+                        finally:
+                            pool.shutdown(wait=True, cancel_futures=True)
+                    tl_cp["done"] = sorted(done_chunk_set)
+                    tl_cp_data["timeline_chunks"] = tl_cp
+                    tl_cp_data["percent"] = min(94, 42 + int(sum(chunk_done.values()) * 50 / max(1, frame_count)))
+                    self._save_checkpoint(scratch_dir, tl_cp_data)
 
                 concat_txt = scratch_dir / "concat.txt"
                 concat_txt.write_text(
@@ -5115,7 +5538,8 @@ class SkillRunner:
                 "video_path": str(out_mp4),
                 "frame_count": frame_count,
                 "fps": fps,
-                "chunks": n_chunks,
+                "chunks": seg_count,
+                "reused_chunks": reused_chunks,
                 "gpu_accelerated": effective_gpu,
                 "browser_kind": "portable_headless_shell" if is_portable_shell else "host_browser",
                 "render_elapsed_sec": render_elapsed,

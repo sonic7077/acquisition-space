@@ -160,6 +160,8 @@ def register_agent_routes(app):
             if lanes is not None:
                 if "throttled" in lanes:
                     q_check = q_check.where((AgentCommand.lane.in_(lanes)) | (AgentCommand.lane.is_(None)))
+                elif lanes == ("skill_exec",):
+                    q_check = q_check.where(AgentCommand.lane.in_(("skill_exec", "skill_fast", "skill_slow")))
                 else:
                     q_check = q_check.where(AgentCommand.lane.in_(lanes))
             has_queued = db.scalar(q_check.limit(1))
@@ -180,6 +182,8 @@ def register_agent_routes(app):
             if lanes is not None:
                 if "throttled" in lanes:
                     q_next = q_next.where((AgentCommand.lane.in_(lanes)) | (AgentCommand.lane.is_(None)))
+                elif lanes == ("skill_exec",):
+                    q_next = q_next.where(AgentCommand.lane.in_(("skill_exec", "skill_fast", "skill_slow")))
                 else:
                     q_next = q_next.where(AgentCommand.lane.in_(lanes))
             row = db.scalar(
@@ -191,7 +195,7 @@ def register_agent_routes(app):
             eff_lane = (row.lane or "throttled").strip() or "throttled"
             if eff_lane == "instant_read":
                 lease_sec = 90
-            elif eff_lane == "skill_exec":
+            elif eff_lane in ("skill_exec", "skill_fast", "skill_slow"):
                 lease_sec = 600
             elif eff_lane == "throttled" and not (row.media_refs_json or []):
                 lease_sec = 120
@@ -911,12 +915,14 @@ def register_agent_routes(app):
             row = db.scalar(select(AgentCommand).where(AgentCommand.action_id == action_id, AgentCommand.node_id == node.id))
             if not row:
                 raise HTTPException(404, "指令不存在")
-            if row.status in ("succeeded", "failed", "unknown", "expired"):
+            if row.status in ("succeeded", "failed", "unknown", "expired", "paused"):
                 db.commit()
                 relay_bus.notify_result(action_id)
                 return {"ok": True, "idempotent": True, "status": row.status}
             if data.status == "EXPIRED":
                 normalized = "expired"
+            elif data.status == "PAUSED_PREEMPTED":
+                normalized = "paused"
             else:
                 normalized = "succeeded" if data.ok else ("unknown" if data.status == "UNKNOWN" else "failed")
             row.status = normalized
@@ -949,6 +955,15 @@ def register_agent_routes(app):
                 except Exception:
                     logger.exception("Async command result finalization failed for action %s", action_id)
             _FINALIZE_EXECUTOR.submit(_bg_finalize)
+        elif action_id.startswith("workshop-"):
+            def _bg_finalize_workshop():
+                try:
+                    from ..local_workshop.service import handle_workshop_command_finished
+
+                    handle_workshop_command_finished(app, action_id)
+                except Exception:
+                    logger.exception("Async workshop command finalization failed for action %s", action_id)
+            _FINALIZE_EXECUTOR.submit(_bg_finalize_workshop)
 
         return {"ok": True, "status": normalized}
 

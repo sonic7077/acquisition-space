@@ -1404,6 +1404,7 @@ def prepare_workshop_timeline_inputs(
     audio_source_path: Path | None = None,
     progress_cb: Any = None,
     node_info: dict[str, Any] | None = None,
+    ignore_cache: bool = False,
 ) -> dict[str, Any]:
     """Prepare narration.wav, captions.json, AI storyboard, and lightweight bundle for Local Workshop.
 
@@ -1422,6 +1423,12 @@ def prepare_workshop_timeline_inputs(
         require_video_director,
     )
     from scripts.markmap_runtime import ingest_custom_audio_and_srt
+    from .stage_cache import (
+        compute_stage_fingerprint,
+        file_sha256,
+        get_cached_stage,
+        save_cached_stage,
+    )
 
     def _emit(stage: str, pct: int, label: str) -> None:
         if callable(progress_cb):
@@ -1435,6 +1442,10 @@ def prepare_workshop_timeline_inputs(
     work.mkdir(parents=True, exist_ok=True)
     narration_wav = work / "narration.wav"
     captions_path = work / "captions.json"
+    cache_data_dir = Path(getattr(getattr(app, "state", None), "data_dir", work.parent.parent))
+    reused_stages: list[str] = []
+    stage_fingerprints: dict[str, str] = {}
+    dirty_cache_warnings: list[str] = []
 
     default_variant = {"flat": "vector", "markmap": "mindmap", "lanshu": "editorial", "pixel": "arcade"}.get(scheme, "vector")
     spec: dict[str, Any] = {
@@ -1485,8 +1496,6 @@ def prepare_workshop_timeline_inputs(
         (work / "markmap_outline.md").write_text(custom_outline_md + "\n", encoding="utf-8")
         spec["custom_outline_provided"] = True
 
-    require_video_director(app, spec)
-
     def _tts_stage(_st: str, pct: int, *_rest: Any) -> None:
         _emit("narrating", min(44, max(18, int(pct))), "云端正在合成口播配音与字幕时间轴…")
 
@@ -1499,7 +1508,19 @@ def prepare_workshop_timeline_inputs(
         if cand_srt.is_file():
             srt_src = cand_srt
 
-    # Use the supplied narration or synthesize it before requesting a storyboard.
+    # Pre-resolve TTS fingerprint before calling external TTS
+    tts_fp = compute_stage_fingerprint(
+        "tts_narration",
+        {
+            "body": spec["body"],
+            "voice": spec["voice"],
+            "minimax_voice_id": spec.get("minimax_voice_id") or "",
+            "user_id": user_id or "",
+        },
+    )
+    stage_fingerprints["tts_narration"] = tts_fp
+
+    # Use the supplied narration or cross-task stage cache before synthesizing TTS.
     if audio_source_path is not None and Path(audio_source_path).is_file():
         _emit("narrating", 20, "正在解析自录配音与字幕时间轴…")
         try:
@@ -1528,65 +1549,86 @@ def prepare_workshop_timeline_inputs(
             if not captions_path.is_file():
                 _write_proportional_captions(spec["body"], dur, captions_path)
     elif not narration_wav.is_file() or not captions_path.is_file():
-        _emit("narrating", 18, "云端正在合成口播配音与字幕时间轴…")
-        tts_done = False
-        try:
-            secrets = getattr(app.state, "secrets", None)
-            req_voice = str(spec.get("voice") or "minimax").strip().lower()
-            if req_voice in CHANJING_AUDIO_VOICES:
-                if db is None or secrets is None:
-                    raise RuntimeError("蝉镜音频服务未就绪，请检查系统音频配置")
-                if req_voice == "chanjing" and int(spec.get("chanjing_voice_source") or 0) == 1:
-                    raise RuntimeError("蝉镜主站个人音色（source=1）仅支持数字人口播直出，动画方案请改选公共音色或 OpenAPI 定制音色")
-                cj_scope = str(opts.get("chanjing_credential_scope") or "auto").strip() or "auto"
-                cj_creds = resolve_chanjing_audio_credentials_for_job(db, user_id, cj_scope, secrets)
-                if not cj_creds and cj_scope != "system":
-                    cj_creds = resolve_chanjing_audio_credentials_for_job(db, user_id, "system", secrets)
-                if not cj_creds:
-                    raise RuntimeError("缺少可用的蝉镜音频服务凭证，请在「系统设置 → 蝉镜音频」配置并通过测试")
-                generate_chanjing_narration(work, spec, cj_creds, _tts_stage)
-                tts_done = narration_wav.is_file() and captions_path.is_file()
-            elif secrets is not None:
-                credential_scope = str(opts.get("minimax_credential_scope") or "auto").strip() or "auto"
-                resolved_voice_id = str(spec.get("minimax_voice_id") or "").strip()
-                if not resolved_voice_id and db is not None and user_id:
-                    try:
-                        user_obj = db.get(User, user_id)
-                        if user_obj is not None:
-                            u_voice = default_user_voice(db, user_obj)
-                            if u_voice and u_voice.get("voice_id"):
-                                v_scope = str(u_voice.get("credential_scope") or "system").strip() or "system"
-                                v_cfg = resolve_job_minimax_config(db, user_id, v_scope, secrets)
-                                if minimax_tts.minimax_ready(v_cfg, secrets):
-                                    resolved_voice_id = str(u_voice["voice_id"]).strip()
-                                    credential_scope = v_scope
-                    except Exception:
-                        pass
-
-                mm_cfg = resolve_job_minimax_config(db, user_id, credential_scope, secrets)
-                if not minimax_tts.minimax_ready(mm_cfg, secrets) and credential_scope != "auto":
-                    mm_cfg = resolve_job_minimax_config(db, user_id, "auto", secrets)
-                if minimax_tts.minimax_ready(mm_cfg, secrets):
-                    if not resolved_voice_id:
-                        cfg_vid = str(mm_cfg.get("voice_id") or "").strip()
-                        if cfg_vid:
-                            resolved_voice_id = cfg_vid
-                    if not resolved_voice_id:
-                        raw_voice = str(spec.get("voice") or "").strip().lower()
-                        gender = raw_voice if raw_voice in ("male", "female") else "female"
-                        resolved_voice_id = minimax_tts.default_system_voice(gender)
-                    spec["minimax_voice_id"] = resolved_voice_id
-
-                    generate_minimax_narration(work, spec, mm_cfg, secrets, _tts_stage)
+        cached_tts = get_cached_stage(cache_data_dir, "tts_narration", tts_fp, ignore_cache=ignore_cache)
+        if cached_tts is not None:
+            shutil.copy2(cached_tts["files"]["narration.wav"], narration_wav)
+            shutil.copy2(cached_tts["files"]["captions.json"], captions_path)
+            reused_stages.append("tts_narration")
+            if cached_tts.get("dirty_warning"):
+                dirty_cache_warnings.append("配音阶段缓存关联的渲染已连续失败，如再次失败建议勾选忽略缓存重做")
+            _emit("narrating", 42, "⚡ 已命中跨任务配音缓存（0 TTS 消耗）…")
+        else:
+            require_video_director(app, spec)
+            _emit("narrating", 18, "云端正在合成口播配音与字幕时间轴…")
+            tts_done = False
+            try:
+                secrets = getattr(app.state, "secrets", None)
+                req_voice = str(spec.get("voice") or "minimax").strip().lower()
+                if req_voice in CHANJING_AUDIO_VOICES:
+                    if db is None or secrets is None:
+                        raise RuntimeError("蝉镜音频服务未就绪，请检查系统音频配置")
+                    if req_voice == "chanjing" and int(spec.get("chanjing_voice_source") or 0) == 1:
+                        raise RuntimeError("蝉镜主站个人音色（source=1）仅支持数字人口播直出，动画方案请改选公共音色或 OpenAPI 定制音色")
+                    cj_scope = str(opts.get("chanjing_credential_scope") or "auto").strip() or "auto"
+                    cj_creds = resolve_chanjing_audio_credentials_for_job(db, user_id, cj_scope, secrets)
+                    if not cj_creds and cj_scope != "system":
+                        cj_creds = resolve_chanjing_audio_credentials_for_job(db, user_id, "system", secrets)
+                    if not cj_creds:
+                        raise RuntimeError("缺少可用的蝉镜音频服务凭证，请在「系统设置 → 蝉镜音频」配置并通过测试")
+                    generate_chanjing_narration(work, spec, cj_creds, _tts_stage)
                     tts_done = narration_wav.is_file() and captions_path.is_file()
-        except Exception as exc:
-            LOG.exception("prepare_workshop_timeline_inputs 口播配音失败 (scheme=%s, user_id=%s)", scheme, user_id)
-            detail = str(exc).strip()
-            msg = f"口播配音失败：{detail[:120]}" if detail else "口播配音失败，请检查音频服务或上传录音"
-            raise RuntimeError(msg) from exc
-        if not tts_done:
-            raise RuntimeError("缺少有效配音，请配置音频服务或上传录音")
+                elif secrets is not None:
+                    credential_scope = str(opts.get("minimax_credential_scope") or "auto").strip() or "auto"
+                    resolved_voice_id = str(spec.get("minimax_voice_id") or "").strip()
+                    if not resolved_voice_id and db is not None and user_id:
+                        try:
+                            user_obj = db.get(User, user_id)
+                            if user_obj is not None:
+                                u_voice = default_user_voice(db, user_obj)
+                                if u_voice and u_voice.get("voice_id"):
+                                    v_scope = str(u_voice.get("credential_scope") or "system").strip() or "system"
+                                    v_cfg = resolve_job_minimax_config(db, user_id, v_scope, secrets)
+                                    if minimax_tts.minimax_ready(v_cfg, secrets):
+                                        resolved_voice_id = str(u_voice["voice_id"]).strip()
+                                        credential_scope = v_scope
+                        except Exception:
+                            pass
+
+                    mm_cfg = resolve_job_minimax_config(db, user_id, credential_scope, secrets)
+                    if not minimax_tts.minimax_ready(mm_cfg, secrets) and credential_scope != "auto":
+                        mm_cfg = resolve_job_minimax_config(db, user_id, "auto", secrets)
+                    if minimax_tts.minimax_ready(mm_cfg, secrets):
+                        if not resolved_voice_id:
+                            cfg_vid = str(mm_cfg.get("voice_id") or "").strip()
+                            if cfg_vid:
+                                resolved_voice_id = cfg_vid
+                        if not resolved_voice_id:
+                            raw_voice = str(spec.get("voice") or "").strip().lower()
+                            gender = raw_voice if raw_voice in ("male", "female") else "female"
+                            resolved_voice_id = minimax_tts.default_system_voice(gender)
+                        spec["minimax_voice_id"] = resolved_voice_id
+
+                        generate_minimax_narration(work, spec, mm_cfg, secrets, _tts_stage)
+                        tts_done = narration_wav.is_file() and captions_path.is_file()
+            except Exception as exc:
+                LOG.exception("prepare_workshop_timeline_inputs 口播配音失败 (scheme=%s, user_id=%s)", scheme, user_id)
+                detail = str(exc).strip()
+                msg = f"口播配音失败：{detail[:120]}" if detail else "口播配音失败，请检查音频服务或上传录音"
+                raise RuntimeError(msg) from exc
+            if not tts_done:
+                raise RuntimeError("缺少有效配音，请配置音频服务或上传录音")
+            try:
+                save_cached_stage(
+                    cache_data_dir,
+                    "tts_narration",
+                    tts_fp,
+                    files={"narration.wav": narration_wav, "captions.json": captions_path},
+                    meta={"voice": spec["voice"], "minimax_voice_id": spec.get("minimax_voice_id") or ""},
+                )
+            except Exception:
+                LOG.debug("保存配音阶段缓存跳过", exc_info=True)
     else:
+        reused_stages.append("tts_narration")
         _emit("narrating", 42, "已复用现有配音与字幕时间轴…")
 
     has_reusable_plan = (
@@ -1597,10 +1639,63 @@ def prepare_workshop_timeline_inputs(
     if opts.get("_skip_director") and has_reusable_plan:
         _emit("directing", 68, "已复用现有分镜，正在应用新配色方案…")
     else:
-        _emit("directing", 50, "AI 导演正在编排分镜与动画时间轴…")
-        direct_video_inputs(app, work, spec, lambda _, pct: _emit("directing", max(50, pct), "正在校验分镜…"))
+        # Stage 2: AI storyboard / outline direction with cross-task fingerprint cache
+        sb_file_candidates = {
+            "flat": ("flat_plan.json",),
+            "markmap": ("markmap_outline.md", "markmap_ai_plan.json"),
+            "lanshu": ("storyboard.json", "custom_beats.js"),
+            "pixel": ("script_orchestration.json", "storyboard.json"),
+        }.get(scheme, ("storyboard.json",))
+        captions_sha = file_sha256(captions_path) if captions_path.is_file() else ""
+        sb_fp = compute_stage_fingerprint(
+            "ai_storyboard",
+            {
+                "title": spec["title"],
+                "body": spec["body"],
+                "captions_sha256": captions_sha,
+                "scheme": scheme,
+                "variant": spec["variant"],
+                "aspect_ratio": spec["aspect_ratio"],
+                "prompt": spec["prompt"],
+                "quality": spec["quality"],
+                "markmap_style": spec["markmap_style"],
+                "markmap_badge_enabled": spec.get("markmap_badge_enabled"),
+            },
+        )
+        stage_fingerprints["ai_storyboard"] = sb_fp
+        cached_sb = get_cached_stage(cache_data_dir, "ai_storyboard", sb_fp, ignore_cache=ignore_cache)
+        if cached_sb is not None and cached_sb.get("files"):
+            for fname, src_f in cached_sb["files"].items():
+                shutil.copy2(src_f, work / Path(fname).name)
+            reused_stages.append("ai_storyboard")
+            if cached_sb.get("dirty_warning"):
+                dirty_cache_warnings.append("AI 分镜缓存关联的渲染已连续失败，建议勾选「忽略缓存重做」重新生成分镜")
+            _emit("directing", 68, "⚡ 已命中跨任务 AI 分镜缓存（0 LLM 消耗）…")
+        else:
+            require_video_director(app, spec)
+            _emit("directing", 50, "AI 导演正在编排分镜与动画时间轴…")
+            direct_video_inputs(app, work, spec, lambda _, pct: _emit("directing", max(50, pct), "正在校验分镜…"))
+            produced_sb = {
+                fname: work / fname
+                for fname in sb_file_candidates
+                if (work / fname).is_file() and (work / fname).stat().st_size > 2
+            }
+            if produced_sb:
+                try:
+                    save_cached_stage(
+                        cache_data_dir,
+                        "ai_storyboard",
+                        sb_fp,
+                        files=produced_sb,
+                        meta={"scheme": scheme, "variant": spec["variant"]},
+                    )
+                except Exception:
+                    LOG.debug("保存分镜阶段缓存跳过", exc_info=True)
 
     _emit("bundling", 74, "正在打包渲染舞台资源与混音…")
     bundle = prepare_timeline_bundle(scheme, work, spec, node_info=node_info)
+    bundle["reused_stages"] = reused_stages
+    bundle["stage_fingerprints"] = stage_fingerprints
+    bundle["dirty_cache_warnings"] = dirty_cache_warnings
     _emit("dispatching", 88, "云端准备完成，正在派发渲染…")
     return bundle

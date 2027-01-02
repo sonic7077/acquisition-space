@@ -77,6 +77,7 @@ from .service import (
     refine_workshop_job,
     render_final_from_job,
     resolve_any_workshop_skill,
+    retry_workshop_job,
     run_text_kb_enrich_job,
     schedule_workshop_job_publish,
     serialize_workshop_node,
@@ -183,6 +184,12 @@ class CreateWorkshopJobInput(BaseModel):
     auto_install_packs: bool = True
     render_tier: str = Field(default="final", pattern="^(demo|final)$")
     initial_feedback: str = Field(default="", max_length=2000)
+    ignore_cache: bool = False
+    publish_deadline_at: str | None = None
+
+
+class RetryWorkshopJobInput(BaseModel):
+    ignore_cache: bool = False
 
 
 class RenderFinalJobInput(BaseModel):
@@ -841,6 +848,30 @@ def register_local_workshop(app, get_db, current, audit):
 
     # ---------- Async Local Queue, Batch Multi-Platform Render & One-Click Scheduled Publish ----------
 
+    @app.post("/api/admin/local-workshop/jobs/{job_id}/retry")
+    def workshop_retry_job(
+        job_id: str,
+        data: RetryWorkshopJobInput = RetryWorkshopJobInput(),
+        user: User = Depends(current),
+        db=Depends(get_db),
+    ):
+        _ensure_job_access(db, user, job_id)
+        job = retry_workshop_job(app, db, user, job_id=job_id, ignore_cache=bool(data.ignore_cache))
+        audit(db, user, "workshop.job.retry", f"{job_id}:ignore_cache={data.ignore_cache}")
+        db.commit()
+        return job
+
+    @app.post("/api/admin/local-workshop/nodes/{node_id}/evaluate-deadlines")
+    def workshop_evaluate_node_deadlines(
+        node_id: str,
+        user: User = Depends(current),
+        db=Depends(get_db),
+    ):
+        _ensure_node_access(db, user, node_id)
+        from .deadline_scheduler import evaluate_and_apply_node_deadline_schedule
+
+        return evaluate_and_apply_node_deadline_schedule(app, db, node_id)
+
     @app.get("/api/admin/local-workshop/queue")
     def workshop_local_queue(node_id: str = "", limit: int = 50, user: User = Depends(current), db=Depends(get_db)):
         return get_user_local_queue(db, user, node_id=node_id.strip() or None, limit=limit)
@@ -1032,6 +1063,8 @@ def register_local_workshop(app, get_db, current, audit):
             overlay=cust_overlay,
             render_tier=data.render_tier,
             initial_feedback=data.initial_feedback,
+            ignore_cache=bool(data.ignore_cache),
+            publish_deadline_at=data.publish_deadline_at,
         )
         audit(db, user, "workshop.job.create", f"{job['job_id']}:{data.skill_id}@{data.node_id}:{data.render_tier}")
         db.commit()

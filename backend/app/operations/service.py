@@ -1406,12 +1406,21 @@ class VcatOperationsService:
         "vcat_set_account_remark": "更新账号备注",
         "internal_self_upgrade": "执行端热升级",
         "internal_self_uninstall": "执行端卸载",
+        "skill_plan_run": "本机内容渲染",
+        "skill_plan_cancel": "取消本机渲染",
+        "skill_plan_pause": "暂停礼让本机渲染",
+        "plugin_install": "安装渲染插件包",
+        "plugin_uninstall": "卸载渲染插件包",
+        "plugin_prune_cache": "清理本机渲染缓存",
     }
 
     LANE_LABELS: dict[str, str] = {
         "instant_read": "秒返并发读",
         "throttled": "3秒交互通道",
         "heavy_publish": "重资产发布",
+        "skill_fast": "快队列·预览/图片",
+        "skill_slow": "慢队列·视频正片",
+        "skill_exec": "本机渲染(兼容)",
     }
 
     def list_nodes(self, actor: User) -> dict[str, Any]:

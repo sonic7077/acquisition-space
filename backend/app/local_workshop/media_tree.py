@@ -482,12 +482,34 @@ def _apply_semantic_adjustment(
     db,
     manifest: dict[str, Any],
     feedback_text: str,
+    *,
+    ignore_cache: bool = False,
 ) -> tuple[dict[str, Any], str, bool]:
-    """Adjust content_manifest semantically (calls configured LLM when available, deterministic fallback otherwise)."""
+    """Adjust content_manifest semantically (calls configured LLM when available, deterministic fallback otherwise).
+    Supports cross-task stage fingerprint caching (`semantic_refine`) unless `ignore_cache=True`.
+    """
+    from .stage_cache import compute_stage_fingerprint, get_cached_stage, save_cached_stage
+
     next_manifest = copy.deepcopy(manifest)
     fb = str(feedback_text or "").strip()
     if not fb:
         return next_manifest, "保持内容不变", False
+
+    cache_dir = Path(getattr(getattr(app, "state", None), "data_dir", "")) if app is not None else None
+    sem_fp = compute_stage_fingerprint(
+        "semantic_refine",
+        {"manifest": manifest, "feedback_text": fb},
+    )
+    if cache_dir is not None:
+        cached_sem = get_cached_stage(cache_dir, "semantic_refine", sem_fp, ignore_cache=ignore_cache)
+        if cached_sem and isinstance(cached_sem.get("json_payload"), dict):
+            jp = cached_sem["json_payload"]
+            if isinstance(jp.get("content_manifest"), dict):
+                return (
+                    copy.deepcopy(jp["content_manifest"]),
+                    f"⚡ 命中语义微调缓存：{jp.get('summary') or '已复用'}",
+                    False,
+                )
 
     # Check page count instruction first (works both with and without LLM)
     page_match = re.search(r"([2-6])\s*[页张镜段]", fb)
@@ -559,6 +581,16 @@ def _apply_semantic_adjustment(
                                 for c in rebuilt
                             ]
                             summary = str(parsed.get("summary") or f"已按意见语义改写：{fb[:28]}")
+                            if cache_dir is not None:
+                                try:
+                                    save_cached_stage(
+                                        cache_dir,
+                                        "semantic_refine",
+                                        sem_fp,
+                                        json_payload={"content_manifest": next_manifest, "summary": summary},
+                                    )
+                                except Exception:
+                                    pass
                             return next_manifest, summary, True
     except Exception as exc:
         LOG.info("Media tree LLM refine skipped/fallback: %s", exc)
@@ -1066,9 +1098,17 @@ def _dispatch_plan_to_local_agent(
     draft_id: str,
     tree_node_id: str,
     media_refs: list[dict[str, Any]] | None = None,
+    publish_deadline_at: str | None = None,
+    resume_from_job_id: str | None = None,
+    ignore_local_checkpoint: bool = False,
+    reused_stages: list[str] | None = None,
+    stage_fingerprints: dict[str, str] | None = None,
+    dirty_cache_warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     """Dispatch an Execution Plan onto the user's online vcat_agent and track it in workshop_jobs (visible in global queue!)."""
+    from .deadline_scheduler import evaluate_and_apply_node_deadline_schedule, resolve_queue_routing
     from .packs import STANDARD_PACK_SPECS, ensure_pack_artifact, installed_pack_satisfies
+    from .service import estimate_plan_render_duration
 
     node_info = serialize_workshop_node(node)
     catalog = load_pack_catalog(app.state.data_dir)
@@ -1105,6 +1145,22 @@ def _dispatch_plan_to_local_agent(
     action_id = f"workshop-{job_id}"
     ts = now()
     eff_media_refs = list(media_refs or [])
+    primary_mod = "video" if modality == "video" else "image"
+    eff_tier = str(render_spec.get("render_tier") or "demo")
+    est_info = estimate_plan_render_duration(
+        db,
+        node=node,
+        plan=plan,
+        render_spec=render_spec,
+        primary_modality=primary_mod,
+    )
+    routing = resolve_queue_routing(
+        node,
+        render_tier=eff_tier,
+        primary_modality=primary_mod,
+        estimated_render_sec=est_info["estimated_render_sec"],
+        publish_deadline_at=publish_deadline_at,
+    )
     cmd = enqueue_agent_workshop_command(
         app,
         db,
@@ -1115,8 +1171,14 @@ def _dispatch_plan_to_local_agent(
             "job_id": job_id,
             "plan": plan,
             "ensure_packs": needed_packs,
+            "queue_lane": routing["queue_lane"],
+            "estimated_render_sec": est_info["estimated_render_sec"],
+            "resume_from_job_id": resume_from_job_id or None,
+            "ignore_local_checkpoint": bool(ignore_local_checkpoint),
         },
         media_refs=eff_media_refs,
+        lane=routing["effective_lane"],
+        priority=routing["priority"],
     )
     job_payload = {
         "job_id": job_id,
@@ -1135,11 +1197,22 @@ def _dispatch_plan_to_local_agent(
         "title": title,
         "draft_id": draft_id,
         "tree_node_id": tree_node_id,
-        "render_tier": render_spec.get("render_tier") or "demo",
+        "render_tier": eff_tier,
         "render_spec": render_spec,
         "master_plan": plan,
         "master_media_refs": eff_media_refs,
-        "primary_modality": "video" if modality == "video" else "image",
+        "primary_modality": primary_mod,
+        "queue_lane": routing["queue_lane"],
+        "effective_lane": routing["effective_lane"],
+        "queue_priority": routing["priority"],
+        "routing_reason": routing["routing_reason"],
+        "estimated_render_sec": est_info["estimated_render_sec"],
+        "estimation_meta": est_info,
+        "publish_deadline_at": publish_deadline_at or None,
+        "reused_stages": list(reused_stages or []),
+        "stage_fingerprints": dict(stage_fingerprints or {}),
+        "dirty_cache_warnings": list(dirty_cache_warnings or []),
+        "preempted_count": 0,
         "zero_ai_retarget": True,
         "outputs": [],
         "created_by": user.id,
@@ -1148,6 +1221,11 @@ def _dispatch_plan_to_local_agent(
         "error_message": None,
     }
     db.add(Record(id=job_id, kind=JOB_KIND, owner_id=user.id, payload=job_payload, created_at=ts, updated_at=ts))
+    try:
+        db.flush()
+        evaluate_and_apply_node_deadline_schedule(app, db, node.id)
+    except Exception:
+        pass
     return job_payload
 
 
@@ -1481,17 +1559,31 @@ def _sync_tree_node_state(db, row: Record) -> dict[str, Any]:
     exports = list(p.get("final_exports") or [])
     for exp in exports:
         ejid = str(exp.get("job_id") or "")
-        if ejid and exp.get("status") in ("queued", "running"):
+        if ejid and exp.get("status") in ("queued", "running", "paused_preempted"):
             jrow = db.get(Record, ejid)
             if jrow and jrow.kind == JOB_KIND:
                 synced = sync_workshop_job(db, jrow)
                 st = str(synced.get("status") or "queued")
                 pct = int(synced.get("percent") or 0)
-                if st != exp.get("status") or pct != exp.get("percent"):
+                if (
+                    st != exp.get("status")
+                    or pct != exp.get("percent")
+                    or synced.get("detail") != exp.get("detail")
+                    or synced.get("queue_lane") != exp.get("queue_lane")
+                ):
                     exp["status"] = st
+                    exp["stage"] = str(synced.get("stage") or st)
+                    exp["detail"] = str(synced.get("detail") or "")
                     exp["percent"] = 100 if st == "succeeded" else pct
                     exp["error_message"] = synced.get("error_message")
                     exp["finished_at"] = synced.get("finished_at")
+                    exp["queue_lane"] = str(synced.get("queue_lane") or exp.get("queue_lane") or "slow")
+                    exp["estimated_render_sec"] = synced.get("estimated_render_sec") or exp.get("estimated_render_sec")
+                    exp["publish_deadline_at"] = synced.get("publish_deadline_at")
+                    exp["projected_finish_at"] = synced.get("projected_finish_at")
+                    exp["deadline_at_risk"] = bool(synced.get("deadline_at_risk", False))
+                    exp["preempted_count"] = int(synced.get("preempted_count") or 0)
+                    exp["reused_stages"] = list(synced.get("reused_stages") or [])
                     if synced.get("outputs"):
                         exp["outputs"] = [
                             {
@@ -1521,6 +1613,27 @@ def _sync_tree_node_state(db, row: Record) -> dict[str, Any]:
         row.updated_at = p["updated_at"]
         db.commit()
     return p
+
+
+def on_workshop_job_settled(app, db, *, job_id: str, tree_node_id: str, job_payload: dict[str, Any]) -> None:
+    """Sync a settled workshop job onto its media tree node and settle any WAITING_MEDIA pre-publishes."""
+    row = db.get(Record, tree_node_id)
+    if not row or row.kind != TREE_NODE_KIND:
+        return
+    p = _sync_tree_node_state(db, row)
+    exports = list(p.get("final_exports") or [])
+    matched_exp = next((e for e in exports if str(e.get("job_id") or "") == job_id), None)
+    if matched_exp is not None and (matched_exp.get("pre_publish_targets") or []):
+        from .pre_publish import settle_waiting_media_publishes
+
+        settle_waiting_media_publishes(
+            app,
+            db,
+            tree_node_row=row,
+            export_entry=matched_exp,
+            export_status=str(matched_exp.get("status") or job_payload.get("status") or "failed"),
+            error_message=matched_exp.get("error_message") or job_payload.get("error_message"),
+        )
 
 
 def _list_draft_tree_nodes(db, draft_id: str, draft_version: int, modality: str) -> list[dict[str, Any]]:
@@ -2026,6 +2139,44 @@ class SaveNodeTemplateReq(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     summary: str = ""
     pin_demo: bool = True
+
+
+class RetryMediaReq(BaseModel):
+    ignore_cache: bool = False
+
+
+class PrePublishExportReq(BaseModel):
+    platform: str
+    account_id: str | None = None
+    planned_at: str | None = None
+    mode: str = Field(default="draft", pattern="^(draft|publish)$")
+    schedule_mode: str | None = None
+    prepublish_lead_minutes: int | None = None
+    platform_options: dict[str, Any] = Field(default_factory=dict)
+    title: str = ""
+    tags: list[str] = Field(default_factory=list)
+    comment: str | None = None
+
+
+class UpdatePrePublishReq(BaseModel):
+    planned_at: str | None = None
+    mode: str | None = Field(default=None, pattern="^(draft|publish)$")
+    account_id: str | None = None
+
+
+class ExportAndPrePublishReq(BaseModel):
+    preset_id: str
+    platform: str | None = None
+    account_id: str | None = None
+    planned_at: str | None = None
+    mode: str = Field(default="draft", pattern="^(draft|publish)$")
+    schedule_mode: str | None = None
+    prepublish_lead_minutes: int | None = None
+    platform_options: dict[str, Any] = Field(default_factory=dict)
+    title: str = ""
+    tags: list[str] = Field(default_factory=list)
+    comment: str | None = None
+    force_server_fallback: bool = False
 
 
 # ---------- Route Registration ----------
@@ -3054,12 +3205,17 @@ def register_media_tree_routes(app, get_db, current, audit):
                     "execution_mode": "local_agent",
                     "agent_node_id": best_agent.id,
                     "job_id": job_payload["job_id"],
+                    "queue_lane": job_payload.get("queue_lane") or ("fast" if mod != "video" else "slow"),
+                    "estimated_render_sec": job_payload.get("estimated_render_sec"),
                     "status": "queued",
+                    "stage": "queued",
+                    "detail": job_payload.get("detail") or "排队等待本机处理",
                     "percent": 10,
                     "elapsed_ms": 0,
                     "outputs": [],
                     "attached_asset_ids": [],
                     "publish_post_id": "",
+                    "pre_publish_targets": [],
                     "created_at": ts,
                     "finished_at": None,
                     "error_message": None,
@@ -3083,12 +3239,17 @@ def register_media_tree_routes(app, get_db, current, audit):
                     "execution_mode": "server_fallback",
                     "agent_node_id": "",
                     "job_id": "",
+                    "queue_lane": "fast" if mod != "video" else "slow",
+                    "estimated_render_sec": max(1, int(round(elapsed_ms / 1000.0))),
                     "status": "succeeded",
+                    "stage": "completed",
+                    "detail": "云端兜底成品已生成",
                     "percent": 100,
                     "elapsed_ms": elapsed_ms,
                     "outputs": out_files,
                     "attached_asset_ids": [],
                     "publish_post_id": "",
+                    "pre_publish_targets": [],
                     "created_at": ts,
                     "finished_at": ts,
                     "error_message": None,
@@ -3425,4 +3586,248 @@ def register_media_tree_routes(app, get_db, current, audit):
             "ok": True,
             "deleted_node_id": node_id,
             "nodes": _list_draft_tree_nodes(db, draft_id, draft_version, modality) if draft_id else [],
+        }
+
+    @app.post("/api/media-studio/nodes/{node_id}/retry-demo")
+    def retry_media_tree_demo(
+        node_id: str,
+        req: RetryMediaReq = RetryMediaReq(),
+        user: User = Depends(current),
+        db=Depends(get_db),
+    ):
+        """Retry a failed/cancelled demo node, reusing cached AI/TTS stages and local checkpoint by default."""
+        from .service import retry_workshop_job
+
+        row = _ensure_tree_node_access(db, user, node_id)
+        p = _sync_tree_node_state(db, row)
+        demo_job_id = str(p.get("demo_job_id") or "")
+        if demo_job_id and p.get("demo_status") in ("failed", "cancelled", "expired", "paused_preempted"):
+            retried = retry_workshop_job(app, db, user, job_id=demo_job_id, ignore_cache=bool(req.ignore_cache))
+            p["demo_status"] = "queued"
+            p["demo_stage"] = "queued"
+            p["demo_stage_label"] = retried.get("detail") or "已发起断点续跑"
+            p["demo_percent"] = int(retried.get("percent") or 10)
+            p["demo_error"] = None
+            p["updated_at"] = now()
+            row.payload = p
+            flag_modified(row, "payload")
+            row.updated_at = p["updated_at"]
+            db.commit()
+            return {
+                "node": p,
+                "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"]),
+            }
+        raise HTTPException(409, "当前小样状态不支持断点重试，请重新发起生成")
+
+    @app.post("/api/media-studio/nodes/{node_id}/exports/{export_id}/retry")
+    def retry_media_tree_export(
+        node_id: str,
+        export_id: str,
+        req: RetryMediaReq = RetryMediaReq(),
+        user: User = Depends(current),
+        db=Depends(get_db),
+    ):
+        """Retry a failed formal export (reusing master plan + local checkpoint) and restore blocked pre-publishes."""
+        from .pre_publish import reactivate_blocked_publishes_for_retry
+        from .service import retry_workshop_job
+
+        row = _ensure_tree_node_access(db, user, node_id)
+        p = _sync_tree_node_state(db, row)
+        exports = list(p.get("final_exports") or [])
+        exp = next((e for e in exports if str(e.get("export_id") or "") == export_id), None)
+        if not exp:
+            raise HTTPException(404, "未找到对应的正式成品任务")
+        ejid = str(exp.get("job_id") or "")
+        if not ejid:
+            raise HTTPException(409, "该正式成品缺少可重试的本机任务记录，请重新导出")
+        retried = retry_workshop_job(app, db, user, job_id=ejid, ignore_cache=bool(req.ignore_cache))
+        exp["status"] = "queued"
+        exp["stage"] = "queued"
+        exp["percent"] = int(retried.get("percent") or 10)
+        exp["detail"] = retried.get("detail") or "已发起断点续跑"
+        exp["error_message"] = None
+        exp["finished_at"] = None
+        p["final_exports"] = exports
+        p["updated_at"] = now()
+        row.payload = p
+        flag_modified(row, "payload")
+        row.updated_at = p["updated_at"]
+        db.commit()
+
+        restored = reactivate_blocked_publishes_for_retry(
+            app,
+            db,
+            tree_node_row=row,
+            export_entry=exp,
+            new_job_id=ejid,
+        )
+        audit(db, user, f"断点重试正式成品 ({export_id}, 恢复 {restored} 项预配发布)", node_id)
+        return {
+            "export": exp,
+            "restored_publishes": restored,
+            "node": dict(row.payload or {}),
+            "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"]),
+        }
+
+    @app.post("/api/media-studio/nodes/{node_id}/exports/{export_id}/pre-publish")
+    def pre_publish_formal_export(
+        node_id: str,
+        export_id: str,
+        req: PrePublishExportReq,
+        user: User = Depends(current),
+        db=Depends(get_db),
+    ):
+        """Configure publishing on a formal export while it is still rendering (WAITING_MEDIA) or already ready.
+        Defaults to draft box (`mode="draft"`); auto-publish requires explicit `mode="publish"`.
+        """
+        from .pre_publish import create_waiting_media_publish, settle_waiting_media_publishes
+
+        row = _ensure_tree_node_access(db, user, node_id)
+        p = _sync_tree_node_state(db, row)
+        draft = _ensure_draft_access(db, user, str(p["draft_id"]))
+        exports = list(p.get("final_exports") or [])
+        exp = next((e for e in exports if str(e.get("export_id") or "") == export_id), None)
+        if not exp:
+            raise HTTPException(404, "未找到对应的正式成品任务（预览小样禁止直接配置发布）")
+        if exp.get("status") in ("failed", "cancelled", "expired"):
+            raise HTTPException(409, "该正式成品已失败或取消，请先断点重试后再配置发布")
+
+        summary_item = create_waiting_media_publish(
+            app,
+            db,
+            user,
+            draft=draft,
+            tree_node_row=row,
+            export_entry=exp,
+            platform=req.platform,
+            account_id=req.account_id,
+            planned_at=req.planned_at,
+            mode=req.mode,
+            schedule_mode=req.schedule_mode,
+            prepublish_lead_minutes=req.prepublish_lead_minutes,
+            platform_options=req.platform_options,
+            title=req.title,
+            tags=req.tags,
+            comment=req.comment,
+        )
+
+        # If the formal export was ALREADY succeeded, immediately run QC + activate into formal publish queue!
+        if exp.get("status") == "succeeded":
+            settled = settle_waiting_media_publishes(
+                app,
+                db,
+                tree_node_row=row,
+                export_entry=exp,
+                export_status="succeeded",
+            )
+            if settled:
+                summary_item["status"] = settled[-1].get("status", summary_item["status"])
+
+        audit(db, user, f"预配正式成品发布 ({req.platform}/{req.mode})", f"{node_id}:{export_id}")
+        return {
+            "pre_publish": summary_item,
+            "node": dict(row.payload or {}),
+            "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"]),
+        }
+
+    @app.patch("/api/media-studio/nodes/{node_id}/exports/{export_id}/pre-publish/{target_id}")
+    def patch_pre_publish_formal_export(
+        node_id: str,
+        export_id: str,
+        target_id: str,
+        req: UpdatePrePublishReq,
+        user: User = Depends(current),
+        db=Depends(get_db),
+    ):
+        from .pre_publish import update_waiting_media_publish
+
+        row = _ensure_tree_node_access(db, user, node_id)
+        updated = update_waiting_media_publish(
+            app,
+            db,
+            user,
+            tree_node_row=row,
+            export_id=export_id,
+            target_id=target_id,
+            planned_at=req.planned_at,
+            mode=req.mode,
+            account_id=req.account_id,
+            cancel=False,
+        )
+        p = dict(row.payload or {})
+        return {
+            "pre_publish": updated,
+            "node": p,
+            "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"]),
+        }
+
+    @app.delete("/api/media-studio/nodes/{node_id}/exports/{export_id}/pre-publish/{target_id}")
+    def cancel_pre_publish_formal_export(
+        node_id: str,
+        export_id: str,
+        target_id: str,
+        user: User = Depends(current),
+        db=Depends(get_db),
+    ):
+        from .pre_publish import update_waiting_media_publish
+
+        row = _ensure_tree_node_access(db, user, node_id)
+        cancelled = update_waiting_media_publish(
+            app,
+            db,
+            user,
+            tree_node_row=row,
+            export_id=export_id,
+            target_id=target_id,
+            cancel=True,
+        )
+        p = dict(row.payload or {})
+        return {
+            "pre_publish": cancelled,
+            "node": p,
+            "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"]),
+        }
+
+    @app.post("/api/media-studio/nodes/{node_id}/export-and-prepublish")
+    def export_formal_and_pre_publish(
+        node_id: str,
+        req: ExportAndPrePublishReq,
+        user: User = Depends(current),
+        db=Depends(get_db),
+    ):
+        """Demo shortcut 「生成正片并配置发布」: creates the formal export FIRST, then attaches WAITING_MEDIA publish onto it (never onto Demo)."""
+        exp_res = export_node_finals(
+            node_id,
+            ExportFinalsReq(preset_ids=[req.preset_id], force=False, force_server_fallback=req.force_server_fallback),
+            user=user,
+            db=db,
+        )
+        created_exports = exp_res.get("exports") or []
+        if not created_exports:
+            raise HTTPException(500, "创建正式成品任务失败")
+        target_exp = created_exports[0]
+        eff_platform = str(req.platform or target_exp.get("platform") or "抖音")
+        pre_res = pre_publish_formal_export(
+            node_id,
+            str(target_exp["export_id"]),
+            PrePublishExportReq(
+                platform=eff_platform,
+                account_id=req.account_id,
+                planned_at=req.planned_at,
+                mode=req.mode,
+                schedule_mode=req.schedule_mode,
+                prepublish_lead_minutes=req.prepublish_lead_minutes,
+                platform_options=req.platform_options,
+                title=req.title,
+                tags=req.tags,
+                comment=req.comment,
+            ),
+            user=user,
+            db=db,
+        )
+        return {
+            "export": target_exp,
+            "pre_publish": pre_res["pre_publish"],
+            "node": pre_res["node"],
+            "nodes": pre_res["nodes"],
         }

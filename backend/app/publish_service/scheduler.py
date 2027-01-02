@@ -69,6 +69,36 @@ def run_once(app, *, now_dt: datetime | None = None) -> bool:
                     target.status = "UNKNOWN"
                 worked = True
 
+        # 0b.5. Expire WAITING_MEDIA attempts whose planned_at exceeded the catchup window (e.g. 30 min)
+        for att in db.scalars(
+            select(PublishAttempt)
+            .where(PublishAttempt.state == "WAITING_MEDIA")
+            .order_by(PublishAttempt.updated_at)
+        ):
+            target = db.get(PublishTarget, att.target_id)
+            if not target:
+                continue
+            snap = target.approved_snapshot_json if isinstance(target.approved_snapshot_json, dict) else {}
+            binding = snap.get("pending_media_binding") if isinstance(snap.get("pending_media_binding"), dict) else {}
+            if binding.get("immediate_on_ready"):
+                continue
+            if target.planned_at_utc and target.planned_at_utc < catchup_cutoff:
+                _mark_missed(
+                    db,
+                    att,
+                    target,
+                    message=f"已超过计划发布时间 {catchup_minutes} 分钟追发窗口，正式成品仍未渲染完成，请重新排期",
+                    current_utc=current_utc,
+                    stage="waiting_media",
+                )
+                sched = db.get(Record, target.schedule_id)
+                if sched:
+                    sp = dict(sched.payload or {})
+                    sp["status"] = "missed"
+                    sched.payload = sp
+                    sched.updated_at = current_utc
+                worked = True
+
         # 1. Process retryable prepublish draft failures inside [T-lead, planned_at]
         for att in db.scalars(
             select(PublishAttempt)

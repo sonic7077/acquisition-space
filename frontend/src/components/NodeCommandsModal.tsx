@@ -16,6 +16,9 @@ const LANE_TONE: Record<string, string> = {
   instant_read: "good",
   throttled: "",
   heavy_publish: "warn",
+  skill_fast: "good",
+  skill_slow: "warn",
+  skill_exec: "",
 };
 
 function formatDuration(ms?: number | null, ageSec?: number | null): string {

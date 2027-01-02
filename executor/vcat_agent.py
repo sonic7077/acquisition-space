@@ -393,6 +393,7 @@ ALLOWED_AGENT_TOOLS = {
     "local_asset_probe",
     "skill_plan_run",
     "skill_plan_cancel",
+    "skill_plan_pause",
     "vcat_list_accounts",
     "vcat_get_account_stats",
     "vcat_get_publish_options",
@@ -2352,6 +2353,16 @@ class VcatAgentRunner:
         return {
             **self._cached_host_caps,
             "installed_packs": self.plugin_manager.list_installed(),
+            "supported_lanes": [
+                "instant_read",
+                "throttled",
+                "heavy_publish",
+                "skill_fast",
+                "skill_slow",
+                "skill_exec",
+            ],
+            "supports_deadline_pause": True,
+            "supports_step_checkpoint": True,
         }
 
     def _handle_workshop_tool(self, action_id: str, tool_name: str, cmd: dict[str, Any]) -> dict[str, Any]:
@@ -2399,6 +2410,12 @@ class VcatAgentRunner:
         if tool_name == "skill_plan_cancel":
             cancelled = self.skill_runner.cancel_job(str(raw_args.get("job_id") or "").strip())
             return {"cancelled": cancelled}
+        if tool_name == "skill_plan_pause":
+            paused = self.skill_runner.pause_job(
+                str(raw_args.get("job_id") or "").strip(),
+                reason=str(raw_args.get("reason") or "deadline_preempt"),
+            )
+            return {"paused": paused}
         if tool_name == "skill_plan_run":
             with self._active_skill_jobs_lock:
                 self._active_skill_jobs += 1
@@ -2462,10 +2479,14 @@ class VcatAgentRunner:
                     ensure_packs=ensure_packs,
                     download_pack_fn=self._download_pack_from_server,
                     progress_cb=_wrapped_progress,
+                    resume_from_job_id=str(raw_args.get("resume_from_job_id") or "").strip() or None,
+                    queue_lane=str(cmd.get("lane") or raw_args.get("queue_lane") or "slow"),
+                    ignore_local_checkpoint=bool(raw_args.get("ignore_local_checkpoint", False)),
                 )
-                cloud_upload = raw_args.get("cloud_upload")
-                if isinstance(cloud_upload, dict) and cloud_upload.get("enabled"):
-                    res["cloud_uploads"] = self._upload_workshop_artifacts(action_id, res, cloud_upload)
+                if not res.get("paused_preempted"):
+                    cloud_upload = raw_args.get("cloud_upload")
+                    if isinstance(cloud_upload, dict) and cloud_upload.get("enabled"):
+                        res["cloud_uploads"] = self._upload_workshop_artifacts(action_id, res, cloud_upload)
                 if res.get("installed_packs"):
                     self.wake_heartbeat()
                 return res
@@ -4176,10 +4197,19 @@ class VcatAgentRunner:
             "local_asset_probe",
             "skill_plan_run",
             "skill_plan_cancel",
+            "skill_plan_pause",
         }:
             try:
                 payload = self._handle_workshop_tool(action_id, tool_name, cmd)
-                res = {"ok": True, "status": "SUCCEEDED", "payload": payload, "error_message": None}
+                if isinstance(payload, dict) and payload.get("paused_preempted"):
+                    res = {
+                        "ok": False,
+                        "status": "PAUSED_PREEMPTED",
+                        "payload": payload,
+                        "error_message": None,
+                    }
+                else:
+                    res = {"ok": True, "status": "SUCCEEDED", "payload": payload, "error_message": None}
             except Exception as exc:
                 res = {"ok": False, "status": "FAILED", "payload": None, "error_message": str(exc)}
             if cmd_lane != "instant_read":
@@ -5479,7 +5509,12 @@ def run_agent_forever(
         )
         t.start()
         worker_threads.append(t)
-    for w_name, l_param in (("throttled", "throttled"), ("heavy-publish", "heavy_publish"), ("skill-exec", "skill_exec")):
+    for w_name, l_param in (
+        ("throttled", "throttled"),
+        ("heavy-publish", "heavy_publish"),
+        ("skill-fast", "skill_fast"),
+        ("skill-slow", "skill_slow,skill_exec"),
+    ):
         t = threading.Thread(
             target=_lane_worker,
             args=(w_name, l_param),
@@ -5755,7 +5790,12 @@ class MultiProfileWorkerHost:
                 )
                 t.start()
                 threads.append(t)
-            for w_name, l_param in (("throttled", "throttled"), ("heavy-publish", "heavy_publish"), ("skill-exec", "skill_exec")):
+            for w_name, l_param in (
+        ("throttled", "throttled"),
+        ("heavy-publish", "heavy_publish"),
+        ("skill-fast", "skill_fast"),
+        ("skill-slow", "skill_slow,skill_exec"),
+    ):
                 t = threading.Thread(
                     target=_lane_worker,
                     args=(w_name, l_param),
