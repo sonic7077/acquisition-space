@@ -1239,6 +1239,7 @@ class LocalAssetRegistry:
             "filename": resolved.name,
             "local_path": str(resolved),
             "size_bytes": resolved.stat().st_size,
+            "sha256": _sha256_file(resolved),
             "mime_type": mime,
             "width": width,
             "height": height,
@@ -1266,6 +1267,52 @@ class LocalAssetRegistry:
             if not str(p).startswith(str(self.workspace_dir.resolve())) or not p.is_file():
                 return None
             return p, entry
+
+    def find_by_sha256(
+        self,
+        sha256: str,
+        *,
+        expected_size: int | None = None,
+    ) -> tuple[Path, dict[str, Any]] | None:
+        want = str(sha256 or "").strip().lower()
+        if len(want) != 64:
+            return None
+        ws_real = str(self.workspace_dir.resolve())
+        with self._lock:
+            idx = self._load()
+            entries = sorted(
+                (v for v in (idx.get("assets") or {}).values() if isinstance(v, dict)),
+                key=lambda item: str(item.get("created_at") or ""),
+                reverse=True,
+            )
+        # First pass: exact sha256 metadata match
+        for entry in entries:
+            if str(entry.get("sha256") or "").strip().lower() != want:
+                continue
+            p = Path(str(entry.get("local_path") or "")).resolve()
+            if not str(p).startswith(ws_real) or not p.is_file():
+                continue
+            try:
+                if _sha256_file(p) == want:
+                    return p, entry
+            except OSError:
+                continue
+        # Second pass: legacy index entries written before sha256 field existed (filter by size first)
+        if expected_size and expected_size > 0:
+            for entry in entries:
+                if entry.get("sha256"):
+                    continue
+                if int(entry.get("size_bytes") or 0) != int(expected_size):
+                    continue
+                p = Path(str(entry.get("local_path") or "")).resolve()
+                if not str(p).startswith(ws_real) or not p.is_file():
+                    continue
+                try:
+                    if p.stat().st_size == int(expected_size) and _sha256_file(p) == want:
+                        return p, entry
+                except OSError:
+                    continue
+        return None
 
 
 def _find_host_whisper_cli_and_model() -> tuple[Path, Path] | None:

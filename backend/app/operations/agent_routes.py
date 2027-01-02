@@ -6,6 +6,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
+import mimetypes
+import os
+from pathlib import Path
 import re
 import secrets
 import threading
@@ -14,6 +17,10 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 _FINALIZE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="agent-finalize")
+TIMELINE_BUNDLE_COS_MIN_BYTES = 2 * 1024 * 1024
+_TIMELINE_COS_CACHE_LOCK = threading.Lock()
+_TIMELINE_COS_UPLOADED_KEYS: dict[str, int] = {}
+_TIMELINE_COS_KEY_LOCKS: dict[str, threading.Lock] = {}
 
 from fastapi import Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
@@ -21,7 +28,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from ..db import AgentCommand, AgentPairCode, ExecutorNode, PlatformAccount, PublishAttempt, Record, now, uid
-from ..local_workshop.demo_storage import get_workshop_cos_client
+from ..local_workshop.demo_storage import get_workshop_cos_client, workshop_cos_prefix
 from ..local_workshop.packs import PACK_DOWNLOAD_SEMAPHORE, load_pack_catalog, parse_range_header, resolve_pack_artifact
 from .agent_installer import CURRENT_AGENT_VERSION, get_current_agent_package_meta, read_current_agent_script
 from .node_dedup import (
@@ -699,8 +706,89 @@ def register_agent_routes(app):
             headers=headers,
         )
 
+    def _resolve_timeline_cos_min_bytes() -> int:
+        raw = str(os.environ.get("ACQ_TIMELINE_BUNDLE_COS_MIN_BYTES") or "").strip()
+        if raw.isdigit():
+            return max(0, int(raw))
+        return TIMELINE_BUNDLE_COS_MIN_BYTES
+
+    def _sha256_local_file(file_path: Path) -> str:
+        h = hashlib.sha256()
+        with file_path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def _maybe_redirect_timeline_bundle_to_cos(
+        file_path: Path,
+        *,
+        pm_id: str,
+        bname: str,
+        ref_sha256: str = "",
+    ) -> RedirectResponse | None:
+        try:
+            file_size = file_path.stat().st_size
+        except OSError:
+            return None
+        if file_size <= _resolve_timeline_cos_min_bytes():
+            return None
+        cos_client = get_workshop_cos_client(app.state.data_dir)
+        if cos_client is None:
+            return None
+        clean_sha = str(ref_sha256 or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", clean_sha):
+            clean_sha = _sha256_local_file(file_path)
+        cos_key = f"{workshop_cos_prefix('timeline-bundles')}/{pm_id}/{clean_sha[:16]}_{bname}"
+        with _TIMELINE_COS_CACHE_LOCK:
+            key_lock = _TIMELINE_COS_KEY_LOCKS.setdefault(cos_key, threading.Lock())
+        try:
+            with key_lock:
+                with _TIMELINE_COS_CACHE_LOCK:
+                    cached_size = _TIMELINE_COS_UPLOADED_KEYS.get(cos_key)
+                if cached_size != file_size:
+                    meta = None
+                    if hasattr(cos_client, "head_object"):
+                        meta = cos_client.head_object(cos_key)
+                    if not (isinstance(meta, dict) and meta.get("exists") and int(meta.get("size_bytes") or 0) == file_size):
+                        ctype = mimetypes.guess_type(bname)[0] or "application/octet-stream"
+                        if hasattr(cos_client, "put_file"):
+                            cos_client.put_file(cos_key, file_path, content_type=ctype)
+                        else:
+                            cos_client.put_object(cos_key, file_path.read_bytes(), content_type=ctype)
+                    with _TIMELINE_COS_CACHE_LOCK:
+                        if len(_TIMELINE_COS_UPLOADED_KEYS) >= 512:
+                            oldest_key = next(iter(_TIMELINE_COS_UPLOADED_KEYS))
+                            _TIMELINE_COS_UPLOADED_KEYS.pop(oldest_key, None)
+                            _TIMELINE_COS_KEY_LOCKS.pop(oldest_key, None)
+                        _TIMELINE_COS_UPLOADED_KEYS[cos_key] = file_size
+            cos_url = cos_client.presign_get_url(
+                cos_key,
+                expires_in=1800,
+                attachment_filename=bname,
+            )
+            return RedirectResponse(
+                url=cos_url,
+                status_code=302,
+                headers={
+                    "X-Storage-Mode": "oss",
+                    "X-Cos-Object-Key": cos_key,
+                    "X-File-Sha256": clean_sha,
+                    "Cache-Control": "no-store",
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "timeline_bundle COS 302 offload failed, falling back to local FileResponse (pm_id=%s file=%s): %s",
+                pm_id,
+                bname,
+                exc,
+            )
+            return None
+
     @app.get("/internal/agents/assets/{asset_id:path}")
     def download_asset(asset_id: str, action_id: str, request: Request, node: ExecutorNode = Depends(agent_auth)):
+        supports_redirect = request.headers.get("x-supports-oss-redirect", "").strip() == "1"
+        timeline_target: tuple[str, str, Path, str] | None = None
         with app.state.Session() as db:
             cmd = db.scalar(
                 select(AgentCommand).where(
@@ -711,8 +799,11 @@ def register_agent_routes(app):
             )
             if not cmd:
                 raise HTTPException(403, "节点无权下载此资产")
-            allowed_ids = {m.get("asset_id") for m in (cmd.media_refs_json or []) if isinstance(m, dict)}
-            if asset_id not in allowed_ids:
+            matched_ref = next(
+                (m for m in (cmd.media_refs_json or []) if isinstance(m, dict) and m.get("asset_id") == asset_id),
+                None,
+            )
+            if matched_ref is None:
                 raise HTTPException(403, "资产未在指令白名单内")
             if asset_id.startswith("asr_staging:") or asset_id.startswith("asr_staging__"):
                 sep = ":" if asset_id.startswith("asr_staging:") else "__"
@@ -746,8 +837,8 @@ def register_agent_routes(app):
                 path = (app.state.data_dir / "pixel-media" / pm_id / bname).resolve()
                 if not path.is_file():
                     raise HTTPException(404, "时间轴舞台包文件未就绪")
-                return FileResponse(path, filename=bname)
-            if asset_id.startswith("pixel_media:") or asset_id.startswith("pixel_media__"):
+                timeline_target = (pm_id, bname, path, str(matched_ref.get("sha256") or ""))
+            elif asset_id.startswith("pixel_media:") or asset_id.startswith("pixel_media__"):
                 sep = ":" if asset_id.startswith("pixel_media:") else "__"
                 parts = asset_id.split(sep, 2)
                 if len(parts) != 3:
@@ -765,15 +856,27 @@ def register_agent_routes(app):
                 if not path.is_file():
                     raise HTTPException(404, "历史媒体文件缺失")
                 return FileResponse(path, filename=str(fname))
-            asset = db.get(Record, asset_id)
-            if not asset or asset.kind != "assets":
-                raise HTTPException(404, "资产不存在")
-            asset_payload = dict(asset.payload or {})
-            if asset_payload.get("storage_mode") == "local_path":
-                raise HTTPException(409, "本机路径资产不支持从服务端下载")
-            filename = asset_payload.get("filename") or f"{asset_id}.bin"
+            else:
+                asset = db.get(Record, asset_id)
+                if not asset or asset.kind != "assets":
+                    raise HTTPException(404, "资产不存在")
+                asset_payload = dict(asset.payload or {})
+                if asset_payload.get("storage_mode") == "local_path":
+                    raise HTTPException(409, "本机路径资产不支持从服务端下载")
+                filename = asset_payload.get("filename") or f"{asset_id}.bin"
+        if timeline_target is not None:
+            pm_id, bname, path, ref_sha256 = timeline_target
+            if supports_redirect:
+                redirect_resp = _maybe_redirect_timeline_bundle_to_cos(
+                    path,
+                    pm_id=pm_id,
+                    bname=bname,
+                    ref_sha256=ref_sha256,
+                )
+                if redirect_resp is not None:
+                    return redirect_resp
+            return FileResponse(path, filename=bname)
         path = app.state.data_dir / "assets" / asset_id
-        supports_redirect = request.headers.get("x-supports-oss-redirect", "").strip() == "1"
         storage = getattr(app.state, "storage", None)
         if storage is not None:
             return storage.stream_or_redirect_for_agent(

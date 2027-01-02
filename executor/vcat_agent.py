@@ -41,7 +41,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.11.1"
+AGENT_VERSION = "3.11.2"
 
 _VCAT_READONLY_TOOL_PREFIXES = (
     "vcat_list_",
@@ -2095,6 +2095,10 @@ class VcatAgentRunner:
         self._server_pool_lock = threading.Lock()
         self._active_skill_jobs: int = 0
         self._active_skill_jobs_lock = threading.Lock()
+        self._action_progress_lock = threading.Lock()
+        self._action_progress_state: dict[str, dict[str, Any]] = {}
+        self._local_sha256_lock = threading.Lock()
+        self._local_sha256_paths: dict[str, Path] = {}
         self._idle_since_mono: float = time.monotonic()
         self._idle_upgrade_attempted_sha: str = ""
         self._idle_upgrade_in_progress: bool = False
@@ -2277,6 +2281,22 @@ class VcatAgentRunner:
                     eff_eta = int(m_eta.group(1))
             if eff_eta is not None and eff_eta >= 0:
                 body["eta_seconds"] = min(86400, int(eff_eta))
+            action_lock = getattr(self, "_action_progress_lock", None)
+            action_map = getattr(self, "_action_progress_state", None)
+            if action_lock is not None and isinstance(action_map, dict):
+                with action_lock:
+                    tracked = action_map.get(action_id)
+                    if tracked is not None:
+                        tracked["stage"] = phase
+                        if percent is not None:
+                            tracked["pct"] = max(0, min(100, int(percent)))
+                        if message:
+                            tracked["detail"] = message
+                        tracked["downloaded_bytes"] = int(downloaded_bytes or 0)
+                        tracked["total_bytes"] = int(total_bytes or 0)
+                        if eff_eta is not None and eff_eta >= 0:
+                            tracked["eta_seconds"] = min(86400, int(eff_eta))
+                        tracked["ts"] = time.monotonic()
             self._post_server(
                 f"/internal/agents/commands/{action_id}/progress",
                 body,
@@ -2421,20 +2441,23 @@ class VcatAgentRunner:
                 self._active_skill_jobs += 1
                 self._idle_since_mono = time.monotonic()
             stop_keepalive = threading.Event()
-            last_prog_lock = threading.Lock()
-            last_prog_state: dict[str, Any] = {
-                "stage": "rendering",
-                "pct": 10,
-                "detail": "本机正在执行渲染任务…",
-                "ts": time.monotonic(),
-            }
+            keepalive_interval = max(
+                0.05,
+                float(os.environ.get("VCAT_SKILL_KEEPALIVE_INTERVAL", "20.0") or "20.0"),
+            )
+            stale_threshold = max(0.04, keepalive_interval * 0.9)
+            with self._action_progress_lock:
+                self._action_progress_state[action_id] = {
+                    "stage": "preparing",
+                    "pct": 5,
+                    "detail": "本机正在准备任务素材…",
+                    "downloaded_bytes": 0,
+                    "total_bytes": 0,
+                    "eta_seconds": None,
+                    "ts": time.monotonic(),
+                }
 
             def _wrapped_progress(stage: str, pct: int, detail: str) -> None:
-                with last_prog_lock:
-                    last_prog_state["stage"] = stage
-                    last_prog_state["pct"] = pct
-                    last_prog_state["detail"] = detail
-                    last_prog_state["ts"] = time.monotonic()
                 self._report_progress(
                     action_id,
                     stage,
@@ -2444,22 +2467,26 @@ class VcatAgentRunner:
                 )
 
             def _keep_workshop_alive() -> None:
-                while not stop_keepalive.wait(20.0):
-                    with last_prog_lock:
-                        stale = (time.monotonic() - float(last_prog_state["ts"])) >= 18.0
-                        cur_stage = str(last_prog_state["stage"])
-                        cur_pct = int(last_prog_state["pct"])
-                        cur_detail = str(last_prog_state["detail"])
+                while not stop_keepalive.wait(keepalive_interval):
+                    with self._action_progress_lock:
+                        cur = self._action_progress_state.get(action_id)
+                        if not cur:
+                            stale = False
+                            snap: dict[str, Any] = {}
+                        else:
+                            stale = (time.monotonic() - float(cur["ts"])) >= stale_threshold
+                            snap = dict(cur)
                     if stale:
                         self._report_progress(
                             action_id,
-                            cur_stage,
-                            message=cur_detail,
-                            percent=cur_pct,
+                            str(snap.get("stage") or "preparing"),
+                            message=str(snap.get("detail") or "本机正在处理任务…"),
+                            percent=snap.get("pct"),
+                            downloaded_bytes=int(snap.get("downloaded_bytes") or 0),
+                            total_bytes=int(snap.get("total_bytes") or 0),
+                            eta_seconds=snap.get("eta_seconds"),
                             extend_lease_sec=600,
                         )
-                        with last_prog_lock:
-                            last_prog_state["ts"] = time.monotonic()
                     self.wake_heartbeat()
 
             keepalive_t = threading.Thread(
@@ -2497,6 +2524,8 @@ class VcatAgentRunner:
             finally:
                 stop_keepalive.set()
                 keepalive_t.join(timeout=1.5)
+                with self._action_progress_lock:
+                    self._action_progress_state.pop(action_id, None)
                 with self._active_skill_jobs_lock:
                     self._active_skill_jobs = max(0, self._active_skill_jobs - 1)
                     if self._active_skill_jobs == 0:
@@ -2538,12 +2567,14 @@ class VcatAgentRunner:
                         percent=97,
                         extend_lease_sec=600,
                     )
+                    file_sha = _sha256_file(fpath)
+                    self._remember_local_sha256(file_sha, fpath)
                     url = server_path if self._server_client is not None else f"{self.server_url}{server_path}"
                     headers = {
                         **self._srv_headers(),
                         "Content-Type": ctype,
                         "X-Action-Id": action_id,
-                        "X-File-Sha256": _skill_runtime._sha256_file(fpath),
+                        "X-File-Sha256": file_sha,
                     }
                     if self._server_client is not None:
                         resp = self._server_client.put(url, content=fpath.read_bytes(), headers=headers, timeout=300.0)
@@ -2604,13 +2635,15 @@ class VcatAgentRunner:
             )
             server_path = str(spec.get("server_path") or "").strip()
             put_url = str(spec.get("put_url") or "").strip()
+            file_sha = _sha256_file(fpath)
+            self._remember_local_sha256(file_sha, fpath)
             if server_path.startswith("/internal/agents/"):
                 url = server_path if self._server_client is not None else f"{self.server_url}{server_path}"
                 headers = {
                     **self._srv_headers(),
                     "Content-Type": ctype,
                     "X-Action-Id": action_id,
-                    "X-File-Sha256": _skill_runtime._sha256_file(fpath),
+                    "X-File-Sha256": file_sha,
                 }
                 if self._server_client is not None:
                     resp = self._server_client.put(url, content=fpath.read_bytes(), headers=headers, timeout=300.0)
@@ -3798,9 +3831,155 @@ class VcatAgentRunner:
             cleaned = f"{cleaned[:56]}_{digest}"
         return cleaned
 
+    def _remember_local_sha256(self, sha256: str, file_path: Path) -> None:
+        clean = str(sha256 or "").strip().lower()
+        if len(clean) != 64:
+            return
+        try:
+            resolved = Path(file_path).resolve()
+        except OSError:
+            return
+        lock = getattr(self, "_local_sha256_lock", None)
+        mapping = getattr(self, "_local_sha256_paths", None)
+        if lock is None or not isinstance(mapping, dict):
+            return
+        with lock:
+            if len(mapping) >= 256 and clean not in mapping:
+                oldest_key = next(iter(mapping))
+                mapping.pop(oldest_key, None)
+            mapping[clean] = resolved
+
+    @staticmethod
+    def _parse_content_range(header_val: str | None) -> tuple[int, int, int] | None:
+        raw = str(header_val or "").strip()
+        m = re.match(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", raw, re.IGNORECASE)
+        if not m:
+            return None
+        start = int(m.group(1))
+        end = int(m.group(2))
+        total = int(m.group(3)) if m.group(3).isdigit() else 0
+        if end < start:
+            return None
+        return start, end, total
+
+    @staticmethod
+    def _is_retryable_download_error(exc: Exception) -> bool:
+        if isinstance(
+            exc,
+            (
+                httpx.TimeoutException,
+                httpx.NetworkError,
+                httpx.ProtocolError,
+                httpx.StreamError,
+                TimeoutError,
+                ConnectionError,
+            ),
+        ):
+            return True
+        if isinstance(exc, httpx.HTTPStatusError):
+            code = exc.response.status_code if exc.response is not None else 0
+            return code in (408, 429, 500, 502, 503, 504)
+        if isinstance(exc, OSError):
+            import errno as _errno
+            non_retry_errnos = {
+                getattr(_errno, name, -1)
+                for name in ("EINVAL", "ENOSPC", "EACCES", "EPERM", "EROFS", "ENOENT", "EISDIR", "ENAMETOOLONG")
+            }
+            if exc.errno in non_retry_errnos:
+                return False
+            return True
+        return False
+
+    def _find_reusable_local_file_by_sha256(
+        self,
+        expected_sha: str,
+        target: Path,
+        *,
+        expected_size: int = 0,
+    ) -> Path | None:
+        want = str(expected_sha or "").strip().lower()
+        if len(want) != 64:
+            return None
+        candidates: list[Path] = []
+        seen: set[str] = set()
+
+        def _add_candidate(p: Path | None) -> None:
+            if p is None:
+                return
+            try:
+                rp = p.resolve()
+            except OSError:
+                return
+            key = str(rp)
+            if key in seen or rp.suffix in (".part", ".tmp"):
+                return
+            seen.add(key)
+            candidates.append(rp)
+
+        # 1) Same sha12 tag already cached under media_cache (even under a different asset_id)
+        try:
+            for cached in self.cache_dir.glob(f"*_{want[:12]}*"):
+                if cached.is_file() and not cached.name.endswith((".part", ".tmp")):
+                    _add_candidate(cached)
+        except OSError:
+            pass
+
+        # 2) Recently uploaded local workshop artifacts remembered in memory
+        sha_lock = getattr(self, "_local_sha256_lock", None)
+        sha_map = getattr(self, "_local_sha256_paths", None)
+        mem_path = None
+        if sha_lock is not None and isinstance(sha_map, dict):
+            with sha_lock:
+                mem_path = sha_map.get(want)
+        if mem_path is not None:
+            _add_candidate(mem_path)
+
+        # 3) LocalAssetRegistry (persisted local workshop outputs under workspace/outputs/)
+        local_assets = getattr(self, "local_assets", None)
+        if local_assets is not None and hasattr(local_assets, "find_by_sha256"):
+            try:
+                found = local_assets.find_by_sha256(want, expected_size=expected_size or None)
+                if found is not None:
+                    _add_candidate(found[0])
+            except Exception:
+                pass
+
+        cache_root = str(self.cache_dir.resolve())
+        for cand in candidates:
+            if not cand.is_file():
+                continue
+            if expected_size > 0:
+                try:
+                    if cand.stat().st_size != expected_size:
+                        continue
+                except OSError:
+                    continue
+            try:
+                if _sha256_file(cand) != want:
+                    continue
+            except OSError:
+                continue
+            if cand == target.resolve() or str(cand).startswith(cache_root + os.sep):
+                return cand
+            # Isolate workspace outputs into media_cache via atomic copy so downstream FFmpeg writing
+            # to workspace/outputs/<job_id>/video.mp4 can never collide with its own input file.
+            tmp_copy = target.with_suffix(target.suffix + f".{os.getpid()}.copy.tmp")
+            try:
+                shutil.copy2(cand, tmp_copy)
+                tmp_copy.replace(target)
+                return target
+            except OSError:
+                try:
+                    tmp_copy.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+        return None
+
     def _stream_download_asset(self, action_id: str, ref: dict[str, Any]) -> str:
         asset_id = str(ref["asset_id"])
-        expected = str(ref.get("sha256") or "")
+        expected = str(ref.get("sha256") or "").strip().lower()
+        display_name = str(ref.get("filename") or asset_id)
         ext = Path(str(ref.get("filename") or "")).suffix.lower() or ".bin"
         ext = re.sub(r'[^a-z0-9.]+', "", ext) or ".bin"
         if not ext.startswith("."):
@@ -3808,87 +3987,235 @@ class VcatAgentRunner:
         tag = expected[:12] if expected else "raw"
         safe_stem = self._safe_cache_stem(asset_id)
         target = (self.cache_dir / f"{safe_stem}_{tag}{ext}").resolve()
+        total_expected = int(ref.get("bytes") or ref.get("size_bytes") or 0)
+
         if target.is_file() and expected:
             if _sha256_file(target) == expected:
                 return str(target)
 
-        total_expected = int(ref.get("bytes") or 0)
+        if expected:
+            reused = self._find_reusable_local_file_by_sha256(
+                expected,
+                target,
+                expected_size=total_expected,
+            )
+            if reused is not None:
+                size_now = reused.stat().st_size if reused.is_file() else total_expected
+                self._report_progress(
+                    action_id,
+                    "downloading",
+                    message=f"已命中本机素材缓存 {display_name}（跳过重复下载）",
+                    percent=10,
+                    downloaded_bytes=size_now,
+                    total_bytes=size_now,
+                    extend_lease_sec=300,
+                )
+                return str(reused)
+
         part_path = target.with_suffix(target.suffix + f".{os.getpid()}.part")
         path = f"/internal/agents/assets/{asset_id}"
         params = {"action_id": action_id}
-        downloaded = 0
-        last_report = time.monotonic()
-        h = hashlib.sha256()
+        max_attempts = max(1, int(os.environ.get("VCAT_ASSET_DOWNLOAD_RETRIES", "4") or "4"))
+        read_timeout = max(5.0, float(os.environ.get("VCAT_ASSET_DOWNLOAD_READ_TIMEOUT", "45.0") or "45.0"))
+        backoff_base = max(0.0, float(os.environ.get("VCAT_ASSET_DOWNLOAD_RETRY_BACKOFF", "1.5") or "1.5"))
+
+        class _RangeResetRetry(RuntimeError):
+            pass
 
         self._report_progress(
             action_id,
             "downloading",
-            message=f"正在从服务端拉取素材 {ref.get('filename') or asset_id}...",
+            message=f"正在从服务端拉取素材 {display_name}...",
+            percent=6,
             downloaded_bytes=0,
             total_bytes=total_expected,
             extend_lease_sec=300,
         )
 
-        def _consume_stream(resp: httpx.Response) -> None:
-            nonlocal downloaded, last_report, total_expected
+        def _consume_stream(resp: httpx.Response, resume_offset: int) -> bool:
+            nonlocal total_expected
+            if resp.status_code == 416 and resume_offset > 0:
+                if expected and part_path.is_file() and _sha256_file(part_path) == expected:
+                    return True
+                try:
+                    part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise _RangeResetRetry("HTTP 416 Range 偏移失效，重置从头下载")
+
             _raise_for_status(resp)
             cl = resp.headers.get("content-length")
-            if cl and cl.isdigit():
-                total_expected = int(cl)
-            with open(part_path, "wb") as fh:
-                for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+            content_len = int(cl) if (cl and cl.isdigit()) else 0
+
+            if resume_offset > 0 and resp.status_code == 206:
+                cr = self._parse_content_range(resp.headers.get("content-range"))
+                if cr is None or cr[0] != resume_offset:
+                    try:
+                        part_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise _RangeResetRetry("Content-Range 起始偏移不匹配，重置从头下载")
+                open_mode = "ab"
+                downloaded = resume_offset
+                if cr[2] > 0:
+                    total_expected = cr[2]
+                elif content_len > 0:
+                    total_expected = resume_offset + content_len
+            else:
+                open_mode = "wb"
+                downloaded = 0
+                if content_len > 0:
+                    total_expected = content_len
+
+            last_report = time.monotonic()
+            with open(part_path, open_mode) as fh:
+                for chunk in resp.iter_bytes():
                     if not chunk:
                         continue
                     fh.write(chunk)
-                    h.update(chunk)
                     downloaded += len(chunk)
+                    if callable(self._on_tick):
+                        try:
+                            self._on_tick()
+                        except Exception:
+                            pass
                     now_m = time.monotonic()
-                    if now_m - last_report >= 20.0:
+                    if now_m - last_report >= 10.0:
                         pct = int(downloaded * 100 / total_expected) if total_expected > 0 else 0
                         mb = downloaded / (1024 * 1024)
+                        stage_pct = max(6, min(18, 6 + int(pct * 12 / 100))) if total_expected > 0 else 8
                         self._report_progress(
                             action_id,
                             "downloading",
-                            message=f"正在下载服务端素材 {ref.get('filename') or asset_id}（{mb:.1f} MB{f' / {pct}%' if total_expected else ''}）",
+                            message=f"正在下载服务端素材 {display_name}（{mb:.1f} MB{f' / {pct}%' if total_expected else ''}）",
+                            percent=stage_pct,
                             downloaded_bytes=downloaded,
                             total_bytes=total_expected,
                             extend_lease_sec=300,
                         )
                         last_report = now_m
+            if total_expected > 0 and downloaded < total_expected:
+                raise httpx.RemoteProtocolError(
+                    f"素材下载提前中断 ({downloaded}/{total_expected} bytes)"
+                )
+            return True
 
-        try:
-            req_headers = {**self._srv_headers(), "X-Supports-Oss-Redirect": "1"}
-            redirect_url: str | None = None
-            if self._server_client is not None:
-                with self._server_client.stream("GET", path, headers=req_headers, params=params) as resp:
-                    if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
-                        redirect_url = resp.headers["location"]
-                    else:
-                        _consume_stream(resp)
-            else:
-                with httpx.Client(base_url=self.server_url, timeout=httpx.Timeout(30.0, read=120.0), follow_redirects=False, trust_env=False) as c:
-                    with c.stream("GET", path, headers=req_headers, params=params) as resp:
+        last_exc: Exception | None = None
+        for attempt in range(1, max_attempts + 1):
+            resume_offset = 0
+            if part_path.is_file():
+                try:
+                    resume_offset = part_path.stat().st_size
+                except OSError:
+                    resume_offset = 0
+                if total_expected > 0 and resume_offset > total_expected:
+                    try:
+                        part_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    resume_offset = 0
+                elif total_expected > 0 and resume_offset == total_expected and expected:
+                    if _sha256_file(part_path) == expected:
+                        part_path.replace(target)
+                        return str(target)
+                    try:
+                        part_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    resume_offset = 0
+
+            range_hdr = {"Range": f"bytes={resume_offset}-"} if resume_offset > 0 else {}
+            req_headers = {**self._srv_headers(), "X-Supports-Oss-Redirect": "1", **range_hdr}
+            try:
+                redirect_url: str | None = None
+                if self._server_client is not None:
+                    with self._server_client.stream("GET", path, headers=req_headers, params=params) as resp:
                         if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
                             redirect_url = resp.headers["location"]
                         else:
-                            _consume_stream(resp)
-            if redirect_url:
-                self._validate_external_url(redirect_url)
-                with httpx.Client(timeout=httpx.Timeout(30.0, read=180.0), follow_redirects=True, trust_env=False) as oss_c:
-                    with oss_c.stream("GET", redirect_url) as oss_resp:
-                        _consume_stream(oss_resp)
-            digest = h.hexdigest()
-            if expected and digest != expected:
-                raise ValueError(f"媒体文件校验失败(SHA-256不匹配): {asset_id}")
-            part_path.replace(target)
-            return str(target)
-        except Exception:
-            try:
-                if part_path.exists():
-                    part_path.unlink()
-            except OSError:
-                pass
-            raise
+                            _consume_stream(resp, resume_offset)
+                else:
+                    srv_timeout = httpx.Timeout(connect=20.0, read=read_timeout, write=30.0, pool=20.0)
+                    with httpx.Client(base_url=self.server_url, timeout=srv_timeout, follow_redirects=False, trust_env=False) as c:
+                        with c.stream("GET", path, headers=req_headers, params=params) as resp:
+                            if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                                redirect_url = resp.headers["location"]
+                            else:
+                                _consume_stream(resp, resume_offset)
+
+                if redirect_url:
+                    self._validate_external_url(redirect_url)
+                    oss_timeout = httpx.Timeout(connect=20.0, read=max(read_timeout, 60.0), write=30.0, pool=20.0)
+                    with httpx.Client(timeout=oss_timeout, follow_redirects=True, trust_env=False) as oss_c:
+                        with oss_c.stream("GET", redirect_url, headers=range_hdr) as oss_resp:
+                            _consume_stream(oss_resp, resume_offset)
+
+                digest = _sha256_file(part_path)
+                if expected and digest != expected:
+                    try:
+                        part_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    if attempt < max_attempts:
+                        last_exc = ValueError(f"媒体文件校验失败(SHA-256不匹配): {asset_id}")
+                        self._report_progress(
+                            action_id,
+                            "downloading",
+                            message=f"素材 {display_name} 校验不一致，正在重新下载（第 {attempt + 1}/{max_attempts} 次）...",
+                            percent=6,
+                            downloaded_bytes=0,
+                            total_bytes=total_expected,
+                            extend_lease_sec=300,
+                        )
+                        if backoff_base > 0:
+                            time.sleep(min(10.0, backoff_base * (2 ** (attempt - 1))))
+                        continue
+                    raise ValueError(f"媒体文件校验失败(SHA-256不匹配): {asset_id}")
+
+                part_path.replace(target)
+                return str(target)
+            except _RangeResetRetry as exc:
+                last_exc = exc
+                if attempt < max_attempts:
+                    continue
+                break
+            except Exception as exc:
+                last_exc = exc
+                retryable = self._is_retryable_download_error(exc)
+                if retryable and attempt < max_attempts:
+                    cur_bytes = part_path.stat().st_size if part_path.is_file() else 0
+                    cur_mb = cur_bytes / (1024 * 1024)
+                    delay = min(10.0, backoff_base * (2 ** (attempt - 1)))
+                    err_brief = str(exc).strip()[:80] or type(exc).__name__
+                    self._report_progress(
+                        action_id,
+                        "downloading",
+                        message=(
+                            f"素材 {display_name} 下载中断（{err_brief}），"
+                            f"{'断点续传' if cur_bytes > 0 else '重新下载'}重试 "
+                            f"({attempt + 1}/{max_attempts}，已下 {cur_mb:.1f} MB)..."
+                        ),
+                        percent=max(6, min(18, 6 + int((cur_bytes * 12) / total_expected))) if total_expected > 0 else 8,
+                        downloaded_bytes=cur_bytes,
+                        total_bytes=total_expected,
+                        extend_lease_sec=300,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                try:
+                    part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"素材下载失败: {asset_id}")
 
     @staticmethod
     def _validate_external_url(url: str) -> None:
