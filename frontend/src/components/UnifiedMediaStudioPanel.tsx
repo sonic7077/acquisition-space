@@ -235,18 +235,33 @@ export default function UnifiedMediaStudioPanel({
   modality,
   run,
   onAttached,
+  onTreeStatsChange,
 }: {
   draftId: string;
   version: number;
   modality: "video" | "card";
   run: Ctx["run"];
   onAttached: () => void;
+  onTreeStatsChange?: (stats: { nodeCount: number; activeCount: number }) => void;
 }) {
   const [loading, setLoading] = useState(true);
   const [treeData, setTreeData] = useState<Row | null>(null);
   const [nodes, setNodes] = useState<TreeNode[]>([]);
   const [selectedNodeId, setSelectedNodeId] = useState("");
   const [previewTab, setPreviewTab] = useState<string>("demo");
+
+  useEffect(() => {
+    if (loading || !onTreeStatsChange) return;
+    const activeCount = nodes.filter((n) => {
+      const ds = String(n.demo_status || "").toLowerCase();
+      if (["queued", "preparing", "running", "dispatched"].includes(ds)) return true;
+      const exps = Array.isArray(n.final_exports) ? n.final_exports : [];
+      return exps.some((ex: Row) =>
+        ["queued", "preparing", "running", "dispatched"].includes(String(ex?.status || "").toLowerCase()),
+      );
+    }).length;
+    onTreeStatsChange({ nodeCount: nodes.length, activeCount });
+  }, [loading, nodes, onTreeStatsChange]);
 
   const [selectedSkillId, setSelectedSkillId] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);

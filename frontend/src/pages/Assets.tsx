@@ -269,6 +269,39 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
     [drafts],
   );
 
+  function accountDisplay(name?: unknown, username?: unknown): { primary: string; secondary: string; key: string } {
+    const n = String(name || "").trim();
+    const u = String(username || "").trim();
+    if (n && u && n !== u) return { primary: n, secondary: u, key: u };
+    if (n || u) return { primary: n || u, secondary: "", key: u || n };
+    return { primary: "未知账号", secondary: "", key: "" };
+  }
+
+  function collectExtraOperators(parent: Row, primaryKey: string): string[] {
+    const seen = new Set<string>(primaryKey ? [primaryKey] : []);
+    const extras: string[] = [];
+    const push = (name?: unknown, username?: unknown) => {
+      const info = accountDisplay(name, username);
+      if (!info.key || seen.has(info.key)) return;
+      seen.add(info.key);
+      extras.push(info.secondary ? `${info.primary}(${info.secondary})` : info.primary);
+    };
+    if (parent.media_job) {
+      push(parent.media_job.operator_name, parent.media_job.operator_username);
+    }
+    for (const ch of Array.isArray(parent.children) ? parent.children : []) {
+      push(ch.operator_name || ch.owner_name, ch.operator_username || ch.owner_username);
+      if (ch.media_job) {
+        push(ch.media_job.operator_name, ch.media_job.operator_username);
+      }
+    }
+    for (const j of Array.isArray(parent.jobs) ? parent.jobs : []) {
+      push(j.operator_name, j.operator_username);
+    }
+    return extras;
+  }
+
+  const isAdmin = c.me.role === "admin";
   const filteredDrafts = useMemo(() => {
     const kw = searchQuery.trim().toLowerCase();
     return drafts.filter((parent) => {
@@ -276,18 +309,42 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
       if (filterMode === "unfinished" && !groupHasUnfinished(parent)) return false;
       if (!kw) return true;
       const chs = Array.isArray(parent.children) ? parent.children : [];
+      const jobs = Array.isArray(parent.jobs) ? parent.jobs : [];
+      const matchesAccount = (row: Row) =>
+        isAdmin &&
+        [
+          row.owner_username,
+          row.owner_name,
+          row.operator_username,
+          row.operator_name,
+          row.approved_by_username,
+          row.approved_by_name,
+          row.media_job?.operator_username,
+          row.media_job?.operator_name,
+        ].some((val) => String(val || "").toLowerCase().includes(kw));
       const parentHit =
         String(parent.title || "").toLowerCase().includes(kw) ||
-        formatName(parent.skill).toLowerCase().includes(kw);
+        formatName(parent.skill).toLowerCase().includes(kw) ||
+        matchesAccount(parent);
       if (parentHit) return true;
+      if (
+        jobs.some(
+          (j: Row) =>
+            isAdmin &&
+            [j.operator_username, j.operator_name].some((val) => String(val || "").toLowerCase().includes(kw)),
+        )
+      ) {
+        return true;
+      }
       return chs.some(
         (ch: Row) =>
           String(ch.title || "").toLowerCase().includes(kw) ||
           publishDraftLabel(ch).toLowerCase().includes(kw) ||
-          formatName(ch.skill).toLowerCase().includes(kw),
+          formatName(ch.skill).toLowerCase().includes(kw) ||
+          matchesAccount(ch),
       );
     });
-  }, [drafts, filterMode, searchQuery]);
+  }, [drafts, filterMode, searchQuery, isAdmin]);
 
   const selectedDraftVideos = useMemo(() => {
     if (!selectedDraft) return [];
@@ -768,7 +825,7 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="搜索母稿或衍生子稿标题、文体…"
+                  placeholder={isAdmin ? "搜索标题、文体或操作账号…" : "搜索母稿或衍生子稿标题、文体…"}
                   aria-label="搜索已审批稿件"
                 />
               </label>
@@ -786,7 +843,8 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
               <thead>
                 <tr>
                   <th>稿件标题</th>
-                  <th>审批时间（北京时间） / 状态</th>
+                  {isAdmin && <th className="pending-col-operator">操作账号</th>}
+                  <th className="pending-col-status">审批时间（北京时间） / 状态</th>
                   <th>操作</th>
                 </tr>
               </thead>
@@ -896,7 +954,30 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                             </button>
                           </div>
                         </td>
-                        <td>
+                        {isAdmin && (() => {
+                          const acc = accountDisplay(
+                            parent.operator_name || parent.owner_name,
+                            parent.operator_username || parent.owner_username,
+                          );
+                          const extras = collectExtraOperators(parent, acc.key);
+                          return (
+                            <td className="pending-col-operator">
+                              <div className="pending-operator-cell">
+                                <span className="pending-operator-primary">{acc.primary}</span>
+                                {acc.secondary && <small className="pending-operator-sub">{acc.secondary}</small>}
+                                {extras.length > 0 && (
+                                  <small
+                                    className="pending-operator-extra"
+                                    title={`组内其他操作账号：${extras.join("、")}`}
+                                  >
+                                    另含：{extras.join("、")}
+                                  </small>
+                                )}
+                              </div>
+                            </td>
+                          );
+                        })()}
+                        <td className="pending-col-status">
                           <div className="pending-time-status-cell">
                             {parent.approved_at ? (
                               <time dateTime={parent.approved_at}>
@@ -962,7 +1043,21 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                                 {activeJob && <small className="muted">{prog.stage}</small>}
                                 {job.error && <p className="error-text">{job.error}</p>}
                               </td>
-                              <td>
+                              {isAdmin && (() => {
+                                const acc = accountDisplay(
+                                  job.operator_name || parent.operator_name || parent.owner_name,
+                                  job.operator_username || parent.operator_username || parent.owner_username,
+                                );
+                                return (
+                                  <td className="pending-col-operator">
+                                    <div className="pending-operator-cell">
+                                      <span className="pending-operator-primary">{acc.primary}</span>
+                                      {acc.secondary && <small className="pending-operator-sub">{acc.secondary}</small>}
+                                    </div>
+                                  </td>
+                                );
+                              })()}
+                              <td className="pending-col-status">
                                 {activeJob ? (
                                   <div className="job-progress-inline">
                                     <div className="job-progress-head">
@@ -1036,7 +1131,30 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
                                 </div>
                                 {child.parent_version !== parent.version && <small>基于较早的原稿</small>}
                               </td>
-                              <td>
+                              {isAdmin && (() => {
+                                const acc = accountDisplay(
+                                  child.operator_name || child.owner_name || parent.operator_name || parent.owner_name,
+                                  child.operator_username || child.owner_username || parent.operator_username || parent.owner_username,
+                                );
+                                const mediaOp = child.media_job
+                                  ? accountDisplay(child.media_job.operator_name, child.media_job.operator_username)
+                                  : null;
+                                const showMediaOp = Boolean(mediaOp && mediaOp.key && mediaOp.key !== acc.key);
+                                return (
+                                  <td className="pending-col-operator">
+                                    <div className="pending-operator-cell">
+                                      <span className="pending-operator-primary">{acc.primary}</span>
+                                      {acc.secondary && <small className="pending-operator-sub">{acc.secondary}</small>}
+                                      {showMediaOp && mediaOp && (
+                                        <small className="pending-operator-extra">
+                                          媒体：{mediaOp.secondary ? `${mediaOp.primary}(${mediaOp.secondary})` : mediaOp.primary}
+                                        </small>
+                                      )}
+                                    </div>
+                                  </td>
+                                );
+                              })()}
+                              <td className="pending-col-status">
                                 <div className="pending-child-status-cell">
                                   <div className="pending-child-status-row">
                                     <Badge value={child.status} />

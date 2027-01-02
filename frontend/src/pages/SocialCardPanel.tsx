@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, LayoutTemplate, Sparkles } from "lucide-react";
 import { api, post, type Row } from "../api";
 import { Field, getError } from "../components/ui";
@@ -54,6 +54,14 @@ export default function SocialCardPanel({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [studioMode, setStudioMode] = useState<"unified" | "classic">("unified");
+  const [initialModeResolved, setInitialModeResolved] = useState(false);
+  const [treeStats, setTreeStats] = useState<{ nodeCount: number; activeCount: number }>({ nodeCount: 0, activeCount: 0 });
+  const userToggledModeRef = useRef(false);
+  const handleTreeStatsChange = useCallback((stats: { nodeCount: number; activeCount: number }) => {
+    setTreeStats((prev) =>
+      prev.nodeCount === stats.nodeCount && prev.activeCount === stats.activeCount ? prev : stats,
+    );
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -75,9 +83,35 @@ export default function SocialCardPanel({
           setSelectedFiles(loadedJob.previews.map((p: CardPreview) => p.filename));
           setAutoSelectedJobId(loadedJob.id);
         }
+        const ts = statusRes.tree_summary || {};
+        const treeNodeCount = Number(ts.node_count || 0);
+        const treeActiveCount = Number(ts.active_count || 0);
+        const treeLatestAt = String(ts.latest_at || "");
+        setTreeStats({ nodeCount: treeNodeCount, activeCount: treeActiveCount });
+        if (!userToggledModeRef.current) {
+          const classicActive = Boolean(loadedJob && ["queued", "running"].includes(String(loadedJob.status || "")));
+          const classicHasData = Boolean(
+            classicActive ||
+              (Array.isArray(loadedJob?.previews) && loadedJob.previews.length > 0) ||
+              loadedJob?.status === "failed",
+          );
+          const classicLatestAt = String(loadedJob?.updated_at || "");
+          let nextMode: "unified" | "classic" = "unified";
+          if (treeActiveCount > 0 && !classicActive) nextMode = "unified";
+          else if (classicActive && treeActiveCount === 0) nextMode = "classic";
+          else if (classicActive && treeActiveCount > 0) nextMode = classicLatestAt > treeLatestAt ? "classic" : "unified";
+          else if (treeNodeCount > 0 && !classicHasData) nextMode = "unified";
+          else if (classicHasData && treeNodeCount === 0) nextMode = "classic";
+          else if (classicHasData && treeNodeCount > 0) nextMode = classicLatestAt > treeLatestAt ? "classic" : "unified";
+          setStudioMode(nextMode);
+        }
+        setInitialModeResolved(true);
       })
       .catch((err) => {
-        if (active) setError(getError(err));
+        if (active) {
+          setError(getError(err));
+          setInitialModeResolved(true);
+        }
       })
       .finally(() => {
         if (active) setLoadingInit(false);
@@ -199,6 +233,14 @@ export default function SocialCardPanel({
         ? "自动提炼朋友圈文案的核心观点与清单，零费用秒出高辨识度卡片，告别纯文字刷屏；可按需切换单张要点卡或多张卡片组图。"
         : "自动将图文文案拆解为「封面卡 + 误区对比 + 关键数据 + 要点拆解 + 总结清单」，零生图费用秒出 3:4（1080×1440）高清组图，支持预览后勾选关联。";
 
+  const unifiedTabSuffix = treeStats.activeCount > 0
+    ? (treeStats.nodeCount > 0 ? ` · ${treeStats.nodeCount}版 · 生成中` : " · 生成中")
+    : (treeStats.nodeCount > 0 ? ` · ${treeStats.nodeCount}版` : "");
+  const classicCardParts: string[] = [];
+  if (previews.length > 0) classicCardParts.push(`${previews.length}张`);
+  if (running) classicCardParts.push("生成中");
+  const classicTabSuffix = classicCardParts.length > 0 ? ` · ${classicCardParts.join(" · ")}` : "";
+
   return (
     <section className="ai-media-box" aria-label={headingText}>
       <div className="ai-media-head" style={{ flexWrap: "wrap", gap: 8 }}>
@@ -209,29 +251,40 @@ export default function SocialCardPanel({
             role="tab"
             aria-selected={studioMode === "unified"}
             className={`ums-seg-btn${studioMode === "unified" ? " is-active" : ""}`}
-            onClick={() => setStudioMode("unified")}
+            onClick={() => {
+              userToggledModeRef.current = true;
+              setInitialModeResolved(true);
+              setStudioMode("unified");
+            }}
           >
-            ⚡ 统一工作台（版本树 · 0 AI 换肤）
+            ⚡ 统一工作台（版本树 · 0 AI 换肤）{unifiedTabSuffix}
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={studioMode === "classic"}
             className={`ums-seg-btn${studioMode === "classic" ? " is-active" : ""}`}
-            onClick={() => setStudioMode("classic")}
+            onClick={() => {
+              userToggledModeRef.current = true;
+              setInitialModeResolved(true);
+              setStudioMode("classic");
+            }}
           >
-            经典快捷排版
+            经典快捷排版{classicTabSuffix}
           </button>
         </div>
       </div>
 
-      {studioMode === "unified" ? (
+      {!initialModeResolved ? (
+        <CartoonLoading compact text="正在加载排版工作台，请稍等…" />
+      ) : studioMode === "unified" ? (
         <UnifiedMediaStudioPanel
           draftId={String(draft.id)}
           version={Number(draft.version || 1)}
           modality="card"
           run={run}
           onAttached={onAttached}
+          onTreeStatsChange={handleTreeStatsChange}
         />
       ) : (
         <>

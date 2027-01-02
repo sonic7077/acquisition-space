@@ -396,14 +396,14 @@ def test_backend_version_meta_write_lock_and_packaging_guards(tmp_path: Path):
     from executor.vcat_agent import _is_vcat_write_tool, _shared_vcat_write_lock
 
     meta = get_current_agent_package_meta()
-    assert meta["version"] == CURRENT_AGENT_VERSION == "3.11.1"
+    assert meta["version"] == CURRENT_AGENT_VERSION == "3.11.3"
     assert len(meta["sha256"]) == 64
 
     assert is_agent_version_outdated("3.8.0") is True
     assert is_agent_version_outdated("3.9.0") is True
     assert is_agent_version_outdated("3.10.0") is True
-    assert is_agent_version_outdated("3.11.1") is False
-    assert is_agent_version_ahead("3.11.1") is False
+    assert is_agent_version_outdated("3.11.3") is False
+    assert is_agent_version_ahead("3.11.3") is False
     assert is_agent_version_ahead("4.0.0") is True
 
     assert _is_vcat_write_tool("vcat_list_accounts") is False

@@ -970,7 +970,8 @@ def register(app, get_db, current, audit):
         lanshu_mode = lanshu_engine_mode()
         word_align_ok = pixel_word_align_ready()
         director_ok = llm_director_ready(app)
-        client_timeline_node = _find_online_timeline_client_info(db, user)
+        client_timeline_status = _inspect_user_timeline_client_status(db, user)
+        client_timeline_node = client_timeline_status.get('client_info')
         rt_setup = video_runtime_status(app.state.data_dir, include_logs=(user.role == 'admin'))
         if user.role != 'admin':
             rt_setup = {**rt_setup, 'error': None}
@@ -994,6 +995,14 @@ def register(app, get_db, current, audit):
             'llm_director_ready': director_ok,
             'pixel_word_align_ready': word_align_ok,
             'client_timeline_node': client_timeline_node,
+            'client_timeline_status': {
+                'online': bool(client_timeline_status['online']),
+                'reason': client_timeline_status['reason'],
+                'paired_count': client_timeline_status['paired_count'],
+                'offline_node_names': client_timeline_status['offline_node_names'],
+                'node_name': client_timeline_status['node_name'],
+                'message': client_timeline_status['message'],
+            },
             'runtime_setup': rt_setup,
             'diagnostics': {
                 'minimax_ready': minimax_enabled,
@@ -1210,17 +1219,20 @@ def register(app, get_db, current, audit):
     @app.get('/api/assets/pixel')
     def status(draft_id: str, version: int, user=Depends(current), db=Depends(get_db)):
         from .integrations.writing_skills import prepare_tts_pronunciation
+        from .local_workshop.media_tree import summarize_draft_tree
         from .writing import spoken_length
         draft = draft_for(db, user, draft_id, version)
         body_text = str((draft.payload or {}).get('body') or '')
         script_chars = spoken_length(body_text)
         estimated_duration_sec = max(15, round(script_chars / 4.2)) if script_chars > 0 else 0
         calibration = prepare_tts_pronunciation(body_text)
+        tree_summary = summarize_draft_tree(db, draft_id, version, 'video')
         row = current_job(db, draft_id, version)
         if not row:
             return {
                 'job': None,
                 'versions': [],
+                'tree_summary': tree_summary,
                 'script_chars': script_chars,
                 'estimated_duration_sec': estimated_duration_sec,
                 'pronunciation_calibration': calibration,
@@ -1248,6 +1260,7 @@ def register(app, get_db, current, audit):
         return {
             'job': job,
             'versions': versions,
+            'tree_summary': tree_summary,
             'script_chars': script_chars,
             'estimated_duration_sec': estimated_duration_sec,
             'pronunciation_calibration': calibration,
@@ -1309,7 +1322,7 @@ def register(app, get_db, current, audit):
                 transition_gender: Literal['male', 'female'] | None = Form(None),
                 public_avatar_id: str = Form('', max_length=128), framevideo_self: bool = Form(False),
                 cover_ratios: str | None = Form(None),
-                render_mode: Literal['auto', 'cloud_only'] = Form('auto'),
+                render_mode: Literal['auto', 'cloud_only'] | None = Form(None),
                 packaging_mode: Literal['classic', 'enhanced'] = Form('enhanced'),
                 enable_keypoint_callouts: bool = Form(True),
                 enable_loudnorm_lufs16: bool = Form(True),
@@ -1445,19 +1458,28 @@ def register(app, get_db, current, audit):
             if existing.payload['status'] != 'attached' or package_assets(db, app, user, draft, existing):
                 return job_view(existing, db=db)
             finish(existing, 'failed', '已关联媒体已被删除')
+        explicit_render_mode = render_mode
+        effective_render_mode: Literal['auto', 'cloud_only'] = render_mode or 'auto'
         if db.scalar(jobs().where(
             Record.payload['status'].as_string() == 'queued',
             Record.payload['requested_by'].as_string() == user.id,
         ).limit(20).offset(19)):
             raise HTTPException(409, '当前账号视频生成任务较多，请稍后再试')
+        timeline_client_info = None
+        if scheme in ('flat', 'markmap', 'lanshu', 'pixel') and effective_render_mode != 'cloud_only':
+            req_op = 'render.pixel_video' if scheme == 'pixel' else 'render.timeline_video'
+            client_status = _inspect_user_timeline_client_status(db, user, required_op=req_op)
+            if explicit_render_mode == 'auto' and not client_status['online']:
+                raise HTTPException(409, client_status['message'])
+            timeline_client_info = client_status.get('client_info')
         key = uid()
         work = job_root(app, key)
         payload = {'draft_id': draft_id, 'version': version, 'voice': voice, 'requested_by': user.id,
                    'status': 'queued', 'progress': 0, 'scheme': scheme, 'variant': variant,
                    'aspect_ratio': effective_aspect, 'quality': effective_quality,
-                   'render_mode': render_mode,
+                   'render_mode': effective_render_mode,
                    'prompt': prompt, 'saved_voice': use_saved_reference, 'cover_ratios': requested_covers}
-        if scheme in ('flat', 'markmap', 'lanshu', 'pixel') and render_mode != 'cloud_only' and _find_online_timeline_client_info(db, user, required_op='render.pixel_video' if scheme == 'pixel' else 'render.timeline_video'):
+        if timeline_client_info:
             payload['prefer_client_lane'] = True
         if framevideo or transition:
             from .local_workshop.presenter_pipeline import normalize_enhance_options, normalize_packaging_mode
@@ -3276,6 +3298,84 @@ _NO_CLIENT_FALLBACK_MSG = (
     '当前未检测到在线本机执行端（已关闭自动回落服务器渲染以保护线上稳定）。'
     '请先启动或配对本机执行端后重试；如需临时过渡请手动切换「仅服务器渲染」。'
 )
+
+
+def _inspect_user_timeline_client_status(
+    db,
+    user: User | None,
+    *,
+    required_op: str = 'render.timeline_video',
+) -> dict[str, Any]:
+    """Inspect user's thick-client availability with actionable diagnosis for UI & 409 preflight."""
+    client_info = _find_online_timeline_client_info(db, user, required_op=required_op)
+    if client_info is not None:
+        return {
+            'online': True,
+            'reason': 'online',
+            'paired_count': 1,
+            'offline_node_names': [],
+            'node_name': str(client_info.get('node_name') or ''),
+            'message': '',
+            'client_info': client_info,
+        }
+    if user is None:
+        return {
+            'online': False,
+            'reason': 'no_paired_node',
+            'paired_count': 0,
+            'offline_node_names': [],
+            'node_name': '',
+            'message': _NO_CLIENT_FALLBACK_MSG,
+            'client_info': None,
+        }
+    from .local_workshop.service import list_workshop_nodes
+
+    nodes = list_workshop_nodes(db, user=user)
+    candidate_nodes = [
+        n for n in nodes
+        if not n.get('owner_user_id') or n.get('owner_user_id') == user.id
+    ]
+    if not candidate_nodes:
+        return {
+            'online': False,
+            'reason': 'no_paired_node',
+            'paired_count': 0,
+            'offline_node_names': [],
+            'node_name': '',
+            'message': (
+                '当前账号尚未配对本机执行端（已关闭自动回落服务器渲染以保护线上稳定）。'
+                '请先安装并配对本机执行端后再试；如需临时过渡，可勾选「本次仅使用云端渲染」。'
+            ),
+            'client_info': None,
+        }
+    ready_nodes = [n for n in candidate_nodes if n.get('workshop_ready')]
+    names = [str(n.get('name') or '未命名节点').strip() for n in candidate_nodes[:3]]
+    names_text = '、'.join(f'「{nm}」' for nm in names if nm)
+    if ready_nodes:
+        return {
+            'online': False,
+            'reason': 'missing_capability',
+            'paired_count': len(candidate_nodes),
+            'offline_node_names': names,
+            'node_name': names[0] if names else '',
+            'message': (
+                f'已配对的本机执行端{names_text}暂不支持当前视频渲染能力，请先升级客户端版本后重试；'
+                '如需临时过渡，可勾选「本次仅使用云端渲染」。'
+            ),
+            'client_info': None,
+        }
+    return {
+        'online': False,
+        'reason': 'nodes_offline',
+        'paired_count': len(candidate_nodes),
+        'offline_node_names': names,
+        'node_name': names[0] if names else '',
+        'message': (
+            f'已配对的本机执行端{names_text}当前离线或未就绪（已关闭自动回落服务器渲染以保护线上稳定）。'
+            '请先在电脑上启动本机执行端后再试；如需临时过渡，可勾选「本次仅使用云端渲染」。'
+        ),
+        'client_info': None,
+    }
 
 
 def _try_render_timeline_via_client(
