@@ -132,8 +132,6 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
   const [filterMode, setFilterMode] = useState<"all" | "need_media" | "unfinished">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [zoomImg, setZoomImg] = useState<LightboxImage | null>(null);
-  const autoExpandedParentsRef = useRef<Set<string>>(new Set());
-  const handledNoticeIdRef = useRef<string>("");
   const previewTrigger = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const coverInput = useRef<HTMLInputElement>(null);
@@ -290,71 +288,6 @@ export default function Assets(c: Ctx & { initialDraftId?: string }) {
       );
     });
   }, [drafts, filterMode, searchQuery]);
-
-  // Auto-expand parents that hold newly approved children awaiting media (real backend `needs_media === true`)
-  // or the exact parent redirected from Drafts approval — once per parent so manual collapse is never overridden.
-  useEffect(() => {
-    if (!groups.length) return;
-    const toExpand: string[] = [];
-    for (const parent of groups) {
-      const chs = Array.isArray(parent.children) ? parent.children : [];
-      const hasNeedMediaChild = chs.some(
-        (ch: Row) => ch.needs_media === true && isDraftApproved(ch) && !mediaComplete(ch),
-      );
-      if (hasNeedMediaChild && !autoExpandedParentsRef.current.has(parent.id)) {
-        autoExpandedParentsRef.current.add(parent.id);
-        toExpand.push(parent.id);
-      }
-    }
-    const noticeId = approvedNotice?.draftId || "";
-    if (noticeId && handledNoticeIdRef.current !== noticeId) {
-      const hitParent = groups.find(
-        (parent) =>
-          parent.id === noticeId ||
-          (Array.isArray(parent.children) && parent.children.some((ch: Row) => ch.id === noticeId)),
-      );
-      if (hitParent) {
-        handledNoticeIdRef.current = noticeId;
-        if (Array.isArray(hitParent.children) && hitParent.children.length > 0) {
-          autoExpandedParentsRef.current.add(hitParent.id);
-          if (!toExpand.includes(hitParent.id)) toExpand.push(hitParent.id);
-        }
-      }
-    }
-    if (toExpand.length > 0) {
-      setExpanded((prev) => {
-        const merged = new Set(prev);
-        let changed = false;
-        for (const id of toExpand) {
-          if (!merged.has(id)) {
-            merged.add(id);
-            changed = true;
-          }
-        }
-        return changed ? Array.from(merged) : prev;
-      });
-    }
-  }, [groups, approvedNotice?.draftId]);
-
-  // When switching to "待制作媒体" filter or entering a search query, expand matching groups with children.
-  useEffect(() => {
-    if (filterMode !== "need_media" && !searchQuery.trim()) return;
-    const matchIds = filteredDrafts
-      .filter((p) => (Array.isArray(p.children) ? p.children.length : 0) + (Array.isArray(p.jobs) ? p.jobs.length : 0) > 0)
-      .map((p) => p.id);
-    if (!matchIds.length) return;
-    setExpanded((prev) => {
-      const merged = new Set(prev);
-      let changed = false;
-      for (const id of matchIds) {
-        if (!merged.has(id)) {
-          merged.add(id);
-          changed = true;
-        }
-      }
-      return changed ? Array.from(merged) : prev;
-    });
-  }, [filterMode, searchQuery, filteredDrafts]);
 
   const selectedDraftVideos = useMemo(() => {
     if (!selectedDraft) return [];
