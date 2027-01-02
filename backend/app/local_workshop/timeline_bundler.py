@@ -164,6 +164,55 @@ def _resolve_ffmpeg_bin() -> str:
     raise RuntimeError("云端缺少 FFmpeg，无法生成端侧渲染音频包")
 
 
+def _mix_rgb(a: tuple[int, int, int], b: tuple[int, int, int], t: float) -> str:
+    k = max(0.0, min(1.0, float(t)))
+    r = round(a[0] + (b[0] - a[0]) * k)
+    g = round(a[1] + (b[1] - a[1]) * k)
+    bl = round(a[2] + (b[2] - a[2]) * k)
+    return f"#{r:02x}{g:02x}{bl:02x}"
+
+
+def _build_brand_theme_palette(primary_hex: str | None, surface_mode: str = "light") -> dict[str, Any] | None:
+    """Derive a cohesive high-contrast video stage palette from a 6-digit #RRGGBB brand primary color."""
+    raw = str(primary_hex or "").strip()
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", raw):
+        return None
+    pr = int(raw[1:3], 16)
+    pg = int(raw[3:5], 16)
+    pb = int(raw[5:7], 16)
+    rgb = (pr, pg, pb)
+    dark = str(surface_mode or "light").strip().lower() == "dark"
+    if dark:
+        return {
+            "primary": raw.upper(),
+            "primaryDark": _mix_rgb(rgb, (10, 10, 14), 0.55),
+            "accentLight": _mix_rgb(rgb, (255, 224, 150), 0.55),
+            "bgTop": _mix_rgb(rgb, (14, 14, 20), 0.84),
+            "bgMid": _mix_rgb(rgb, (22, 18, 26), 0.74),
+            "bgBot": _mix_rgb(rgb, (10, 10, 16), 0.88),
+            "gridLine": _mix_rgb(rgb, (255, 255, 255), 0.25),
+            "deskTop": _mix_rgb(rgb, (12, 12, 18), 0.72),
+            "deskBot": _mix_rgb(rgb, (8, 8, 12), 0.86),
+            "ink": "#fff8f6",
+            "dark": True,
+            "tintRgba": f"rgba({pr},{pg},{pb},0.16)",
+        }
+    return {
+        "primary": raw.upper(),
+        "primaryDark": _mix_rgb(rgb, (24, 16, 18), 0.36),
+        "accentLight": _mix_rgb(rgb, (255, 220, 140), 0.48),
+        "bgTop": _mix_rgb(rgb, (255, 252, 250), 0.92),
+        "bgMid": _mix_rgb(rgb, (252, 244, 240), 0.82),
+        "bgBot": _mix_rgb(rgb, (244, 232, 226), 0.72),
+        "gridLine": _mix_rgb(rgb, (248, 240, 236), 0.65),
+        "deskTop": _mix_rgb(rgb, (242, 226, 220), 0.42),
+        "deskBot": _mix_rgb(rgb, (180, 150, 142), 0.30),
+        "ink": _mix_rgb(rgb, (22, 18, 24), 0.74),
+        "dark": False,
+        "tintRgba": f"rgba({pr},{pg},{pb},0.12)",
+    }
+
+
 def _font_import_css(font_keys: list[str] | tuple[str, ...]) -> str:
     seen: list[str] = []
     for k in font_keys:
@@ -262,6 +311,12 @@ def prepare_flat_bundle(work: Path, spec: dict[str, Any], *, client_preprocess: 
     stage = work / "_client_flat_stage"
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir(parents=True, exist_ok=True)
+    brand_palette = _build_brand_theme_palette(
+        spec.get("brand_primary_color"),
+        str(spec.get("brand_surface_mode") or "light"),
+    )
+    if brand_palette:
+        plan = {**plan, "brand_palette": brand_palette}
     try:
         eng_dest = stage / "engine"
         eng_dest.mkdir(parents=True, exist_ok=True)
@@ -276,6 +331,7 @@ def prepare_flat_bundle(work: Path, spec: dict[str, Any], *, client_preprocess: 
                 "chapters": blueprint.get("chapters") or [],
                 "cuts": blueprint.get("cuts") or [],
                 "persona": _build_badge(owner_persona),
+                **({"brand_palette": brand_palette} if brand_palette else {}),
             }
             (stage / "canvas_config.json").write_text(json.dumps(canvas_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
         else:
@@ -642,7 +698,24 @@ def prepare_markmap_bundle(work: Path, spec: dict[str, Any], *, client_preproces
         shutil.rmtree(stage, ignore_errors=True)
         stage.mkdir(parents=True, exist_ok=True)
         try:
-            shutil.copyfile(video_dir / "player.html", stage / "player.html")
+            player_html = (video_dir / "player.html").read_text(encoding="utf-8")
+            mm_bp = _build_brand_theme_palette(
+                spec.get("brand_primary_color"),
+                str(spec.get("brand_surface_mode") or "light"),
+            )
+            if mm_bp:
+                mm_style = (
+                    '<style id="acq-brand-theme">'
+                    f':root {{ --acq-brand-primary: {mm_bp["primary"]}; --acq-brand-bg: {mm_bp["bgTop"]}; }}'
+                    f'html, body {{ background: linear-gradient(180deg, {mm_bp["bgTop"]}, {mm_bp["bgMid"]}) !important; }}'
+                    f'body::after {{ content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 90;'
+                    f' background: radial-gradient(circle at 50% 45%, transparent 45%, {mm_bp["tintRgba"]} 100%); }}'
+                    f'.markmap-link, path.markmap-link {{ stroke: {mm_bp["primary"]} !important; }}'
+                    f'circle {{ stroke: {mm_bp["primary"]} !important; }}'
+                    '</style>'
+                )
+                player_html = player_html.replace("</head>", mm_style + "\n</head>", 1) if "</head>" in player_html else (mm_style + player_html)
+            (stage / "player.html").write_text(player_html, encoding="utf-8")
             bundle_meta = {
                 "engine": "markmap",
                 "entry_html": "player.html",
@@ -820,7 +893,26 @@ def prepare_lanshu_bundle(work: Path, spec: dict[str, Any], *, client_preprocess
         )
         tone_opt = options.get("tone")
         tone_css = ""
-        if tone_opt == "warm":
+        lanshu_bp = _build_brand_theme_palette(
+            spec.get("brand_primary_color"),
+            str(spec.get("brand_surface_mode") or "light"),
+        )
+        if lanshu_bp:
+            bp_p = lanshu_bp["primary"]
+            bp_bg_overlay = (
+                f'background: radial-gradient(circle at 50% 45%, {lanshu_bp["tintRgba"]}, rgba(14,8,10,0.22));'
+                if lanshu_bp["dark"]
+                else f'background: radial-gradient(circle at 50% 45%, rgba(255,255,255,0.03), {lanshu_bp["tintRgba"]});'
+            )
+            tone_css = (
+                f"\n:root {{ --kit-accent: {bp_p} !important; --accent: {bp_p} !important;"
+                f" --primary: {bp_p} !important; --acquisition-tone: {bp_p} !important; }}"
+                f'\n#root::after {{ content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 45; {bp_bg_overlay} }}'
+                f"\n.kit-bar-fill, .kit-progress-fill, .kit-badge-accent {{ background-color: {bp_p} !important; }}"
+                f"\n.kit-highlight, .kit-accent-text {{ color: {bp_p} !important; }}"
+                f"\n.kit-card-accent {{ border-color: {bp_p} !important; }}"
+            )
+        elif tone_opt == "warm":
             tone_css = (
                 "\n:root { --kit-accent: #c94c24; --acquisition-tone: #c94c24; }"
                 '\n#root::after { content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 45;'
@@ -1369,6 +1461,10 @@ def prepare_workshop_timeline_inputs(
         spec["transition_gender"] = str(opts["transition_gender"]).strip()
     if opts.get("public_avatar_id"):
         spec["public_avatar_id"] = str(opts["public_avatar_id"]).strip()
+    if opts.get("brand_primary_color"):
+        spec["brand_primary_color"] = str(opts["brand_primary_color"]).strip()
+    if opts.get("brand_surface_mode"):
+        spec["brand_surface_mode"] = str(opts["brand_surface_mode"]).strip()
 
     spec["quality"] = "refined" if opts.get("quality") == "refined" else "ai"
     spec["markmap_style"] = "rich" if opts.get("markmap_style") == "rich" else "clean"
@@ -1487,8 +1583,16 @@ def prepare_workshop_timeline_inputs(
     else:
         _emit("narrating", 42, "已复用现有配音与字幕时间轴…")
 
-    _emit("directing", 50, "AI 导演正在编排分镜与动画时间轴…")
-    direct_video_inputs(app, work, spec, lambda _, pct: _emit("directing", max(50, pct), "正在校验分镜…"))
+    has_reusable_plan = (
+        (scheme == "flat" and ((work / "flat_plan.json").is_file() or (work / "flat_canvas_scene.js").is_file()))
+        or (scheme == "lanshu" and (work / "storyboard.json").is_file())
+        or (scheme == "markmap" and (work / "markmap_outline.md").is_file())
+    )
+    if opts.get("_skip_director") and has_reusable_plan:
+        _emit("directing", 68, "已复用现有分镜，正在应用新配色方案…")
+    else:
+        _emit("directing", 50, "AI 导演正在编排分镜与动画时间轴…")
+        direct_video_inputs(app, work, spec, lambda _, pct: _emit("directing", max(50, pct), "正在校验分镜…"))
 
     _emit("bundling", 74, "正在打包渲染舞台资源与混音…")
     bundle = prepare_timeline_bundle(scheme, work, spec, node_info=node_info)

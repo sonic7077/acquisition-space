@@ -1566,9 +1566,18 @@ export default function App() {
                               </span>
                             </div>
 
-                            {/* Dual-Dimension Filters: Status x Render Tier */}
-                            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", justifyContent: "space-between" }}>
-                              <div className="mode-switcher" role="group" aria-label="任务状态筛选">
+                            {/* Dual-Dimension Filters: Single-Row Status x Render Tier */}
+                            <div
+                              style={{
+                                display: "flex",
+                                flexWrap: "nowrap",
+                                gap: 8,
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                overflowX: "auto",
+                              }}
+                            >
+                              <div className="mode-switcher" role="group" aria-label="任务状态筛选" style={{ flexWrap: "nowrap", flexShrink: 0 }}>
                                 {(
                                   [
                                     { id: "all", label: `全部 (${allItems.length})` },
@@ -1580,14 +1589,14 @@ export default function App() {
                                     key={opt.id}
                                     type="button"
                                     className={"mode-pill" + (queueStatusFilter === opt.id ? " active" : "")}
-                                    style={{ fontSize: 11, padding: "2px 7px" }}
+                                    style={{ fontSize: 11, padding: "2px 8px", whiteSpace: "nowrap" }}
                                     onClick={() => setQueueStatusFilter(opt.id)}
                                   >
                                     {opt.label}
                                   </button>
                                 ))}
                               </div>
-                              <div className="mode-switcher" role="group" aria-label="产物类型筛选">
+                              <div className="mode-switcher" role="group" aria-label="产物类型筛选" style={{ flexWrap: "nowrap", flexShrink: 0 }}>
                                 {(
                                   [
                                     { id: "all", label: "全部类型" },
@@ -1599,7 +1608,7 @@ export default function App() {
                                     key={opt.id}
                                     type="button"
                                     className={"mode-pill" + (queueTierFilter === opt.id ? " active" : "")}
-                                    style={{ fontSize: 11, padding: "2px 7px" }}
+                                    style={{ fontSize: 11, padding: "2px 8px", whiteSpace: "nowrap" }}
                                     onClick={() => setQueueTierFilter(opt.id)}
                                   >
                                     {opt.label}
@@ -1668,21 +1677,55 @@ export default function App() {
                                         style={{
                                           display: "grid",
                                           gap: 4,
-                                          padding: "7px 8px",
+                                          padding: "6px 10px",
                                           borderRadius: 8,
                                           background: "#fff",
                                           border: isRunning ? "1px solid #93c5fd" : "1px solid #cbd5e1",
                                           fontSize: 12,
                                         }}
                                       >
-                                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                                          <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                                          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
                                             {renderTierTag(job)}
-                                            <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 12 }}>
+                                            <strong
+                                              style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 12 }}
+                                              title={String(job.title || job.skill_name || "本机渲染任务")}
+                                            >
                                               {job.title || job.skill_name || "本机渲染任务"}
                                             </strong>
+                                            <span
+                                              className="muted"
+                                              style={{ fontSize: 11, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flexShrink: 1 }}
+                                            >
+                                              {job.stage_label || (isQueued ? "排队等待中" : "渲染中")}
+                                              {job.preset_label ? ` · ${job.preset_label}` : ""}
+                                            </span>
                                           </div>
-                                          <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                                          <div
+                                            style={{
+                                              display: "flex",
+                                              alignItems: "center",
+                                              gap: 8,
+                                              flexShrink: 0,
+                                              fontSize: 11,
+                                              fontVariantNumeric: "tabular-nums",
+                                              whiteSpace: "nowrap",
+                                            }}
+                                          >
+                                            {isRunning ? (
+                                              <>
+                                                <span style={{ color: "#64748b" }}>
+                                                  {Number.isFinite(startMs) ? `开始 ${formatClockHms(startMs)}` : "已开始"}
+                                                  {elapsedSec !== null ? ` · ${formatElapsedZh(elapsedSec)}` : ""}
+                                                </span>
+                                                <span style={{ color: "#0f766e", fontWeight: 600 }}>{estFinishText}</span>
+                                              </>
+                                            ) : (
+                                              <span style={{ color: "#64748b" }}>
+                                                {Number.isFinite(startMs) ? `提交 ${formatClockHms(startMs)}` : "已提交"} · 排队第 {job.queue_position || 1} 位
+                                              </span>
+                                            )}
+                                            <strong>{pct}%</strong>
                                             {job.draft_id && (
                                               <button
                                                 type="button"
@@ -1709,73 +1752,89 @@ export default function App() {
                                             )}
                                           </div>
                                         </div>
-                                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "#475569", gap: 6 }}>
-                                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                            {job.stage_label || (isQueued ? "排队等待中" : "渲染中")}
-                                            {job.preset_label ? ` · ${job.preset_label}` : ""}
-                                          </span>
-                                          <strong style={{ flexShrink: 0 }}>{pct}%</strong>
-                                        </div>
-                                        <progress value={pct} max={100} style={{ width: "100%", height: 5 }} />
-                                        {isRunning ? (
-                                          <div
-                                            style={{
-                                              display: "flex",
-                                              flexWrap: "wrap",
-                                              alignItems: "center",
-                                              justifyContent: "space-between",
-                                              gap: "4px 8px",
-                                              fontSize: 10.5,
-                                              color: "#64748b",
-                                              fontVariantNumeric: "tabular-nums",
-                                            }}
-                                          >
-                                            <span>
-                                              {Number.isFinite(startMs) ? `开始 ${formatClockHms(startMs)}` : "已开始"}
-                                              {elapsedSec !== null ? ` · 耗时 ${formatElapsedZh(elapsedSec)}` : ""}
-                                            </span>
-                                            <span style={{ color: "#0f766e", fontWeight: 600 }}>{estFinishText}</span>
-                                          </div>
-                                        ) : (
-                                          <div style={{ fontSize: 10.5, color: "#64748b", fontVariantNumeric: "tabular-nums" }}>
-                                            {Number.isFinite(startMs) ? `提交 ${formatClockHms(startMs)}` : "已提交"} · 排队第 {job.queue_position || 1} 位等待本机空闲
-                                          </div>
-                                        )}
+                                        <progress value={pct} max={100} style={{ width: "100%", height: 4 }} />
                                       </div>
                                     );
                                   }
 
+                                  const failTip =
+                                    (st === "failed" || st === "expired") && job.error_message
+                                      ? ` · 失败原因：${String(job.error_message)}`
+                                      : "";
                                   return (
                                     <div
                                       key={String(job.job_id)}
                                       style={{
-                                        display: "grid",
-                                        gap: 4,
+                                        display: "flex",
+                                        alignItems: "center",
+                                        justifyContent: "space-between",
+                                        gap: 10,
                                         fontSize: 11.5,
-                                        padding: "6px 8px",
+                                        padding: "5px 10px",
                                         borderRadius: 7,
                                         background: "#fff",
                                         border: st === "failed" || st === "expired" ? "1px solid #fecaca" : "1px solid #e2e8f0",
+                                        minHeight: 30,
                                       }}
+                                      title={`${String(job.title || job.skill_name || "")}${failTip}`}
                                     >
-                                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                                        <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
-                                          <span style={{ flexShrink: 0 }}>
-                                            {st === "succeeded" ? "✅" : st === "cancelled" ? "⚪" : "⚠️"}
-                                          </span>
-                                          {renderTierTag(job)}
+                                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                                        <span style={{ flexShrink: 0 }}>
+                                          {st === "succeeded" ? "✅" : st === "cancelled" ? "⚪" : "⚠️"}
+                                        </span>
+                                        {renderTierTag(job)}
+                                        <span
+                                          style={{
+                                            overflow: "hidden",
+                                            textOverflow: "ellipsis",
+                                            whiteSpace: "nowrap",
+                                            fontWeight: 600,
+                                            color: "#0f172a",
+                                          }}
+                                        >
+                                          {job.title || job.skill_name}
+                                        </span>
+                                        {(st === "failed" || st === "expired") && job.error_message && (
                                           <span
-                                            style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: 600, color: "#0f172a" }}
-                                            title={String(job.title || job.skill_name || "")}
+                                            style={{
+                                              fontSize: 10.5,
+                                              color: "#b91c1c",
+                                              overflow: "hidden",
+                                              textOverflow: "ellipsis",
+                                              whiteSpace: "nowrap",
+                                              maxWidth: 160,
+                                              flexShrink: 1,
+                                            }}
                                           >
-                                            {job.title || job.skill_name}
+                                            ({String(job.error_message)})
                                           </span>
-                                        </div>
+                                        )}
+                                      </div>
+                                      <div
+                                        style={{
+                                          display: "flex",
+                                          alignItems: "center",
+                                          gap: 8,
+                                          flexShrink: 0,
+                                          fontSize: 10.5,
+                                          color: "#64748b",
+                                          fontVariantNumeric: "tabular-nums",
+                                          whiteSpace: "nowrap",
+                                        }}
+                                      >
+                                        <span>
+                                          {Number.isFinite(startMs) ? formatClockHms(startMs) : "-"}
+                                          {" → "}
+                                          {Number.isFinite(finishMs) ? formatClockHms(finishMs) : "-"}
+                                        </span>
+                                        <span style={{ color: "#334155", fontWeight: 600, minWidth: 42, textAlign: "right" }}>
+                                          {elapsedSec !== null ? formatElapsedZh(elapsedSec) : "-"}
+                                        </span>
                                         {job.draft_id ? (
                                           <button
                                             type="button"
                                             className="text-button"
-                                            style={{ fontSize: 11, padding: "1px 5px", whiteSpace: "nowrap", flexShrink: 0 }}
+                                            style={{ fontSize: 11, padding: "1px 4px", whiteSpace: "nowrap" }}
                                             onClick={() => {
                                               setExecOpen(false);
                                               go("assets", String(job.draft_id));
@@ -1784,44 +1843,9 @@ export default function App() {
                                             直达稿件 →
                                           </button>
                                         ) : (
-                                          <span className="muted" style={{ fontSize: 10.5, flexShrink: 0 }}>{job.stage_label}</span>
+                                          <span className="muted" style={{ fontSize: 10.5 }}>{job.stage_label}</span>
                                         )}
                                       </div>
-                                      <div
-                                        style={{
-                                          display: "flex",
-                                          flexWrap: "wrap",
-                                          alignItems: "center",
-                                          justifyContent: "space-between",
-                                          gap: "3px 8px",
-                                          fontSize: 10.5,
-                                          color: "#64748b",
-                                          fontVariantNumeric: "tabular-nums",
-                                        }}
-                                      >
-                                        <span>
-                                          {Number.isFinite(startMs) ? `开始 ${formatClockHms(startMs)}` : "开始 -"}
-                                          {" · "}
-                                          {Number.isFinite(finishMs) ? `结束 ${formatClockHms(finishMs)}` : "结束 -"}
-                                        </span>
-                                        <span style={{ color: "#334155", fontWeight: 600 }}>
-                                          {elapsedSec !== null ? `耗时 ${formatElapsedZh(elapsedSec)}` : "耗时 -"}
-                                        </span>
-                                      </div>
-                                      {(st === "failed" || st === "expired") && job.error_message && (
-                                        <div
-                                          style={{
-                                            fontSize: 10.5,
-                                            color: "#b91c1c",
-                                            overflow: "hidden",
-                                            textOverflow: "ellipsis",
-                                            whiteSpace: "nowrap",
-                                          }}
-                                          title={String(job.error_message)}
-                                        >
-                                          原因：{String(job.error_message)}
-                                        </div>
-                                      )}
                                     </div>
                                   );
                                 })

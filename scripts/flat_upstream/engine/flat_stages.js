@@ -748,13 +748,51 @@ const FLAT_THEMES = {
   },
 };
 
-function buildFlatBackdrop(themeKey, title) {
+function buildFlatBackdrop(themeKey, title, brandPalette = null) {
   const key = Object.hasOwn(FLAT_THEMES, themeKey) ? themeKey : 'warm_study';
-  const theme = FLAT_THEMES[key];
+  const baseTheme = FLAT_THEMES[key];
+  const bp = brandPalette && brandPalette.primary ? brandPalette : null;
+  const theme = bp
+    ? {
+        dark: Boolean(bp.dark),
+        ink: bp.ink || baseTheme.ink,
+        textMain: bp.dark ? '#fff8f5' : (bp.ink || '#2d1816'),
+        textActive: bp.primary,
+        link: bp.primary,
+        shadow: bp.dark ? 'rgba(12,6,8,0.52)' : (bp.gridLine || '#e5c2ba'),
+        signBg: bp.primary,
+        signAccent: bp.accentLight || '#ffd166',
+        signText: '#ffffff',
+      }
+    : baseTheme;
   const node = group({});
   const anims = [];
 
-  if (key === 'night_city') {
+  if (bp) {
+    // Custom brand-color atmospheric studio (e.g. editorial crimson / royal blue / forest green)
+    node.append(
+      S('rect', {
+        x: 0, y: 0, width: 1920, height: 1080,
+        fill: grad([[0, bp.bgTop || '#fdf4f2'], [0.65, bp.bgMid || '#f7e1dc'], [1, bp.bgBot || '#ecd0c9']]),
+      }),
+      glow(320, 180, 440, 300, bp.primary, bp.dark ? 0.24 : 0.12),
+      glow(1580, 220, 380, 240, bp.accentLight || bp.primary, bp.dark ? 0.18 : 0.10),
+    );
+    for (let i = 0; i < 18; i++) {
+      node.append(S('path', {
+        d: `M 0 ${70 + i * 44} H 1920`,
+        stroke: bp.gridLine || bp.primary,
+        opacity: bp.dark ? 0.16 : 0.32,
+      }));
+    }
+    node.append(
+      S('rect', {
+        x: 0, y: 825, width: 1920, height: 255,
+        fill: grad([[0, bp.deskTop || '#d48d81'], [1, bp.deskBot || '#b5685b']]),
+      }),
+      S('rect', { x: 0, y: 818, width: 1920, height: 10, fill: bp.primary, opacity: 0.85 }),
+    );
+  } else if (key === 'night_city') {
     node.append(S('rect', {
       x: 0, y: 0, width: 1920, height: 1080,
       fill: grad([[0, '#101b38'], [0.60, '#445786'], [0.88, '#e8a87e'], [1, '#102235']]),
@@ -1098,9 +1136,11 @@ function buildStructuredProp(item, size, dark, palette) {
 }
 
 // Each anchor is local to this scene. Recompute state from t so parallel renders can seek.
-function makeProcessMap({ title, mode, items, backdrop, _planTheme }) {
-  const bg = buildFlatBackdrop(backdrop || _planTheme || 'warm_study', title);
-  const ink = '#183747', teal = '#007866', gold = '#ffb550';
+function makeProcessMap({ title, mode, items, backdrop, _planTheme, _brandPalette }) {
+  const bg = buildFlatBackdrop(backdrop || _planTheme || 'warm_study', title, _brandPalette);
+  const ink = (_brandPalette && _brandPalette.ink) || '#183747';
+  const teal = (_brandPalette && _brandPalette.primary) || '#007866';
+  const gold = (_brandPalette && _brandPalette.accentLight) || '#ffb550';
   const node = group();
   const split = mode === 'compare', stack = mode === 'steps';
   node.append(bg.node);
@@ -1144,9 +1184,16 @@ function makeProcessMap({ title, mode, items, backdrop, _planTheme }) {
 }
 
 // Model-authored vector shapes + structured documentary props, never HTML, CSS, URLs or executable code.
-function makeObjectScene({ title, items, backdrop, actor, _planTheme }) {
-  const palette = { ink: '#183747', teal: '#008875', gold: '#ffc35b', coral: '#e46447', white: '#ffffff', sky: '#90c9dc' };
-  const bg = buildFlatBackdrop(backdrop || _planTheme || 'warm_study', title);
+function makeObjectScene({ title, items, backdrop, actor, _planTheme, _brandPalette }) {
+  const palette = {
+    ink: (_brandPalette && _brandPalette.ink) || '#183747',
+    teal: (_brandPalette && _brandPalette.primary) || '#008875',
+    gold: (_brandPalette && _brandPalette.accentLight) || '#ffc35b',
+    coral: (_brandPalette && _brandPalette.primaryDark) || '#e46447',
+    white: '#ffffff',
+    sky: '#90c9dc',
+  };
+  const bg = buildFlatBackdrop(backdrop || _planTheme || 'warm_study', title, _brandPalette);
   const node = group();
   node.append(bg.node);
 

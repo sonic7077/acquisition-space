@@ -3259,7 +3259,7 @@ footer {
 .exec-dot.online { background:#27b07c; box-shadow:0 0 0 3px #27b07c26; }
 .exec-dot.offline { background:#d66565; box-shadow:0 0 0 3px #d665651f; }
 .exec-dot.idle { background:#94a3b8; }
-.exec-popover { position:absolute; top:calc(100% + 8px); right:0; width:min(480px, 92vw); background:#fff; border:1px solid #dfe6f2; border-radius:12px; box-shadow:0 16px 40px #1427481c; padding:14px 16px; z-index:40; }
+.exec-popover { position:absolute; top:calc(100% + 8px); right:0; width:min(780px, 94vw); background:#fff; border:1px solid #dfe6f2; border-radius:12px; box-shadow:0 16px 40px #1427481c; padding:14px 16px; z-index:40; }
 .exec-popover-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; margin-bottom:10px; }
 .exec-popover-head strong { display:block; font-size:13px; color:#1d2e49; }
 .exec-popover-modes { margin-bottom:12px; }

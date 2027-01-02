@@ -257,6 +257,180 @@ def is_visual_only_feedback(feedback_text: str) -> bool:
     return False
 
 
+def _format_delta_summary(raw: Any, fallback: str = "") -> str:
+    """Safely format summary strings or list[str] returned by parse_feedback_to_overlay_delta."""
+    if isinstance(raw, (list, tuple)):
+        joined = "、".join(str(x).strip() for x in raw if str(x).strip())
+        return joined or fallback
+    text = str(raw or "").strip()
+    return text or fallback
+
+
+_CN_COLOR_HINTS: tuple[tuple[tuple[str, ...], str, str], ...] = (
+    (("中国红", "正红", "大红", "朱红", "红色", "红底", "喜庆", "红金", "绯红", "酒红", "深红"), "#C8442C", "红色"),
+    (("科技蓝", "深蓝", "海军蓝", "蓝色", "蓝底", "靛蓝", "商务蓝", "宝蓝"), "#1D4ED8", "蓝色"),
+    (("森绿", "翡翠", "墨绿", "绿色", "绿底", "青绿"), "#15803D", "绿色"),
+    (("暖金", "金色", "黄色", "金黄", "鎏金", "琥珀"), "#D97706", "金色"),
+    (("紫色", "紫底", "紫金", "薰衣草"), "#6D28D9", "紫色"),
+    (("活力橙", "橙色", "橘色", "暖橙"), "#EA580C", "橙色"),
+    (("粉色", "玫瑰", "玫红", "桃红"), "#DB2777", "粉红色"),
+)
+
+
+def _ai_interpret_refine_feedback(
+    app,
+    db,
+    *,
+    feedback_text: str,
+    modality: str,
+    engine_scheme: str,
+    current_overlay: dict[str, Any],
+    ts_comments: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Use configured LLM (with smart deterministic fallback) to interpret user refine comments into structured actions."""
+    fb = str(feedback_text or "").strip()
+    delta, raw_delta_summary = parse_feedback_to_overlay_delta(fb, base_skill={"id": engine_scheme or modality})
+    st_tok = delta.get("style_tokens") if isinstance(delta, dict) else {}
+    det_color = normalize_hex_color(st_tok.get("primary_color")) if isinstance(st_tok, dict) else None
+    det_color_name = ""
+    if not det_color:
+        for kws, hx, cname in _CN_COLOR_HINTS:
+            if any(k in fb for k in kws):
+                det_color = hx
+                det_color_name = cname
+                break
+    det_surface: str | None = None
+    if isinstance(st_tok, dict) and st_tok.get("tone_mode") in ("light", "dark", "auto"):
+        det_surface = str(st_tok["tone_mode"])
+    if any(k in fb for k in ("暗黑", "深色", "黑底", "鎏金", "暗色")):
+        det_surface = "dark"
+    elif any(k in fb for k in ("浅色", "白底", "亮底", "纸感")):
+        det_surface = "light"
+
+    det_font_delta = 0.0
+    if any(k in fb for k in ("字号大", "更大", "放大字", "大字")):
+        det_font_delta = 0.12
+    elif any(k in fb for k in ("字号小", "更小", "缩小字", "小字")):
+        det_font_delta = -0.10
+
+    det_layout: str | None = None
+    if isinstance(st_tok, dict) and st_tok.get("layout_archetype") in LAYOUT_ARCHETYPES:
+        det_layout = str(st_tok["layout_archetype"])
+    elif "网格" in fb or "商务" in fb:
+        det_layout = "grid_business" if "grid_business" in LAYOUT_ARCHETYPES else next(iter(LAYOUT_ARCHETYPES))
+
+    supports_brand_color = (modality == "card") or (engine_scheme in ("flat", "lanshu", "markmap"))
+
+    # Call configured LLM first so natural-language comments (including typos/nuance) are genuinely understood by AI
+    try:
+        cfg = _resolve_model_config(app, db)
+        if cfg and cfg.get("api_key") and cfg.get("base_url") and cfg.get("model"):
+            import httpx
+
+            sys_prompt = (
+                "你是获客空间媒体导演助理，负责解析用户对视频/图文小样的修改评论，输出严格 JSON 决策。\n"
+                "JSON 字段：\n"
+                '- "action": "visual_restyle"（仅改配色/底色/字号/风格基调，不改文案和分镜结构）'
+                ' | "semantic_refine"（涉及文案/节奏/画面元素/图表/特定时间点镜头内容调整）'
+                ' | "hybrid"（同时需要改配色和重编画面/分镜）\n'
+                '- "summary": 简明中文说明本次调整（12-28字，不要输出代码或列表括号）\n'
+                '- "brand_primary_color": 若用户指定了主色调（如红/蓝/绿/金/紫/橙等，注意容忍错别字如“已红色为主”=“以红色为主”），输出规范6位十六进制颜色如 "#C8442C"；未提颜色则 null\n'
+                '- "brand_surface_mode": "light" | "dark" | null\n'
+                '- "font_scale_delta": -0.2 到 0.25 之间的数字，未提字号则 0\n'
+                '- "director_instruction": 给 AI 导演的明确中文画面/分镜修改指令（纯 visual_restyle 且引擎支持主色覆盖时可为空字符串）\n'
+                "只输出一个合法 JSON 对象，不要 markdown 代码块或额外解释。"
+            )
+            user_prompt = (
+                f"当前内容类型：{modality}，渲染引擎：{engine_scheme or '通用'}\n"
+                f"当前引擎是否原生支持主色调覆盖：{'是' if supports_brand_color else '否（需通过导演指令重编）'}\n"
+                f"当前样式参数：{json.dumps({k: current_overlay.get(k) for k in ('brand_primary_color', 'brand_surface_mode', 'variant', 'theme') if current_overlay.get(k)}, ensure_ascii=False)}\n"
+                f"是否包含时间戳意见：{'是（' + str(len(ts_comments)) + '处）' if ts_comments else '否'}\n"
+                f"用户评论原文：{fb}"
+            )
+            resp = httpx.post(
+                cfg["base_url"].rstrip("/") + "/chat/completions",
+                headers={"Authorization": f"Bearer {cfg['api_key']}", "Content-Type": "application/json"},
+                json={
+                    "model": cfg["model"],
+                    "temperature": 0.1,
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                },
+                timeout=15.0,
+            )
+            if resp.status_code == 200:
+                raw_out = (((resp.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                m = re.search(r"\{.*\}", raw_out, re.S)
+                if m:
+                    parsed = json.loads(m.group(0))
+                    act = str(parsed.get("action") or "").strip().lower()
+                    if act not in ("visual_restyle", "semantic_refine", "hybrid"):
+                        act = "semantic_refine"
+                    if ts_comments and act == "visual_restyle":
+                        act = "hybrid"
+                    ai_color = normalize_hex_color(parsed.get("brand_primary_color")) or det_color
+                    ai_surface = str(parsed.get("brand_surface_mode") or "").strip().lower()
+                    if ai_surface not in ("light", "dark", "auto"):
+                        ai_surface = det_surface or ""
+                    try:
+                        ai_font_delta = max(-0.2, min(0.25, float(parsed.get("font_scale_delta") or 0.0)))
+                    except (TypeError, ValueError):
+                        ai_font_delta = det_font_delta
+                    if not supports_brand_color and act == "visual_restyle":
+                        act = "semantic_refine"
+                    ai_summary = str(parsed.get("summary") or "").strip()[:48] or fb[:32]
+                    ai_dir = str(parsed.get("director_instruction") or "").strip()
+                    if act in ("semantic_refine", "hybrid") and not ai_dir:
+                        ai_dir = fb
+                    return {
+                        "action": act,
+                        "summary": ai_summary,
+                        "brand_primary_color": ai_color,
+                        "brand_surface_mode": ai_surface or None,
+                        "font_scale_delta": ai_font_delta,
+                        "layout_archetype": det_layout,
+                        "director_instruction": ai_dir,
+                        "ai_interpreted": True,
+                    }
+    except Exception as exc:
+        LOG.info("Refine AI interpreter fallback to deterministic parser: %s", exc)
+
+    # Deterministic fallback when LLM is not configured (e.g. unit tests / offline env)
+    has_visual_cue = bool(det_color or det_surface or det_font_delta != 0.0 or det_layout or is_visual_only_feedback(fb))
+    is_pure_visual = bool(not ts_comments and is_visual_only_feedback(fb) and has_visual_cue)
+    if is_pure_visual and supports_brand_color:
+        act = "visual_restyle"
+    elif has_visual_cue and (ts_comments or _SEMANTIC_FEEDBACK_RE.search(fb)):
+        act = "hybrid"
+    else:
+        act = "semantic_refine"
+
+    summary_parts: list[str] = []
+    if det_color:
+        summary_parts.append(f"主色调调整为{det_color_name or det_color}")
+    if det_surface == "dark":
+        summary_parts.append("切换深色底")
+    elif det_surface == "light":
+        summary_parts.append("切换浅色底")
+    if det_font_delta > 0:
+        summary_parts.append("放大字号")
+    elif det_font_delta < 0:
+        summary_parts.append("缩小字号")
+    clean_fallback = "、".join(summary_parts) or _format_delta_summary(raw_delta_summary, fb[:32])
+    return {
+        "action": act,
+        "summary": clean_fallback,
+        "brand_primary_color": det_color,
+        "brand_surface_mode": det_surface,
+        "font_scale_delta": det_font_delta,
+        "layout_archetype": det_layout,
+        "director_instruction": "" if act == "visual_restyle" else fb,
+        "ai_interpreted": False,
+    }
+
+
 def _next_version_label(existing_nodes: list[dict[str, Any]], parent_node_id: str) -> str:
     if not parent_node_id:
         roots = [n for n in existing_nodes if not n.get("parent_node_id")]
@@ -621,6 +795,7 @@ def _prepare_media_tree_timeline_plan(
     node_info: dict[str, Any] | None,
     existing_timeline_bundle: dict[str, Any] | None = None,
     rebuild_storyboard: bool = False,
+    rebuild_bundle_only: bool = False,
     progress_cb: Any = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     """Build or reuse a browser-timeline bundle + Execution Plan for Unified Media Studio."""
@@ -634,7 +809,7 @@ def _prepare_media_tree_timeline_plan(
     bundle_job_id = job_id
     if tier == "final" and not isinstance(existing_timeline_bundle, dict):
         raise HTTPException(409, "未找到小样工程，请先生成并确认小样")
-    if isinstance(existing_timeline_bundle, dict) and not rebuild_storyboard:
+    if isinstance(existing_timeline_bundle, dict) and not rebuild_storyboard and not rebuild_bundle_only:
         if existing_timeline_bundle.get("directed") is not True or existing_timeline_bundle.get("engine") != scheme:
             raise HTTPException(409, "旧版小样无法确认分镜来源，请先按当前文案重新生成小样")
         b_arch = Path(str(existing_timeline_bundle.get("bundle_archive") or ""))
@@ -651,15 +826,29 @@ def _prepare_media_tree_timeline_plan(
     if bundle_info is None:
         tl_work = Path(app.state.data_dir) / "pixel-media" / job_id
         tl_work.mkdir(parents=True, exist_ok=True)
-        # When regenerating storyboard from timestamped/semantic comments, reuse saved narration.wav & captions.json (0 extra TTS)
-        if rebuild_storyboard and isinstance(existing_timeline_bundle, dict):
+        # Reuse saved narration.wav & captions.json (0 extra TTS); when rebuild_bundle_only, also reuse directed storyboard/plans
+        if (rebuild_storyboard or rebuild_bundle_only) and isinstance(existing_timeline_bundle, dict):
             prev_jid = str(existing_timeline_bundle.get("bundle_job_id") or "").strip()
             if prev_jid:
                 prev_dir = Path(app.state.data_dir) / "pixel-media" / prev_jid
-                for reusable in ("narration.wav", "captions.json"):
+                reusable_files = ["narration.wav", "captions.json"]
+                if rebuild_bundle_only:
+                    reusable_files.extend([
+                        "flat_plan.json",
+                        "flat_blueprint.json",
+                        "flat_canvas_scene.js",
+                        "storyboard.json",
+                        "custom_beats.js",
+                        "markmap_outline.md",
+                        "markmap_storyboard_plan.json",
+                        "whisper_words.json",
+                    ])
+                for reusable in reusable_files:
                     src_f = prev_dir / reusable
                     if src_f.is_file() and not (tl_work / reusable).is_file():
                         shutil.copy2(src_f, tl_work / reusable)
+        if rebuild_bundle_only:
+            ov["_skip_director"] = True
         audio_src: Path | None = None
         if not (tl_work / "narration.wav").is_file():
             raw_audio = str(ov.get("audio_source_path") or "").strip()
@@ -708,7 +897,7 @@ def _prepare_media_tree_timeline_plan(
     plan["render_spec"] = copy.deepcopy(render_spec)
 
     digests = {ref["filename"]: ref["sha256"] for ref in dispatch["media_refs"]}
-    if isinstance(existing_timeline_bundle, dict) and not rebuild_storyboard:
+    if isinstance(existing_timeline_bundle, dict) and not rebuild_storyboard and not rebuild_bundle_only:
         if digests != existing_timeline_bundle.get("digests"):
             raise HTTPException(409, "小样动画工程或配音已变化，请重新预览后导出")
     saved_bundle = {
@@ -1006,6 +1195,7 @@ def _start_async_timeline_node_prep(
     force_server_fallback: bool,
     existing_timeline_bundle: dict[str, Any] | None = None,
     rebuild_storyboard: bool = False,
+    rebuild_bundle_only: bool = False,
     deferred_semantic_feedback: str = "",
     ts_comment_count: int = 0,
     is_refine: bool = False,
@@ -1080,6 +1270,7 @@ def _start_async_timeline_node_prep(
                         existing_timeline_bundle=existing_timeline_bundle,
                         rebuild_storyboard=rebuild_storyboard,
                         progress_cb=_progress_cb,
+                        **({"rebuild_bundle_only": True} if rebuild_bundle_only else {}),
                     )
 
                 # Re-check best online agent right before dispatch so long prep never dispatches to a stale node
@@ -2128,7 +2319,7 @@ def register_media_tree_routes(app, get_db, current, audit):
                         overlay["brand_primary_color"] = st_tok["primary_color"]
                     if st_tok.get("tone_mode"):
                         overlay["brand_surface_mode"] = st_tok["tone_mode"]
-                change_summary = f"{template_label}（{csum or req.custom_instructions[:24]}）"
+                change_summary = f"{template_label}（{_format_delta_summary(csum, req.custom_instructions[:24])}）"
 
         existing = _list_draft_tree_nodes(db, draft_id, eff_ver, mod)
         # Support `reuse_audio` by copying saved narration.wav & captions.json from latest sibling node
@@ -2335,6 +2526,7 @@ def register_media_tree_routes(app, get_db, current, audit):
         change_summary: str,
         force_server_fallback: bool = False,
         rebuild_storyboard: bool = False,
+        rebuild_bundle_only: bool = False,
         deferred_semantic_feedback: str = "",
         ts_comment_count: int = 0,
     ) -> dict[str, Any]:
@@ -2396,7 +2588,13 @@ def register_media_tree_routes(app, get_db, current, audit):
                 "demo_job_id": "",
                 "demo_status": "preparing",
                 "demo_stage": "preparing",
-                "demo_stage_label": "正在云端重新编排分镜与打包…" if rebuild_storyboard else "正在准备时间轴渲染…",
+                "demo_stage_label": (
+                    "正在云端重新编排分镜与打包…"
+                    if rebuild_storyboard
+                    else "正在应用新配色并打包动画工程…"
+                    if rebuild_bundle_only
+                    else "正在准备时间轴渲染…"
+                ),
                 "demo_percent": 5,
                 "demo_elapsed_ms": 0,
                 "demo_outputs": [],
@@ -2428,6 +2626,7 @@ def register_media_tree_routes(app, get_db, current, audit):
                 force_server_fallback=bool(force_server_fallback),
                 existing_timeline_bundle=pp.get("timeline_bundle") if tts_reused else None,
                 rebuild_storyboard=rebuild_storyboard,
+                rebuild_bundle_only=rebuild_bundle_only,
                 deferred_semantic_feedback=deferred_semantic_feedback,
                 ts_comment_count=ts_comment_count,
                 is_refine=(channel_type == "semantic_refine"),
@@ -2575,6 +2774,10 @@ def register_media_tree_routes(app, get_db, current, audit):
             new_overlay["theme"] = req.theme.strip()
             changes.append(f"主题:{req.theme.strip()}")
 
+        eff_sid = str(pp.get("effective_skill_id") or pp.get("skill_id") or "")
+        tl_parent_scheme = str(pp.get("timeline_scheme") or "") or (
+            _resolve_timeline_scheme_for_skill(db, eff_sid) if str(pp.get("modality") or "") == "video" else ""
+        )
         summary = req.change_summary or (" · ".join(changes) if changes else "0 AI 视觉换肤重渲")
         child = _spawn_child_node(
             db,
@@ -2588,6 +2791,7 @@ def register_media_tree_routes(app, get_db, current, audit):
             feedback_text=summary,
             change_summary=f"⚡ 0 AI 换肤：{summary}",
             force_server_fallback=req.force_server_fallback,
+            rebuild_bundle_only=bool(tl_parent_scheme in ("flat", "lanshu", "markmap")),
         )
         audit(db, user, f"0 AI 视觉热重渲 ({child['version_label']})", child["node_id"])
         return {
@@ -2602,67 +2806,70 @@ def register_media_tree_routes(app, get_db, current, audit):
         user: User = Depends(current),
         db=Depends(get_db),
     ):
-        """Dual-channel smart router: visual-only natural language -> 0 AI; semantic copy/structure -> on-demand AI."""
+        """AI-first comment interpreter & router: understands natural-language feedback before deciding visual restyle vs storyboard refine."""
         parent_row = _ensure_tree_node_access(db, user, node_id)
         pp = dict(parent_row.payload or {})
         fb = req.feedback_text.strip()
         new_overlay = copy.deepcopy(pp.get("style_overlay") or {})
-
-        # Always extract any visual cues in the feedback first
-        delta, delta_summary = parse_feedback_to_overlay_delta(
-            fb,
-            base_skill={"id": str(pp.get("effective_skill_id") or pp.get("skill_id") or "")},
+        ts_comments = parse_timestamp_comments(fb)
+        eff_sid = str(pp.get("effective_skill_id") or pp.get("skill_id") or "")
+        mod = str(pp.get("modality") or "card")
+        tl_parent_scheme = str(pp.get("timeline_scheme") or "") or (
+            _resolve_timeline_scheme_for_skill(db, eff_sid) if mod == "video" else ""
         )
-        st_tok = delta.get("style_tokens") if isinstance(delta, dict) else {}
-        if isinstance(st_tok, dict):
-            if st_tok.get("primary_color"):
-                new_overlay["brand_primary_color"] = st_tok["primary_color"]
-            if st_tok.get("tone_mode"):
-                new_overlay["brand_surface_mode"] = st_tok["tone_mode"]
-            if st_tok.get("layout_archetype"):
-                new_overlay["layout_archetype"] = st_tok["layout_archetype"]
-        if any(k in fb for k in ("暗黑", "深色", "黑底", "鎏金")):
-            new_overlay["brand_surface_mode"] = "dark"
-        elif any(k in fb for k in ("浅色", "白底", "亮底", "纸感")):
-            new_overlay["brand_surface_mode"] = "light"
-        if any(k in fb for k in ("字号大", "更大", "放大字")):
-            new_overlay["font_scale"] = min(1.35, round(float(new_overlay.get("font_scale") or 1.0) + 0.12, 2))
-        elif any(k in fb for k in ("字号小", "更小", "缩小字")):
-            new_overlay["font_scale"] = max(0.8, round(float(new_overlay.get("font_scale") or 1.0) - 0.1, 2))
-        if "网格" in fb or "商务" in fb:
-            new_overlay["layout_archetype"] = "grid_business" if "grid_business" in LAYOUT_ARCHETYPES else next(iter(LAYOUT_ARCHETYPES))
 
-        if is_visual_only_feedback(fb):
+        decision = _ai_interpret_refine_feedback(
+            app,
+            db,
+            feedback_text=fb,
+            modality=mod,
+            engine_scheme=tl_parent_scheme,
+            current_overlay=new_overlay,
+            ts_comments=ts_comments,
+        )
+
+        if decision.get("brand_primary_color"):
+            new_overlay["brand_primary_color"] = decision["brand_primary_color"]
+        if decision.get("brand_surface_mode"):
+            new_overlay["brand_surface_mode"] = decision["brand_surface_mode"]
+        if decision.get("layout_archetype"):
+            new_overlay["layout_archetype"] = decision["layout_archetype"]
+        f_delta = float(decision.get("font_scale_delta") or 0.0)
+        if abs(f_delta) > 1e-4:
+            new_overlay["font_scale"] = max(0.8, min(1.35, round(float(new_overlay.get("font_scale") or 1.0) + f_delta, 2)))
+
+        act = str(decision.get("action") or "semantic_refine")
+        clean_summary = str(decision.get("summary") or fb[:32]).strip()
+        ai_interpreted = bool(decision.get("ai_interpreted"))
+
+        if act == "visual_restyle":
+            prefix = "🎨 AI 视觉换色：" if ai_interpreted else "⚡ 0 AI 视觉换肤："
             child = _spawn_child_node(
                 db,
                 user,
                 parent_row,
                 channel_type="visual_restyle",
-                ai_invoked=False,
+                ai_invoked=ai_interpreted,
                 tts_reused=True,
                 new_manifest=copy.deepcopy(pp.get("content_manifest") or {}),
                 new_overlay=new_overlay,
                 feedback_text=fb,
-                change_summary=f"⚡ 0 AI 视觉换肤：{delta_summary or fb[:32]}",
+                change_summary=f"{prefix}{clean_summary}",
                 force_server_fallback=req.force_server_fallback,
+                rebuild_bundle_only=bool(tl_parent_scheme in ("flat", "lanshu", "markmap")),
             )
-            audit(db, user, f"语义入口智能分流至 0 AI 换肤 ({child['version_label']})", child["node_id"])
+            audit(db, user, f"评论视觉换肤 ({child['version_label']}): {clean_summary}", child["node_id"])
         else:
-            ts_comments = parse_timestamp_comments(fb)
             if ts_comments:
                 new_overlay["timestamp_comments"] = ts_comments
+            dir_inst = str(decision.get("director_instruction") or fb).strip()
             base_prompt = str(new_overlay.get("prompt") or "").strip()
-            new_overlay["prompt"] = f"{base_prompt}\n{fb}".strip() if base_prompt else fb
-            eff_sid = str(pp.get("effective_skill_id") or pp.get("skill_id") or "")
-            is_tl_parent = bool(
-                str(pp.get("timeline_scheme") or "")
-                or (str(pp.get("modality") or "") == "video" and _resolve_timeline_scheme_for_skill(db, eff_sid))
-            )
-            if is_tl_parent:
+            new_overlay["prompt"] = f"{base_prompt}\n{dir_inst}".strip() if base_prompt else dir_inst
+            if tl_parent_scheme:
                 summary_label = (
-                    f"✨ 按 {len(ts_comments)} 处时间点意见异步优化中…"
+                    f"✨ 按 {len(ts_comments)} 处时间点意见优化：{clean_summary}"
                     if ts_comments
-                    else f"✨ AI 语义微调准备中：{fb[:28]}"
+                    else f"✨ AI 意见优化：{clean_summary}"
                 )
                 child = _spawn_child_node(
                     db,
@@ -2677,7 +2884,7 @@ def register_media_tree_routes(app, get_db, current, audit):
                     change_summary=summary_label,
                     force_server_fallback=req.force_server_fallback,
                     rebuild_storyboard=True,
-                    deferred_semantic_feedback=fb,
+                    deferred_semantic_feedback=dir_inst,
                     ts_comment_count=len(ts_comments),
                 )
             else:
@@ -2685,7 +2892,7 @@ def register_media_tree_routes(app, get_db, current, audit):
                     app,
                     db,
                     copy.deepcopy(pp.get("content_manifest") or {}),
-                    fb,
+                    dir_inst,
                 )
                 summary_label = (
                     f"✨ 按 {len(ts_comments)} 处时间点意见优化：{csum}"
@@ -2697,7 +2904,7 @@ def register_media_tree_routes(app, get_db, current, audit):
                     user,
                     parent_row,
                     channel_type="semantic_refine",
-                    ai_invoked=ai_used or bool(ts_comments),
+                    ai_invoked=ai_used or ai_interpreted or bool(ts_comments),
                     tts_reused=True,
                     new_manifest=new_manifest,
                     new_overlay=new_overlay,
