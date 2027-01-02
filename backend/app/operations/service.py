@@ -526,6 +526,7 @@ def _account_dict(
         "ip_id": a.ip_id,
         "login_status": _clean_legacy_login_status(a.login_status),
         "login_checked_at": a.login_checked_at,
+        "last_active_probe_at": a.last_active_probe_at,
         "login_status_source": a.login_status_source or "",
         "login_expired_at": a.login_expired_at,
         "last_login_sub_type": a.last_login_sub_type,
@@ -1181,14 +1182,18 @@ class VcatOperationsService:
                         if not res.ok and _is_login_expired_error(
                             res.error_message, res.payload, status=res.status
                         ):
-                            _apply_account_login_status(acc_row, "登录失效", source="action_error")
+                            ts_err = now()
+                            _apply_account_login_status(acc_row, "登录失效", source="action_error", checked_at=ts_err)
+                            acc_row.last_active_probe_at = ts_err
                             if not res.error_class:
                                 res = dc_replace(res, error_class="ACCOUNT_LOGIN_EXPIRED")
                         elif res.ok and tool_name in _AUTH_SENSITIVE_MCP_TOOLS:
+                            ts_ok = now()
                             if _is_login_expired(acc_row.login_status):
-                                _apply_account_login_status(acc_row, "登录有效", source="action_error")
+                                _apply_account_login_status(acc_row, "登录有效", source="action_error", checked_at=ts_ok)
                             else:
-                                acc_row.login_checked_at = now()
+                                acc_row.login_checked_at = ts_ok
+                            acc_row.last_active_probe_at = ts_ok
                 self._log_action(
                     db,
                     actor_id=actor.id if actor else None,
@@ -2716,6 +2721,8 @@ class VcatOperationsService:
                     _apply_account_login_status(
                         existing, raw_login_status, source=status_source, checked_at=ts_sync
                     )
+                    if status_source == "relogin_poll" and not _is_login_expired(raw_login_status):
+                        existing.last_active_probe_at = ts_sync
                 else:
                     existing.login_checked_at = ts_sync
                 existing.active = True
@@ -2746,6 +2753,7 @@ class VcatOperationsService:
                         fans_total=fans_total,
                         login_status=init_login_status,
                         login_checked_at=ts_sync,
+                        last_active_probe_at=ts_sync if (status_source == "relogin_poll" and not _is_login_expired(init_login_status)) else None,
                         login_status_source=status_source,
                         login_expired_at=ts_sync if _is_login_expired(init_login_status) else None,
                         account_status="active",
@@ -15727,7 +15735,7 @@ class VcatOperationsService:
                     select(AgentCommand.node_id).where(AgentCommand.status.in_(("queued", "leased")))
                 )
             )
-            candidates_by_node: dict[str, list[tuple[str, str]]] = {}
+            raw_candidates_by_node: dict[str, list[tuple[str, str, str, str]]] = {}
             for acc in db.scalars(
                 select(PlatformAccount).where(
                     PlatformAccount.active.is_(True),
@@ -15735,7 +15743,7 @@ class VcatOperationsService:
                     PlatformAccount.platform != "GongZhongHao",
                 )
             ):
-                if acc.login_checked_at and acc.login_checked_at >= cutoff:
+                if acc.last_active_probe_at and acc.last_active_probe_at >= cutoff:
                     continue
                 if _is_login_expired(acc.login_status):
                     continue
@@ -15745,42 +15753,116 @@ class VcatOperationsService:
                 active_poll = bool(relay_bus and relay_bus.is_long_polling(node.id))
                 if _effective_node_status(node, active_poll=active_poll) != "online":
                     continue
-                bucket = candidates_by_node.setdefault(node.id, [])
-                if len(bucket) < 5:
-                    bucket.append((acc.id, acc.vendor_uid))
+                raw_candidates_by_node.setdefault(node.id, []).append(
+                    (acc.last_active_probe_at or "", acc.id, acc.vendor_uid, acc.platform or "")
+                )
+
+        candidates_by_node: dict[str, list[tuple[str, str, str]]] = {}
+        for nid, items in raw_candidates_by_node.items():
+            items.sort(key=lambda x: (x[0], x[1]))
+            candidates_by_node[nid] = [(acc_id, vuid, plat) for _, acc_id, vuid, plat in items[:3]]
 
         probed = 0
-        for nid, pairs in list(candidates_by_node.items())[:2]:
-            uids = [vuid for _, vuid in pairs]
-            if not uids:
+        for nid, triplets in list(candidates_by_node.items())[:2]:
+            if not triplets:
                 continue
-            try:
-                _, res = self._execute_mcp(
-                    actor=None,
-                    node_id=nid,
-                    account_id=pairs[0][0] if len(pairs) == 1 else None,
-                    action_type="idle_account_probe",
-                    tool_name="vcat_refresh_account_stats",
-                    arguments={"uids": uids},
-                    requires_rate_limit=True,
-                    sync_wait_sec=15.0,
-                    timeout_sec=30,
-                    lane="background",
-                    priority=10,
-                )
+            probed_triplets: list[tuple[str, str, str]] = []
+            explicit_expired_ids: set[str] = set()
+            for acc_id, vuid, plat in triplets:
+                try:
+                    _, res = self._execute_mcp(
+                        actor=None,
+                        node_id=nid,
+                        account_id=acc_id,
+                        action_type="idle_account_probe",
+                        tool_name="vcat_refresh_account_stats",
+                        arguments={"uids": [vuid]},
+                        requires_rate_limit=True,
+                        sync_wait_sec=15.0,
+                        timeout_sec=30,
+                        lane="background",
+                        priority=10,
+                    )
+                except Exception:
+                    continue
+                if res.status in ("NODE_OFFLINE", "TIMEOUT", "UNKNOWN"):
+                    if res.status in ("NODE_OFFLINE", "TIMEOUT"):
+                        break
+                    continue
                 with self.Session() as db:
                     db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-                    for acc_id, _ in pairs:
-                        row = db.get(PlatformAccount, acc_id)
-                        if not row or not row.active:
-                            continue
+                    row = db.get(PlatformAccount, acc_id)
+                    if row and row.active:
                         if not res.ok and _is_login_expired_error(res.error_message, res.payload, status=res.status):
                             _apply_account_login_status(row, "登录失效", source="active_probe", checked_at=current_utc)
+                            explicit_expired_ids.add(acc_id)
                         else:
                             row.login_checked_at = current_utc
+                        row.last_active_probe_at = current_utc
                     db.commit()
-                probed += len(pairs)
-            except Exception:
+                probed_triplets.append((acc_id, vuid, plat))
+                probed += 1
+
+            if not probed_triplets:
                 continue
+            # Immediately sync local vcat_list_accounts snapshot on this node so silent
+            # loginStatus flips inside vcat.db (even when vcat_refresh_account_stats returns ok=True)
+            # are reflected right away without waiting for the next heartbeat cycle.
+            try:
+                snap_by_uid_plat: dict[tuple[str, str], dict[str, Any]] = {}
+                snap_by_uid: dict[str, dict[str, Any]] = {}
+                page = 1
+                while page <= 10:
+                    _, list_res = self._execute_mcp(
+                        actor=None,
+                        node_id=nid,
+                        account_id=None,
+                        action_type="idle_account_probe_sync",
+                        tool_name="vcat_list_accounts",
+                        arguments={"page": page, "pageSize": 100},
+                        requires_rate_limit=False,
+                        sync_wait_sec=10.0,
+                        timeout_sec=15,
+                        lane="instant_read",
+                        priority=50,
+                    )
+                    if not list_res.ok or not isinstance(list_res.payload, dict):
+                        break
+                    batch = list_res.payload.get("list") or list_res.payload.get("accounts") or []
+                    if not isinstance(batch, list):
+                        break
+                    for raw in batch:
+                        if not isinstance(raw, dict):
+                            continue
+                        r_uid = str(raw.get("uid") or "").strip()
+                        if not r_uid:
+                            continue
+                        r_plat = str(raw.get("platform") or "").strip()
+                        if r_plat:
+                            snap_by_uid_plat[(r_uid, r_plat)] = raw
+                        snap_by_uid.setdefault(r_uid, raw)
+                    total_remote = list_res.payload.get("total")
+                    if len(batch) < 100 or (total_remote is not None and len(snap_by_uid) >= int(total_remote)):
+                        break
+                    page += 1
+                if snap_by_uid:
+                    with self.Session() as db:
+                        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                        for acc_id, vuid, plat in probed_triplets:
+                            snap = snap_by_uid_plat.get((vuid, plat)) or snap_by_uid.get(vuid)
+                            if not snap:
+                                continue
+                            raw_status = str(snap.get("loginStatus") or snap.get("login_status") or "").strip()
+                            if not raw_status:
+                                continue
+                            if acc_id in explicit_expired_ids and not _is_login_expired(raw_status):
+                                continue
+                            row = db.get(PlatformAccount, acc_id)
+                            if row and row.active:
+                                _apply_account_login_status(row, raw_status, source="active_probe", checked_at=current_utc)
+                                row.last_active_probe_at = current_utc
+                        db.commit()
+            except Exception:
+                pass
         return probed
 
