@@ -1493,8 +1493,12 @@ def prepare_workshop_timeline_inputs(
         spec["markmap_badge_license"] = str(opts["markmap_badge_license"]).strip()[:40]
     custom_outline_md = str(opts.get("custom_outline_md") or "").strip()
     if scheme == "markmap" and custom_outline_md:
-        (work / "markmap_outline.md").write_text(custom_outline_md + "\n", encoding="utf-8")
-        spec["custom_outline_provided"] = True
+        from scripts.markmap_runtime import sanitize_outline_md
+
+        clean_outline = sanitize_outline_md(custom_outline_md, fallback_title=spec["title"])
+        if clean_outline:
+            (work / "markmap_outline.md").write_text(clean_outline + "\n", encoding="utf-8")
+            spec["custom_outline_provided"] = True
 
     def _tts_stage(_st: str, pct: int, *_rest: Any) -> None:
         _emit("narrating", min(44, max(18, int(pct))), "云端正在合成口播配音与字幕时间轴…")
@@ -1515,6 +1519,7 @@ def prepare_workshop_timeline_inputs(
             "body": spec["body"],
             "voice": spec["voice"],
             "minimax_voice_id": spec.get("minimax_voice_id") or "",
+            "chanjing_voice_id": spec.get("chanjing_voice_id") or "",
             "user_id": user_id or "",
         },
     )
@@ -1578,18 +1583,30 @@ def prepare_workshop_timeline_inputs(
                     generate_chanjing_narration(work, spec, cj_creds, _tts_stage)
                     tts_done = narration_wav.is_file() and captions_path.is_file()
                 elif secrets is not None:
+                    from ..minimax_voice import list_user_voices, resolve_voice_for_user
+
                     credential_scope = str(opts.get("minimax_credential_scope") or "auto").strip() or "auto"
                     resolved_voice_id = str(spec.get("minimax_voice_id") or "").strip()
-                    if not resolved_voice_id and db is not None and user_id:
+                    voice_record_id = str(opts.get("minimax_voice_record_id") or "").strip()
+                    if db is not None and user_id:
                         try:
                             user_obj = db.get(User, user_id)
                             if user_obj is not None:
-                                u_voice = default_user_voice(db, user_obj)
-                                if u_voice and u_voice.get("voice_id"):
-                                    v_scope = str(u_voice.get("credential_scope") or "system").strip() or "system"
+                                matched_voice = None
+                                if voice_record_id:
+                                    matched_voice = resolve_voice_for_user(db, user_obj, voice_record_id)
+                                elif resolved_voice_id:
+                                    matched_voice = next(
+                                        (v for v in list_user_voices(db, user_obj) if str(v.get("voice_id") or "") == resolved_voice_id),
+                                        None,
+                                    )
+                                elif not resolved_voice_id and str(spec.get("voice") or "").strip().lower() == "minimax":
+                                    matched_voice = default_user_voice(db, user_obj)
+                                if matched_voice and matched_voice.get("voice_id"):
+                                    v_scope = str(matched_voice.get("credential_scope") or "system").strip() or "system"
                                     v_cfg = resolve_job_minimax_config(db, user_id, v_scope, secrets)
                                     if minimax_tts.minimax_ready(v_cfg, secrets):
-                                        resolved_voice_id = str(u_voice["voice_id"]).strip()
+                                        resolved_voice_id = str(matched_voice["voice_id"]).strip()
                                         credential_scope = v_scope
                         except Exception:
                             pass
@@ -1613,7 +1630,7 @@ def prepare_workshop_timeline_inputs(
             except Exception as exc:
                 LOG.exception("prepare_workshop_timeline_inputs 口播配音失败 (scheme=%s, user_id=%s)", scheme, user_id)
                 detail = str(exc).strip()
-                msg = f"口播配音失败：{detail[:120]}" if detail else "口播配音失败，请检查音频服务或上传录音"
+                msg = f"口播配音失败：{detail[:400]}" if detail else "口播配音失败，请检查音频服务或上传录音"
                 raise RuntimeError(msg) from exc
             if not tts_done:
                 raise RuntimeError("缺少有效配音，请配置音频服务或上传录音")

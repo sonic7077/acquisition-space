@@ -56,6 +56,25 @@ interface TreeNode extends Row {
   demo_outputs: Row[];
   final_exports: Row[];
   saved_template_id?: string;
+  source_origin?: "unified" | "classic";
+  classic_job_id?: string;
+  classic_status?: string;
+  classic_recoverable?: boolean;
+  classic_attached?: boolean;
+  classic_cover_ratios?: string[];
+  classic_scheme?: string;
+  classic_variant?: string;
+  classic_render_mode?: string;
+  classic_has_presenter_source?: boolean;
+  classic_packaging_mode?: string;
+  classic_enhance_options?: Row;
+  classic_accent_color?: string;
+  classic_has_transition?: boolean;
+  transition_source_cached?: boolean;
+}
+
+function isClassicProjectedNode(node: TreeNode | null | undefined): boolean {
+  return Boolean(node && (node.source_origin === "classic" || String(node.node_id || "").startsWith("classic:")));
 }
 
 type LocalBrokenInfo = {
@@ -236,6 +255,10 @@ export default function UnifiedMediaStudioPanel({
   run,
   onAttached,
   onTreeStatsChange,
+  onSwitchClassic,
+  hideTopCreator = false,
+  initialSelectedNodeId = "",
+  onRequestCreateForm,
 }: {
   draftId: string;
   version: number;
@@ -243,12 +266,23 @@ export default function UnifiedMediaStudioPanel({
   run: Ctx["run"];
   onAttached: () => void;
   onTreeStatsChange?: (stats: { nodeCount: number; activeCount: number }) => void;
+  onSwitchClassic?: () => void;
+  hideTopCreator?: boolean;
+  initialSelectedNodeId?: string;
+  onRequestCreateForm?: () => void;
 }) {
   const [loading, setLoading] = useState(true);
   const [treeData, setTreeData] = useState<Row | null>(null);
   const [nodes, setNodes] = useState<TreeNode[]>([]);
-  const [selectedNodeId, setSelectedNodeId] = useState("");
+  const [selectedNodeId, setSelectedNodeId] = useState(initialSelectedNodeId);
   const [previewTab, setPreviewTab] = useState<string>("demo");
+
+  useEffect(() => {
+    if (initialSelectedNodeId) {
+      setSelectedNodeId(initialSelectedNodeId);
+      setPreviewTab("demo");
+    }
+  }, [initialSelectedNodeId]);
 
   useEffect(() => {
     if (loading || !onTreeStatsChange) return;
@@ -283,6 +317,7 @@ export default function UnifiedMediaStudioPanel({
   const [audioProvider, setAudioProvider] = useState<"minimax" | "chanjing" | "custom_audio">("minimax");
   const [voiceChoice, setVoiceChoice] = useState<string>("minimax");
   const [minimaxVoiceId, setMinimaxVoiceId] = useState<string>("");
+  const [minimaxVoiceRecordId, setMinimaxVoiceRecordId] = useState<string>("");
   const [reuseAudio, setReuseAudio] = useState<boolean>(false);
   const [customAudioFile, setCustomAudioFile] = useState<File | null>(null);
   const [customSrtFile, setCustomSrtFile] = useState<File | null>(null);
@@ -291,6 +326,11 @@ export default function UnifiedMediaStudioPanel({
   const [digitalPerson, setDigitalPerson] = useState<"public" | "self">("public");
   const [transitionGender, setTransitionGender] = useState<"male" | "female">("male");
   const [packagingMode, setPackagingMode] = useState<"enhanced" | "classic">("enhanced");
+  const [repkgMode, setRepkgMode] = useState<"enhanced" | "classic">("enhanced");
+  const [repkgCallouts, setRepkgCallouts] = useState<boolean>(true);
+  const [repkgLoudnorm, setRepkgLoudnorm] = useState<boolean>(true);
+  const [repkgContactSheet, setRepkgContactSheet] = useState<boolean>(true);
+  const [repkgAccent, setRepkgAccent] = useState<string>("#226448");
   const [coverPortrait, setCoverPortrait] = useState<boolean>(true);
   const [coverLandscape, setCoverLandscape] = useState<boolean>(true);
   const [directorPrompt, setDirectorPrompt] = useState<string>("");
@@ -301,7 +341,6 @@ export default function UnifiedMediaStudioPanel({
   const [cardCoverTitle, setCardCoverTitle] = useState<string>("");
   const [cardShortTitle, setCardShortTitle] = useState<string>("");
   const [momentsSingle, setMomentsSingle] = useState<boolean>(false);
-  const [useExistingPhoto, setUseExistingPhoto] = useState<boolean>(false);
   const [targetAspect, setTargetAspect] = useState<string>(modality === "video" ? "16:9" : "3:4");
 
   useEffect(() => {
@@ -314,6 +353,9 @@ export default function UnifiedMediaStudioPanel({
         const voices = Array.isArray(cfg.minimax_voices) ? cfg.minimax_voices : [];
         const defVoice = voices.find((v: Row) => v.is_default) || voices[0];
         if (defVoice?.voice_id) setMinimaxVoiceId(String(defVoice.voice_id));
+        if (defVoice?.id) setMinimaxVoiceRecordId(String(defVoice.id));
+        if (cfg.owner_persona?.org) setMarkmapBadgeOrg((prev) => prev || String(cfg.owner_persona.org));
+        if (cfg.owner_persona?.license_no) setMarkmapBadgeLicense((prev) => prev || String(cfg.owner_persona.license_no));
       })
       .catch(() => {});
     return () => {
@@ -640,6 +682,15 @@ export default function UnifiedMediaStudioPanel({
     if (selectedNode?.style_overlay?.brand_primary_color) {
       setCustomColor(String(selectedNode.style_overlay.brand_primary_color));
     }
+    if (selectedNode && isClassicProjectedNode(selectedNode)) {
+      const m = selectedNode.classic_packaging_mode === "classic" ? "classic" : "enhanced";
+      setRepkgMode(m);
+      const eo = (selectedNode.classic_enhance_options || {}) as Row;
+      setRepkgCallouts(eo.keypoint_callouts !== false);
+      setRepkgLoudnorm(eo.loudnorm_lufs16 !== false);
+      setRepkgContactSheet(eo.contact_sheet_9 !== false);
+      setRepkgAccent(String(selectedNode.classic_accent_color || "#226448"));
+    }
     if (configurableExports.length > 0) {
       const stillExists = configurableExports.some((e: Row) => e.export_id === deliverExportId);
       if (!stillExists) setDeliverExportId(String(configurableExports[0].export_id));
@@ -649,6 +700,14 @@ export default function UnifiedMediaStudioPanel({
     if (previewTab.startsWith("export:")) {
       const tabExists = allExports.some((e: Row) => `export:${e.export_id}` === previewTab);
       if (!tabExists) setPreviewTab("demo");
+    } else if (
+      selectedNode &&
+      !isClassicProjectedNode(selectedNode) &&
+      Boolean(selectedNode.style_overlay?.direct_transition_final) &&
+      (selectedNode.demo_outputs || []).length === 0 &&
+      allExports.length > 0
+    ) {
+      setPreviewTab(`export:${allExports[0].export_id}`);
     }
   }, [selectedNode, allExports, configurableExports, deliverExportId, previewTab]);
 
@@ -733,18 +792,21 @@ export default function UnifiedMediaStudioPanel({
           }
         } else {
           engineOverlay.voice = voiceChoice === "male" || voiceChoice === "female" ? voiceChoice : "minimax";
-          if (engineOverlay.voice === "minimax" && minimaxVoiceId) {
-            engineOverlay.minimax_voice_id = minimaxVoiceId;
+          if (engineOverlay.voice === "minimax") {
+            if (minimaxVoiceId) engineOverlay.minimax_voice_id = minimaxVoiceId;
+            if (minimaxVoiceRecordId) engineOverlay.minimax_voice_record_id = minimaxVoiceRecordId;
           }
         }
 
-        if (reuseAudio && nodes.length > 0 && !isFramevideo) {
+        if (reuseAudio && nodes.length > 0 && !isFramevideo && !useTransition) {
           engineOverlay.reuse_audio = true;
         }
-        const coverRatios: string[] = [];
-        if (coverPortrait) coverRatios.push("portrait");
-        if (coverLandscape) coverRatios.push("landscape");
-        engineOverlay.cover_ratios = coverRatios;
+        if (isFramevideo || useTransition) {
+          const coverRatios: string[] = [];
+          if (coverPortrait) coverRatios.push("portrait");
+          if (coverLandscape) coverRatios.push("landscape");
+          engineOverlay.cover_ratios = coverRatios;
+        }
         const effPrompt = (directorPrompt.trim() || initInstruction.trim()).slice(0, 500);
         if (effPrompt) engineOverlay.prompt = effPrompt;
 
@@ -785,7 +847,6 @@ export default function UnifiedMediaStudioPanel({
         if (cardCoverTitle.trim()) engineOverlay.cover_title = cardCoverTitle.trim();
         if (cardShortTitle.trim()) engineOverlay.short_title = cardShortTitle.trim();
         if (tplVariant === "moments_card") engineOverlay.moments_single = momentsSingle;
-        if (useExistingPhoto) engineOverlay.use_existing_photo = true;
       }
 
       const res = await post(`/media-studio/drafts/${encodeURIComponent(draftId)}/nodes`, {
@@ -802,11 +863,13 @@ export default function UnifiedMediaStudioPanel({
       }
       setInitInstruction("");
       setNotice(
-        res?.node?.demo_status === "preparing"
-          ? `已提交云端异步准备分镜与配音（${res.node.version_label}），准备完毕后自动派发渲染…`
-          : res?.node?.execution_mode === "local_agent"
-            ? `已派发本机节点【${res.node.agent_node_name || "本机端"}】极速生成小样 ${res.node.version_label}…`
-            : `已生成极轻小样 ${res?.node?.version_label || "v0"}（耗时 ${res?.node?.demo_elapsed_ms || 0}ms），可 0 AI 秒换肤或导出高清正片。`,
+        res?.node?.source_origin === "classic"
+          ? `已提交经典数字人 / 转场渲染任务（${res.node.version_label}），正在队列中执行，完成后将在版本树自动展示…`
+          : res?.node?.demo_status === "preparing"
+            ? `已提交云端异步准备分镜与配音（${res.node.version_label}），准备完毕后自动派发渲染…`
+            : res?.node?.execution_mode === "local_agent"
+              ? `已派发本机节点【${res.node.agent_node_name || "本机端"}】极速生成小样 ${res.node.version_label}…`
+              : `已生成极轻小样 ${res?.node?.version_label || "v0"}（耗时 ${res?.node?.demo_elapsed_ms || 0}ms），可 0 AI 秒换肤或导出高清正片。`,
       );
     } catch (err) {
       setError(getError(err));
@@ -928,17 +991,92 @@ export default function UnifiedMediaStudioPanel({
     }
   }
 
-  async function handleRetryDemo(ignoreCache = false) {
-    if (!selectedNode || busyAction) return;
+  async function handleRetryDemo(
+    targetOrIgnore: TreeNode | boolean | null = false,
+    opts?: { ignoreCache?: boolean; forceCloud?: boolean; forceNew?: boolean },
+  ) {
+    const targetNode =
+      targetOrIgnore && typeof targetOrIgnore === "object" ? (targetOrIgnore as TreeNode) : selectedNode;
+    if (!targetNode || busyAction) return;
+    const ignoreCache = typeof targetOrIgnore === "boolean" ? targetOrIgnore : Boolean(opts?.ignoreCache);
+    const forceCloud = Boolean(opts?.forceCloud);
+    const forceNew = Boolean(opts?.forceNew);
+    const isClassic = isClassicProjectedNode(targetNode);
     setBusyAction("retry_demo");
     setError("");
     setNotice("");
     try {
-      const res = await post(`/media-studio/nodes/${encodeURIComponent(selectedNode.node_id)}/retry-demo`, {
+      const res = await post(`/media-studio/nodes/${encodeURIComponent(targetNode.node_id)}/retry-demo`, {
         ignore_cache: ignoreCache,
+        force_cloud: forceCloud,
+        force_new: forceNew,
       });
       if (Array.isArray(res?.nodes)) setNodes(res.nodes);
-      setNotice(ignoreCache ? "已发起小样强制从头重做" : "⚡ 已发起小样断点续跑（复用已完成阶段）");
+      if (res?.node?.node_id) {
+        setSelectedNodeId(String(res.node.node_id));
+        setPreviewTab("demo");
+      }
+      if (isClassic) {
+        setNotice(
+          targetNode.classic_recoverable && !forceNew && !forceCloud
+            ? "⚡ 已发起数字人视频恢复（0 蝉豆复用已生成底片）"
+            : forceCloud
+              ? "☁️ 已按原参数改用云端重新提交经典视频任务"
+              : "🔄 已按原参数重新提交经典视频任务",
+        );
+      } else {
+        setNotice(
+          forceNew || !targetNode.demo_job_id
+            ? "🔄 已按原参数重新发起小样生成"
+            : ignoreCache
+              ? "已发起小样强制从头重做"
+              : "⚡ 已发起小样断点续跑（复用已完成阶段）",
+        );
+      }
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handleAttachClassicNode(node: TreeNode) {
+    if (!node || busyAction) return;
+    setBusyAction("deliver");
+    setError("");
+    setNotice("");
+    try {
+      await run(async () => {
+        const res = await post(`/media-studio/nodes/${encodeURIComponent(node.node_id)}/attach-classic`, {
+          covers: Array.isArray(node.classic_cover_ratios) ? node.classic_cover_ratios : undefined,
+        });
+        if (Array.isArray(res?.nodes)) setNodes(res.nodes);
+        onAttached();
+      }, "已选用该经典成片并关联到待发布任务");
+      setNotice("✓ 已选用该经典成片并关联到待发布任务，可直接点击顶部「发送到发布任务」");
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handleDeriveFromClassic(node: TreeNode) {
+    if (!node || busyAction) return;
+    setBusyAction("refine");
+    setError("");
+    setNotice("");
+    try {
+      const res = await post(`/media-studio/nodes/${encodeURIComponent(node.node_id)}/derive-from-classic`, {
+        feedback_text: refineText.trim(),
+      });
+      if (Array.isArray(res?.nodes)) setNodes(res.nodes);
+      if (res?.node?.node_id) {
+        setSelectedNodeId(String(res.node.node_id));
+        setPreviewTab("demo");
+      }
+      setRefineText("");
+      setNotice(`✨ 已基于经典版本 ${node.version_label} 在版本树创建新分支，支持后续换肤与多端正片导出`);
     } catch (err) {
       setError(getError(err));
     } finally {
@@ -1082,6 +1220,29 @@ export default function UnifiedMediaStudioPanel({
     }
   }
 
+  async function handleRepackagePresenter(targetNode: TreeNode) {
+    if (!targetNode || busyAction) return;
+    setBusyAction("repackage");
+    setError("");
+    setNotice("");
+    try {
+      const res = await post(`/media-studio/nodes/${encodeURIComponent(targetNode.node_id)}/repackage-presenter`, {
+        packaging_mode: repkgMode,
+        enable_keypoint_callouts: repkgMode === "enhanced" && repkgCallouts,
+        enable_loudnorm_lufs16: repkgMode === "enhanced" && repkgLoudnorm,
+        enable_contact_sheet_9: repkgMode === "enhanced" && repkgContactSheet,
+        accent_color: repkgAccent,
+      });
+      if (Array.isArray(res?.nodes)) setNodes(res.nodes);
+      setPreviewTab("demo");
+      setNotice("✅ 已复用留存的数字人原片完成本机重新包装（0 蝉镜费用）");
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
   async function handleSaveTemplate() {
     if (!selectedNode || !starName.trim() || busyAction) return;
     setBusyAction("star");
@@ -1133,18 +1294,21 @@ export default function UnifiedMediaStudioPanel({
   const curLayout = String(selectedNode?.style_overlay?.layout_archetype || treeData?.brand_visual?.layout_archetype || "editorial_framed");
   const curFontScale = Number(selectedNode?.style_overlay?.font_scale || 1.0);
   const curSafeArea = String(selectedNode?.style_overlay?.safe_area || "none");
-  const supportsBrandRestyle = !isTimelineVideoNode(selectedNode);
+  const selectedIsClassic = isClassicProjectedNode(selectedNode);
+  const supportsBrandRestyle = !selectedIsClassic && !isTimelineVideoNode(selectedNode);
 
   return (
     <div className="ums-root">
       {/* Top Bar */}
       <div className="ums-topbar">
         <div className="ums-topbar-left">
-          <button type="button" className="secondary" onClick={() => setPickerOpen(true)}>
-            <LayoutGrid size={14} />
-            模板：{selectedTemplate?.name ? String(selectedTemplate.name).replace(/[（(]副本[^）)]*[）)]/g, "") : modality === "video" ? "标准短视频模板" : "标准图文卡片模板"}
-            <span className="muted" style={{ fontSize: 11 }}>（共 {templates.length} 款）</span>
-          </button>
+          {!hideTopCreator && (
+            <button type="button" className="secondary" onClick={() => setPickerOpen(true)}>
+              <LayoutGrid size={14} />
+              模板：{selectedTemplate?.name ? String(selectedTemplate.name).replace(/[（(]副本[^）)]*[）)]/g, "") : modality === "video" ? "标准短视频模板" : "标准图文卡片模板"}
+              <span className="muted" style={{ fontSize: 11 }}>（共 {templates.length} 款）</span>
+            </button>
+          )}
           <span className={`ums-pill ${activeAgent?.workshop_ready ? "is-local" : "is-fallback"}`}>
             <Zap size={12} />
             {activeAgent?.workshop_ready
@@ -1159,16 +1323,22 @@ export default function UnifiedMediaStudioPanel({
               默认品牌色 {treeData.brand_visual.primary_color}
             </span>
           )}
-          {nodes.length > 0 && (
-            <button type="button" className="secondary" disabled={Boolean(busyAction)} onClick={handleCreateRoot}>
-              <Sparkles size={13} /> 新建根小样
+          {hideTopCreator && onRequestCreateForm ? (
+            <button type="button" className="primary" disabled={Boolean(busyAction)} onClick={onRequestCreateForm}>
+              <Sparkles size={13} /> + 新建版本 / 换模板
             </button>
+          ) : (
+            nodes.length > 0 && (
+              <button type="button" className="secondary" disabled={Boolean(busyAction)} onClick={handleCreateRoot}>
+                <Sparkles size={13} /> 新建根小样
+              </button>
+            )
           )}
         </div>
       </div>
 
-      {/* Legacy-Parity Parameter Panel (1-to-1 aligned with PixelMediaPanel & SocialCardPanel) */}
-      {(() => {
+      {/* Legacy-Parity Parameter Panel (hidden when hosted inside unified PixelMediaPanel form flow) */}
+      {!hideTopCreator && (() => {
         const engineKind = modality === "video" ? inferSelectedEngine(selectedSkillId) : "";
         const { variant: tplVariant } = splitTemplateId(selectedSkillId);
         const isFramevideo = engineKind === "framevideo";
@@ -1223,51 +1393,9 @@ export default function UnifiedMediaStudioPanel({
           >
             {/* Row 1: Engine style / quality / packaging / card layout */}
             <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-              {engineKind === "pixel" && (
-                <>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <span className="muted">生成风格</span>
-                    <select
-                      value={tplVariant || pixelVariant}
-                      onChange={(e) => {
-                        const v = e.target.value;
-                        setPixelVariant(v);
-                        const { baseId } = splitTemplateId(selectedSkillId);
-                        if (baseId) setSelectedSkillId(`${baseId}:${v}`);
-                      }}
-                      style={{ fontSize: 12, padding: "2px 8px" }}
-                    >
-                      {PIXEL_VARIANTS.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.label} ({v.id})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <span className="badge">画幅 16:9</span>
-                </>
-              )}
+              {engineKind === "pixel" && <span className="badge">画幅 16:9</span>}
               {engineKind === "lanshu" && (
                 <>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <span className="muted">信息图风格</span>
-                    <select
-                      value={tplVariant || lanshuVariant}
-                      onChange={(e) => {
-                        const v = e.target.value;
-                        setLanshuVariant(v);
-                        const { baseId } = splitTemplateId(selectedSkillId);
-                        if (baseId) setSelectedSkillId(`${baseId}:${v}`);
-                      }}
-                      style={{ fontSize: 12, padding: "2px 8px" }}
-                    >
-                      {LANSHU_VARIANTS.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.label} ({v.id})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
                   <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                     <span className="muted">导演编排模式</span>
                     <select
@@ -1396,10 +1524,11 @@ export default function UnifiedMediaStudioPanel({
                     <span className="muted">组图张数</span>
                     <select
                       value={cardCount}
+                      disabled={tplVariant === "moments_card" && momentsSingle}
                       onChange={(e) => setCardCount(Number(e.target.value) || 5)}
                       style={{ fontSize: 12, padding: "2px 8px" }}
                     >
-                      {[2, 3, 4, 5, 6, 8, 9, 10].map((n) => (
+                      {[2, 3, 4, 5, 6, 8].map((n) => (
                         <option key={n} value={n}>{n} 张</option>
                       ))}
                     </select>
@@ -1426,10 +1555,6 @@ export default function UnifiedMediaStudioPanel({
                       style={{ fontSize: 12, padding: "2px 8px", width: 165 }}
                     />
                   )}
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                    <input type="checkbox" checked={useExistingPhoto} onChange={(e) => setUseExistingPhoto(e.target.checked)} />
-                    <span>复用稿件已有实拍图作底图</span>
-                  </label>
                 </>
               )}
 
@@ -1440,7 +1565,11 @@ export default function UnifiedMediaStudioPanel({
                   style={{ marginLeft: "auto", fontSize: 12 }}
                   onClick={() => setShowAdvancedParams((v) => !v)}
                 >
-                  {showAdvancedParams ? "收起高级参数 ▲" : "展开封面 / 转场 / 导演要求 ▼"}
+                  {showAdvancedParams
+                    ? "收起高级参数 ▲"
+                    : isFramevideo
+                      ? "展开封面 / 导演要求 ▼"
+                      : "展开数字人转场 / 导演要求 ▼"}
                 </button>
               )}
             </div>
@@ -1496,8 +1625,11 @@ export default function UnifiedMediaStudioPanel({
                       if (val === "male" || val === "female") {
                         setVoiceChoice(val);
                       } else {
+                        const nextVid = val.replace(/^minimax:/, "");
                         setVoiceChoice("minimax");
-                        setMinimaxVoiceId(val.replace(/^minimax:/, ""));
+                        setMinimaxVoiceId(nextVid);
+                        const matched = minimaxVoices.find((mv: Row) => String(mv.voice_id) === nextVid);
+                        setMinimaxVoiceRecordId(matched?.id ? String(matched.id) : "");
                       }
                     }}
                     style={{ fontSize: 12, padding: "2px 8px" }}
@@ -1564,7 +1696,7 @@ export default function UnifiedMediaStudioPanel({
                   </div>
                 )}
 
-                {nodes.length > 0 && !isFramevideo && audioProvider !== "custom_audio" && (
+                {nodes.length > 0 && !isFramevideo && !useTransition && audioProvider !== "custom_audio" && (
                   <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer", marginLeft: "auto" }}>
                     <input type="checkbox" checked={reuseAudio} onChange={(e) => setReuseAudio(e.target.checked)} />
                     <span>复用上次有效配音（0 配音耗时）</span>
@@ -1573,19 +1705,23 @@ export default function UnifiedMediaStudioPanel({
               </div>
             )}
 
-            {/* Row 3: Collapsible Advanced Legacy Controls (Digital Human Transition / Cover Ratios / Director Prompt / Custom Markmap Outline) */}
+            {/* Row 3: Collapsible Advanced Legacy Controls (only genuinely wired options) */}
             {needsAudio && showAdvancedParams && (
               <div style={{ display: "grid", gap: 8, paddingTop: 8, borderTop: "1px dashed #e2e8f0" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
-                  <span className="muted" style={{ fontWeight: 600 }}>封面比例：</span>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
-                    <input type="checkbox" checked={coverPortrait} onChange={(e) => setCoverPortrait(e.target.checked)} />
-                    <span>3:4 竖版封面</span>
-                  </label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
-                    <input type="checkbox" checked={coverLandscape} onChange={(e) => setCoverLandscape(e.target.checked)} />
-                    <span>4:3 横版封面</span>
-                  </label>
+                  {(isFramevideo || useTransition) && (
+                    <>
+                      <span className="muted" style={{ fontWeight: 600 }}>封面比例：</span>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                        <input type="checkbox" checked={coverPortrait} onChange={(e) => setCoverPortrait(e.target.checked)} />
+                        <span>3:4 竖版封面</span>
+                      </label>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                        <input type="checkbox" checked={coverLandscape} onChange={(e) => setCoverLandscape(e.target.checked)} />
+                        <span>4:3 横版封面</span>
+                      </label>
+                    </>
+                  )}
                   {!isFramevideo && (
                     <>
                       <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
@@ -1644,6 +1780,19 @@ export default function UnifiedMediaStudioPanel({
 
       {/* Empty State: Initial Demo Creation */}
       {nodes.length === 0 ? (
+        hideTopCreator && onRequestCreateForm ? (
+          <div className="ums-init-box" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
+            <div style={{ display: "grid", gap: 4 }}>
+              <strong style={{ fontSize: 14 }}>当前稿件尚未生成 Demo 版本树记录</strong>
+              <span className="muted" style={{ fontSize: 12 }}>
+                点击右侧前往「配置并新建」，选择 17 款模板与配音即可生成极轻小样或数字人视频。
+              </span>
+            </div>
+            <button type="button" className="primary" onClick={onRequestCreateForm}>
+              <Sparkles size={14} /> 前往配置并生成
+            </button>
+          </div>
+        ) : (
         <div className="ums-init-box">
           <div style={{ display: "grid", gap: 4 }}>
             <strong style={{ fontSize: 14 }}>
@@ -1666,6 +1815,7 @@ export default function UnifiedMediaStudioPanel({
             </button>
           </div>
         </div>
+        )
       ) : (
         <div className="ums-workspace">
           {/* Left Column: Demo Version Tree */}
@@ -1716,6 +1866,7 @@ export default function UnifiedMediaStudioPanel({
             <div className="ums-tree-list">
               {flatTree.map(({ node, depth }) => {
                 const isSelected = selectedNode?.node_id === node.node_id;
+                const isClassic = isClassicProjectedNode(node);
                 const firstOut = (node.demo_outputs || [])[0];
                 const thumbSrc = firstOut ? resolveOutputSrc(firstOut, node.agent_local_port, localTicket) : "";
                 const readyFinals = (node.final_exports || []).filter((e: Row) => e.status === "succeeded").length;
@@ -1727,23 +1878,33 @@ export default function UnifiedMediaStudioPanel({
                   ? node.prepare_elapsed_ms
                     ? `云端 ${((Number(node.prepare_elapsed_ms) || 0) / 1000).toFixed(1)}s · 本机 ${((node.demo_elapsed_ms || 0) / 1000).toFixed(1)}s`
                     : Number(node.demo_elapsed_ms || 0) > 0
-                      ? `本机 ${((node.demo_elapsed_ms || 0) / 1000).toFixed(1)}s`
+                      ? `${node.agent_node_name ? "本机" : "耗时"} ${((node.demo_elapsed_ms || 0) / 1000).toFixed(1)}s`
                       : "已完成"
                   : isFailed
-                    ? "生成失败"
+                    ? node.classic_recoverable
+                      ? "可恢复底片"
+                      : "生成失败"
                     : node.demo_status === "preparing"
                       ? `${node.demo_stage_label || "云端准备中"} (${node.demo_percent || 5}%)`
-                      : `渲染中 (${node.demo_percent || 10}%)…`;
+                      : `${node.demo_stage_label || "渲染中"} (${node.demo_percent || 10}%)…`;
                 return (
-                  <button
+                  <div
                     key={node.node_id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     className={`ums-tree-node${isSelected ? " is-selected" : ""}${isFailed ? " is-failed" : ""}`}
                     style={{ marginLeft: depth * 12 }}
                     title={isFailed && node.demo_error ? `失败原因：${node.demo_error}` : nodeHeadline}
                     onClick={() => {
                       setSelectedNodeId(node.node_id);
                       setPreviewTab("demo");
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setSelectedNodeId(node.node_id);
+                        setPreviewTab("demo");
+                      }
                     }}
                   >
                     <div className="ums-tree-node-top">
@@ -1755,18 +1916,22 @@ export default function UnifiedMediaStudioPanel({
                       </div>
                       <span
                         className={`ums-channel-badge ${
-                          node.channel_type === "visual_restyle"
-                            ? "is-zero"
-                            : node.channel_type === "semantic_refine"
-                              ? "is-ai"
-                              : "is-init"
+                          isClassic
+                            ? "is-classic"
+                            : node.channel_type === "visual_restyle"
+                              ? "is-zero"
+                              : node.channel_type === "semantic_refine"
+                                ? "is-ai"
+                                : "is-init"
                         }`}
                       >
-                        {node.channel_type === "visual_restyle"
-                          ? "⚡ 换肤"
-                          : node.channel_type === "semantic_refine"
-                            ? "✨ 改稿"
-                            : "根版本"}
+                        {isClassic
+                          ? "经典模式"
+                          : node.channel_type === "visual_restyle"
+                            ? "⚡ 换肤"
+                            : node.channel_type === "semantic_refine"
+                              ? "✨ 改稿"
+                              : "根版本"}
                       </span>
                     </div>
                     <div className="ums-tree-thumb-row">
@@ -1804,10 +1969,29 @@ export default function UnifiedMediaStudioPanel({
                     </div>
                     <div className="ums-tree-meta">
                       <span>{clockStr ? `${clockStr} · ${elapsedLabel}` : elapsedLabel}</span>
+                      {isFailed && (
+                        <button
+                          type="button"
+                          className="ums-tree-retry-btn"
+                          disabled={Boolean(busyAction)}
+                          title={node.classic_recoverable ? "0 蝉豆复用已生成数字人底片恢复后期包装" : "按原参数直接重试该失败记录"}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedNodeId(node.node_id);
+                            void handleRetryDemo(node);
+                          }}
+                        >
+                          <RefreshCw size={10} />
+                          {node.classic_recoverable ? "恢复" : "重试"}
+                        </button>
+                      )}
+                      {isClassic && node.classic_attached && (
+                        <span style={{ color: "#15803d", fontWeight: 700 }}>已关联</span>
+                      )}
                       {readyFinals > 0 && <span style={{ color: "#15803d", fontWeight: 700 }}>已出 {readyFinals} 正片</span>}
                       {node.saved_template_id && <span style={{ color: "#b45309" }}>★ 已收藏</span>}
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -1825,20 +2009,49 @@ export default function UnifiedMediaStudioPanel({
                       ? `预览确认 & 双通道微调（当前选中 ${selectedNode.version_label}）`
                       : `预览确认 & 时间点微调（当前选中 ${selectedNode.version_label}）`}
                   </span>
-                  <span className={`ums-pill ${selectedNode.ai_invoked ? "is-ai" : "is-zero-ai"}`}>
-                    {selectedNode.ai_invoked ? "✨ 本节点已按需调 AI" : "⚡ 本节点 0 AI 消耗"}
-                  </span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    {!selectedIsClassic &&
+                      ["public", "self"].includes(String(selectedNode.style_overlay?.transition_person || "").toLowerCase()) && (
+                        <span
+                          className="ums-pill is-zero-ai"
+                          style={{
+                            background: selectedNode.transition_source_cached ? "#dcfce7" : "#fef3c7",
+                            color: selectedNode.transition_source_cached ? "#166534" : "#92400e",
+                          }}
+                        >
+                          {selectedNode.transition_source_cached
+                            ? "🎭 含数字人转场 · 原片已留存（0 蝉镜费用复用）"
+                            : selectedNode.style_overlay?.direct_transition_final
+                              ? "🚀 含数字人转场 · 跳过小样直出正片（蝉镜 + 动画并行）"
+                              : "🎭 含数字人转场 · 小样不含数字人（0 蝉镜扣费 · 导正片再合成）"}
+                        </span>
+                      )}
+                    <span className={`ums-pill ${selectedNode.ai_invoked ? "is-ai" : "is-zero-ai"}`}>
+                      {selectedNode.ai_invoked ? "✨ 本节点已按需调 AI" : "⚡ 本节点 0 AI 消耗"}
+                    </span>
+                  </div>
                 </div>
 
                 {/* Unified Result Object Switcher Tabs (Demo + ALL Created Formal Exports: running/queued/failed/succeeded) */}
                 <div className="ums-preview-tabs">
-                  <button
-                    type="button"
-                    className={`ums-preview-tab${previewTab === "demo" ? " is-active" : ""}`}
-                    onClick={() => setPreviewTab("demo")}
-                  >
-                    快速预览小样 ({selectedNode.version_label})
-                  </button>
+                  {!(
+                    !selectedIsClassic &&
+                    Boolean(selectedNode.style_overlay?.direct_transition_final) &&
+                    (selectedNode.demo_outputs || []).length === 0 &&
+                    allExports.length > 0
+                  ) && (
+                    <button
+                      type="button"
+                      className={`ums-preview-tab${previewTab === "demo" ? " is-active" : ""}`}
+                      onClick={() => setPreviewTab("demo")}
+                    >
+                      {selectedIsClassic
+                        ? `高清正片 (${selectedNode.version_label})`
+                        : ["public", "self"].includes(String(selectedNode.style_overlay?.transition_person || "").toLowerCase())
+                          ? `动画小样 · 暂不含数字人 (${selectedNode.version_label})`
+                          : `快速预览小样 (${selectedNode.version_label})`}
+                    </button>
+                  )}
                   {allExports.map((exp: Row) => {
                     const est = String(exp.status || "queued");
                     const isOk = est === "succeeded";
@@ -2009,9 +2222,11 @@ export default function UnifiedMediaStudioPanel({
                     selectedNode.demo_status === "running") ? (
                     <div style={{ display: "flex", alignItems: "center", gap: 8, padding: 14, fontSize: 12 }}>
                       <Loader2 size={16} className="spin" />
-                      {selectedNode.demo_status === "preparing"
-                        ? `${selectedNode.demo_stage_label || "正在云端准备配音、分镜与舞台资源"}（${selectedNode.demo_percent || 5}%）…`
-                        : `正在本机渲染小样（${selectedNode.demo_percent || 15}%）…`}
+                      {selectedIsClassic
+                        ? `${selectedNode.demo_stage_label || "正在生成经典视频"}（${selectedNode.demo_percent || 10}%）…`
+                        : selectedNode.demo_status === "preparing"
+                          ? `${selectedNode.demo_stage_label || "正在云端准备配音、分镜与舞台资源"}（${selectedNode.demo_percent || 5}%）…`
+                          : `正在本机渲染小样（${selectedNode.demo_percent || 15}%）…`}
                     </div>
                   ) : selectedNode.demo_status === "failed" && activeOutputs.length === 0 ? (
                     <div
@@ -2028,43 +2243,105 @@ export default function UnifiedMediaStudioPanel({
                         lineHeight: 1.5,
                       }}
                     >
-                      <strong style={{ fontSize: 13 }}>本次小样生成未完成</strong>
+                      <strong style={{ fontSize: 13 }}>
+                        {selectedIsClassic
+                          ? selectedNode.classic_recoverable
+                            ? "数字人底片已生成，后期包装未完成（可 0 蝉豆恢复）"
+                            : "经典模式视频生成未完成"
+                          : "本次小样生成未完成"}
+                      </strong>
                       <span>
                         {String(selectedNode.demo_error || "").includes("Object reference chain is too long")
                           ? "旧版执行端浏览器渲染脚本返回值异常导致中断（升级执行端或重新生成即可恢复）。"
-                          : String(selectedNode.demo_error || "").includes("口播配音")
+                          : selectedNode.demo_error
                             ? String(selectedNode.demo_error)
-                            : "渲染过程中发生异常，建议直接重新生成或移除此历史失败记录。"}
+                            : "渲染过程中发生异常，可直接点击下方按钮重试。"}
                       </span>
-                      {selectedNode.demo_error && (
-                        <details style={{ fontSize: 11.5, color: "#7f1d1d" }}>
-                          <summary style={{ cursor: "pointer" }}>查看技术详情</summary>
-                          <div style={{ marginTop: 4, wordBreak: "break-all", opacity: 0.9 }}>
-                            {selectedNode.demo_error}
-                          </div>
-                        </details>
-                      )}
                       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", paddingTop: 2 }}>
-                        {selectedNode.demo_job_id && (
-                          <button
-                            type="button"
-                            className="primary"
-                            style={{ fontSize: 12, padding: "4px 10px" }}
-                            disabled={Boolean(busyAction)}
-                            onClick={() => void handleRetryDemo(false)}
-                          >
-                            <RefreshCw size={12} /> 断点续跑（复用已完成阶段）
-                          </button>
+                        {selectedIsClassic ? (
+                          <>
+                            {selectedNode.classic_recoverable ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="primary"
+                                  style={{ fontSize: 12, padding: "4px 10px" }}
+                                  disabled={Boolean(busyAction)}
+                                  onClick={() => void handleRetryDemo(selectedNode, { forceNew: false })}
+                                >
+                                  <RefreshCw size={12} /> 恢复已生成视频（0 蝉豆复用底片）
+                                </button>
+                                <button
+                                  type="button"
+                                  className="secondary"
+                                  style={{ fontSize: 12, padding: "4px 10px" }}
+                                  disabled={Boolean(busyAction)}
+                                  onClick={() => void handleRetryDemo(selectedNode, { forceNew: true })}
+                                >
+                                  按原参数重新生成
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  className="primary"
+                                  style={{ fontSize: 12, padding: "4px 10px" }}
+                                  disabled={Boolean(busyAction)}
+                                  onClick={() => void handleRetryDemo(selectedNode, { forceCloud: false })}
+                                >
+                                  <RefreshCw size={12} /> 按原参数重试
+                                </button>
+                                {/客户端|离线|配对|节点/.test(String(selectedNode.demo_error || "")) && (
+                                  <button
+                                    type="button"
+                                    className="secondary"
+                                    style={{ fontSize: 12, padding: "4px 10px" }}
+                                    disabled={Boolean(busyAction)}
+                                    onClick={() => void handleRetryDemo(selectedNode, { forceCloud: true })}
+                                  >
+                                    改用云端重试
+                                  </button>
+                                )}
+                              </>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            {selectedNode.demo_job_id ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="primary"
+                                  style={{ fontSize: 12, padding: "4px 10px" }}
+                                  disabled={Boolean(busyAction)}
+                                  onClick={() => void handleRetryDemo(selectedNode, { ignoreCache: false })}
+                                >
+                                  <RefreshCw size={12} /> 断点续跑（复用已完成阶段）
+                                </button>
+                                <button
+                                  type="button"
+                                  className="secondary"
+                                  style={{ fontSize: 12, padding: "4px 10px" }}
+                                  disabled={Boolean(busyAction)}
+                                  onClick={() => void handleRetryDemo(selectedNode, { forceNew: true })}
+                                >
+                                  按原参数从头重试
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="primary"
+                                style={{ fontSize: 12, padding: "4px 10px" }}
+                                disabled={Boolean(busyAction)}
+                                onClick={() => void handleRetryDemo(selectedNode, { forceNew: true })}
+                              >
+                                <RefreshCw size={12} /> 按原参数重试本节点
+                              </button>
+                            )}
+                          </>
                         )}
-                        <button
-                          type="button"
-                          className={selectedNode.demo_job_id ? "secondary" : "primary"}
-                          style={{ fontSize: 12, padding: "4px 10px" }}
-                          disabled={Boolean(busyAction)}
-                          onClick={() => void handleCreateRoot()}
-                        >
-                          重新生成小样
-                        </button>
                         <button
                           type="button"
                           className="secondary"
@@ -2443,6 +2720,154 @@ export default function UnifiedMediaStudioPanel({
                 )}
               </section>
 
+              {/* Step 2 & 3: Classic node delivery/branching OR Native 0-AI Multi-Size Export & Pre-Publish */}
+              {selectedIsClassic ? (
+                <section className="ums-card">
+                  <div className="ums-step-head">
+                    <span className="ums-step-title">
+                      <span className="ums-step-num">2</span>
+                      经典模式成片交付 & 转入版本树迭代
+                    </span>
+                    <span className="ums-pill is-zero-ai">经典模式记录</span>
+                  </div>
+                  <p className="muted" style={{ margin: "0 0 10px", fontSize: 12.5, lineHeight: 1.55 }}>
+                    {selectedNode.classic_has_presenter_source
+                      ? "该数字人成片已持久化保留高清原片（presenter-source.mp4）：可直接关联到待发布任务，或在下方 0 蝉镜费用重新调整包装样式并在本机重新压制。"
+                      : "该版本由「经典配音 / 数字人视频」模式生成，支持在此直接选用并关联到待发布任务；若需要 0 AI 换肤或多端尺寸一键导出，可一键转入版本树创建可编辑分支。"}
+                  </p>
+                  {selectedNode.classic_has_presenter_source && selectedNode.demo_status === "succeeded" && (
+                    <div
+                      style={{
+                        marginBottom: 12,
+                        padding: "10px 12px",
+                        borderRadius: 10,
+                        border: "1px solid #bbf7d0",
+                        background: "#f0fdf4",
+                        display: "grid",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                        <strong style={{ fontSize: 12.5, color: "#166534" }}>
+                          ⚡ 0 蝉镜费用本机重新包装（复用已保留的高清原片）
+                        </strong>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button
+                            type="button"
+                            className={repkgMode === "enhanced" ? "primary" : "secondary"}
+                            style={{ fontSize: 11.5, padding: "3px 10px" }}
+                            disabled={Boolean(busyAction)}
+                            onClick={() => setRepkgMode("enhanced")}
+                          >
+                            增强包装
+                          </button>
+                          <button
+                            type="button"
+                            className={repkgMode === "classic" ? "primary" : "secondary"}
+                            style={{ fontSize: 11.5, padding: "3px 10px" }}
+                            disabled={Boolean(busyAction)}
+                            onClick={() => setRepkgMode("classic")}
+                          >
+                            经典包装
+                          </button>
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", fontSize: 12, color: "#14532d" }}>
+                        {repkgMode === "enhanced" && (
+                          <>
+                            <label className="check-row" style={{ margin: 0 }}>
+                              <input
+                                type="checkbox"
+                                checked={repkgCallouts}
+                                disabled={Boolean(busyAction)}
+                                onChange={(e) => setRepkgCallouts(e.target.checked)}
+                              />
+                              重点提示贴片
+                            </label>
+                            <label className="check-row" style={{ margin: 0 }}>
+                              <input
+                                type="checkbox"
+                                checked={repkgLoudnorm}
+                                disabled={Boolean(busyAction)}
+                                onChange={(e) => setRepkgLoudnorm(e.target.checked)}
+                              />
+                              -16 LUFS 响度
+                            </label>
+                            <label className="check-row" style={{ margin: 0 }}>
+                              <input
+                                type="checkbox"
+                                checked={repkgContactSheet}
+                                disabled={Boolean(busyAction)}
+                                onChange={(e) => setRepkgContactSheet(e.target.checked)}
+                              />
+                              9 宫格质检图
+                            </label>
+                          </>
+                        )}
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          主题色
+                          <input
+                            type="color"
+                            value={repkgAccent}
+                            disabled={Boolean(busyAction)}
+                            onChange={(e) => setRepkgAccent(e.target.value)}
+                            style={{ width: 24, height: 22, padding: 0, border: "none", background: "transparent", cursor: "pointer" }}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          className="primary"
+                          style={{ fontSize: 12, padding: "4px 12px", marginLeft: "auto" }}
+                          disabled={Boolean(busyAction)}
+                          onClick={() => void handleRepackagePresenter(selectedNode)}
+                        >
+                          {busyAction === "repackage" ? <Loader2 size={13} className="spin" /> : <Zap size={13} />}
+                          {busyAction === "repackage" ? "本机重新包装中…" : "复用原片重包装（0 蝉镜费用）"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                    {selectedNode.demo_status === "succeeded" && (
+                      selectedNode.classic_attached ? (
+                        <span className="ums-done-badge" style={{ padding: "5px 10px", fontSize: 12 }}>
+                          <CheckCircle2 size={13} /> 已关联为当前待发布成片
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={Boolean(busyAction)}
+                          onClick={() => void handleAttachClassicNode(selectedNode)}
+                        >
+                          {busyAction === "deliver" ? <Loader2 size={14} className="spin" /> : <CheckCircle2 size={14} />}
+                          选用并关联到待发布任务
+                        </button>
+                      )
+                    )}
+                    <button
+                      type="button"
+                      className="secondary"
+                      disabled={Boolean(busyAction)}
+                      onClick={() => void handleDeriveFromClassic(selectedNode)}
+                    >
+                      {busyAction === "refine" ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
+                      转入版本树继续改版 / 多端导出
+                    </button>
+                    {onSwitchClassic && (
+                      <button
+                        type="button"
+                        className="text-button"
+                        style={{ fontSize: 12 }}
+                        onClick={onSwitchClassic}
+                      >
+                        前往经典页（双屏对比 / A/B 包装对比）
+                      </button>
+                    )}
+                  </div>
+                </section>
+              ) : (
+              <>
               {/* Step 2: 0-AI Multi-Size Formal Export */}
               <section className="ums-card">
                 <div className="ums-step-head">
@@ -2524,7 +2949,14 @@ export default function UnifiedMediaStudioPanel({
                   </div>
                 )}
 
-                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  {["public", "self"].includes(String(selectedNode.style_overlay?.transition_person || "").toLowerCase()) ? (
+                    <span className="muted" style={{ fontSize: 12 }}>
+                      {selectedNode.transition_source_cached
+                        ? "✅ 本稿件数字人转场原片已留存，本次导出将直接 0 蝉镜费用复用并由本机合片。"
+                        : "🎭 导出正片时将并行调云端蝉镜生成数字人转场并持久留存（后续导出其他尺寸或改版均 0 蝉镜费用复用）。"}
+                    </span>
+                  ) : <span />}
                   <button
                     type="button"
                     className="primary"
@@ -2533,7 +2965,11 @@ export default function UnifiedMediaStudioPanel({
                     onClick={handleExportFinals}
                   >
                     {busyAction === "export" ? <Loader2 size={14} className="spin" /> : <Zap size={14} />}
-                    ⚡ 0 AI 导出已选 {pendingExportCount} 项高清正式成品
+                    {["public", "self"].includes(String(selectedNode.style_overlay?.transition_person || "").toLowerCase())
+                      ? (selectedNode.transition_source_cached
+                        ? `⚡ 0 蝉镜复用原片 · 导出已选 ${pendingExportCount} 项转场正片`
+                        : `🎭 合成数字人转场并导出 ${pendingExportCount} 项正片`)
+                      : `⚡ 0 AI 导出已选 ${pendingExportCount} 项高清正式成品`}
                   </button>
                 </div>
               </section>
@@ -2764,6 +3200,8 @@ export default function UnifiedMediaStudioPanel({
                   </div>
                 )}
               </section>
+              </>
+              )}
             </div>
           )}
         </div>

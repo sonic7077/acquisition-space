@@ -2153,21 +2153,22 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
             }
         )
 
-    # 3. Classic pixel_media jobs dispatched to thick client (`pm-timeline-*` AgentCommands)
-    pm_cmds_by_job_id: dict[str, AgentCommand] = {}
+    # 3. Classic pixel_media jobs dispatched to thick client (`pm-timeline-*` & `pm-presenter-*` AgentCommands)
+    pm_cmds_list_by_job_id: dict[str, list[AgentCommand]] = {}
     for cmd in recent_cmds:
         if cmd.id in claimed_cmd_ids or (cmd.action_id and cmd.action_id in claimed_action_ids):
             continue
         act = str(cmd.action_id or "")
-        if act.startswith("pm-timeline-"):
+        prefix = "pm-timeline-" if act.startswith("pm-timeline-") else ("pm-presenter-" if act.startswith("pm-presenter-") else "")
+        if prefix:
             args_j = cmd.arguments_json if isinstance(cmd.arguments_json, dict) else {}
             pm_jid = str(args_j.get("job_id") or "").strip()
             if not pm_jid:
-                # Format: pm-timeline-{job_id}-{6hex}
-                body = act[len("pm-timeline-") :]
+                # Format: pm-timeline-{job_id}-{6hex} or pm-presenter-{job_id}-{6hex}
+                body = act[len(prefix) :]
                 pm_jid = body.rsplit("-", 1)[0] if "-" in body else body
-            if pm_jid and pm_jid not in pm_cmds_by_job_id:
-                pm_cmds_by_job_id[pm_jid] = cmd
+            if pm_jid:
+                pm_cmds_list_by_job_id.setdefault(pm_jid, []).append(cmd)
 
     pm_rows = db.scalars(
         select(Record)
@@ -2180,6 +2181,7 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
         "markmap": "思维导图 1080p",
         "lanshu": "蓝书信息图 1080p",
         "pixel": "像素讲解 1080p",
+        "framevideo": "数字人口播 1080p",
         "digital": "数字人口播 1080p",
     }
     for pm_row in pm_rows:
@@ -2189,17 +2191,18 @@ def get_user_local_queue(db, user: User, *, node_id: str | None = None, limit: i
         req_by = str(pp.get("requested_by") or pm_row.owner_id or "")
         if user.role != "admin" and req_by != user.id:
             continue
-        cmd_obj = pm_cmds_by_job_id.get(pm_row.id)
+        cmd_list = pm_cmds_list_by_job_id.get(pm_row.id) or []
+        cmd_obj = cmd_list[0] if cmd_list else None
         has_client_node = bool(cmd_obj is not None or str(pp.get("render_node_name") or "").strip())
         if not has_client_node:
             continue
         cmd_node_id = cmd_obj.node_id if cmd_obj is not None else ""
         if node_id and cmd_node_id and cmd_node_id != node_id:
             continue
-        if cmd_obj is not None:
-            claimed_cmd_ids.add(cmd_obj.id)
-            if cmd_obj.action_id:
-                claimed_action_ids.add(cmd_obj.action_id)
+        for c_item in cmd_list:
+            claimed_cmd_ids.add(c_item.id)
+            if c_item.action_id:
+                claimed_action_ids.add(c_item.action_id)
 
         raw_pm_status = str(pp.get("status") or "").lower()
         cmd_status = str(cmd_obj.status or "").lower() if cmd_obj is not None else ""

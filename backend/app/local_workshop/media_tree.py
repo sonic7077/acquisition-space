@@ -451,10 +451,20 @@ def _build_initial_content_manifest(
     modality: str,
     max_items: int = 5,
     seconds_per_slide: float = 3.0,
+    moments_single: bool = False,
+    cover_title: str = "",
+    short_title: str = "",
 ) -> dict[str, Any]:
-    clean_title = str(title or "未命名内容").strip() or "未命名内容"
+    clean_title = str(cover_title or title or "未命名内容").strip() or "未命名内容"
     clean_body = str(body or clean_title).strip() or clean_title
-    cards = _split_into_cards(clean_title, clean_body, max_cards=max(2, min(6, int(max_items or 5))))
+    clean_short = str(short_title or "").strip()[:24]
+    capped_cards = 2 if moments_single else max(2, min(8, int(max_items or 5)))
+    cards = _split_into_cards(clean_title, clean_body, max_cards=capped_cards)
+    if modality == "card" and moments_single and cards:
+        cards = [cards[0]]
+        cards[0]["footer"] = clean_short or "核心要点"
+    elif cards and clean_short:
+        cards[0]["eyebrow"] = clean_short
     scenes = [
         {
             "index": c["index"],
@@ -468,7 +478,7 @@ def _build_initial_content_manifest(
     ]
     return {
         "title": clean_title,
-        "subtitle": "",
+        "subtitle": clean_short,
         "modality": modality,
         "source_text": clean_body,
         "cards": cards,
@@ -890,6 +900,15 @@ def _prepare_media_tree_timeline_plan(
                 cand = Path(app.state.data_dir) / "assets" / str(ov["audio_asset_id"])
                 if cand.is_file():
                     audio_src = cand
+        if not ov.get("pronunciations"):
+            try:
+                from ..integrations.writing_skills import prepare_tts_pronunciation
+
+                cal = prepare_tts_pronunciation(body)
+                if isinstance(cal, dict) and cal.get("pronunciations"):
+                    ov["pronunciations"] = cal["pronunciations"]
+            except Exception:
+                pass
         bundle_info = prepare_workshop_timeline_inputs(
             app,
             db,
@@ -1283,6 +1302,7 @@ def _start_async_timeline_node_prep(
     deferred_semantic_feedback: str = "",
     ts_comment_count: int = 0,
     is_refine: bool = False,
+    direct_transition_export: dict[str, Any] | None = None,
 ) -> threading.Thread:
     """Run cloud TTS / AI storyboard / timeline bundling & dispatch asynchronously in a background thread."""
 
@@ -1356,6 +1376,84 @@ def _start_async_timeline_node_prep(
                         progress_cb=_progress_cb,
                         **({"rebuild_bundle_only": True} if rebuild_bundle_only else {}),
                     )
+
+                # Direct parallel transition final mode (Option 2): skip 540p Demo render completely
+                # and launch Chanjing cloud + thick-client 1080p animation IN PARALLEL immediately!
+                if direct_transition_export and direct_transition_export.get("export_id"):
+                    exp_id = str(direct_transition_export["export_id"])
+                    p_key = str(direct_transition_export.get("preset_key") or "channels_landscape_1080p")
+                    f_spec = dict(direct_transition_export.get("final_spec") or {})
+                    with app.state.Session() as disp_db:
+                        bg_user = disp_db.get(User, user_id)
+                        if not bg_user:
+                            raise RuntimeError("发起任务的用户不存在")
+                        relay_bus = getattr(app.state, "relay_bus", None)
+                        best_agent = None if force_server_fallback else _pick_best_online_agent(disp_db, bg_user, relay_bus=relay_bus)
+                        eff_agent_id = best_agent.id if best_agent is not None else ""
+                        eff_agent_name = best_agent.name if best_agent is not None else ""
+                        eff_agent_port = int((best_agent.capabilities_json or {}).get("local_port") or 18899) if best_agent is not None else 18899
+                    if not force_server_fallback and not eff_agent_id:
+                        _update_export_entry_fields(
+                            app,
+                            node_id,
+                            exp_id,
+                            {"status": "failed", "stage": "failed", "detail": "本机执行端离线", "error_message": _NO_ONLINE_AGENT_MSG},
+                            node_patch={
+                                "timeline_bundle": saved_tl_bundle,
+                                "content_manifest": eff_manifest,
+                                "demo_status": "failed",
+                                "demo_stage": "failed",
+                                "demo_stage_label": "本机执行端离线",
+                                "demo_percent": 0,
+                                "demo_error": _NO_ONLINE_AGENT_MSG,
+                            },
+                        )
+                        return
+                    prepare_elapsed_ms = max(1, int((time.monotonic() - t_prep_start) * 1000))
+                    node_done_patch: dict[str, Any] = {
+                        "timeline_bundle": saved_tl_bundle,
+                        "content_manifest": eff_manifest,
+                        "execution_mode": "local_agent" if eff_agent_id else "server_fallback",
+                        "agent_node_id": eff_agent_id,
+                        "agent_node_name": eff_agent_name,
+                        "agent_local_port": eff_agent_port,
+                        "demo_job_id": "",
+                        "demo_status": "succeeded",
+                        "demo_stage": "completed",
+                        "demo_stage_label": "已跳过小样 · 并行合成数字人转场正片",
+                        "demo_percent": 100,
+                        "prepare_elapsed_ms": prepare_elapsed_ms,
+                        "demo_outputs": [],
+                        "demo_error": None,
+                    }
+                    if eff_change_summary is not None:
+                        node_done_patch["change_summary"] = eff_change_summary
+                    if eff_ai_invoked is not None:
+                        node_done_patch["ai_invoked"] = eff_ai_invoked
+                    _update_export_entry_fields(
+                        app,
+                        node_id,
+                        exp_id,
+                        {
+                            "agent_node_id": eff_agent_id,
+                            "status": "preparing",
+                            "stage": "presenting",
+                            "percent": 15,
+                            "detail": "配音与分镜已就绪，云端蝉镜与本机 1080p 动画并行启动中…",
+                        },
+                        node_patch=node_done_patch,
+                    )
+                    _start_async_transition_final_export(
+                        app,
+                        user_id=user_id,
+                        node_id=node_id,
+                        export_id=exp_id,
+                        preset_key=p_key,
+                        final_spec=f_spec,
+                        agent_node_id=eff_agent_id,
+                        force_server_fallback=force_server_fallback,
+                    )
+                    return
 
                 # Re-check best online agent right before dispatch so long prep never dispatches to a stale node
                 with app.state.Session() as disp_db:
@@ -1472,17 +1570,33 @@ def _start_async_timeline_node_prep(
                 _update_tree_node_fields(app, node_id, done_patch)
             except Exception as exc:
                 LOG.warning("后台准备时间轴小样失败: node_id=%s err=%s", node_id, exc, exc_info=True)
-                _update_tree_node_fields(
-                    app,
-                    node_id,
-                    {
-                        "demo_status": "failed",
-                        "demo_stage": "failed",
-                        "demo_stage_label": "云端准备失败",
-                        "demo_percent": 0,
-                        "demo_error": f"云端准备失败：{str(exc)[:300]}",
-                    },
-                )
+                err_msg = f"云端准备失败：{str(exc)[:300]}"
+                if direct_transition_export and direct_transition_export.get("export_id"):
+                    _update_export_entry_fields(
+                        app,
+                        node_id,
+                        str(direct_transition_export["export_id"]),
+                        {"status": "failed", "stage": "failed", "detail": "云端准备失败", "error_message": err_msg},
+                        node_patch={
+                            "demo_status": "failed",
+                            "demo_stage": "failed",
+                            "demo_stage_label": "云端准备失败",
+                            "demo_percent": 0,
+                            "demo_error": err_msg,
+                        },
+                    )
+                else:
+                    _update_tree_node_fields(
+                        app,
+                        node_id,
+                        {
+                            "demo_status": "failed",
+                            "demo_stage": "failed",
+                            "demo_stage_label": "云端准备失败",
+                            "demo_percent": 0,
+                            "demo_error": err_msg,
+                        },
+                    )
 
     t = threading.Thread(
         target=_worker,
@@ -1498,6 +1612,586 @@ def _start_async_timeline_node_prep(
     tracked.append(t)
     t.start()
     return t
+
+
+_TRANSITION_CACHE_LOCK_GUARD = threading.Lock()
+_TRANSITION_CACHE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_transition_cache_lock(cache_key: str) -> threading.Lock:
+    with _TRANSITION_CACHE_LOCK_GUARD:
+        lk = _TRANSITION_CACHE_LOCKS.get(cache_key)
+        if lk is None:
+            lk = threading.Lock()
+            _TRANSITION_CACHE_LOCKS[cache_key] = lk
+        return lk
+
+
+def _compute_transition_cache_key(draft_id: str, tts_fp: str, style_overlay: dict[str, Any]) -> str:
+    ov = style_overlay or {}
+    tp = str(ov.get("transition_person") or "").strip().lower()
+    voice = str(ov.get("voice") or "").strip().lower()
+    if voice in ("male", "chanjing_male"):
+        eff_gender = "male"
+    elif voice in ("female", "chanjing_female"):
+        eff_gender = "female"
+    else:
+        eff_gender = "female" if str(ov.get("transition_gender") or "").strip().lower() == "female" else "male"
+    sig_payload = {
+        "draft_id": str(draft_id or ""),
+        "tts_fp": str(tts_fp or ""),
+        "transition_person": tp,
+        "personal_avatar_id": str(ov.get("personal_avatar_id") or "") if tp == "self" else "",
+        "public_avatar_id": str(ov.get("public_avatar_id") or "") if tp == "public" else "",
+        "gender": eff_gender if tp == "public" else "",
+    }
+    raw = json.dumps(sig_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _transition_cache_dir(data_dir: Path, cache_key: str) -> Path:
+    return Path(data_dir) / "media_tree_transitions" / cache_key
+
+
+def _update_export_entry_fields(
+    app,
+    node_id: str,
+    export_id: str,
+    patch: dict[str, Any],
+    *,
+    node_patch: dict[str, Any] | None = None,
+) -> None:
+    """Apply a transactional patch to a single final_export entry (and optional node fields)."""
+    try:
+        with app.state.Session() as bg_db:
+            row = bg_db.get(Record, node_id)
+            if not row or row.kind != TREE_NODE_KIND:
+                return
+            cur = copy.deepcopy(row.payload or {})
+            exports = list(cur.get("final_exports") or [])
+            updated = False
+            for exp in exports:
+                if str(exp.get("export_id") or "") == export_id:
+                    exp.update(patch)
+                    updated = True
+                    break
+            if updated:
+                cur["final_exports"] = exports
+            if node_patch:
+                cur.update(node_patch)
+            if updated or node_patch:
+                ts = now()
+                cur["updated_at"] = ts
+                row.payload = cur
+                flag_modified(row, "payload")
+                row.updated_at = ts
+                bg_db.commit()
+    except Exception:
+        LOG.warning("更新转场正式导出状态失败: node_id=%s export_id=%s", node_id, export_id, exc_info=True)
+
+
+def _ensure_transition_presenter_source(
+    app,
+    *,
+    user_id: str,
+    tl_work: Path,
+    draft_id: str,
+    tts_fp: str,
+    style_overlay: dict[str, Any],
+    progress_cb: Any = None,
+) -> dict[str, Any]:
+    """Ensure persisted Chanjing digital-human `presenter-source.mp4` exists for `(draft_id, tts_fp, person)`.
+
+    Cache hits consume 0 Chanjing credits and copy/reuse the persisted raw footage directly.
+    """
+    import wave as _wave
+    from ..chanjing_person import effective_chanjing_settings, person_binding
+    from ..integrations.chanjing import ChanjingClient, ChanjingError, error_message as chanjing_err_msg
+    from ..pixel_media import chanjing_session, official_person, prepare_presenter_wav
+
+    cache_key = _compute_transition_cache_key(draft_id, tts_fp, style_overlay)
+    cache_dir = _transition_cache_dir(app.state.data_dir, cache_key)
+    cached_mp4 = cache_dir / "presenter-source.mp4"
+    meta_path = cache_dir / "meta.json"
+    work_presenter = tl_work / "presenter-source.mp4"
+
+    with _get_transition_cache_lock(cache_key):
+        if cached_mp4.is_file() and cached_mp4.stat().st_size > 1024:
+            if not work_presenter.is_file() or work_presenter.stat().st_size != cached_mp4.stat().st_size:
+                tl_work.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cached_mp4, work_presenter)
+            meta: dict[str, Any] = {}
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except Exception:
+                    meta = {}
+            if progress_cb:
+                progress_cb("presenting", 45, "已命中留存数字人底片（0 蝉镜费用复用）")
+            return {
+                "path": work_presenter,
+                "cache_key": cache_key,
+                "reused": True,
+                "meta": meta,
+            }
+
+        narration_wav = tl_work / "narration.wav"
+        if not narration_wav.is_file():
+            raise RuntimeError("缺少小样配音文件 narration.wav，无法生成数字人转场")
+        with _wave.open(str(narration_wav), "rb") as wf:
+            length = wf.getnframes() / float(wf.getframerate() or 1)
+        if length < 0.5:
+            raise RuntimeError("配音太短，无法插入数字人转场")
+
+        with app.state.Session() as cdb:
+            bg_user = cdb.get(User, user_id)
+            if not bg_user:
+                raise RuntimeError("发起任务的用户不存在")
+            _cj_cfg, credentials, cj_source = effective_chanjing_settings(cdb, bg_user, app.state.secrets, agent=False)
+            if cj_source == "none" or not credentials:
+                raise RuntimeError("数字人转场服务未启用，请联系管理员或前往「个人配置 → 禅境数字人」完成配置")
+            tp = str(style_overlay.get("transition_person") or "public").strip().lower()
+            person_id = str(style_overlay.get("personal_avatar_id") or "").strip() if tp == "self" else ""
+            if tp == "self" and not person_id:
+                binding = person_binding(cdb, bg_user, credentials, allow_system_fallback=(cj_source == "system"))
+                if not binding or not binding.get("id"):
+                    raise RuntimeError("尚未绑定本人数字人形象，请先在「个人配置 → 禅境数字人」完成认证并绑定")
+                person_id = str(binding["id"])
+
+        presenter_wav = tl_work / "presenter.wav"
+        prepare_presenter_wav(narration_wav, presenter_wav, tl_work, "无法准备数字人转场配音")
+        if progress_cb:
+            progress_cb("presenting", 18, "云端蝉镜正在生成数字人转场原片…")
+
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp_mp4 = cache_dir / f"presenter-source.{uid()[:8]}.tmp.mp4"
+        ckpt: dict[str, Any] = {}
+
+        def _checkpoint(extra: dict[str, Any]) -> None:
+            ckpt.update(extra or {})
+
+        t_cj0 = time.monotonic()
+        try:
+            with chanjing_session(
+                ChanjingClient,
+                credentials,
+                lambda _st, pct: progress_cb("presenting", 18 + int(max(0, min(100, pct - 40)) * 0.45), "云端蝉镜生成数字人转场原片中…") if progress_cb else None,
+                _checkpoint,
+            ) as service:
+                voice = str(style_overlay.get("voice") or "").strip().lower()
+                gender = (
+                    "male" if voice in ("male", "chanjing_male")
+                    else "female" if voice in ("female", "chanjing_female")
+                    else ("female" if str(style_overlay.get("transition_gender") or "").strip().lower() == "female" else "male")
+                )
+                if person_id:
+                    person = official_person(service, person_id)
+                elif pub_id := str(style_overlay.get("public_avatar_id") or "").strip():
+                    person = service.selected_transition_person(pub_id, gender)
+                else:
+                    person = service._select_person(portrait=True, gender=gender)
+                file_id = service.upload_transition_audio(presenter_wav)
+                service.video_for_audio(
+                    {"file_id": file_id},
+                    person,
+                    length,
+                    tmp_mp4,
+                    personal=bool(person_id),
+                    transition=True,
+                )
+        except ChanjingError as exc:
+            tmp_mp4.unlink(missing_ok=True)
+            raise RuntimeError(chanjing_err_msg(exc)) from exc
+        except Exception:
+            tmp_mp4.unlink(missing_ok=True)
+            raise
+
+        tmp_mp4.replace(cached_mp4)
+        shutil.copy2(cached_mp4, work_presenter)
+        meta = {
+            "cache_key": cache_key,
+            "draft_id": draft_id,
+            "tts_fp": tts_fp,
+            "video_task_id": str(ckpt.get("video_task_id") or ""),
+            "cloud_chanjing_sec": round(time.monotonic() - t_cj0, 2),
+            "created_at": now(),
+        }
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        if progress_cb:
+            progress_cb("presenting", 55, "数字人转场原片已留存，准备本机合片…")
+        return {
+            "path": work_presenter,
+            "cache_key": cache_key,
+            "reused": False,
+            "meta": meta,
+        }
+
+
+def _start_async_transition_final_export(
+    app,
+    *,
+    user_id: str,
+    node_id: str,
+    export_id: str,
+    preset_key: str,
+    final_spec: dict[str, Any],
+    agent_node_id: str,
+    force_server_fallback: bool,
+) -> threading.Thread:
+    """Scheme A formal export for animation + digital-human transition:
+
+    1. Ensure persisted Chanjing `presenter-source.mp4` (0 credits if cached!) in parallel with
+       rendering the full-res 1080p animation `explainer` on the thick client (or server fallback).
+    2. Dispatch `media.presenter_package` to the same thick client with `explainer_file` pointing
+       directly at the local rendered explainer (zero video upload roundtrip!) + `input_file`
+       pointing at `presenter-source.mp4` (COS 302 accelerated).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _worker() -> None:
+        from .presenter_pipeline import (
+            build_presenter_dispatch_payload,
+            normalize_enhance_options,
+            normalize_packaging_mode,
+            run_local_presenter_package,
+        )
+
+        with _PREP_SEMAPHORE:
+            try:
+                with app.state.Session() as db:
+                    row = db.get(Record, node_id)
+                    if not row or row.kind != TREE_NODE_KIND:
+                        raise RuntimeError("视频小样节点不存在")
+                    p = copy.deepcopy(row.payload or {})
+                    bg_user = db.get(User, user_id)
+                    if not bg_user:
+                        raise RuntimeError("发起任务的用户不存在")
+                    exp_snapshot = next(
+                        (dict(e) for e in (p.get("final_exports") or []) if str(e.get("export_id") or "") == export_id),
+                        {},
+                    )
+                    eff_sid = str(p.get("effective_skill_id") or p.get("skill_id") or "")
+                    tl_scheme = str(p.get("timeline_scheme") or "") or (_resolve_timeline_scheme_for_skill(db, eff_sid) or "")
+                    if not tl_scheme:
+                        raise RuntimeError("当前节点不支持时间轴动画转场导出")
+                    tl_bundle = p.get("timeline_bundle") if isinstance(p.get("timeline_bundle"), dict) else None
+                    if not tl_bundle or not tl_bundle.get("bundle_job_id"):
+                        raise RuntimeError("未找到小样动画工程，请先重新生成小样")
+                    bundle_job_id = str(tl_bundle["bundle_job_id"])
+                    tl_work = Path(app.state.data_dir) / "pixel-media" / bundle_job_id
+                    style_overlay = dict(p.get("style_overlay") or {})
+                    manifest = dict(p.get("content_manifest") or {})
+                    draft_id = str(p.get("draft_id") or "")
+                    title = str(manifest.get("title") or "正式成品")
+                    body = str(manifest.get("source_text") or "")
+                    skill_name = str(p.get("skill_name") or "")
+                    tts_fp = str((tl_bundle.get("stage_fingerprints") or {}).get("tts") or bundle_job_id)
+
+                def _prog(stage: str, pct: int, detail: str) -> None:
+                    _update_export_entry_fields(
+                        app,
+                        node_id,
+                        export_id,
+                        {"status": "preparing", "stage": stage, "percent": max(5, min(68, int(pct))), "detail": detail},
+                    )
+
+                def _run_chanjing_task() -> dict[str, Any]:
+                    return _ensure_transition_presenter_source(
+                        app,
+                        user_id=user_id,
+                        tl_work=tl_work,
+                        draft_id=draft_id,
+                        tts_fp=tts_fp,
+                        style_overlay=style_overlay,
+                        progress_cb=_prog,
+                    )
+
+                def _run_explainer_task() -> dict[str, Any]:
+                    # Reuse previous explainer if retrying packaging on the exact same node
+                    prev_local = str(exp_snapshot.get("explainer_local_path") or "").strip()
+                    prev_agent = str(exp_snapshot.get("explainer_agent_node_id") or "").strip()
+                    if not force_server_fallback and prev_local and prev_agent and prev_agent == agent_node_id:
+                        return {"mode": "local_agent", "path": prev_local}
+                    prev_server = str(exp_snapshot.get("explainer_server_path") or "").strip()
+                    if force_server_fallback and prev_server and Path(prev_server).is_file():
+                        return {"mode": "server_fallback", "path": prev_server}
+
+                    anim_job_id = f"ws-ta-{uid()[:10]}"
+                    with app.state.Session() as adb:
+                        a_user = adb.get(User, user_id)
+                        a_node = adb.get(ExecutorNode, agent_node_id) if (agent_node_id and not force_server_fallback) else None
+                        node_hint = serialize_workshop_node(a_node) if a_node is not None else {}
+                        anim_plan, anim_refs, _ = _prepare_media_tree_timeline_plan(
+                            app,
+                            adb,
+                            a_user,
+                            job_id=anim_job_id,
+                            scheme=tl_scheme,
+                            title=title,
+                            body=body,
+                            style_overlay=style_overlay,
+                            render_spec=final_spec,
+                            node_info=node_hint,
+                            existing_timeline_bundle=tl_bundle,
+                        )
+                        if not force_server_fallback:
+                            if a_node is None:
+                                raise RuntimeError("本机执行端已离线，请确认客户端在线后重试")
+                            _dispatch_plan_to_local_agent(
+                                app,
+                                adb,
+                                a_user,
+                                node=a_node,
+                                plan=anim_plan,
+                                title=f"{title} · 动画底片（数字人转场）",
+                                skill_id=eff_sid,
+                                skill_name=skill_name,
+                                render_spec=final_spec,
+                                modality="video",
+                                draft_id=draft_id,
+                                tree_node_id=node_id,
+                                media_refs=anim_refs,
+                            )
+                            adb.commit()
+                    if force_server_fallback:
+                        out_files, _ = _execute_plan_server_fallback(
+                            app.state.data_dir,
+                            node_id=node_id,
+                            run_id=f"{export_id}-expl",
+                            plan=anim_plan,
+                            media_refs=anim_refs,
+                        )
+                        vid = next((o for o in out_files if o.get("modality") == "video"), None)
+                        if not vid or not vid.get("server_rel_path"):
+                            raise RuntimeError("云端兜底动画底片生成失败")
+                        full_p = Path(app.state.data_dir) / "media_tree_outputs" / str(vid["server_rel_path"])
+                        return {"mode": "server_fallback", "path": str(full_p)}
+
+                    # Poll thick-client explainer render completion
+                    deadline = time.monotonic() + 1800.0
+                    while time.monotonic() < deadline:
+                        with app.state.Session() as pdb:
+                            jrow = pdb.get(Record, anim_job_id)
+                            if not jrow or jrow.kind != JOB_KIND:
+                                raise RuntimeError("动画底片渲染任务丢失")
+                            synced = sync_workshop_job(pdb, jrow)
+                            pdb.commit()
+                        st = str(synced.get("status") or "queued")
+                        if st == "succeeded":
+                            vid = next((o for o in (synced.get("outputs") or []) if o.get("modality") == "video"), None)
+                            lp = str((vid or {}).get("local_path") or "").strip()
+                            if not lp:
+                                raise RuntimeError("动画底片渲染完成但未返回本机文件路径")
+                            return {"mode": "local_agent", "path": lp}
+                        if st in ("failed", "cancelled"):
+                            raise RuntimeError(str(synced.get("error_message") or "本机动画底片渲染失败"))
+                        time.sleep(1.0)
+                    raise RuntimeError("本机动画底片渲染超时，请检查执行端状态后重试")
+
+                # Run Chanjing transition source + 1080p animation explainer in parallel!
+                # Wait for BOTH futures even on error so completed Chanjing source is ALWAYS persisted.
+                cj_result: dict[str, Any] | None = None
+                cj_err: Exception | None = None
+                expl_result: dict[str, Any] | None = None
+                expl_err: Exception | None = None
+                with ThreadPoolExecutor(max_workers=2, thread_name_prefix=f"tr-{export_id[:8]}") as pool:
+                    fut_cj = pool.submit(_run_chanjing_task)
+                    fut_expl = pool.submit(_run_explainer_task)
+                    try:
+                        cj_result = fut_cj.result()
+                    except Exception as exc:
+                        cj_err = exc
+                    try:
+                        expl_result = fut_expl.result()
+                    except Exception as exc:
+                        expl_err = exc
+
+                # Persist Chanjing source cache marker immediately if Chanjing succeeded
+                if cj_result is not None:
+                    _update_export_entry_fields(
+                        app,
+                        node_id,
+                        export_id,
+                        {
+                            "transition_reused_cache": bool(cj_result.get("reused")),
+                            "transition_cache_key": str(cj_result.get("cache_key") or ""),
+                        },
+                        node_patch={
+                            "transition_source_cached": True,
+                            "transition_cache_key": str(cj_result.get("cache_key") or ""),
+                            "transition_video_task_id": str((cj_result.get("meta") or {}).get("video_task_id") or ""),
+                        },
+                    )
+                if expl_result is not None:
+                    _update_export_entry_fields(
+                        app,
+                        node_id,
+                        export_id,
+                        (
+                            {"explainer_local_path": expl_result["path"], "explainer_agent_node_id": agent_node_id}
+                            if expl_result["mode"] == "local_agent"
+                            else {"explainer_server_path": expl_result["path"]}
+                        ),
+                    )
+                if cj_err is not None:
+                    raise cj_err
+                if expl_err is not None:
+                    raise expl_err
+
+                assert cj_result is not None and expl_result is not None
+                pkg_mode = normalize_packaging_mode(style_overlay.get("packaging_mode"), default="enhanced")
+                enh_opts = normalize_enhance_options(
+                    pkg_mode,
+                    keypoint_callouts=style_overlay.get("enable_keypoint_callouts"),
+                    loudnorm_lufs16=style_overlay.get("enable_loudnorm_lufs16"),
+                    contact_sheet_9=style_overlay.get("enable_contact_sheet_9"),
+                )
+                accent_color = str(
+                    style_overlay.get("accent_color") or style_overlay.get("brand_primary_color") or "#226448"
+                ).strip() or "#226448"
+                aspect_ratio = "16:9" if int(final_spec.get("width") or 1920) >= int(final_spec.get("height") or 1080) else "9:16"
+                reused_tag = "（0 蝉镜费用复用原片）" if cj_result.get("reused") else ""
+
+                if not force_server_fallback:
+                    pkg_job_id = f"ws-tp-{uid()[:10]}"
+                    with app.state.Session() as fdb:
+                        f_user = fdb.get(User, user_id)
+                        f_node = fdb.get(ExecutorNode, agent_node_id)
+                        if not f_node:
+                            raise RuntimeError("本机执行端已离线，请确认客户端在线后重试（数字人原片已保留，重试 0 蝉镜费用）")
+                        plat_key = serialize_workshop_node(f_node).get("platform_key") or "macos_arm64"
+                        pkg_plan, pkg_refs = build_presenter_dispatch_payload(
+                            data_dir=app.state.data_dir,
+                            job_id=pkg_job_id,
+                            pm_id=bundle_job_id,
+                            work_dir=tl_work,
+                            title=title,
+                            body=body,
+                            aspect_ratio=aspect_ratio,
+                            accent_color=accent_color,
+                            packaging_mode=pkg_mode,
+                            enhance_options=enh_opts,
+                            has_explainer_transition=False,
+                            platform_key=plat_key,
+                        )
+                        pkg_plan["pack_requirements"] = {"pack-media-core": ">=1.0.0", "pack-fonts-cjk": ">=1.0.0"}
+                        pkg_plan["render_spec"] = copy.deepcopy(final_spec)
+                        step_params = pkg_plan["steps"][0]["params"]
+                        step_params["explainer_file"] = expl_result["path"]
+                        step_params["fps"] = int(final_spec.get("fps") or 24)
+                        job_payload = _dispatch_plan_to_local_agent(
+                            app,
+                            fdb,
+                            f_user,
+                            node=f_node,
+                            plan=pkg_plan,
+                            title=f"{title} · 数字人转场成片 · {final_spec.get('preset_label') or preset_key}",
+                            skill_id=eff_sid,
+                            skill_name=skill_name,
+                            render_spec=final_spec,
+                            modality="video",
+                            draft_id=draft_id,
+                            tree_node_id=node_id,
+                            media_refs=pkg_refs,
+                        )
+                        fdb.commit()
+                    _update_export_entry_fields(
+                        app,
+                        node_id,
+                        export_id,
+                        {
+                            "job_id": job_payload["job_id"],
+                            "agent_node_id": agent_node_id,
+                            "status": "queued",
+                            "stage": "queued",
+                            "percent": 70,
+                            "detail": f"本机合片与后期包装中{reused_tag}…",
+                            "error_message": None,
+                        },
+                    )
+                else:
+                    run_out_dir = Path(app.state.data_dir) / "media_tree_outputs" / node_id / export_id
+                    run_out_dir.mkdir(parents=True, exist_ok=True)
+                    narr = next((tl_work / n for n in ("narration.mp3", "narration.m4a", "narration.wav") if (tl_work / n).is_file()), None)
+                    t_pkg0 = time.monotonic()
+                    run_local_presenter_package(
+                        state_dir=app.state.data_dir / "local-presenter-sandbox",
+                        job_id=f"tr-srv-{export_id}",
+                        input_file=Path(cj_result["path"]),
+                        output_dir=run_out_dir,
+                        title=title,
+                        body=body,
+                        packaging_mode=pkg_mode,
+                        enhance_options=enh_opts,
+                        aspect_ratio=aspect_ratio,
+                        accent_color=accent_color,
+                        narration_file=narr,
+                        explainer_file=Path(expl_result["path"]),
+                    )
+                    elapsed_ms = max(1, int(round((time.monotonic() - t_pkg0) * 1000)))
+                    out_files: list[dict[str, Any]] = []
+                    for fn, role, mod_name, lbl in (
+                        ("video.mp4", "video", "video", "数字人转场成片"),
+                        ("cover-portrait.png", "portrait", "image", "竖版封面 3:4"),
+                        ("cover-landscape.png", "landscape", "image", "横版封面 4:3"),
+                        ("contact-sheet-9.png", "contact_sheet", "image", "9宫格质检图"),
+                    ):
+                        fp = run_out_dir / fn
+                        if fp.is_file():
+                            out_files.append({
+                                "filename": fn,
+                                "run_id": export_id,
+                                "role": role,
+                                "modality": mod_name,
+                                "width": final_spec.get("width") if mod_name == "video" else None,
+                                "height": final_spec.get("height") if mod_name == "video" else None,
+                                "size_bytes": fp.stat().st_size,
+                                "storage_mode": "server_temp",
+                                "server_rel_path": f"{node_id}/{export_id}/{fn}",
+                                "preview_url": f"/api/media-studio/nodes/{node_id}/files/{export_id}/{fn}",
+                                "local_asset_id": "",
+                                "local_path": "",
+                                "local_port": 18899,
+                                "label": lbl,
+                            })
+                    _update_export_entry_fields(
+                        app,
+                        node_id,
+                        export_id,
+                        {
+                            "status": "succeeded",
+                            "stage": "completed",
+                            "percent": 100,
+                            "elapsed_ms": elapsed_ms,
+                            "detail": f"云端兜底数字人转场成片已生成{reused_tag}",
+                            "outputs": out_files,
+                            "finished_at": now(),
+                            "error_message": None,
+                        },
+                    )
+            except Exception as exc:
+                LOG.warning("数字人转场正片导出失败: node_id=%s export_id=%s err=%s", node_id, export_id, exc, exc_info=True)
+                _update_export_entry_fields(
+                    app,
+                    node_id,
+                    export_id,
+                    {
+                        "status": "failed",
+                        "stage": "failed",
+                        "detail": "数字人转场正片导出失败",
+                        "error_message": str(exc)[:400],
+                    },
+                )
+
+    th = threading.Thread(target=_worker, daemon=True, name=f"media-tree-tr-{export_id[:10]}")
+    tracked = getattr(app.state, "_media_tree_prep_threads", None)
+    if not isinstance(tracked, list):
+        tracked = []
+        app.state._media_tree_prep_threads = tracked
+    tracked[:] = [t for t in tracked if t.is_alive()]
+    tracked.append(th)
+    th.start()
+    return th
 
 
 def _sync_tree_node_state(db, row: Record) -> dict[str, Any]:
@@ -1674,7 +2368,192 @@ def summarize_draft_tree(db, draft_id: str, draft_version: int, modality: str) -
     }
 
 
-def _list_draft_tree_nodes(db, draft_id: str, draft_version: int, modality: str) -> list[dict[str, Any]]:
+CLASSIC_SCHEME_TO_SKILL: dict[str, tuple[str, str]] = {
+    "flat": ("workshop-timeline-flat", "平涂矢量动画"),
+    "markmap": ("workshop-timeline-markmap", "思维导图动画"),
+    "lanshu": ("workshop-timeline-lanshu", "信息图动画"),
+    "pixel": ("copy-pixel-explainer", "像素风动画"),
+    "framevideo": ("copy-framevideo-compositor", "数字人口播"),
+}
+
+
+def _list_classic_projected_nodes(app, db, draft_id: str, draft_version: int) -> list[dict[str, Any]]:
+    """Project classic pixel_media_jobs for this draft+version into Demo Tree nodes (video modality)."""
+    if app is None:
+        return []
+    from ..pending_publication import PIXEL_STAGE_LABELS
+    from ..pixel_media import (
+        KIND as PIXEL_JOB_KIND,
+        OUTPUTS as PIXEL_OUTPUTS,
+        RUNNING as PIXEL_RUNNING,
+        completed_cloud_video,
+        job_root,
+    )
+
+    rows = db.scalars(
+        select(Record)
+        .where(
+            Record.kind == PIXEL_JOB_KIND,
+            Record.payload["draft_id"].as_string() == str(draft_id),
+        )
+        .order_by(Record.created_at.asc(), Record.id.asc())
+    ).all()
+    eligible: list[Record] = []
+    for r in rows:
+        if not live_record(r, PIXEL_JOB_KIND):
+            continue
+        p = r.payload or {}
+        if int(p.get("version") or 1) != int(draft_version):
+            continue
+        st = str(p.get("status") or "")
+        if st == "cancelled" or p.get("dismissed_in_tree"):
+            continue
+        eligible.append(r)
+
+    id_set = {r.id for r in eligible}
+    labels: dict[str, str] = {}
+    root_seq = 0
+    child_seq: dict[str, int] = {}
+    for r in eligible:
+        p = r.payload or {}
+        cal_of = str(p.get("calibration_of") or "")
+        if cal_of and cal_of in id_set:
+            parent_lbl = labels.get(cal_of, "C1")
+            child_seq[cal_of] = child_seq.get(cal_of, 0) + 1
+            labels[r.id] = f"{parent_lbl}.{child_seq[cal_of]}"
+        else:
+            root_seq += 1
+            labels[r.id] = f"C{root_seq}"
+
+    projected: list[dict[str, Any]] = []
+    for r in eligible:
+        p = r.payload or {}
+        st = str(p.get("status") or "")
+        scheme = str(p.get("scheme") or "pixel")
+        variant = str(p.get("variant") or "")
+        eff_skill_id, skill_name = CLASSIC_SCHEME_TO_SKILL.get(scheme, ("copy-pixel-explainer", "经典短视频"))
+        work = job_root(app, r.id)
+        has_video = (work / "video.mp4").is_file()
+        has_presenter_source = (work / "presenter-source.mp4").is_file()
+        ver_qs = f"?v={r.updated_at or r.created_at or ''}"
+        ready_covers: list[str] = []
+        demo_outputs: list[dict[str, Any]] = []
+        if st in ("ready", "attached") and has_video:
+            demo_outputs.append({
+                "modality": "video",
+                "filename": "video.mp4",
+                "preview_url": f"/api/assets/pixel/{r.id}/video{ver_qs}",
+                "label": "经典成片",
+            })
+            for ck in ("portrait", "landscape"):
+                if (work / PIXEL_OUTPUTS[ck][0]).is_file():
+                    ready_covers.append(ck)
+                    demo_outputs.append({
+                        "modality": "image",
+                        "filename": PIXEL_OUTPUTS[ck][0],
+                        "preview_url": f"/api/assets/pixel/{r.id}/{ck}{ver_qs}",
+                        "label": "竖版封面 3:4" if ck == "portrait" else "横版封面 4:3",
+                    })
+
+        if st in ("ready", "attached"):
+            if has_video:
+                demo_status = "succeeded"
+                demo_percent = 100
+                demo_stage_label = "已关联为当前成片" if st == "attached" else "经典成片已就绪"
+                demo_error = None
+            else:
+                demo_status = "failed"
+                demo_percent = 0
+                demo_stage_label = "经典成片缺失"
+                demo_error = "成片文件已清理或不可用，可点击重试重新生成"
+        elif st in PIXEL_RUNNING or st == "queued":
+            demo_status = "running"
+            demo_percent = max(5, min(99, int(p.get("progress") or 5)))
+            demo_stage_label = str(p.get("render_detail") or PIXEL_STAGE_LABELS.get(st, "经典视频生成中"))
+            demo_error = None
+        else:
+            demo_status = "failed"
+            demo_percent = max(0, min(100, int(p.get("progress") or 0)))
+            demo_stage_label = "生成失败"
+            demo_error = str(p.get("error") or "经典视频生成失败")
+
+        is_recoverable = bool(st == "failed" and completed_cloud_video(p))
+        overlay = {
+            "variant": variant,
+            "voice": str(p.get("voice") or ""),
+            "aspect_ratio": str(p.get("aspect_ratio") or "16:9"),
+            "packaging_mode": str(p.get("packaging_mode") or "enhanced"),
+            "quality": str(p.get("quality") or "ai"),
+            "markmap_style": str(p.get("markmap_style") or "clean"),
+            "render_mode": str(p.get("render_mode") or "auto"),
+            "prompt": str(p.get("prompt") or ""),
+        }
+        tpl_label, voice_label = _resolve_root_node_display_meta("video", eff_skill_id, skill_name, overlay)
+        cal_of = str(p.get("calibration_of") or "")
+        parent_nid = f"classic:{cal_of}" if (cal_of and cal_of in id_set) else ""
+        cal_fb = str(p.get("calibration_feedback") or "").strip()
+        metrics = p.get("render_metrics") if isinstance(p.get("render_metrics"), dict) else {}
+        elapsed_sec = float(metrics.get("elapsed_sec") or metrics.get("render_elapsed_sec") or 0)
+        if elapsed_sec <= 0 and isinstance(p.get("packaging_metrics"), dict):
+            elapsed_sec = float(p["packaging_metrics"].get("render_elapsed_sec") or 0)
+
+        projected.append({
+            "node_id": f"classic:{r.id}",
+            "parent_node_id": parent_nid,
+            "version_label": labels[r.id],
+            "draft_id": str(draft_id),
+            "draft_version": int(draft_version),
+            "modality": "video",
+            "skill_id": eff_skill_id,
+            "effective_skill_id": eff_skill_id,
+            "skill_name": skill_name,
+            "template_label": tpl_label,
+            "voice_label": voice_label,
+            "timeline_scheme": scheme if scheme in ("flat", "markmap", "lanshu", "pixel") else "",
+            "channel_type": "semantic_refine" if parent_nid else "initial",
+            "ai_invoked": True,
+            "tts_reused": bool(p.get("reuse_audio")),
+            "execution_mode": "local_agent" if p.get("render_node_name") else "server_fallback",
+            "agent_node_name": str(p.get("render_node_name") or ""),
+            "feedback_text": cal_fb or str(p.get("prompt") or ""),
+            "change_summary": f"经典校准：{cal_fb[:32]}" if cal_fb else "",
+            "style_overlay": overlay,
+            "demo_status": demo_status,
+            "demo_stage": st,
+            "demo_stage_label": demo_stage_label,
+            "demo_error": demo_error,
+            "demo_percent": demo_percent,
+            "demo_elapsed_ms": int(round(elapsed_sec * 1000)) if elapsed_sec > 0 else 0,
+            "demo_outputs": demo_outputs,
+            "final_exports": [],
+            "source_origin": "classic",
+            "classic_job_id": r.id,
+            "classic_status": st,
+            "classic_recoverable": is_recoverable,
+            "classic_attached": st == "attached",
+            "classic_cover_ratios": ready_covers,
+            "classic_scheme": scheme,
+            "classic_variant": variant,
+            "classic_render_mode": str(p.get("render_mode") or "auto"),
+            "classic_has_presenter_source": has_presenter_source,
+            "classic_packaging_mode": str(p.get("active_variant") or p.get("packaging_mode") or "enhanced"),
+            "classic_enhance_options": p.get("enhance_options") if isinstance(p.get("enhance_options"), dict) else {},
+            "classic_accent_color": str(p.get("accent_color") or "#226448"),
+            "classic_has_transition": bool(p.get("transition_person")),
+            "created_at": r.created_at,
+            "updated_at": r.updated_at,
+        })
+    return projected
+
+
+def _list_draft_tree_nodes(
+    db,
+    draft_id: str,
+    draft_version: int,
+    modality: str,
+    *,
+    app=None,
+) -> list[dict[str, Any]]:
     rows = db.scalars(
         select(Record).where(Record.kind == TREE_NODE_KIND).order_by(Record.created_at.asc())
     ).all()
@@ -1686,7 +2565,24 @@ def _list_draft_tree_nodes(db, draft_id: str, draft_version: int, modality: str)
             and int(p.get("draft_version") or 1) == int(draft_version)
             and str(p.get("modality") or "") == modality
         ):
-            matched.append(_sync_tree_node_state(db, r))
+            item = _sync_tree_node_state(db, r)
+            item.setdefault("source_origin", "unified")
+            if app is not None and modality == "video":
+                ov = item.get("style_overlay") if isinstance(item.get("style_overlay"), dict) else {}
+                tp = str(ov.get("transition_person") or "").strip().lower()
+                tl_b = item.get("timeline_bundle") if isinstance(item.get("timeline_bundle"), dict) else None
+                if tp in ("public", "self") and tl_b and tl_b.get("bundle_job_id"):
+                    tts_fp = str((tl_b.get("stage_fingerprints") or {}).get("tts") or tl_b["bundle_job_id"])
+                    ck = _compute_transition_cache_key(str(draft_id), tts_fp, ov)
+                    cached = (_transition_cache_dir(app.state.data_dir, ck) / "presenter-source.mp4").is_file()
+                    item["transition_source_cached"] = cached
+                    item["transition_cache_key"] = ck
+            matched.append(item)
+    if modality == "video" and app is not None:
+        classic_nodes = _list_classic_projected_nodes(app, db, draft_id, draft_version)
+        if classic_nodes:
+            matched.extend(classic_nodes)
+            matched.sort(key=lambda n: (str(n.get("created_at") or ""), str(n.get("node_id") or "")))
     return matched
 
 
@@ -2193,6 +3089,26 @@ class SaveNodeTemplateReq(BaseModel):
 
 class RetryMediaReq(BaseModel):
     ignore_cache: bool = False
+    force_cloud: bool = False
+    force_new: bool = False
+
+
+class AttachClassicNodeReq(BaseModel):
+    covers: list[str] | None = None
+
+
+class RepackagePresenterReq(BaseModel):
+    packaging_mode: str = Field(default="enhanced", pattern="^(classic|enhanced)$")
+    enable_keypoint_callouts: bool | None = None
+    enable_loudnorm_lufs16: bool | None = None
+    enable_contact_sheet_9: bool | None = None
+    accent_color: str = ""
+    force_server_fallback: bool = False
+
+
+class DeriveClassicNodeReq(BaseModel):
+    feedback_text: str = ""
+    force_server_fallback: bool = False
 
 
 class PrePublishExportReq(BaseModel):
@@ -2375,7 +3291,7 @@ def register_media_tree_routes(app, get_db, current, audit):
         dp = draft.payload or {}
         eff_ver = int(version if version is not None else (dp.get("version") or 1))
         draft_skill = str(dp.get("skill") or "")
-        nodes = _list_draft_tree_nodes(db, draft_id, eff_ver, mod)
+        nodes = _list_draft_tree_nodes(db, draft_id, eff_ver, mod, app=app)
 
         presets = [p for p in PLATFORM_EXPORT_PRESETS if p["modality"] == ("video" if mod == "video" else "image")]
         default_preset_id = DRAFT_SKILL_DEFAULT_PRESET.get(
@@ -2479,10 +3395,96 @@ def register_media_tree_routes(app, get_db, current, audit):
                 raise HTTPException(422, "数字人口播不支持叠加数字人转场")
             overlay.setdefault("packaging_mode", "enhanced")
 
-        # Validate Chanjing main-site voice (source=1) restriction on animation schemes
-        if str(overlay.get("voice") or "").strip().lower() == "chanjing" and int(overlay.get("chanjing_voice_source") or 0) == 1:
-            if effective_skill_id != "copy-framevideo-compositor":
-                raise HTTPException(422, "蝉镜主站个人音色（source=1）仅支持数字人口播，动画方案请改选公共音色或 OpenAPI 定制音色")
+        # Strategy 1: Pure digital-human presenter (`copy-framevideo-compositor`) delegates to mature pixel_media.py:
+        # Chanjing cloud generates & persists raw `presenter-source.mp4` -> thick client packages 1080p directly
+        # (~20s) and supports 0-Chanjing-credit re-packaging right inside Demo Tree.
+        # Strategy 2 (Scheme A): Animation + digital-human transition (`transition_person in ('public','self')`)
+        # stays in Demo Tree for a 0-Chanjing-credit fast animation Demo first, and invokes Chanjing + thick-client
+        # splice ONLY on formal export (persisting `presenter-source.mp4` for 0-credit reuse across exports/branches).
+        req_transition = str(overlay.get("transition_person") or "").strip().lower()
+        if mod == "video" and effective_skill_id == "copy-framevideo-compositor":
+            ops = getattr(app.state, "pixel_media_ops", None) or {}
+            create_classic_fn = ops.get("create_from_studio")
+            if not create_classic_fn:
+                raise HTTPException(500, "经典视频引擎未就绪，请联系管理员")
+            created_job = create_classic_fn(
+                draft_id=draft_id,
+                version=eff_ver,
+                scheme="framevideo",
+                variant="presenter",
+                overlay={
+                    **overlay,
+                    **({"prompt": req.custom_instructions.strip()} if (req.custom_instructions.strip() and not overlay.get("prompt")) else {}),
+                },
+                force_server_fallback=bool(req.force_server_fallback),
+                user=user,
+                db=db,
+            )
+            merged_nodes = _list_draft_tree_nodes(db, draft_id, eff_ver, "video", app=app)
+            target_nid = f"classic:{created_job['id']}"
+            projected = next((n for n in merged_nodes if n.get("node_id") == target_nid), None)
+            return {"node": projected, "job": created_job, "nodes": merged_nodes}
+
+        # Authoritatively align Chanjing / MiniMax audio scopes + owner_persona + transition prerequisites with pixel_media.py
+        tl_scheme_preview = _resolve_timeline_scheme_for_skill(db, effective_skill_id) if mod == "video" else None
+        if mod == "video" and tl_scheme_preview and req_transition in ("public", "self"):
+            from ..chanjing_person import effective_chanjing_settings, person_binding
+
+            _cj_tr_cfg, cj_tr_creds, cj_tr_src = effective_chanjing_settings(db, user, app.state.secrets, agent=False)
+            if cj_tr_src == "none" or not cj_tr_creds:
+                raise HTTPException(409, "数字人转场服务未启用，请先联系管理员启用或前往「个人配置 → 禅境数字人」完成配置")
+            if req_transition == "self":
+                tr_bind = person_binding(db, user, cj_tr_creds, allow_system_fallback=(cj_tr_src == "system"))
+                if not tr_bind or not tr_bind.get("id"):
+                    raise HTTPException(409, "尚未绑定本人数字人形象，请先在「个人配置 → 禅境数字人」完成认证并绑定")
+                overlay["personal_avatar_id"] = str(tr_bind["id"])
+                if tr_bind.get("name"):
+                    overlay["personal_avatar_name"] = str(tr_bind["name"])
+            overlay["transition_person"] = req_transition
+            overlay.setdefault("packaging_mode", "enhanced")
+        if mod == "video" and tl_scheme_preview:
+            req_voice = str(overlay.get("voice") or "").strip().lower()
+            if req_voice in ("chanjing", "chanjing_male", "chanjing_female"):
+                from ..chanjing_voice import effective_chanjing_audio_settings
+
+                cj_cfg, cj_creds, cj_source = effective_chanjing_audio_settings(db, user, app.state.secrets)
+                if cj_source != "none" and cj_creds:
+                    overlay["chanjing_credential_scope"] = cj_source
+                if req_voice == "chanjing":
+                    cj_vid = str(cj_cfg.get("voice_id") or overlay.get("chanjing_voice_id") or "").strip()
+                    cj_vsrc = 1 if int(
+                        (cj_cfg.get("voice_source") if cj_cfg.get("voice_id") else overlay.get("chanjing_voice_source")) or 0
+                    ) == 1 else 0
+                    if cj_vid and cj_vsrc == 1:
+                        raise HTTPException(422, "蝉镜主站个人音色（source=1）仅支持数字人口播，动画方案请改选公共音色或 OpenAPI 定制音色")
+                    if cj_vid:
+                        overlay["chanjing_voice_id"] = cj_vid
+                        overlay["chanjing_voice_source"] = cj_vsrc
+            elif req_voice == "minimax":
+                from ..minimax_voice import effective_minimax_settings, list_user_voices, resolve_voice_for_user
+
+                _, mm_source = effective_minimax_settings(db, user, app.state.secrets)
+                if mm_source != "none":
+                    overlay.setdefault("minimax_credential_scope", mm_source)
+                rec_id = str(overlay.get("minimax_voice_record_id") or "").strip()
+                vid = str(overlay.get("minimax_voice_id") or "").strip()
+                matched_v = resolve_voice_for_user(db, user, rec_id) if rec_id else None
+                if matched_v is None and vid:
+                    matched_v = next((v for v in list_user_voices(db, user) if str(v.get("voice_id") or "") == vid), None)
+                if matched_v:
+                    overlay["minimax_voice_id"] = str(matched_v.get("voice_id") or vid)
+                    overlay["minimax_voice_record_id"] = str(matched_v.get("id") or rec_id)
+                    if matched_v.get("credential_scope"):
+                        overlay["minimax_credential_scope"] = str(matched_v["credential_scope"])
+            # Auto-inject owner_persona (matches pixel_media.py) for markmap badge / flat / lanshu
+            try:
+                from ..pixel_media import _resolve_owner_persona_for_draft
+
+                persona = _resolve_owner_persona_for_draft(db, user, draft)
+                if isinstance(persona, dict) and persona:
+                    overlay.setdefault("owner_persona", persona)
+            except Exception:
+                pass
 
         # Pull palette from style_reference_id if provided
         if overlay.get("style_reference_id"):
@@ -2503,7 +3505,15 @@ def register_media_tree_routes(app, get_db, current, audit):
         overlay.setdefault("safe_area", preset_obj.get("safe_area") or "none")
         overlay.setdefault("theme", "arcade" if mod == "video" else "bone_vermilion")
 
-        manifest = _build_initial_content_manifest(title=title, body=body, modality=mod, max_items=5)
+        manifest = _build_initial_content_manifest(
+            title=title,
+            body=body,
+            modality=mod,
+            max_items=int(overlay.get("card_count") or 5) if mod == "card" else 5,
+            moments_single=bool(overlay.get("moments_single")) if mod == "card" else False,
+            cover_title=str(overlay.get("cover_title") or "") if mod == "card" else "",
+            short_title=str(overlay.get("short_title") or "") if mod == "card" else "",
+        )
         tl_scheme = _resolve_timeline_scheme_for_skill(db, effective_skill_id) if mod == "video" else None
         if tl_scheme or effective_skill_id == "copy-framevideo-compositor":
             overlay["aspect_ratio"] = "16:9"
@@ -2560,6 +3570,56 @@ def register_media_tree_routes(app, get_db, current, audit):
         ts = now()
 
         if tl_scheme:
+            # Optional direct parallel final mode for animation + digital-human transition (Option 2):
+            # skip 540p Demo render and run Chanjing cloud + thick-client 1080p animation in parallel right after TTS/storyboard.
+            direct_tr_cfg: dict[str, Any] | None = None
+            initial_exports: list[dict[str, Any]] = []
+            if req_transition in ("public", "self") and bool(overlay.get("direct_transition_final")):
+                req_pid = str(overlay.get("direct_export_preset_id") or "").strip()
+                default_pid = "douyin_portrait_1080p" if str(overlay.get("aspect_ratio") or "16:9") == "9:16" else "channels_landscape_1080p"
+                direct_pid = req_pid if req_pid in PLATFORM_PRESETS_BY_ID else default_pid
+                direct_final_spec = resolve_render_spec(
+                    render_tier="final",
+                    modality="video",
+                    platform_preset=direct_pid,
+                    quality_tier="standard",
+                )
+                direct_export_id = f"exp-{uid()[:10]}"
+                direct_tr_cfg = {
+                    "export_id": direct_export_id,
+                    "preset_key": direct_pid,
+                    "final_spec": direct_final_spec,
+                }
+                initial_exports.append({
+                    "export_id": direct_export_id,
+                    "preset_id": direct_pid,
+                    "preset_label": direct_final_spec.get("preset_label") or direct_pid,
+                    "platform": PRESET_TO_SCHEDULE_PLATFORM.get(direct_pid, "视频号"),
+                    "render_spec": direct_final_spec,
+                    "ai_invoked": ai_invoked,
+                    "tts_reused": False,
+                    "transition_enabled": True,
+                    "direct_parallel_final": True,
+                    "transition_reused_cache": False,
+                    "execution_mode": "local_agent" if best_agent is not None else "server_fallback",
+                    "agent_node_id": best_agent.id if best_agent is not None else "",
+                    "job_id": "",
+                    "queue_lane": "slow",
+                    "estimated_render_sec": 150,
+                    "status": "preparing",
+                    "stage": "presenting",
+                    "detail": "正在准备配音与分镜，随后云端蝉镜与本机 1080p 动画并行执行…",
+                    "percent": 8,
+                    "elapsed_ms": 0,
+                    "outputs": [],
+                    "attached_asset_ids": [],
+                    "publish_post_id": "",
+                    "pre_publish_targets": [],
+                    "created_at": ts,
+                    "finished_at": None,
+                    "error_message": None,
+                })
+
             # Non-blocking fast return: prepare cloud TTS + AI director + timeline bundle in background thread
             payload = {
                 "node_id": node_id,
@@ -2591,12 +3651,16 @@ def register_media_tree_routes(app, get_db, current, audit):
                 "demo_job_id": "",
                 "demo_status": "preparing",
                 "demo_stage": "preparing",
-                "demo_stage_label": "正在云端准备配音、分镜与舞台资源…",
+                "demo_stage_label": (
+                    "正在云端准备配音与分镜，随后云端蝉镜与本机高清动画并行出正片…"
+                    if direct_tr_cfg
+                    else "正在云端准备配音、分镜与舞台资源…"
+                ),
                 "demo_percent": 5,
                 "demo_elapsed_ms": 0,
                 "demo_outputs": [],
                 "demo_error": None,
-                "final_exports": [],
+                "final_exports": initial_exports,
                 "saved_template_id": "",
                 "created_by": user.id,
                 "created_at": ts,
@@ -2604,7 +3668,12 @@ def register_media_tree_routes(app, get_db, current, audit):
             }
             db.add(Record(id=node_id, kind=TREE_NODE_KIND, owner_id=user.id, payload=payload, created_at=ts, updated_at=ts))
             db.commit()
-            audit(db, user, f"统一媒体工作台异步准备小样 ({mod} {version_label})", node_id)
+            audit(
+                db,
+                user,
+                f"统一媒体工作台{'并行直出转场正片' if direct_tr_cfg else '异步准备小样'} ({mod} {version_label})",
+                node_id,
+            )
             _start_async_timeline_node_prep(
                 app,
                 user_id=user.id,
@@ -2625,8 +3694,9 @@ def register_media_tree_routes(app, get_db, current, audit):
                 existing_timeline_bundle=reuse_bundle_src,
                 rebuild_storyboard=bool(reuse_bundle_src),
                 deferred_semantic_feedback=deferred_semantic_fb,
+                direct_transition_export=direct_tr_cfg,
             )
-            return {"node": payload, "nodes": _list_draft_tree_nodes(db, draft_id, eff_ver, mod)}
+            return {"node": payload, "nodes": _list_draft_tree_nodes(db, draft_id, eff_ver, mod, app=app)}
 
         media_refs: list[dict[str, Any]] = []
         saved_tl_bundle: dict[str, Any] | None = None
@@ -2721,7 +3791,7 @@ def register_media_tree_routes(app, get_db, current, audit):
         db.add(Record(id=node_id, kind=TREE_NODE_KIND, owner_id=user.id, payload=payload, created_at=ts, updated_at=ts))
         db.commit()
         audit(db, user, f"统一媒体工作台生成小样 ({mod} {version_label})", node_id)
-        return {"node": payload, "nodes": _list_draft_tree_nodes(db, draft_id, eff_ver, mod)}
+        return {"node": payload, "nodes": _list_draft_tree_nodes(db, draft_id, eff_ver, mod, app=app)}
 
     def _spawn_child_node(
         db,
@@ -3007,7 +4077,172 @@ def register_media_tree_routes(app, get_db, current, audit):
         audit(db, user, f"0 AI 视觉热重渲 ({child['version_label']})", child["node_id"])
         return {
             "node": child,
-            "nodes": _list_draft_tree_nodes(db, child["draft_id"], child["draft_version"], child["modality"]),
+            "nodes": _list_draft_tree_nodes(db, child["draft_id"], child["draft_version"], child["modality"], app=app),
+        }
+
+    def _derive_unified_child_from_classic(
+        classic_node_id: str,
+        *,
+        feedback_text: str,
+        force_server_fallback: bool,
+        user: User,
+        db,
+    ) -> dict[str, Any]:
+        from ..pixel_media import KIND as PIXEL_JOB_KIND
+
+        classic_id = classic_node_id.split(":", 1)[1]
+        crow = db.get(Record, classic_id)
+        if not live_record(crow, PIXEL_JOB_KIND):
+            raise HTTPException(404, "经典视频记录不存在")
+        cp = dict(crow.payload or {})
+        draft_id = str(cp.get("draft_id") or "")
+        eff_ver = int(cp.get("version") or 1)
+        draft = _ensure_draft_access(db, user, draft_id)
+        scheme = str(cp.get("scheme") or "pixel")
+        variant = str(cp.get("variant") or "")
+        eff_skill_id, _ = CLASSIC_SCHEME_TO_SKILL.get(scheme, ("copy-pixel-explainer", "像素风动画"))
+        chosen_skill = f"{eff_skill_id}:{variant}" if (variant and scheme in ("pixel", "lanshu")) else eff_skill_id
+        overlay: dict[str, Any] = {
+            "variant": variant,
+            "voice": str(cp.get("voice") or "minimax"),
+            "aspect_ratio": str(cp.get("aspect_ratio") or "16:9"),
+            "quality": str(cp.get("quality") or "ai"),
+            "packaging_mode": str(cp.get("packaging_mode") or "enhanced"),
+            "markmap_style": str(cp.get("markmap_style") or "clean"),
+        }
+        if cp.get("minimax_voice_id"):
+            overlay["minimax_voice_id"] = cp["minimax_voice_id"]
+        if cp.get("minimax_voice_record_id"):
+            overlay["minimax_voice_record_id"] = cp["minimax_voice_record_id"]
+        if cp.get("prompt"):
+            overlay["prompt"] = str(cp["prompt"])
+        created = create_root_media_node(
+            draft_id,
+            CreateRootNodeReq(
+                modality="video",
+                draft_version=eff_ver,
+                skill_id=chosen_skill,
+                style_overlay=overlay,
+                custom_instructions=feedback_text.strip(),
+                force_server_fallback=force_server_fallback,
+            ),
+            user=user,
+            db=db,
+        )
+        new_node = created.get("node") or {}
+        new_nid = str(new_node.get("node_id") or "")
+        if new_nid:
+            nrow = db.get(Record, new_nid)
+            if nrow and nrow.kind == TREE_NODE_KIND:
+                np = dict(nrow.payload or {})
+                np["parent_node_id"] = classic_node_id
+                if feedback_text.strip():
+                    np["channel_type"] = "semantic_refine"
+                    np["change_summary"] = f"✨ 基于经典版迭代：{feedback_text.strip()[:28]}"
+                else:
+                    np["change_summary"] = f"从经典版转入版本树 · {np.get('template_label') or ''}".strip(" ·")
+                nrow.payload = np
+                flag_modified(nrow, "payload")
+                nrow.updated_at = now()
+                db.commit()
+                new_node = np
+        return {
+            "node": new_node,
+            "nodes": _list_draft_tree_nodes(db, draft.id, eff_ver, "video", app=app),
+        }
+
+    @app.post("/api/media-studio/nodes/{node_id}/derive-from-classic")
+    def derive_from_classic_node(
+        node_id: str,
+        req: DeriveClassicNodeReq = DeriveClassicNodeReq(),
+        user: User = Depends(current),
+        db=Depends(get_db),
+    ):
+        if not str(node_id).startswith("classic:"):
+            raise HTTPException(400, "该接口仅用于经典模式投影节点")
+        return _derive_unified_child_from_classic(
+            node_id,
+            feedback_text=req.feedback_text,
+            force_server_fallback=req.force_server_fallback,
+            user=user,
+            db=db,
+        )
+
+    @app.post("/api/media-studio/nodes/{node_id}/attach-classic")
+    def attach_classic_node_from_tree(
+        node_id: str,
+        req: AttachClassicNodeReq = AttachClassicNodeReq(),
+        user: User = Depends(current),
+        db=Depends(get_db),
+    ):
+        if not str(node_id).startswith("classic:"):
+            raise HTTPException(400, "该接口仅用于经典模式投影节点")
+        ops = getattr(app.state, "pixel_media_ops", None) or {}
+        attach_fn = ops.get("attach")
+        if not attach_fn:
+            raise HTTPException(500, "经典模式关联服务未就绪")
+        from ..pixel_media import KIND as PIXEL_JOB_KIND, OUTPUTS as PIXEL_OUTPUTS, job_root
+
+        classic_id = node_id.split(":", 1)[1]
+        crow = db.get(Record, classic_id)
+        if not live_record(crow, PIXEL_JOB_KIND):
+            raise HTTPException(404, "经典视频记录不存在")
+        cp = dict(crow.payload or {})
+        draft_id = str(cp.get("draft_id") or "")
+        ver = int(cp.get("version") or 1)
+        covers = req.covers
+        if covers is None:
+            work = job_root(app, classic_id)
+            covers = [ck for ck in ("portrait", "landscape") if (work / PIXEL_OUTPUTS[ck][0]).is_file()]
+        attached_job = attach_fn(classic_id, covers, user, db)
+        return {
+            "ok": True,
+            "job": attached_job,
+            "nodes": _list_draft_tree_nodes(db, draft_id, ver, "video", app=app),
+        }
+
+    @app.post("/api/media-studio/nodes/{node_id}/repackage-presenter")
+    def repackage_presenter_node_from_tree(
+        node_id: str,
+        req: RepackagePresenterReq = RepackagePresenterReq(),
+        user: User = Depends(current),
+        db=Depends(get_db),
+    ):
+        """Zero-Chanjing-credit re-packaging on thick client reusing persisted `presenter-source.mp4`."""
+        if not str(node_id).startswith("classic:"):
+            raise HTTPException(400, "仅数字人/转场成片节点支持原片零费用重新包装")
+        ops = getattr(app.state, "pixel_media_ops", None) or {}
+        repackage_fn = ops.get("repackage_presenter")
+        if not repackage_fn:
+            raise HTTPException(500, "数字人重包装服务未就绪")
+        from ..pixel_media import KIND as PIXEL_JOB_KIND
+
+        classic_id = node_id.split(":", 1)[1]
+        crow = db.get(Record, classic_id)
+        if not live_record(crow, PIXEL_JOB_KIND):
+            raise HTTPException(404, "数字人视频记录不存在")
+        cp = dict(crow.payload or {})
+        draft_id = str(cp.get("draft_id") or "")
+        ver = int(cp.get("version") or 1)
+        res = repackage_fn(
+            key=classic_id,
+            packaging_mode=req.packaging_mode,
+            enable_keypoint_callouts=req.enable_keypoint_callouts,
+            enable_loudnorm_lufs16=req.enable_loudnorm_lufs16,
+            enable_contact_sheet_9=req.enable_contact_sheet_9,
+            accent_color=req.accent_color,
+            force_server_fallback=req.force_server_fallback,
+            user=user,
+            db=db,
+        )
+        merged_nodes = _list_draft_tree_nodes(db, draft_id, ver, "video", app=app)
+        updated_node = next((n for n in merged_nodes if n.get("node_id") == node_id), None)
+        return {
+            "ok": True,
+            "mode": res.get("mode"),
+            "job": res.get("job"),
+            "node": updated_node,
+            "nodes": merged_nodes,
         }
 
     @app.post("/api/media-studio/nodes/{node_id}/refine")
@@ -3018,6 +4253,14 @@ def register_media_tree_routes(app, get_db, current, audit):
         db=Depends(get_db),
     ):
         """AI-first comment interpreter & router: understands natural-language feedback before deciding visual restyle vs storyboard refine."""
+        if str(node_id).startswith("classic:"):
+            return _derive_unified_child_from_classic(
+                node_id,
+                feedback_text=req.feedback_text,
+                force_server_fallback=req.force_server_fallback,
+                user=user,
+                db=db,
+            )
         parent_row = _ensure_tree_node_access(db, user, node_id)
         pp = dict(parent_row.payload or {})
         fb = req.feedback_text.strip()
@@ -3128,7 +4371,7 @@ def register_media_tree_routes(app, get_db, current, audit):
 
         return {
             "node": child,
-            "nodes": _list_draft_tree_nodes(db, child["draft_id"], child["draft_version"], child["modality"]),
+            "nodes": _list_draft_tree_nodes(db, child["draft_id"], child["draft_version"], child["modality"], app=app),
         }
 
     @app.post("/api/media-studio/nodes/{node_id}/export-finals")
@@ -3184,7 +4427,10 @@ def register_media_tree_routes(app, get_db, current, audit):
         best_agent = None if req.force_server_fallback else _pick_best_online_agent(db, user, relay_bus=relay_bus)
         _require_agent_or_explicit_fallback(best_agent, force_server_fallback=bool(req.force_server_fallback))
         created_exports: list[dict[str, Any]] = []
+        deferred_transition_exports: list[tuple[str, str, dict[str, Any]]] = []
         ts = now()
+        node_overlay = dict(p.get("style_overlay") or {})
+        node_transition = str(node_overlay.get("transition_person") or "").strip().lower()
 
         for preset_key, final_spec in targets:
             existing_ok = next(
@@ -3201,6 +4447,61 @@ def register_media_tree_routes(app, get_db, current, audit):
             tl_scheme = str(p.get("timeline_scheme") or "") or (
                 _resolve_timeline_scheme_for_skill(db, eff_sid) if mod == "video" else None
             )
+            platform_label = PRESET_TO_SCHEDULE_PLATFORM.get(
+                preset_key,
+                "抖音" if mod == "video" else "小红书",
+            )
+
+            # Scheme A: Animation + digital-human transition defers Chanjing + splice to formal export
+            # (with persistent `presenter-source.mp4` cache for 0-credit reuse across presets & branches).
+            if tl_scheme and node_transition in ("public", "self"):
+                if p.get("demo_status") != "succeeded":
+                    raise HTTPException(409, "请等待视频小样生成成功后再导出数字人转场正片")
+                tl_bundle = p.get("timeline_bundle") if isinstance(p.get("timeline_bundle"), dict) else None
+                if not tl_bundle or not tl_bundle.get("bundle_job_id"):
+                    raise HTTPException(409, "未找到小样动画工程，请先重新生成小样")
+                tts_fp = str((tl_bundle.get("stage_fingerprints") or {}).get("tts") or tl_bundle["bundle_job_id"])
+                cache_key = _compute_transition_cache_key(str(p.get("draft_id") or ""), tts_fp, node_overlay)
+                has_cached_presenter = (_transition_cache_dir(app.state.data_dir, cache_key) / "presenter-source.mp4").is_file()
+                entry = {
+                    "export_id": export_id,
+                    "preset_id": preset_key,
+                    "preset_label": final_spec.get("preset_label") or preset_key,
+                    "platform": platform_label,
+                    "render_spec": final_spec,
+                    "ai_invoked": False,
+                    "tts_reused": True,
+                    "transition_enabled": True,
+                    "transition_reused_cache": has_cached_presenter,
+                    "transition_cache_key": cache_key,
+                    "execution_mode": "local_agent" if best_agent is not None else "server_fallback",
+                    "agent_node_id": best_agent.id if best_agent is not None else "",
+                    "job_id": "",
+                    "queue_lane": "slow",
+                    "estimated_render_sec": 60 if has_cached_presenter else 150,
+                    "status": "preparing",
+                    "stage": "presenting",
+                    "detail": (
+                        "已命中留存数字人底片（0 蝉镜费用），本机渲染高清动画并合片…"
+                        if has_cached_presenter
+                        else "云端蝉镜生成数字人转场 + 本机同步渲染高清动画底片…"
+                    ),
+                    "percent": 12,
+                    "elapsed_ms": 0,
+                    "outputs": [],
+                    "attached_asset_ids": [],
+                    "publish_post_id": "",
+                    "pre_publish_targets": [],
+                    "created_at": ts,
+                    "finished_at": None,
+                    "error_message": None,
+                }
+                exports = [e for e in exports if not (e.get("preset_id") == preset_key and e.get("status") != "succeeded")]
+                exports.append(entry)
+                created_exports.append(entry)
+                deferred_transition_exports.append((export_id, preset_key, final_spec))
+                continue
+
             export_media_refs: list[dict[str, Any]] = []
             if tl_scheme:
                 if p.get("demo_status") != "succeeded":
@@ -3228,10 +4529,6 @@ def register_media_tree_routes(app, get_db, current, audit):
                     style_overlay=p.get("style_overlay") or {},
                     render_spec=final_spec,
                 )
-            platform_label = PRESET_TO_SCHEDULE_PLATFORM.get(
-                preset_key,
-                "抖音" if mod == "video" else "小红书",
-            )
             if best_agent is not None:
                 job_payload = _dispatch_plan_to_local_agent(
                     app,
@@ -3319,11 +4616,22 @@ def register_media_tree_routes(app, get_db, current, audit):
         flag_modified(row, "payload")
         row.updated_at = ts
         db.commit()
+        for exp_id, p_key, f_spec in deferred_transition_exports:
+            _start_async_transition_final_export(
+                app,
+                user_id=user.id,
+                node_id=node_id,
+                export_id=exp_id,
+                preset_key=p_key,
+                final_spec=f_spec,
+                agent_node_id=best_agent.id if best_agent is not None else "",
+                force_server_fallback=bool(req.force_server_fallback),
+            )
         audit(db, user, f"0 AI 导出 {len(created_exports)} 项高清正式成品", node_id)
         return {
             "exports": created_exports,
             "node": p,
-            "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"]),
+            "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"], app=app),
         }
 
     @app.post("/api/media-studio/nodes/{node_id}/exports/{export_id}/deliver")
@@ -3406,12 +4714,12 @@ def register_media_tree_routes(app, get_db, current, audit):
                     raise HTTPException(404, f"成品文件不存在: {filename}")
                 ext = src_file.suffix.lower() or (".mp4" if asset_type == "video" else ".png")
                 stored_name = f"{asset_id}{ext}"
-                local_target = assets_dir / stored_name
+                local_target = assets_dir / asset_id
                 ct = mimetypes.guess_type(filename)[0] or ("video/mp4" if asset_type == "video" else "image/png")
                 storage_meta: dict[str, Any] = {}
                 if storage_mgr is not None:
                     storage_meta = storage_mgr.save_file(
-                        f"assets/{stored_name}",
+                        f"assets/{asset_id}",
                         src_file,
                         local_target=local_target,
                         content_type=ct,
@@ -3455,6 +4763,29 @@ def register_media_tree_routes(app, get_db, current, audit):
         row.payload = p
         flag_modified(row, "payload")
         row.updated_at = ts
+        # Enforce Last-Attach-Wins across unified & classic modes so schedule_media picks this export:
+        if mod == "video":
+            from ..pixel_media import KIND as PIXEL_JOB_KIND
+
+            draft.payload = {**(draft.payload or {}), "manual_media_version": cur_ver}
+            flag_modified(draft, "payload")
+            draft.updated_at = ts
+            prev_classic = db.scalars(
+                select(Record).where(
+                    Record.kind == PIXEL_JOB_KIND,
+                    Record.payload["draft_id"].as_string() == draft.id,
+                    Record.payload["version"].as_integer() == cur_ver,
+                    Record.payload["status"].as_string() == "attached",
+                )
+            ).all()
+            for crow in prev_classic:
+                if not live_record(crow, PIXEL_JOB_KIND):
+                    continue
+                cp = {k: v for k, v in (crow.payload or {}).items() if k != "asset_ids"}
+                cp["status"] = "ready"
+                crow.payload = cp
+                flag_modified(crow, "payload")
+                crow.updated_at = ts
         db.commit()
         audit(db, user, f"关联正式成品到待发布任务 ({len(attached_ids)} 项)", draft.id)
         return {
@@ -3616,6 +4947,18 @@ def register_media_tree_routes(app, get_db, current, audit):
         db=Depends(get_db),
     ):
         """Remove a failed or unwanted non-active media studio tree node and return refreshed tree."""
+        if str(node_id).startswith("classic:"):
+            ops = getattr(app.state, "pixel_media_ops", None) or {}
+            dismiss_fn = ops.get("dismiss_in_tree")
+            if not dismiss_fn:
+                raise HTTPException(500, "经典模式移除服务未就绪")
+            classic_id = node_id.split(":", 1)[1]
+            res = dismiss_fn(classic_id, user, db)
+            return {
+                "ok": True,
+                "deleted_node_id": node_id,
+                "nodes": _list_draft_tree_nodes(db, res["draft_id"], res["version"], "video", app=app),
+            }
         row = _ensure_tree_node_access(db, user, node_id)
         p = dict(row.payload or {})
         if str(p.get("demo_status") or "") in ("preparing", "queued", "running"):
@@ -3639,7 +4982,7 @@ def register_media_tree_routes(app, get_db, current, audit):
         return {
             "ok": True,
             "deleted_node_id": node_id,
-            "nodes": _list_draft_tree_nodes(db, draft_id, draft_version, modality) if draft_id else [],
+            "nodes": _list_draft_tree_nodes(db, draft_id, draft_version, modality, app=app) if draft_id else [],
         }
 
     @app.post("/api/media-studio/nodes/{node_id}/retry-demo")
@@ -3649,13 +4992,37 @@ def register_media_tree_routes(app, get_db, current, audit):
         user: User = Depends(current),
         db=Depends(get_db),
     ):
-        """Retry a failed/cancelled demo node, reusing cached AI/TTS stages and local checkpoint by default."""
+        """Retry a failed/cancelled demo node (native OR projected classic record)."""
         from .service import retry_workshop_job
+
+        if str(node_id).startswith("classic:"):
+            ops = getattr(app.state, "pixel_media_ops", None) or {}
+            retry_fn = ops.get("retry")
+            if not retry_fn:
+                raise HTTPException(500, "经典模式重试服务未就绪")
+            classic_id = node_id.split(":", 1)[1]
+            retried_job = retry_fn(
+                classic_id,
+                user,
+                db,
+                force_cloud=bool(req.force_cloud),
+                force_new=bool(req.force_new),
+            )
+            draft_id = str(retried_job.get("draft_id") or "")
+            ver = int(retried_job.get("version") or 1)
+            nodes = _list_draft_tree_nodes(db, draft_id, ver, "video", app=app)
+            target_nid = f"classic:{retried_job['id']}"
+            matched = next((n for n in nodes if n.get("node_id") == target_nid), None)
+            return {"node": matched, "job": retried_job, "nodes": nodes}
 
         row = _ensure_tree_node_access(db, user, node_id)
         p = _sync_tree_node_state(db, row)
         demo_job_id = str(p.get("demo_job_id") or "")
-        if demo_job_id and p.get("demo_status") in ("failed", "cancelled", "expired", "paused_preempted"):
+        st_now = str(p.get("demo_status") or "")
+        if st_now not in ("failed", "cancelled", "expired", "paused_preempted"):
+            raise HTTPException(409, "当前小样状态不支持重试")
+
+        if demo_job_id and not req.force_new and not req.force_cloud:
             retried = retry_workshop_job(app, db, user, job_id=demo_job_id, ignore_cache=bool(req.ignore_cache))
             p["demo_status"] = "queued"
             p["demo_stage"] = "queued"
@@ -3669,9 +5036,137 @@ def register_media_tree_routes(app, get_db, current, audit):
             db.commit()
             return {
                 "node": p,
-                "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"]),
+                "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"], app=app),
             }
-        raise HTTPException(409, "当前小样状态不支持断点重试，请重新发起生成")
+
+        # Fallback: in-place retry for cloud preparing failures (no demo_job_id) or explicit force_new / force_cloud
+        draft_id = str(p.get("draft_id") or "")
+        eff_ver = int(p.get("draft_version") or 1)
+        mod = str(p.get("modality") or "video")
+        draft = _ensure_draft_access(db, user, draft_id)
+        dp = draft.payload or {}
+        title = str(dp.get("cover") or dp.get("title") or "未命名稿件").strip()
+        body = str(dp.get("content") or dp.get("body") or title).strip()
+        eff_skill_id = str(p.get("effective_skill_id") or p.get("skill_id") or "")
+        skill_name = str(p.get("skill_name") or "")
+        overlay = dict(p.get("style_overlay") or {})
+        manifest = copy.deepcopy(p.get("content_manifest") or _build_initial_content_manifest(title=title, body=body, modality=mod, max_items=5))
+        demo_spec = dict(p.get("demo_render_spec") or resolve_render_spec(
+            render_tier="demo",
+            modality="video" if mod == "video" else "image",
+            deck_format=str(overlay.get("deck_format") or "xhs_3x4"),
+            aspect_ratio=str(overlay.get("aspect_ratio") or "16:9"),
+        ))
+        relay_bus = getattr(app.state, "relay_bus", None)
+        best_agent = None if req.force_cloud else _pick_best_online_agent(db, user, relay_bus=relay_bus)
+        _require_agent_or_explicit_fallback(best_agent, force_server_fallback=bool(req.force_cloud))
+        tl_scheme = str(p.get("timeline_scheme") or "") or (_resolve_timeline_scheme_for_skill(db, eff_skill_id) if mod == "video" else "")
+        new_job_id = f"ws-{uid()[:12]}"
+        ts = now()
+
+        if tl_scheme:
+            p["demo_status"] = "preparing"
+            p["demo_stage"] = "preparing"
+            p["demo_stage_label"] = "正在重新云端准备配音、分镜与舞台资源…"
+            p["demo_percent"] = 5
+            p["demo_error"] = None
+            p["demo_job_id"] = ""
+            p["demo_outputs"] = []
+            p["execution_mode"] = "local_agent" if best_agent is not None else "server_fallback"
+            p["agent_node_id"] = best_agent.id if best_agent is not None else ""
+            p["agent_node_name"] = best_agent.name if best_agent is not None else ""
+            p["updated_at"] = ts
+            row.payload = p
+            flag_modified(row, "payload")
+            row.updated_at = ts
+            db.commit()
+            _start_async_timeline_node_prep(
+                app,
+                user_id=user.id,
+                node_id=node_id,
+                job_id=new_job_id,
+                draft_id=draft_id,
+                version_label=str(p.get("version_label") or "V1"),
+                modality=mod,
+                effective_skill_id=eff_skill_id,
+                skill_name=skill_name,
+                tl_scheme=tl_scheme,
+                title=title,
+                body=body,
+                manifest=manifest,
+                style_overlay=overlay,
+                demo_spec=demo_spec,
+                force_server_fallback=bool(req.force_cloud),
+                existing_timeline_bundle=p.get("timeline_bundle") if isinstance(p.get("timeline_bundle"), dict) else None,
+                rebuild_storyboard=not bool(p.get("timeline_bundle")),
+                deferred_semantic_feedback=str(p.get("feedback_text") or ""),
+            )
+            audit(db, user, f"原地重试失败小样 ({p.get('version_label')})", node_id)
+            return {
+                "node": p,
+                "nodes": _list_draft_tree_nodes(db, draft_id, eff_ver, mod, app=app),
+            }
+
+        plan = _compile_plan_from_manifest(
+            job_id=new_job_id,
+            modality=mod,
+            skill_id=eff_skill_id,
+            content_manifest=manifest,
+            style_overlay=overlay,
+            render_spec=demo_spec,
+        )
+        if best_agent is not None:
+            job_payload = _dispatch_plan_to_local_agent(
+                app,
+                db,
+                user,
+                node=best_agent,
+                plan=plan,
+                title=f"{title} · 重试小样 {p.get('version_label') or ''}",
+                skill_id=eff_skill_id,
+                skill_name=skill_name,
+                render_spec=demo_spec,
+                modality=mod,
+                draft_id=draft_id,
+                tree_node_id=node_id,
+                media_refs=[],
+            )
+            p["execution_mode"] = "local_agent"
+            p["demo_status"] = "queued"
+            p["demo_stage"] = "queued"
+            p["demo_stage_label"] = "已重新派发本机渲染"
+            p["demo_percent"] = 10
+            p["demo_error"] = None
+            p["demo_job_id"] = job_payload["job_id"]
+            p["agent_node_id"] = best_agent.id
+            p["agent_node_name"] = best_agent.name
+        else:
+            demo_outputs, demo_elapsed_ms = _execute_plan_server_fallback(
+                app.state.data_dir,
+                node_id=node_id,
+                run_id="demo",
+                plan=plan,
+                media_refs=[],
+            )
+            p["execution_mode"] = "server_fallback"
+            p["demo_status"] = "succeeded"
+            p["demo_stage"] = "succeeded"
+            p["demo_stage_label"] = "云端兜底生成完成"
+            p["demo_percent"] = 100
+            p["demo_elapsed_ms"] = demo_elapsed_ms
+            p["demo_outputs"] = demo_outputs
+            p["demo_error"] = None
+            p["demo_job_id"] = ""
+        p["updated_at"] = ts
+        row.payload = p
+        flag_modified(row, "payload")
+        row.updated_at = ts
+        db.commit()
+        audit(db, user, f"原地重试失败小样 ({p.get('version_label')})", node_id)
+        return {
+            "node": p,
+            "nodes": _list_draft_tree_nodes(db, draft_id, eff_ver, mod, app=app),
+        }
 
     @app.post("/api/media-studio/nodes/{node_id}/exports/{export_id}/retry")
     def retry_media_tree_export(
@@ -3692,6 +5187,42 @@ def register_media_tree_routes(app, get_db, current, audit):
         if not exp:
             raise HTTPException(404, "未找到对应的正式成品任务")
         ejid = str(exp.get("job_id") or "")
+        if exp.get("transition_enabled") and not ejid:
+            relay_bus = getattr(app.state, "relay_bus", None)
+            force_fb = str(exp.get("execution_mode") or "") == "server_fallback"
+            best_agent = None if force_fb else _pick_best_online_agent(db, user, relay_bus=relay_bus)
+            _require_agent_or_explicit_fallback(best_agent, force_server_fallback=force_fb)
+            exp["status"] = "preparing"
+            exp["stage"] = "presenting"
+            exp["percent"] = 12
+            exp["detail"] = "正在重新准备数字人转场与动画合片（自动复用已留存原片）…"
+            exp["error_message"] = None
+            exp["finished_at"] = None
+            if best_agent is not None:
+                exp["agent_node_id"] = best_agent.id
+            p["final_exports"] = exports
+            p["updated_at"] = now()
+            row.payload = p
+            flag_modified(row, "payload")
+            row.updated_at = p["updated_at"]
+            db.commit()
+            _start_async_transition_final_export(
+                app,
+                user_id=user.id,
+                node_id=node_id,
+                export_id=export_id,
+                preset_key=str(exp.get("preset_id") or ""),
+                final_spec=dict(exp.get("render_spec") or {}),
+                agent_node_id=best_agent.id if best_agent is not None else "",
+                force_server_fallback=force_fb,
+            )
+            audit(db, user, f"重试数字人转场正式成品 ({export_id})", node_id)
+            return {
+                "export": exp,
+                "restored_publishes": 0,
+                "node": dict(row.payload or {}),
+                "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"], app=app),
+            }
         if not ejid:
             raise HTTPException(409, "该正式成品缺少可重试的本机任务记录，请重新导出")
         retried = retry_workshop_job(app, db, user, job_id=ejid, ignore_cache=bool(req.ignore_cache))
@@ -3720,7 +5251,7 @@ def register_media_tree_routes(app, get_db, current, audit):
             "export": exp,
             "restored_publishes": restored,
             "node": dict(row.payload or {}),
-            "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"]),
+            "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"], app=app),
         }
 
     @app.post("/api/media-studio/nodes/{node_id}/exports/{export_id}/pre-publish")
@@ -3781,7 +5312,7 @@ def register_media_tree_routes(app, get_db, current, audit):
         return {
             "pre_publish": summary_item,
             "node": dict(row.payload or {}),
-            "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"]),
+            "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"], app=app),
         }
 
     @app.patch("/api/media-studio/nodes/{node_id}/exports/{export_id}/pre-publish/{target_id}")
@@ -3812,7 +5343,7 @@ def register_media_tree_routes(app, get_db, current, audit):
         return {
             "pre_publish": updated,
             "node": p,
-            "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"]),
+            "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"], app=app),
         }
 
     @app.delete("/api/media-studio/nodes/{node_id}/exports/{export_id}/pre-publish/{target_id}")
@@ -3839,7 +5370,7 @@ def register_media_tree_routes(app, get_db, current, audit):
         return {
             "pre_publish": cancelled,
             "node": p,
-            "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"]),
+            "nodes": _list_draft_tree_nodes(db, p["draft_id"], p["draft_version"], p["modality"], app=app),
         }
 
     @app.post("/api/media-studio/nodes/{node_id}/export-and-prepublish")

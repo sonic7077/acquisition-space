@@ -1,5 +1,6 @@
 """Private, versioned pixel renders for the pending publication media drawer."""
 
+import copy
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -1751,11 +1752,9 @@ def register(app, get_db, current, audit):
                 LOG.warning('Credit settle on cancel failed for %s: %s', key, exc)
         return job_view(row, db=db, viewer=user)
 
-    @app.post('/api/assets/pixel/{key}/recover', status_code=202)
-    def recover(key: str, user=Depends(current), db=Depends(get_db)):
-        row, draft = require_job(key, db, user, write=True)
+    def _do_recover_job(row, draft, user, db, *, allow_non_head: bool = False):
         payload = row.payload
-        if current_job(db, draft.id, payload['version']).id != row.id:
+        if not allow_non_head and current_job(db, draft.id, payload['version']).id != row.id:
             raise HTTPException(409, '已有更新的生成任务，请刷新后查看')
         if payload['status'] in RUNNING | {'queued', 'ready', 'attached'} and payload.get('recovering'):
             return job_view(row, db=db)
@@ -1763,7 +1762,7 @@ def register(app, get_db, current, audit):
             raise HTTPException(409, '这条任务没有可恢复的数字人成片')
         if not still_writable(db, row):
             raise HTTPException(409, '原任务已失去当前稿件的写入权限')
-        work = job_root(app, key)
+        work = job_root(app, row.id)
         transition = bool(payload.get('transition_person'))
         if transition:
             if not files_ready(work, TRANSITION_SOURCES):
@@ -1779,10 +1778,143 @@ def register(app, get_db, current, audit):
             if c_source == 'none' or not credentials or payload.get('cloud_app_id', credentials[0]) != credentials[0]:
                 raise HTTPException(409, '请恢复原任务的数字人应用配置后再试')
         row.payload = {**payload, 'cloud_video_state': 'completed', 'recovering': True,
+                       'dismissed_in_tree': False,
                        'status': 'queued', 'progress': 0, 'error': None}
         row.updated_at = now()
         db.commit()
         return job_view(row, db=db)
+
+    @app.post('/api/assets/pixel/{key}/recover', status_code=202)
+    def recover(key: str, user=Depends(current), db=Depends(get_db)):
+        row, draft = require_job(key, db, user, write=True)
+        return _do_recover_job(row, draft, user, db, allow_non_head=False)
+
+    def _retry_failed_job(key: str, user, db, *, force_cloud: bool = False, force_new: bool = False):
+        row, draft = require_job(key, db, user, write=True)
+        old_p = dict(row.payload or {})
+        old_status = str(old_p.get('status') or '')
+        if old_status not in ('failed', 'cancelled'):
+            raise HTTPException(409, '只有失败或已终止的任务才支持重试')
+        active_other = db.scalar(jobs().where(
+            Record.id != row.id,
+            Record.payload['draft_id'].as_string() == draft.id,
+            Record.payload['version'].as_integer() == int(old_p['version']),
+            Record.payload['status'].as_string().in_(tuple(RUNNING | {'queued'})),
+        ).limit(1))
+        if active_other is not None:
+            raise HTTPException(409, '当前视频仍在生成，请等待完成后再重试')
+        # Fast-path: recoverable digital-human video reuses existing cloud video (0 Chanjing credits)
+        if not force_new and not force_cloud and completed_cloud_video(old_p):
+            return _do_recover_job(row, draft, user, db, allow_non_head=True)
+
+        scheme = str(old_p.get('scheme') or 'pixel')
+        effective_render_mode: Literal['auto', 'cloud_only'] = (
+            'cloud_only' if force_cloud else ('cloud_only' if old_p.get('render_mode') == 'cloud_only' else 'auto')
+        )
+        timeline_client_info = None
+        if scheme in ('flat', 'markmap', 'lanshu', 'pixel') and effective_render_mode != 'cloud_only':
+            req_op = 'render.pixel_video' if scheme == 'pixel' else 'render.timeline_video'
+            client_status = _inspect_user_timeline_client_status(db, user, required_op=req_op)
+            if not client_status['online']:
+                raise HTTPException(409, client_status['message'])
+            timeline_client_info = client_status.get('client_info')
+
+        copy_fields = (
+            'draft_id', 'version', 'voice', 'scheme', 'variant', 'aspect_ratio', 'quality',
+            'prompt', 'saved_voice', 'cover_ratios', 'packaging_mode', 'active_variant',
+            'enhance_options', 'accent_color', 'transition_person', 'transition_gender',
+            'public_avatar_id', 'framevideo_self', 'personal_avatar_id', 'personal_voice_id',
+            'personal_voice_name', 'personal_voice_source', 'chanjing_audio_credential_scope',
+            'chanjing_voice_id', 'chanjing_voice_name', 'chanjing_voice_source',
+            'minimax_credential_scope', 'minimax_voice_id', 'minimax_voice_name',
+            'minimax_voice_record_id', 'markmap_style', 'markmap_badge_enabled',
+            'markmap_badge_org', 'markmap_badge_license', 'use_draft_script',
+            'custom_audio_file', 'custom_audio_name', 'custom_srt_file', 'custom_srt_name',
+            'custom_outline_provided', 'reference_file', 'calibration_of', 'calibration_round',
+            'calibration_feedback',
+        )
+        new_key = uid()
+        new_payload = {k: copy.deepcopy(old_p[k]) for k in copy_fields if k in old_p}
+        new_payload.update({
+            'requested_by': user.id,
+            'status': 'queued',
+            'progress': 0,
+            'render_mode': effective_render_mode,
+            'retry_of': key,
+        })
+        if timeline_client_info:
+            new_payload['prefer_client_lane'] = True
+        elif scheme == 'framevideo' and effective_render_mode != 'cloud_only' and _find_online_timeline_client_info(
+            db, user, required_op='media.presenter_package'
+        ):
+            new_payload['prefer_client_lane'] = True
+
+        old_work = job_root(app, key)
+        new_work = job_root(app, new_key)
+        for fname_key in ('reference_file', 'custom_audio_file', 'custom_srt_file'):
+            fname = str(new_payload.get(fname_key) or '').strip()
+            if fname and (old_work / fname).is_file():
+                new_work.mkdir(parents=True, exist_ok=True, mode=0o700)
+                shutil.copy2(old_work / fname, new_work / fname)
+        if new_payload.get('custom_outline_provided') and (old_work / 'markmap_outline.md').is_file():
+            new_work.mkdir(parents=True, exist_ok=True, mode=0o700)
+            shutil.copy2(old_work / 'markmap_outline.md', new_work / 'markmap_outline.md')
+        if scheme != 'framevideo' and _saved_narration_valid(old_work):
+            new_work.mkdir(parents=True, exist_ok=True, mode=0o700)
+            copied_narration = False
+            for af in ('narration.wav', 'narration.mp3', 'captions.json'):
+                if (old_work / af).is_file():
+                    shutil.copy2(old_work / af, new_work / af)
+                    copied_narration = True
+            if copied_narration:
+                new_payload['reuse_audio'] = True
+
+        credits_svc = getattr(app.state, 'credits', None)
+        if credits_svc is not None:
+            framevideo = scheme == 'framevideo'
+            video_action_key = 'biz_digital_human_video' if framevideo else 'biz_video_generate'
+            is_personal = (
+                old_p.get('chanjing_audio_credential_scope') == 'personal'
+                or old_p.get('minimax_credential_scope') == 'personal'
+            )
+            hold = credits_svc.reserve_credits(
+                user_id=user.id,
+                user_role=user.role,
+                team_id=user.team_id,
+                action_key=video_action_key,
+                ref_kind='video_job',
+                ref_id=new_key,
+                channel_mode='personal_credential' if is_personal else 'platform_official',
+            )
+            new_payload['credits_op_id'] = hold.op_id
+
+        ts = now()
+        new_row = Record(
+            id=new_key,
+            kind=KIND,
+            owner_id=draft.owner_id,
+            ip_id=draft.ip_id,
+            payload=new_payload,
+            created_at=ts,
+            updated_at=ts,
+        )
+        db.add(new_row)
+        row.payload = {**old_p, 'dismissed_in_tree': True, 'retried_by_job_id': new_key}
+        row.updated_at = ts
+        audit(db, user, '重试失败视频任务', draft.id)
+        db.commit()
+        return job_view(new_row, db=db)
+
+    @app.post('/api/assets/pixel/{key}/retry', status_code=202)
+    def retry_pixel_job(key: str, data: dict | None = None, user=Depends(current), db=Depends(get_db)):
+        body = data if isinstance(data, dict) else {}
+        return _retry_failed_job(
+            key,
+            user,
+            db,
+            force_cloud=bool(body.get('force_cloud')),
+            force_new=bool(body.get('force_new')),
+        )
 
     @app.post('/api/assets/pixel/{key}/calibrate', status_code=202)
     def calibrate(key: str, data: CalibrateInput, user=Depends(current), db=Depends(get_db)):
@@ -2025,6 +2157,193 @@ def register(app, get_db, current, audit):
         audit(db, user, '恢复视频学习' if enabled else '撤销视频学习', draft.id)
         db.commit()
         return job_view(row, db=db, viewer=user, app=app)
+
+    def _dismiss_job_in_tree(key: str, user, db):
+        row, draft = require_job(key, db, user, write=True)
+        p = dict(row.payload or {})
+        if str(p.get('status') or '') not in ('failed', 'cancelled'):
+            raise HTTPException(409, '仅支持移除失败或已终止的历史记录')
+        row.payload = {**p, 'dismissed_in_tree': True}
+        row.updated_at = now()
+        db.commit()
+        return {'ok': True, 'draft_id': draft.id, 'version': int(p.get('version') or 1)}
+
+    def _create_from_studio(
+        *,
+        draft_id: str,
+        version: int,
+        scheme: str,
+        variant: str,
+        overlay: dict[str, Any],
+        force_server_fallback: bool,
+        user,
+        db,
+    ):
+        from types import SimpleNamespace
+
+        ov = dict(overlay or {})
+        eff_scheme = scheme if scheme in ('pixel', 'lanshu', 'markmap', 'flat', 'framevideo') else 'pixel'
+        is_fv = eff_scheme == 'framevideo'
+        eff_variant = variant or next(iter(STYLES[eff_scheme]))
+        raw_voice = str(ov.get('voice') or 'female').strip().lower()
+        if raw_voice not in ('male', 'female', 'minimax', 'chanjing', 'chanjing_male', 'chanjing_female', 'custom_audio'):
+            raw_voice = 'female'
+
+        # Resolve saved MiniMax voice vs fallback to standard voice when user left "默认推荐音色" with no cloned voice
+        voice_record_id = ''
+        use_saved_ref = False
+        if raw_voice == 'minimax':
+            req_rec_id = str(ov.get('minimax_voice_record_id') or '').strip()
+            req_vid = str(ov.get('minimax_voice_id') or '').strip()
+            matched_v = resolve_voice_for_user(db, user, req_rec_id) if req_rec_id else None
+            if matched_v is None and req_vid:
+                matched_v = next((v for v in list_user_voices(db, user) if str(v.get('voice_id') or '') == req_vid), None)
+            if matched_v is None and not req_rec_id and not req_vid:
+                matched_v = resolve_voice_for_user(db, user, '')
+            if matched_v:
+                use_saved_ref = True
+                voice_record_id = str(matched_v.get('id') or '')
+            else:
+                raw_voice = 'female'
+
+        framevideo_self = bool(is_fv and ov.get('digital_person') == 'self')
+        raw_tp = str(ov.get('transition_person') or 'none').strip().lower()
+        eff_tp = 'none' if is_fv else (raw_tp if raw_tp in ('public', 'self') else 'none')
+        allow_tg = (
+            (eff_tp == 'public' and raw_voice in ('minimax', 'chanjing'))
+            or (is_fv and not framevideo_self and raw_voice in ('minimax', 'chanjing'))
+        )
+        raw_tg = str(ov.get('transition_gender') or '').strip().lower()
+        eff_tg = raw_tg if (allow_tg and raw_tg in ('male', 'female')) else None
+        allow_pub_av = eff_tp == 'public' or (is_fv and not framevideo_self)
+        eff_pub_av = str(ov.get('public_avatar_id') or '').strip() if allow_pub_av else ''
+        cov_list = ov.get('cover_ratios') if isinstance(ov.get('cover_ratios'), list) else None
+        cov_str = (','.join(str(x) for x in cov_list) if cov_list else 'none') if cov_list is not None else None
+        raw_prompt = str(ov.get('prompt') or ov.get('custom_instructions') or '').strip()[:600]
+        if is_fv and raw_prompt:
+            # Classic framevideo only accepts tone/cover/large_captions directives in prompt; ignore generic freeform notes
+            opts_parsed = render_options(raw_prompt)
+            if not opts_parsed or (opts_parsed.keys() - {'tone', 'cover', 'large_captions'}):
+                raw_prompt = ''
+
+        opened_handles = []
+        custom_audio_wrap = None
+        custom_srt_wrap = None
+        try:
+            if raw_voice == 'custom_audio' and ov.get('audio_asset_id'):
+                a_row = db.get(Record, str(ov['audio_asset_id']))
+                a_path = app.state.data_dir / 'assets' / str(ov['audio_asset_id'])
+                if a_path.is_file():
+                    fh = a_path.open('rb')
+                    opened_handles.append(fh)
+                    fname = str((a_row.payload or {}).get('filename') or 'custom-audio.mp3') if a_row else 'custom-audio.mp3'
+                    custom_audio_wrap = SimpleNamespace(filename=fname, file=fh)
+            if raw_voice == 'custom_audio' and ov.get('custom_srt_asset_id'):
+                s_row = db.get(Record, str(ov['custom_srt_asset_id']))
+                s_path = app.state.data_dir / 'assets' / str(ov['custom_srt_asset_id'])
+                if s_path.is_file():
+                    sfh = s_path.open('rb')
+                    opened_handles.append(sfh)
+                    sfname = str((s_row.payload or {}).get('filename') or 'custom-subtitles.srt') if s_row else 'custom-subtitles.srt'
+                    custom_srt_wrap = SimpleNamespace(filename=sfname, file=sfh)
+
+            created = enqueue(
+                draft_id=draft_id,
+                version=version,
+                voice=raw_voice,
+                reference_audio=None,
+                reference_text='',
+                authorized=False,
+                use_saved_reference=use_saved_ref,
+                voice_record_id=voice_record_id,
+                custom_audio=custom_audio_wrap,
+                custom_srt=custom_srt_wrap,
+                use_draft_script=bool(ov.get('use_draft_script', True)),
+                markmap_style='rich' if ov.get('markmap_style') == 'rich' else 'clean',
+                markmap_badge_enabled=bool(ov.get('markmap_badge_enabled', False)),
+                markmap_badge_org=str(ov.get('markmap_badge_org') or '')[:40],
+                markmap_badge_license=str(ov.get('markmap_badge_license') or '')[:48],
+                custom_outline_md=str(ov.get('custom_outline_md') or '')[:20000],
+                scheme=eff_scheme,
+                variant=eff_variant,
+                aspect_ratio=str(ov.get('aspect_ratio') or '16:9')[:16],
+                quality='refined' if ov.get('quality') == 'refined' else 'ai',
+                prompt=raw_prompt,
+                replace_job_id='',
+                transition_person=eff_tp,
+                transition_gender=eff_tg,
+                public_avatar_id=eff_pub_av,
+                framevideo_self=framevideo_self,
+                cover_ratios=cov_str,
+                render_mode='cloud_only' if force_server_fallback else 'auto',
+                packaging_mode='classic' if ov.get('packaging_mode') == 'classic' else 'enhanced',
+                enable_keypoint_callouts=bool(ov.get('enable_keypoint_callouts', True)),
+                enable_loudnorm_lufs16=bool(ov.get('enable_loudnorm_lufs16', True)),
+                enable_contact_sheet_9=bool(ov.get('enable_contact_sheet_9', True)),
+                accent_color=str(ov.get('brand_primary_color') or '#226448')[:16],
+                user=user,
+                db=db,
+            )
+            db.commit()
+            return created
+        finally:
+            for fh in opened_handles:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+
+    def _repackage_presenter_from_studio(
+        *,
+        key: str,
+        packaging_mode: str = 'enhanced',
+        enable_keypoint_callouts: bool | None = None,
+        enable_loudnorm_lufs16: bool | None = None,
+        enable_contact_sheet_9: bool | None = None,
+        accent_color: str = '',
+        force_server_fallback: bool = False,
+        user,
+        db,
+    ):
+        from .local_workshop.presenter_pipeline import normalize_enhance_options
+
+        res = repackage_presenter_compare(
+            key,
+            {
+                'packaging_mode': packaging_mode,
+                'enable_keypoint_callouts': enable_keypoint_callouts,
+                'enable_loudnorm_lufs16': enable_loudnorm_lufs16,
+                'enable_contact_sheet_9': enable_contact_sheet_9,
+                'accent_color': accent_color,
+                'force_server_fallback': force_server_fallback,
+            },
+            user=user,
+            db=db,
+        )
+        eff_mode = str(res.get('mode') or 'enhanced')
+        select_presenter_compare_variant(key, {'mode': eff_mode}, user=user, db=db)
+        row, _ = require_job(key, db, user, write=True)
+        row.payload = {
+            **row.payload,
+            'enhance_options': normalize_enhance_options(
+                eff_mode,
+                keypoint_callouts=enable_keypoint_callouts,
+                loudnorm_lufs16=enable_loudnorm_lufs16,
+                contact_sheet_9=enable_contact_sheet_9,
+            ),
+            'accent_color': str(accent_color or row.payload.get('accent_color') or '#226448').strip()[:16] or '#226448',
+        }
+        row.updated_at = now()
+        db.commit()
+        return {**res, 'job': job_view(row, viewer=user, app=app)}
+
+    app.state.pixel_media_ops = {
+        'create_from_studio': _create_from_studio,
+        'retry': _retry_failed_job,
+        'attach': lambda key, covers, user, db: attach(key, AttachInput(covers=covers), user=user, db=db),
+        'dismiss_in_tree': _dismiss_job_in_tree,
+        'repackage_presenter': _repackage_presenter_from_studio,
+    }
 
     @app.post('/api/assets/pixel/{key}/attach')
     def attach(key: str, data: AttachInput, user=Depends(current), db=Depends(get_db)):

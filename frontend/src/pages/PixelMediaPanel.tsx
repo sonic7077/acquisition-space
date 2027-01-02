@@ -1,4 +1,4 @@
-import { CheckCircle2, Clock, Columns2, Download, ExternalLink, FileText, Film, Loader2, Paperclip, Pause, Play, Plus, RefreshCw, RotateCcw, SlidersHorizontal, Volume2, X } from "lucide-react";
+import { CheckCircle2, Clock, Columns2, Download, ExternalLink, FileText, Film, LayoutGrid, Loader2, Paperclip, Pause, Play, Plus, RefreshCw, RotateCcw, SlidersHorizontal, Volume2, X } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react";
 import { api, post, type Row } from "../api";
 import AdaptiveSelect from "../components/AdaptiveSelect";
@@ -6,6 +6,7 @@ import ChanjingAudioPlayer, { preloadChanjingPreview } from "../components/Chanj
 import { Field, getError } from "../components/ui";
 import CartoonLoading from "../components/CartoonLoading";
 import UnifiedMediaStudioPanel from "../components/UnifiedMediaStudioPanel";
+import WorkshopTemplatePickerModal from "../components/WorkshopTemplatePickerModal";
 import type { Ctx } from "../context";
 
 const ANIMATION_SCHEME_IDS = new Set(["pixel", "lanshu", "markmap", "flat"]);
@@ -252,40 +253,6 @@ type JobState = {
   estimated_duration_sec?: number;
   pronunciation_calibration?: PronunciationCalibration;
 };
-
-function decideInitialVideoStudioMode(result: JobState): "unified" | "classic" {
-  const j = result.job;
-  const vers = Array.isArray(result.versions) ? result.versions : [];
-  const classicActive = Boolean(j && j.status in stage);
-  const classicRecoverable = Boolean(j?.recoverable);
-  const classicVersionCount = Math.max(
-    vers.length,
-    j && (j.status === "ready" || j.status === "attached") ? 1 : 0,
-  );
-  const classicHasData =
-    classicActive || classicRecoverable || classicVersionCount > 0 || Boolean(j && j.status === "failed");
-  const classicLatestAt = String(
-    j?.updated_at || j?.created_at || vers[vers.length - 1]?.updated_at || vers[vers.length - 1]?.created_at || "",
-  );
-  const treeNodeCount = Number(result.tree_summary?.node_count || 0);
-  const treeActiveCount = Number(result.tree_summary?.active_count || 0);
-  const treeLatestAt = String(result.tree_summary?.latest_at || "");
-
-  if (treeActiveCount > 0 && !classicActive) return "unified";
-  if (classicActive && treeActiveCount === 0) return "classic";
-  if (classicActive && treeActiveCount > 0) {
-    return classicLatestAt > treeLatestAt ? "classic" : "unified";
-  }
-  if (classicRecoverable && (treeNodeCount === 0 || classicLatestAt >= treeLatestAt)) {
-    return "classic";
-  }
-  if (treeNodeCount > 0 && !classicHasData) return "unified";
-  if (classicHasData && treeNodeCount === 0) return "classic";
-  if (classicHasData && treeNodeCount > 0) {
-    return classicLatestAt > treeLatestAt ? "classic" : "unified";
-  }
-  return "unified";
-}
 
 function formatEtaRange(minMinutes: number, maxMinutes: number): string {
   const fmt = (v: number) => (v % 1 === 0 ? String(v) : v.toFixed(1).replace(/\.0$/, ""));
@@ -559,6 +526,40 @@ function StyleDemo({ title, src, onClose }: { title: string; src: string; onClos
   </dialog>;
 }
 
+function mapSchemeVariantToStudioSkillId(schemeId: string, variantId: string): string {
+  if (schemeId === "flat") return "workshop-timeline-flat";
+  if (schemeId === "markmap") return "workshop-timeline-markmap";
+  if (schemeId === "lanshu") return `workshop-timeline-lanshu:${variantId || "editorial"}`;
+  if (schemeId === "pixel") return `copy-pixel-explainer:${variantId || "arcade"}`;
+  if (schemeId === "framevideo") return "copy-framevideo-compositor";
+  return "copy-pixel-explainer:arcade";
+}
+
+function mapStudioTemplateToSchemeVariant(item: Row): { scheme: string; variant: string } | null {
+  const rawId = String(item.id || "").trim();
+  const baseRaw = String(item.base_skill_id || rawId).trim();
+  const colonIdx = rawId.indexOf(":");
+  const idBase = colonIdx > 0 && !rawId.startsWith("cs-") ? rawId.slice(0, colonIdx) : baseRaw;
+  const idVar = colonIdx > 0 && !rawId.startsWith("cs-") ? rawId.slice(colonIdx + 1) : "";
+  const sid = idBase.toLowerCase();
+  if (sid === "workshop-timeline-flat" || sid === "copy-flat-vector-video") {
+    return { scheme: "flat", variant: "vector" };
+  }
+  if (sid === "workshop-timeline-markmap" || sid === "copy-markmap-mindmap-video") {
+    return { scheme: "markmap", variant: "mindmap" };
+  }
+  if (sid === "workshop-timeline-lanshu" || sid === "copy-lanshu-explainer") {
+    return { scheme: "lanshu", variant: idVar || String(item.overlay?.variant || "editorial") };
+  }
+  if (sid === "copy-pixel-explainer" || sid === "pixel-explainer-video") {
+    return { scheme: "pixel", variant: idVar || String(item.overlay?.variant || "arcade") };
+  }
+  if (sid === "copy-framevideo-compositor") {
+    return { scheme: "framevideo", variant: "presenter" };
+  }
+  return null;
+}
+
 export default function PixelMediaPanel({ draftId, version, run, onAttached, onOpenVoiceSettings, onOpenChanjingSettings }: {
   draftId: string;
   version: number;
@@ -570,10 +571,20 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
 }) {
   const [config, setConfig] = useState<PixelConfig>();
   const [job, setJob] = useState<PixelJob | null>();
-  const [videoStudioMode, setVideoStudioMode] = useState<"unified" | "classic">("unified");
-  const [initialModeResolved, setInitialModeResolved] = useState(false);
+  const [studioView, setStudioView] = useState<"form" | "tree" | "classic">("form");
+  const [initialViewResolved, setInitialViewResolved] = useState(false);
+  const userSwitchedViewRef = useRef(false);
   const [treeStats, setTreeStats] = useState<{ nodeCount: number; activeCount: number }>({ nodeCount: 0, activeCount: 0 });
-  const userToggledVideoModeRef = useRef(false);
+  const [studioTemplates, setStudioTemplates] = useState<Row[]>([]);
+  const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
+  const [selectedTemplateId, setSelectedTemplateId] = useState("");
+  const [lastCreatedNodeId, setLastCreatedNodeId] = useState("");
+  const [treeReloadNonce, setTreeReloadNonce] = useState(0);
+  const switchStudioView = useCallback((next: "form" | "tree" | "classic") => {
+    userSwitchedViewRef.current = true;
+    setInitialViewResolved(true);
+    setStudioView(next);
+  }, []);
   const handleTreeStatsChange = useCallback((stats: { nodeCount: number; activeCount: number }) => {
     setTreeStats((prev) =>
       prev.nodeCount === stats.nodeCount && prev.activeCount === stats.activeCount ? prev : stats,
@@ -604,6 +615,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [quality, setQuality] = useState<"ai" | "refined">("ai");
   const [cloudOnlyRender, setCloudOnlyRender] = useState(false);
   const [transition, setTransition] = useState(false);
+  const [transitionExecutionMode, setTransitionExecutionMode] = useState<"demo_first" | "direct_parallel_final">("demo_first");
   const [digitalPerson, setDigitalPerson] = useState<DigitalPerson>("public");
   const [demoOpen, setDemoOpen] = useState(false);
   const [audioProvider, setAudioProvider] = useState<AudioProvider>("");
@@ -760,9 +772,14 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     Promise.all([
       api<PixelConfig>("/assets/pixel/config", options),
       api<JobState>(query, options),
-    ]).then(([settings, result]) => {
+      api<Row>(`/media-studio/drafts/${encodeURIComponent(draftId)}/tree?modality=video&version=${version}`, options).catch(() => null),
+    ]).then(([settings, result, treeRes]) => {
       if (controller.signal.aborted) return;
       setConfig(settings);
+      if (Array.isArray(treeRes?.templates)) {
+        const videoTemplates = (treeRes.templates as Row[]).filter((t) => Boolean(mapStudioTemplateToSchemeVariant(t)));
+        setStudioTemplates(videoTemplates.length ? videoTemplates : (treeRes.templates as Row[]));
+      }
       if (settings.chanjing_audio_voice_preview_url) {
         void preloadChanjingPreview(settings.chanjing_audio_voice_preview_url, {
           voiceId: settings.chanjing_audio_voice_id,
@@ -776,16 +793,31 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       setPrevious(result.previous);
       const nextVersions = Array.isArray(result.versions) ? result.versions : [];
       setVersions(nextVersions);
-      if (result.tree_summary) {
-        setTreeStats({
-          nodeCount: Number(result.tree_summary.node_count || 0),
-          activeCount: Number(result.tree_summary.active_count || 0),
-        });
+      const loadedTreeNodes: Row[] = Array.isArray(treeRes?.nodes) ? treeRes.nodes : [];
+      const activeTreeCount = loadedTreeNodes.filter((n) =>
+        ["queued", "preparing", "running", "dispatched"].includes(String(n.demo_status || "").toLowerCase()),
+      ).length;
+      setTreeStats({
+        nodeCount: Math.max(loadedTreeNodes.length, Number(result.tree_summary?.node_count || 0)),
+        activeCount: Math.max(activeTreeCount, Number(result.tree_summary?.active_count || 0)),
+      });
+      if (!userSwitchedViewRef.current) {
+        const hasNativeTree = loadedTreeNodes.some((n) => n.source_origin !== "classic") || Number(result.tree_summary?.node_count || 0) > 0;
+        const hasClassic = Boolean(result.job || nextVersions.length > 0);
+        const isPureCloudClassic = Boolean(
+          hasClassic
+          && result.job
+          && (result.job.render_mode === "cloud_only" || (!result.job.render_mode && !result.job.render_node_name)),
+        );
+        if (hasNativeTree || (hasClassic && !isPureCloudClassic)) {
+          setStudioView("tree");
+        } else if (hasClassic && isPureCloudClassic) {
+          setStudioView("classic");
+        } else {
+          setStudioView("form");
+        }
       }
-      if (!userToggledVideoModeRef.current) {
-        setVideoStudioMode(decideInitialVideoStudioMode(result));
-      }
-      setInitialModeResolved(true);
+      setInitialViewResolved(true);
       setScriptChars(Number(result.script_chars || 0));
       setEstimatedAudioSec(Number(result.estimated_duration_sec || 0));
       if (result.job && (result.job.status === "ready" || result.job.status === "attached")) {
@@ -802,8 +834,10 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       const firstScheme = settings.schemes?.find(item => item.variants.some(style => style.available !== false));
       const firstVariant = firstScheme?.variants.find(item => item.available !== false);
       const nextSchemeId = result.job?.scheme ?? firstScheme?.id ?? "pixel";
+      const nextVariantId = result.job?.variant ?? firstVariant?.id ?? "arcade";
       setSchemeId(nextSchemeId);
-      setVariantId(result.job?.variant ?? firstVariant?.id ?? "arcade");
+      setVariantId(nextVariantId);
+      setSelectedTemplateId((prev) => prev || mapSchemeVariantToStudioSkillId(nextSchemeId, nextVariantId));
       setQuality(result.job?.quality === "refined" ? "refined" : "ai");
       setTransition(Boolean(result.job?.transition_person));
       setDigitalPerson(result.job?.framevideo_self ? "self" : result.job?.transition_person ?? "public");
@@ -846,7 +880,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     }).catch(failure => {
       if (!controller.signal.aborted) {
         setLoadError(getError(failure));
-        setInitialModeResolved(true);
+        setInitialViewResolved(true);
       }
     });
     return () => controller.abort();
@@ -1025,12 +1059,114 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   }, [active, query]);
 
   async function submitGenerate(forceCloudOnly = false) {
-    if (busy || needsDirector || !config?.enabled || active || !canGenerateWithVoice
+    if (busy || needsDirector || !config?.enabled || !canGenerateWithVoice
         || !canGenerateWithPerson || variant.available === false) return;
+    const useCloudOnly = forceCloudOnly || cloudOnlyRender;
+    if (useCloudOnly && active) return;
     setError("");
     setDismissedFailedJobId("");
     setBusy(true);
-    const useCloudOnly = forceCloudOnly || cloudOnlyRender;
+
+    // Non-cloud mode (default thick-client): submit to aligned Demo Tree endpoint & display Demo Tree
+    if (!useCloudOnly && !(usingUploadedClone && audio)) {
+      try {
+        const styleOverlay: Record<string, unknown> = {
+          variant: variant.id,
+          aspect_ratio: "16:9",
+        };
+        if (usingCustomAudio && customAudioFile) {
+          const fd = new FormData();
+          fd.append("audio", customAudioFile);
+          if (customSrtFile) fd.append("srt", customSrtFile);
+          const upRes = await api<Row>("/media-studio/custom-audio", { method: "POST", body: fd });
+          styleOverlay.voice = "custom_audio";
+          styleOverlay.audio_asset_id = upRes.audio_asset_id;
+          if (upRes.srt_asset_id) styleOverlay.custom_srt_asset_id = upRes.srt_asset_id;
+          styleOverlay.use_draft_script = useDraftScript;
+        } else if (usingChanjingAudio) {
+          styleOverlay.voice = selectedVoice;
+          if (selectedVoice === "chanjing" && config.chanjing_audio_voice_id) {
+            styleOverlay.chanjing_voice_id = config.chanjing_audio_voice_id;
+            styleOverlay.chanjing_voice_source = Number(config.chanjing_audio_voice_source || 0);
+          }
+        } else if (usingMinimax) {
+          styleOverlay.voice = "minimax";
+          if (activeSavedVoice?.voice_id) styleOverlay.minimax_voice_id = activeSavedVoice.voice_id;
+          if (activeSavedVoiceId) styleOverlay.minimax_voice_record_id = activeSavedVoiceId;
+        } else {
+          styleOverlay.voice = selectedVoice || "female";
+        }
+
+        if (scheme.id === "markmap") {
+          styleOverlay.markmap_style = markmapStyle;
+          styleOverlay.markmap_badge_enabled = markmapBadgeEnabled;
+          if (markmapBadgeOrg.trim()) styleOverlay.markmap_badge_org = markmapBadgeOrg.trim();
+          if (markmapBadgeLicense.trim()) styleOverlay.markmap_badge_license = markmapBadgeLicense.trim();
+        } else if (scheme.id === "flat" || scheme.id === "lanshu") {
+          styleOverlay.quality = quality;
+        } else if (isFramevideo) {
+          styleOverlay.digital_person = digitalPerson;
+          styleOverlay.packaging_mode = packagingMode;
+          styleOverlay.enable_keypoint_callouts = packagingMode === "enhanced" && enableKeypointCallouts;
+          styleOverlay.enable_loudnorm_lufs16 = packagingMode === "enhanced" && enableLoudnormLufs16;
+          styleOverlay.enable_contact_sheet_9 = packagingMode === "enhanced" && enableContactSheet9;
+          if (pickTransitionGender) styleOverlay.transition_gender = transitionGender;
+          if (showPublicAvatars && publicAvatar) styleOverlay.public_avatar_id = publicAvatar;
+          styleOverlay.cover_ratios = coverRatios;
+        }
+
+        if (supportsTransition && transition) {
+          styleOverlay.transition_person = digitalPerson;
+          styleOverlay.direct_transition_final = transitionExecutionMode === "direct_parallel_final";
+          if (pickTransitionGender) styleOverlay.transition_gender = transitionGender;
+          if (showPublicAvatars && publicAvatar) styleOverlay.public_avatar_id = publicAvatar;
+          styleOverlay.packaging_mode = packagingMode;
+          styleOverlay.enable_keypoint_callouts = packagingMode === "enhanced" && enableKeypointCallouts;
+          styleOverlay.enable_loudnorm_lufs16 = packagingMode === "enhanced" && enableLoudnormLufs16;
+          styleOverlay.enable_contact_sheet_9 = packagingMode === "enhanced" && enableContactSheet9;
+          styleOverlay.cover_ratios = coverRatios;
+        }
+
+        const effectiveSkillId = selectedTemplateId || mapSchemeVariantToStudioSkillId(scheme.id, variant.id);
+        const res = await post(`/media-studio/drafts/${encodeURIComponent(draftId)}/nodes`, {
+          modality: "video",
+          draft_version: version,
+          skill_id: effectiveSkillId,
+          style_overlay: styleOverlay,
+          custom_instructions: "",
+          force_server_fallback: false,
+        });
+        const createdNodeId = String(res?.node?.node_id || "");
+        if (createdNodeId) setLastCreatedNodeId(createdNodeId);
+        if (Array.isArray(res?.nodes)) {
+          setTreeStats({
+            nodeCount: res.nodes.length,
+            activeCount: res.nodes.filter((n: Row) =>
+              ["queued", "preparing", "running", "dispatched"].includes(String(n.demo_status || "").toLowerCase()),
+            ).length,
+          });
+        }
+        setTreeReloadNonce((n) => n + 1);
+        setEditing(false);
+        setCompareSplitMode(false);
+        setCustomAudioFile(undefined);
+        setCustomSrtFile(undefined);
+        switchStudioView("tree");
+        return;
+      } catch (failure) {
+        const msg = getError(failure);
+        if (msg.includes("尚未配对本机执行端") || msg.includes("未检测到在线本机执行端") || msg.includes("当前离线或未就绪")) {
+          setClientCheckHint(msg);
+          setClientPromptOpen(true);
+        } else {
+          setError(msg);
+        }
+        return;
+      } finally {
+        setBusy(false);
+      }
+    }
+
     const payload = new FormData();
     payload.append("draft_id", draftId);
     payload.append("version", String(version));
@@ -1090,6 +1226,13 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       setReference("");
       setAuthorized(false);
       setSelectedCovers(coverRatios);
+      if (useCloudOnly) {
+        switchStudioView("classic");
+      } else {
+        setLastCreatedNodeId(`classic:${next.id}`);
+        setTreeReloadNonce((n) => n + 1);
+        switchStudioView("tree");
+      }
     } catch (failure) {
       const msg = getError(failure);
       if (!useCloudOnly && (msg.includes("尚未配对本机执行端") || msg.includes("未检测到在线本机执行端") || msg.includes("当前离线或未就绪"))) {
@@ -1105,7 +1248,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
 
   async function generate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || needsDirector || !config?.enabled || active || !canGenerateWithVoice
+    if (busy || needsDirector || !config?.enabled || (cloudOnlyRender && active) || !canGenerateWithVoice
         || !canGenerateWithPerson || variant.available === false) return;
     const requiresLocalClient = ["flat", "markmap", "lanshu", "pixel"].includes(scheme.id) && !cloudOnlyRender;
     if (requiresLocalClient && !config?.client_timeline_node?.online) {
@@ -1386,14 +1529,20 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     return () => window.cancelAnimationFrame(raf);
   }, [active]);
 
-  const formVisible = Boolean(accessReady && config?.enabled && ((!previewReady && !job?.recoverable) || editing) && !active);
+  const formVisible = Boolean(
+    accessReady && config?.enabled && (
+      studioView === "form"
+      || (studioView === "classic" && ((!previewReady && !job?.recoverable) || editing) && !active)
+    )
+  );
   const failedJobMatchesSelection = Boolean(
     job?.status === "failed"
     && (!job.scheme || job.scheme === scheme.id)
     && (!job.variant || job.variant === variant.id)
   );
   const showFailedJobError = Boolean(
-    job?.status === "failed"
+    studioView === "classic"
+    && job?.status === "failed"
     && job.id !== dismissedFailedJobId
     && failedJobMatchesSelection
   );
@@ -1407,7 +1556,6 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     }
   };
 
-  const effectiveVideoMode = videoStudioMode;
   const classicVersionCount = Math.max(
     versions.length,
     job && (job.status === "ready" || job.status === "attached") ? 1 : 0,
@@ -1420,49 +1568,59 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   if (active) classicTabParts.push("生成中");
   else if (job?.recoverable) classicTabParts.push("可恢复");
   const classicTabSuffix = classicTabParts.length > 0 ? ` · ${classicTabParts.join(" · ")}` : "";
+  const activeStudioTemplate = studioTemplates.find((t) => String(t.id) === (selectedTemplateId || mapSchemeVariantToStudioSkillId(scheme.id, variant.id)));
+  const selectedTemplateDisplayName = activeStudioTemplate?.name
+    ? String(activeStudioTemplate.name).replace(/[（(]副本[^）)]*[）)]/g, "")
+    : `${scheme.name} · ${variant.name}`;
 
   return <section ref={sectionRef} className="pixel-media" aria-label="根据文案生成视频">
     <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 10 }}>
-      <strong style={{ fontSize: 13 }}>短视频制作模式</strong>
-      <div className="ums-seg-group" role="tablist" aria-label="视频制作模式切换">
+      <strong style={{ fontSize: 13 }}>短视频制作</strong>
+      <div className="ums-seg-group" role="tablist" aria-label="视频工作台视图切换">
         <button
           type="button"
           role="tab"
-          aria-selected={effectiveVideoMode === "unified"}
-          className={`ums-seg-btn${effectiveVideoMode === "unified" ? " is-active" : ""}`}
-          onClick={() => {
-            userToggledVideoModeRef.current = true;
-            setInitialModeResolved(true);
-            setVideoStudioMode("unified");
-          }}
+          aria-selected={studioView === "form"}
+          className={`ums-seg-btn${studioView === "form" ? " is-active" : ""}`}
+          onClick={() => switchStudioView("form")}
         >
-          ⚡ 统一工作台（版本树 · 0 AI 换肤 · 多端正片）{unifiedTabSuffix}
+          ✨ 配置并新建
         </button>
         <button
           type="button"
           role="tab"
-          aria-selected={effectiveVideoMode === "classic"}
-          className={`ums-seg-btn${effectiveVideoMode === "classic" ? " is-active" : ""}`}
-          onClick={() => {
-            userToggledVideoModeRef.current = true;
-            setInitialModeResolved(true);
-            setVideoStudioMode("classic");
-          }}
+          aria-selected={studioView === "tree"}
+          className={`ums-seg-btn${studioView === "tree" ? " is-active" : ""}`}
+          onClick={() => switchStudioView("tree")}
         >
-          经典配音 / 数字人视频{classicTabSuffix}
+          ⚡ Demo 版本树{unifiedTabSuffix}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={studioView === "classic"}
+          className={`ums-seg-btn${studioView === "classic" ? " is-active" : ""}`}
+          onClick={() => switchStudioView("classic")}
+        >
+          ☁️ 云端 / 经典详情{classicTabSuffix}
         </button>
       </div>
     </div>
-    {!initialModeResolved && !loadError ? (
+    {!initialViewResolved && !loadError ? (
       <CartoonLoading compact text="正在加载短视频工作台，请稍等…" />
-    ) : effectiveVideoMode === "unified" ? (
+    ) : studioView === "tree" ? (
       <UnifiedMediaStudioPanel
+        key={`${draftId}:${version}:${treeReloadNonce}`}
         draftId={draftId}
         version={version}
         modality="video"
         run={run}
         onAttached={onAttached}
         onTreeStatsChange={handleTreeStatsChange}
+        onSwitchClassic={() => switchStudioView("classic")}
+        hideTopCreator
+        initialSelectedNodeId={lastCreatedNodeId}
+        onRequestCreateForm={() => switchStudioView("form")}
       />
     ) : (<>
     {!accessReady && !loadError && <CartoonLoading compact text="正在读取生成配置，请稍等…" />}
@@ -1471,7 +1629,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       {!active && <button type="button" onClick={() => setReload(attempt => attempt + 1)}>重新读取</button>}
     </div>}
     {!formVisible && activeErrorText && <p role="alert" className="error-text">{activeErrorText}</p>}
-    {job?.recoverable && !editing && <div
+    {studioView === "classic" && job?.recoverable && !editing && <div
       style={{
         marginBottom: 10,
         padding: "10px 12px",
@@ -1493,6 +1651,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
               setError("");
               setCalibratingOpen(false);
               setEditing(true);
+              switchStudioView("form");
             }}
           >
             <Plus size={14} /> 重新生成 / 生成其他风格
@@ -1534,132 +1693,51 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       )}
     </div>}
     {formVisible && config && <form ref={formRef} className="pixel-media-form" onSubmit={generate}>
-      <div className="pixel-form-row">
-        <Field label="生成方案">
-          <AdaptiveSelect
-            ariaLabel="生成方案"
-            value={selectedPlanKey}
+      <div
+        className="pixel-form-row"
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 10,
+          padding: "10px 12px",
+          borderRadius: 10,
+          border: "1px solid #e2e8f0",
+          background: "#f8fafc",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="secondary"
             disabled={busy}
-            options={[
-              ...(animationSchemes.length > 0
-                ? [
-                    {
-                      value: "animation",
-                      label: "动画方案",
-                      disabled: animationSchemes.every((item) =>
-                        item.variants.every((style) => style.available === false),
-                      ),
-                    },
-                  ]
-                : []),
-              ...otherSchemes.map((item) => ({
-                value: item.id,
-                label: item.name,
-                disabled: item.variants.every((style) => style.available === false),
-              })),
-            ]}
-            onChange={(val) => {
-              setError("");
-              if (val === "animation") {
-                if (ANIMATION_SCHEME_IDS.has(scheme.id)) return;
-                const next =
-                  animationSchemes.find((item) =>
-                    item.variants.some((style) => style.available !== false),
-                  ) ?? animationSchemes[0];
-                if (next) {
-                  const nextVariant =
-                    next.variants.find((item) => item.available !== false) ?? next.variants[0];
-                  setSchemeId(next.id);
-                  setVariantId(nextVariant.id);
-                }
-                return;
-              }
-              const next = schemes.find((item) => item.id === val);
-              if (next) {
-                const nextVariant =
-                  next.variants.find((item) => item.available !== false) ?? next.variants[0];
-                setSchemeId(next.id);
-                setVariantId(nextVariant.id);
-                if (next.id === "framevideo") {
-                  if (nextVariant.id === "agent") setDigitalPerson("public");
-                  if (audioProvider === "custom_audio") {
-                    setAudioProvider("");
-                    setVoice("");
-                  }
-                }
-              }
-            }}
-          />
-        </Field>
-        {isAnimationGroup ? (
-          totalAnimationVariants > 1 ? (
-            <div className="pixel-style-options">
-              <Field label="生成风格">
-                <AdaptiveSelect
-                  ariaLabel="生成风格"
-                  value={`${scheme.id}:${variant.id}`}
-                  disabled={busy}
-                  options={animationSchemes.flatMap((group) =>
-                    group.variants.map((item) => ({
-                      value: `${group.id}:${item.id}`,
-                      label: `${item.name}${item.available === false ? "（暂不可用）" : estimateStyleOptionSuffix(group.id, estimatedAudioSec)}`,
-                      disabled: item.available === false,
-                    })),
-                  )}
-                  onChange={(raw) => {
-                    setError("");
-                    const sep = raw.indexOf(":");
-                    if (sep < 0) return;
-                    const nextSchemeId = raw.slice(0, sep);
-                    const nextVariantId = raw.slice(sep + 1);
-                    if (nextSchemeId !== scheme.id) {
-                      setSchemeId(nextSchemeId);
-                    }
-                    setVariantId(nextVariantId);
-                  }}
-                />
-              </Field>
-              {demoUrl && <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
-                查看 Demo
-              </button>}
-            </div>
-          ) : demoUrl ? (
-            <div className="pixel-style-options">
-              <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
-                查看 Demo
-              </button>
-            </div>
-          ) : null
-        ) : activeVariants.length > 1 ? (
-          <div className="pixel-style-options">
-            <Field label="生成风格">
-              <AdaptiveSelect
-                ariaLabel="生成风格"
-                value={variant.id}
-                disabled={busy}
-                options={activeVariants.map((item) => ({
-                  value: item.id,
-                  label: `${item.name}${item.available === false ? "（暂不可用）" : estimateStyleOptionSuffix(scheme.id, estimatedAudioSec)}`,
-                  disabled: item.available === false,
-                }))}
-                onChange={(nextVariant) => {
-                  setError("");
-                  setVariantId(nextVariant);
-                  if (scheme.id === "framevideo" && nextVariant === "agent") setDigitalPerson("public");
-                }}
-              />
-            </Field>
-            {demoUrl && <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
-              查看 Demo
-            </button>}
-          </div>
-        ) : demoUrl ? (
-          <div className="pixel-style-options">
+            onClick={() => setTemplatePickerOpen(true)}
+            style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600 }}
+          >
+            <LayoutGrid size={14} />
+            模板：{selectedTemplateDisplayName}
+            <span className="muted" style={{ fontSize: 11.5, fontWeight: 400 }}>
+              （共 {studioTemplates.length || totalAnimationVariants + otherSchemes.length} 款 · 点击切换）
+            </span>
+          </button>
+          {demoUrl && (
             <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setDemoOpen(true)}>
-              查看 Demo
+              查看样片
             </button>
-          </div>
-        ) : null}
+          )}
+        </div>
+        <span className="muted" style={{ fontSize: 12 }}>
+          {cloudOnlyRender
+            ? "☁️ 云端模式：直接生成成片并在云端详情页展示"
+            : isFramevideo
+              ? "🎬 直接生成正片：蝉镜原片持久留存 → 本机直出 1080p（不单独出低清小样 · 支持 0 蝉镜重包装）"
+              : (supportsTransition && transition)
+                ? (transitionExecutionMode === "direct_parallel_final"
+                  ? "🚀 直接并行出正片：跳过小样，配音后「云端蝉镜」与「本机 1080p 动画」并行生成并合片"
+                  : "⚡ 先出动画小样（不含数字人画面 · 0 蝉镜扣费）→ 满意后导正片再合成数字人转场")
+                : "⚡ 先出极轻小样（Demo，含配音）→ 满意后再导高清正片"}
+        </span>
       </div>
       <p className="muted pixel-scheme-note">
         <span className="badge" style={{ marginRight: 6 }}>画幅 16:9</span>
@@ -1793,7 +1871,60 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
               </label>
             )}
           </div>
-          {supportsTransition && transition && <p className="muted pixel-scheme-note">数字人开场出镜，随后缩入右上角圆框直到结尾。配音由统一音频服务生成，仅将生成的音频发送给数字人做口型同步，可能消耗数字人时长额度。</p>}
+          {supportsTransition && transition && (
+            <>
+              <p className="muted pixel-scheme-note">
+                数字人开场出镜，随后缩入右上角圆框直到结尾。配音由统一音频服务生成，仅将生成的音频发送给数字人做口型同步，可能消耗数字人时长额度。
+              </p>
+              {!cloudOnlyRender && (
+                <fieldset
+                  className="field"
+                  disabled={busy}
+                  style={{
+                    margin: "4px 0 8px",
+                    padding: "10px 12px",
+                    borderRadius: 10,
+                    border: "1px solid #dbeafe",
+                    background: "#f8fbff",
+                  }}
+                >
+                  <legend style={{ fontSize: 12.5, fontWeight: 700, color: "#1e3a8a", padding: "0 6px" }}>
+                    数字人转场执行方式（二选一）
+                  </legend>
+                  <div className="media-mode-options" style={{ gap: 8 }}>
+                    <label style={{ alignItems: "flex-start" }}>
+                      <input
+                        type="radio"
+                        name="transition-exec-mode"
+                        checked={transitionExecutionMode === "demo_first"}
+                        onChange={() => setTransitionExecutionMode("demo_first")}
+                      />
+                      <span>
+                        <strong>先出动画小样（推荐 · 0 蝉镜扣费）</strong>
+                        <span className="muted" style={{ display: "block", fontSize: 12, marginTop: 2 }}>
+                          先用本机快速渲染「含完整配音、暂不含数字人画面」的动画小样（不扣蝉镜时长）；确认文案、配音与分镜满意后，点「导出正片」再调用蝉镜合成数字人转场并留存原片。
+                        </span>
+                      </span>
+                    </label>
+                    <label style={{ alignItems: "flex-start" }}>
+                      <input
+                        type="radio"
+                        name="transition-exec-mode"
+                        checked={transitionExecutionMode === "direct_parallel_final"}
+                        onChange={() => setTransitionExecutionMode("direct_parallel_final")}
+                      />
+                      <span>
+                        <strong>直接生成转场正片（可选 · 蝉镜与动画并行，最快出片）</strong>
+                        <span className="muted" style={{ display: "block", fontSize: 12, marginTop: 2 }}>
+                          跳过小样，配音完成后立即「云端蝉镜生成数字人」与「本机渲染 1080p 动画底片」并行执行，完成后本机合片直出正片并留存数字人原片（后续改动画或导其他尺寸 0 蝉镜复用）。注意：提交即消耗蝉镜时长。
+                        </span>
+                      </span>
+                    </label>
+                  </div>
+                </fieldset>
+              )}
+            </>
+          )}
           {supportsTransition && !config.transition_available && <p className="muted pixel-scheme-note">请管理员启用数字人后使用转场。</p>}
           {runtimeSetup?.state === "installing" && (
             <div style={{ marginBottom: 8, padding: "8px 10px", borderRadius: 8, background: "rgba(37,99,235,0.06)", border: "1px solid rgba(37,99,235,0.18)" }}>
@@ -2275,6 +2406,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             这是本人音频或已获得声音权利人授权，同意上传用于音频合成配音。</label>
         </>}
       </>}
+      {(cloudOnlyRender || isFramevideo) && (
       <fieldset className="field" disabled={busy}>
         <legend>封面比例（可多选，不选则不生成封面）</legend>
         <div className="media-mode-options">
@@ -2292,8 +2424,11 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           </p>
         )}
       </fieldset>
+      )}
       {isFramevideo && <p id="pixel-framevideo-notice" className="muted">
-        提交后，当前稿件将由所选音频服务合成配音并驱动数字人生成视频，可能消耗数字人时长额度。
+        {cloudOnlyRender
+          ? "提交后，当前稿件将由所选音频服务合成配音并驱动数字人生成视频，可能消耗数字人时长额度。"
+          : "🎬 直接生成高清正片：蝉镜云端生成高清原片并持久留存 → 本机直出 1080p 包装成片（不单独压低清小样，可能消耗数字人时长额度）；出片后可在版本树随时 0 蝉镜费用重做本机包装。"}
       </p>}
       {isFramevideo && (
         <fieldset
@@ -2411,20 +2546,29 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         </div>
       )}
       <div className="pixel-media-actions">
-        {editing && <button type="button" disabled={busy} onClick={() => {
-          setEditing(false);
-        }}>取消</button>}
+        {(editing || (studioView === "form" && (treeStats.nodeCount > 0 || hasAnyCompletedVersion || active))) && (
+          <button type="button" disabled={busy} onClick={() => {
+            setEditing(false);
+            if (studioView === "form") {
+              switchStudioView(treeStats.nodeCount > 0 ? "tree" : "classic");
+            }
+          }}>取消</button>
+        )}
         <button className="primary" type="submit"
           disabled={busy || clientCheckBusy || needsDirector || !canGenerateWithVoice || !canGenerateWithPerson || variant.available === false}>
           {busy
             ? "正在提交…"
             : clientCheckBusy
               ? "检测客户端状态…"
-              : versions.length > 0
-                ? `生成第 ${versions.length + 1} 版用于对比`
-                : job
-                  ? "提交重新生成"
-                  : coverRatios.length ? "生成视频和封面" : "生成视频"}
+              : cloudOnlyRender
+                ? (coverRatios.length ? "☁️ 云端生成视频和封面" : "☁️ 云端生成视频")
+                : isFramevideo
+                  ? (coverRatios.length ? "🎬 直接生成数字人正片和封面（留存原片）" : "🎬 直接生成数字人高清正片（留存原片）")
+                  : (supportsTransition && transition)
+                    ? (transitionExecutionMode === "direct_parallel_final"
+                      ? "🚀 直接并行生成转场正片（蝉镜 + 动画并行）"
+                      : "⚡ 先出动画小样（不含数字人 · 0 蝉镜扣费）")
+                    : "⚡ 生成极轻动画小样（Demo）"}
         </button>
       </div>
     </form>}
@@ -2534,7 +2678,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       src={demoUrl}
       onClose={() => setDemoOpen(false)}
     />}
-    {job && progressStage && (() => {
+    {studioView === "classic" && job && progressStage && (() => {
       const percent = Math.max(0, Math.min(100, Math.round(job.progress ?? 0)));
       const blocker = job.status === "queued" ? job.queue_blocker : null;
       const laneHint = job.status === "queued" && typeof job.queue_position === "number"
@@ -2563,7 +2707,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
         </div>}
       </div>;
     })()}
-    {preview && <div className="pixel-media-result">
+    {studioView === "classic" && preview && <div className="pixel-media-result">
       {!canOperateOnActivePreview && <p className="muted">
         {job?.calibration_of ? `校准参考视频（上一版 · 第 ${Math.max(1, (job.calibration_round ?? 1))} 轮校准进行中）` : "上一版预览"}
       </p>}
@@ -2638,6 +2782,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                   setCalibratingOpen(false);
                   setCompareSplitMode(false);
                   setEditing(true);
+                  switchStudioView("form");
                 }}
               >
                 <Plus size={13} /> 再生成一版对比
@@ -3309,6 +3454,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
                 setCalibratingOpen(false);
                 setCompareSplitMode(false);
                 setEditing(true);
+                switchStudioView("form");
               }}>+ 生成新版本对比</button>}
             {config?.enabled && !editing && activePreview.can_calibrate !== false && !calibratingOpen && (
               <button
@@ -3338,5 +3484,31 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       </>)}
     </div>}
     </>)}
+    <WorkshopTemplatePickerModal
+      open={templatePickerOpen}
+      mode="creator"
+      items={studioTemplates}
+      selectedId={selectedTemplateId || mapSchemeVariantToStudioSkillId(scheme.id, variant.id)}
+      initialInputFilter="text"
+      customerCount={studioTemplates.filter((t) => Boolean(t.is_customer_skill)).length}
+      onClose={() => setTemplatePickerOpen(false)}
+      onConfirm={(item) => {
+        setError("");
+        const mapped = mapStudioTemplateToSchemeVariant(item);
+        setSelectedTemplateId(String(item.id || ""));
+        if (mapped) {
+          setSchemeId(mapped.scheme);
+          setVariantId(mapped.variant);
+          if (mapped.scheme === "framevideo") {
+            if (audioProvider === "custom_audio") {
+              setAudioProvider("");
+              setVoice("");
+            }
+            setTransition(false);
+          }
+        }
+        setTemplatePickerOpen(false);
+      }}
+    />
   </section>;
 }

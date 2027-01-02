@@ -226,6 +226,17 @@ function formatClockHms(ms: number): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
+function formatQueueTimestamp(ms: number, nowMs: number): string {
+  const d = new Date(ms);
+  const ref = new Date(nowMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const hms = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  const sameDay =
+    d.getFullYear() === ref.getFullYear() &&
+    d.getMonth() === ref.getMonth() &&
+    d.getDate() === ref.getDate();
+  return sameDay ? hms : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hms}`;
+}
 function formatElapsedZh(totalSec: number): string {
   const safe = Math.max(0, Math.floor(totalSec));
   if (safe < 60) return `${safe}秒`;
@@ -1801,12 +1812,12 @@ export default function App() {
                                             {typeof job.estimated_render_sec === "number" && job.estimated_render_sec > 0
                                               ? `预估${formatElapsedZh(job.estimated_render_sec)}`
                                               : Number.isFinite(startMs)
-                                                ? `提交 ${formatClockHms(startMs)}`
+                                                ? `提交 ${formatQueueTimestamp(startMs, queueNowMs)}`
                                                 : "排队中"}
                                           </span>
                                         ) : (
                                           <span>
-                                            {Number.isFinite(finishMs) ? formatClockHms(finishMs) : ""}
+                                            {Number.isFinite(finishMs) ? formatQueueTimestamp(finishMs, queueNowMs) : ""}
                                             {elapsedSec !== null ? ` · ${formatElapsedZh(elapsedSec)}` : ""}
                                           </span>
                                         )}

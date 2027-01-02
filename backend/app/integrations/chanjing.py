@@ -405,9 +405,9 @@ def configured_credentials(config, secrets, *, fallback=True):
 
 def error_message(error):
     diagnostic = '，'.join(f'{key}={error.details[key]}' for key in (
-        'path', 'method', 'host', 'reason', 'tool', 'http_status', 'code', 'trace_id', 'task_id', 'status', 'attempts',
-        'progress', 'errMsg', 'errReason',
-        'queue_status', 'msg', 'queue_desc', 'audio_duration',
+        'msg', 'errMsg', 'errReason', 'code', 'path', 'method', 'host', 'reason', 'tool', 'http_status',
+        'trace_id', 'task_id', 'status', 'attempts', 'progress',
+        'queue_status', 'queue_desc', 'audio_duration',
     ) if error.details.get(key) not in (None, ''))
     return str(error) + (f'（{diagnostic}）' if diagnostic else '')
 

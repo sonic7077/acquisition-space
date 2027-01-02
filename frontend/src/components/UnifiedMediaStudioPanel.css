@@ -230,6 +230,39 @@
   color: #475569;
 }
 
+.ums-channel-badge.is-classic {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.ums-tree-retry-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 700;
+  border-radius: 999px;
+  border: 1px solid #fca5a5;
+  background: #fff1f2;
+  color: #b91c1c;
+  cursor: pointer;
+  line-height: 1.3;
+  min-height: 0;
+  box-shadow: none;
+}
+
+.ums-tree-retry-btn:hover:not(:disabled) {
+  background: #fee2e2;
+  border-color: #f87171;
+  color: #991b1b;
+}
+
+.ums-tree-retry-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .ums-tree-thumb-row {
   display: flex;
   gap: 8px;

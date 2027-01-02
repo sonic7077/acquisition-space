@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Check, LayoutTemplate, Sparkles } from "lucide-react";
 import { api, post, type Row } from "../api";
 import { Field, getError } from "../components/ui";
@@ -54,9 +54,7 @@ export default function SocialCardPanel({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [studioMode, setStudioMode] = useState<"unified" | "classic">("unified");
-  const [initialModeResolved, setInitialModeResolved] = useState(false);
   const [treeStats, setTreeStats] = useState<{ nodeCount: number; activeCount: number }>({ nodeCount: 0, activeCount: 0 });
-  const userToggledModeRef = useRef(false);
   const handleTreeStatsChange = useCallback((stats: { nodeCount: number; activeCount: number }) => {
     setTreeStats((prev) =>
       prev.nodeCount === stats.nodeCount && prev.activeCount === stats.activeCount ? prev : stats,
@@ -84,34 +82,14 @@ export default function SocialCardPanel({
           setAutoSelectedJobId(loadedJob.id);
         }
         const ts = statusRes.tree_summary || {};
-        const treeNodeCount = Number(ts.node_count || 0);
-        const treeActiveCount = Number(ts.active_count || 0);
-        const treeLatestAt = String(ts.latest_at || "");
-        setTreeStats({ nodeCount: treeNodeCount, activeCount: treeActiveCount });
-        if (!userToggledModeRef.current) {
-          const classicActive = Boolean(loadedJob && ["queued", "running"].includes(String(loadedJob.status || "")));
-          const classicHasData = Boolean(
-            classicActive ||
-              (Array.isArray(loadedJob?.previews) && loadedJob.previews.length > 0) ||
-              loadedJob?.status === "failed",
-          );
-          const classicLatestAt = String(loadedJob?.updated_at || "");
-          let nextMode: "unified" | "classic" = "unified";
-          if (treeActiveCount > 0 && !classicActive) nextMode = "unified";
-          else if (classicActive && treeActiveCount === 0) nextMode = "classic";
-          else if (classicActive && treeActiveCount > 0) nextMode = classicLatestAt > treeLatestAt ? "classic" : "unified";
-          else if (treeNodeCount > 0 && !classicHasData) nextMode = "unified";
-          else if (classicHasData && treeNodeCount === 0) nextMode = "classic";
-          else if (classicHasData && treeNodeCount > 0) nextMode = classicLatestAt > treeLatestAt ? "classic" : "unified";
-          setStudioMode(nextMode);
-        }
-        setInitialModeResolved(true);
+        setTreeStats((prev) =>
+          prev.nodeCount > 0 || prev.activeCount > 0
+            ? prev
+            : { nodeCount: Number(ts.node_count || 0), activeCount: Number(ts.active_count || 0) },
+        );
       })
       .catch((err) => {
-        if (active) {
-          setError(getError(err));
-          setInitialModeResolved(true);
-        }
+        if (active) setError(getError(err));
       })
       .finally(() => {
         if (active) setLoadingInit(false);
@@ -251,11 +229,7 @@ export default function SocialCardPanel({
             role="tab"
             aria-selected={studioMode === "unified"}
             className={`ums-seg-btn${studioMode === "unified" ? " is-active" : ""}`}
-            onClick={() => {
-              userToggledModeRef.current = true;
-              setInitialModeResolved(true);
-              setStudioMode("unified");
-            }}
+            onClick={() => setStudioMode("unified")}
           >
             ⚡ 统一工作台（版本树 · 0 AI 换肤）{unifiedTabSuffix}
           </button>
@@ -264,20 +238,14 @@ export default function SocialCardPanel({
             role="tab"
             aria-selected={studioMode === "classic"}
             className={`ums-seg-btn${studioMode === "classic" ? " is-active" : ""}`}
-            onClick={() => {
-              userToggledModeRef.current = true;
-              setInitialModeResolved(true);
-              setStudioMode("classic");
-            }}
+            onClick={() => setStudioMode("classic")}
           >
             经典快捷排版{classicTabSuffix}
           </button>
         </div>
       </div>
 
-      {!initialModeResolved ? (
-        <CartoonLoading compact text="正在加载排版工作台，请稍等…" />
-      ) : studioMode === "unified" ? (
+      {studioMode === "unified" ? (
         <UnifiedMediaStudioPanel
           draftId={String(draft.id)}
           version={Number(draft.version || 1)}

@@ -183,16 +183,23 @@ def effective_chanjing_audio_settings(db, user, secrets):
 
 
 def resolve_chanjing_audio_credentials_for_job(db, user_id: str | None, scope: str | None, secrets):
-    """Resolve Chanjing Audio credentials inside the background worker matching the job's credential scope."""
+    """Resolve Chanjing Audio credentials inside the background worker matching the job's credential scope.
+
+    Supports explicit `'personal'`, explicit `'system'`/`'framevideo'`, and `'auto'` (prefer verified
+    personal credentials, then fall back to system `framevideo` credentials, matching
+    `effective_chanjing_audio_settings`).
+    """
     from .pixel_media import framevideo_credentials_for_config, framevideo_settings
 
-    if scope == 'personal' and user_id:
+    norm_scope = str(scope or 'auto').strip().lower()
+    if norm_scope in ('personal', 'auto') and user_id:
         personal = get_user_chanjing_config(db, user_id)
         if personal.get('enabled') and personal.get('app_id') and personal.get('secret_key_encrypted'):
             creds = _decrypt_creds(personal, secrets, fallback=False)
             if _is_audio_verified_for_creds(personal, creds):
                 return creds
-        return ()
+        if norm_scope == 'personal':
+            return ()
 
     direct_sys = framevideo_settings(db)
     agent_sys = framevideo_settings(db, agent=True)
