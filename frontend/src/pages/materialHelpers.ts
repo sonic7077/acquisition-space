@@ -419,7 +419,7 @@ export function materialJumpTarget(
     return { page: 'pending-materials', sectionLabel: '待处理素材' };
   }
   if (status === 'adopted' || (hasGeneratedDrafts && status !== 'excluded')) {
-    return { page: 'pending-materials', sectionLabel: '已生成文案素材' };
+    return { page: 'pending-materials', sectionLabel: '待处理素材' };
   }
   if (status === 'excluded') {
     return { page: 'materials', sectionLabel: '选题库 · 已标记不要的素材' };

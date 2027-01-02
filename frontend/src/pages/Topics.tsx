@@ -1442,12 +1442,12 @@ export default function Topics(
 
     <Card
       title="爆款素材"
-      subtitle={`当前池内 ${activeRows.length} 条待挑选题 · 筛选后 ${shown.length} 条${pendingCount > 0 ? ` · ${pendingCount} 条在「待处理素材」` : ''}${generatedCount > 0 ? ` · ${generatedCount} 条在「已生成文案素材」` : ''}${excludedRows.length > 0 ? ` · ${excludedRows.length} 条已移至底部不要池` : ''}`}
+      subtitle={`当前池内 ${activeRows.length} 条待挑选题 · 筛选后 ${shown.length} 条${pendingCount + generatedCount > 0 ? ` · ${pendingCount + generatedCount} 条在「待处理素材」` : ''}${excludedRows.length > 0 ? ` · ${excludedRows.length} 条已移至底部不要池` : ''}`}
       action={
         <div className="button-row">
           {(pendingCount > 0 || generatedCount > 0) && (
             <button type="button" onClick={() => c.go('pending-materials')}>
-              {pendingCount > 0 ? `前往待处理素材（${pendingCount}）` : `查看已生成文案素材（${generatedCount}）`}
+              {`前往待处理素材（${pendingCount + generatedCount}）`}
             </button>
           )}
           <button type="button" disabled={syncingFeishu || !feishuReady} title={feishuReady ? '将当前权限范围内的博主、作品、评论及已提取逐字稿同步到外部多维表' : '请管理员先在系统设置配置并启用同步服务'} onClick={async () => { setSyncingFeishu(true); try { const payload = c.me.role === 'admin' ? { all_scopes: true } : { writable_scopes: true }; await c.run(() => post('/integrations/feishu/sync', payload), isAdmin ? '已提交数据同步任务，可在下方采集与同步记录查看进度' : '已提交数据同步任务，完成后将在右上角消息通知展示结果'); setPulse((value) => value + 1); } finally { setSyncingFeishu(false); } }}>
@@ -1792,16 +1792,16 @@ export default function Topics(
                                     r.id,
                                     'restore',
                                     hasDrafts
-                                      ? '正在恢复素材到「已生成文案素材」，请稍等…'
+                                      ? '正在恢复素材到「待处理素材」，请稍等…'
                                       : '正在恢复素材到爆款素材列表，请稍等…',
                                     () => patch(`/records/materials/${r.id}`, { status: hasDrafts ? 'adopted' : 'new' }),
-                                    hasDrafts ? '已恢复到「待处理素材 → 已生成文案素材」' : '已恢复到爆款素材列表',
+                                    hasDrafts ? '已恢复到「待处理素材」' : '已恢复到爆款素材列表',
                                   );
                                 }}
                               >
                                 {rowActionBusy?.id === r.id && rowActionBusy?.action === 'restore'
                                   ? <><Loader2 size={12} className="inline-spin" /> 恢复中…</>
-                                  : <><RotateCcw size={12} /> {Number(r.draft_count || 0) > 0 ? '恢复到已生成文案' : '恢复到爆款素材'}</>}
+                                  : <><RotateCcw size={12} /> {Number(r.draft_count || 0) > 0 ? '恢复到待处理素材' : '恢复到爆款素材'}</>}
                               </button>
                               <button
                                 type="button"

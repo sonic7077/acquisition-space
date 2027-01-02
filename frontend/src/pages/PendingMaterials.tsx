@@ -107,12 +107,10 @@ export default function PendingMaterials(
   },
 ) {
   const [pulse, setPulse] = useState(0);
+  const [statusTab, setStatusTab] = useState<'all' | 'pending' | 'generated'>('all');
   const [q, setQ] = useState('');
   const [source, setSource] = useState('all');
-  const [sort, setSort] = useState('collected');
-  const [genQ, setGenQ] = useState('');
-  const [genSource, setGenSource] = useState('all');
-  const [genSort, setGenSort] = useState('latest_draft');
+  const [sort, setSort] = useState('default');
   const [expandedDraftMatIds, setExpandedDraftMatIds] = useState<Record<string, boolean>>({});
   const [zoomCover, setZoomCover] = useState<LightboxImage | null>(null);
   const [sourcePreviewMat, setSourcePreviewMat] = useState<Row | null>(null);
@@ -120,7 +118,7 @@ export default function PendingMaterials(
   const [leadsMaterial, setLeadsMaterial] = useState<Row | null>(null);
   const [rowActionBusy, setRowActionBusy] = useState<{ id: string; action: string; label: string } | null>(null);
   const [pendingJumpId, setPendingJumpId] = useState<string | null>(c.initialMaterialId || null);
-  const [highlightedRow, setHighlightedRow] = useState<{ id: string; section: 'pending' | 'generated' } | null>(null);
+  const [highlightedRowId, setHighlightedRowId] = useState<string | null>(null);
   const [inlineTasks, setInlineTasks] = useState<Record<string, InlineWriterTask>>({});
   const [manualModalMat, setManualModalMat] = useState<Row | null>(null);
   const [manualTab, setManualTab] = useState<'paste' | 'upload'>('paste');
@@ -157,10 +155,10 @@ export default function PendingMaterials(
   }, [c.initialMaterialId]);
 
   useEffect(() => {
-    if (!highlightedRow) return;
-    const timer = window.setTimeout(() => setHighlightedRow(null), 6500);
+    if (!highlightedRowId) return;
+    const timer = window.setTimeout(() => setHighlightedRowId(null), 6500);
     return () => window.clearTimeout(timer);
-  }, [highlightedRow]);
+  }, [highlightedRowId]);
 
   async function runRowAction(id: string, action: string, label: string, fn: () => Promise<any>, successMsg: string) {
     if (rowActionBusy) return;
@@ -226,7 +224,7 @@ export default function PendingMaterials(
             jobId,
             draftId: latest.draft_id ? String(latest.draft_id) : undefined,
           });
-          c.notify('写手已生成新文案，可前往「审稿」或下方「已生成文案素材」查看');
+          c.notify('写手已生成新文案，可前往「审稿」或当前列表查看');
           setPulse((v) => v + 1);
           c.refresh?.();
           return;
@@ -667,29 +665,26 @@ export default function PendingMaterials(
     return grouped;
   }, [drafts]);
 
-  const pendingRows = useMemo(
-    () =>
-      materials.filter(
-        (r) =>
-          r.status === 'pending_rewrite'
-          && (draftsByMaterial.get(r.id)?.length || 0) === 0
-          && !Number(r.draft_count || 0),
-      ),
+  const isGeneratedMaterial = (r: Row) =>
+    r.status !== 'excluded'
+    && (
+      r.status === 'adopted'
+      || (draftsByMaterial.get(r.id)?.length || 0) > 0
+      || Number(r.draft_count || 0) > 0
+    );
+
+  const isPendingOnlyMaterial = (r: Row) =>
+    r.status === 'pending_rewrite' && !isGeneratedMaterial(r);
+
+  const unifiedRows = useMemo(
+    () => materials.filter((r) => isPendingOnlyMaterial(r) || isGeneratedMaterial(r)),
     [materials, draftsByMaterial],
   );
-  const generatedRows = useMemo(
-    () =>
-      materials.filter(
-        (r) =>
-          r.status !== 'excluded'
-          && (
-            r.status === 'adopted'
-            || (draftsByMaterial.get(r.id)?.length || 0) > 0
-            || Number(r.draft_count || 0) > 0
-          ),
-      ),
-    [materials, draftsByMaterial],
+  const pendingOnlyCount = useMemo(
+    () => unifiedRows.filter((r) => isPendingOnlyMaterial(r)).length,
+    [unifiedRows, draftsByMaterial],
   );
+  const generatedCount = unifiedRows.length - pendingOnlyCount;
 
   // Hydrate active & recently failed writer jobs on mount/refresh so navigating away and back keeps progress bars live.
   useEffect(() => {
@@ -783,7 +778,7 @@ export default function PendingMaterials(
 
   const transcriptPending = (r: Row) =>
     ['queued', 'running'].includes(r.transcript_status) || r.transcript_feishu_status === 'pending';
-  const processingTranscripts = pendingRows.some(transcriptPending) || generatedRows.some(transcriptPending);
+  const processingTranscripts = unifiedRows.some(transcriptPending);
 
   useEffect(() => {
     if (!processingTranscripts) return;
@@ -799,74 +794,68 @@ export default function PendingMaterials(
       .toLowerCase()
       .includes(keyword.toLowerCase());
 
-  const shown = useMemo(
-    () =>
-      pendingRows
-        .filter((r) => (source === 'all' || sourcePlatform(r) === source) && matchText(r, q))
-        .sort((a, b) =>
-          sort === 'transcript_sync'
-            ? (Number(transcriptSynced(b)) - Number(transcriptSynced(a)))
-              || (transcriptSyncTime(b) - transcriptSyncTime(a))
-              || (collectedTime(b) - collectedTime(a))
-            : sort === 'multiplier'
-              ? compareViral(a, b)
-              : sort === 'reference'
-                ? (b.discovery?.reference_score ?? -1) - (a.discovery?.reference_score ?? -1)
-                : sort === 'date'
-                  ? (b.published_at || 0) - (a.published_at || 0)
-                  : sort === 'comments'
-                    ? (b.comments_count || 0) - (a.comments_count || 0)
-                    : sort === 'collected'
-                      ? collectedTime(b) - collectedTime(a)
-                      : (b.likes || 0) - (a.likes || 0),
-        ),
-    [pendingRows, source, q, sort, authors, isAdmin],
-  );
-  const pageState = usePagination(shown, JSON.stringify([q, source, sort]));
-
   const latestDraftTimeFor = (r: Row) => {
     const list = draftsByMaterial.get(r.id);
     if (list && list.length > 0) return draftTimestamp(list[0]);
     return Date.parse(r.updated_at || r.created_at || '') || collectedTime(r);
   };
 
-  const shownGenerated = useMemo(
+  const shown = useMemo(
     () =>
-      generatedRows
+      unifiedRows
         .filter((r) => {
-          if (genSource !== 'all' && sourcePlatform(r) !== genSource) return false;
-          if (!genQ.trim()) return true;
-          if (matchText(r, genQ)) return true;
+          if (statusTab === 'pending' && !isPendingOnlyMaterial(r)) return false;
+          if (statusTab === 'generated' && !isGeneratedMaterial(r)) return false;
+          if (source !== 'all' && sourcePlatform(r) !== source) return false;
+          if (!q.trim()) return true;
+          if (matchText(r, q)) return true;
           const ds = draftsByMaterial.get(r.id) || [];
-          return ds.some((d) => String(d.title || '').toLowerCase().includes(genQ.toLowerCase()));
+          return ds.some((d) => String(d.title || '').toLowerCase().includes(q.toLowerCase()));
         })
-        .sort((a, b) =>
-          genSort === 'latest_draft'
-            ? (latestDraftTimeFor(b) - latestDraftTimeFor(a)) || (collectedTime(b) - collectedTime(a))
-            : genSort === 'draft_count'
-              ? ((draftsByMaterial.get(b.id)?.length || 0) - (draftsByMaterial.get(a.id)?.length || 0))
-                || (latestDraftTimeFor(b) - latestDraftTimeFor(a))
-              : genSort === 'multiplier'
-                ? compareViral(a, b)
-                : genSort === 'collected'
-                  ? collectedTime(b) - collectedTime(a)
-                  : (b.likes || 0) - (a.likes || 0),
-        ),
-    [generatedRows, genSource, genQ, genSort, draftsByMaterial, authors, isAdmin],
+        .sort((a, b) => {
+          if (sort === 'default') {
+            const aGen = Number(isGeneratedMaterial(a));
+            const bGen = Number(isGeneratedMaterial(b));
+            if (aGen !== bGen) return aGen - bGen;
+            if (aGen === 1) {
+              return (latestDraftTimeFor(b) - latestDraftTimeFor(a)) || (collectedTime(b) - collectedTime(a));
+            }
+            return collectedTime(b) - collectedTime(a);
+          }
+          if (sort === 'latest_draft') {
+            return (latestDraftTimeFor(b) - latestDraftTimeFor(a)) || (collectedTime(b) - collectedTime(a));
+          }
+          if (sort === 'draft_count') {
+            return ((draftsByMaterial.get(b.id)?.length || 0) - (draftsByMaterial.get(a.id)?.length || 0))
+              || (latestDraftTimeFor(b) - latestDraftTimeFor(a));
+          }
+          if (sort === 'transcript_sync') {
+            return (Number(transcriptSynced(b)) - Number(transcriptSynced(a)))
+              || (transcriptSyncTime(b) - transcriptSyncTime(a))
+              || (collectedTime(b) - collectedTime(a));
+          }
+          if (sort === 'multiplier') return compareViral(a, b);
+          if (sort === 'reference') return (b.discovery?.reference_score ?? -1) - (a.discovery?.reference_score ?? -1);
+          if (sort === 'date') return (b.published_at || 0) - (a.published_at || 0);
+          if (sort === 'comments') return (b.comments_count || 0) - (a.comments_count || 0);
+          if (sort === 'collected') return collectedTime(b) - collectedTime(a);
+          return (b.likes || 0) - (a.likes || 0);
+        }),
+    [unifiedRows, statusTab, source, q, sort, draftsByMaterial, authors, isAdmin],
   );
-  const generatedPage = usePagination(shownGenerated, JSON.stringify([genQ, genSource, genSort]));
+  const pageState = usePagination(shown, JSON.stringify([statusTab, q, source, sort]));
 
   // Locate and highlight target material when jumped from Drafts
   useEffect(() => {
     if (!pendingJumpId) return;
     if (materialsLoading && !materials.length) return;
-    const inPending = pendingRows.some((r) => r.id === pendingJumpId);
-    const inGenerated = generatedRows.some((r) => r.id === pendingJumpId);
+    const inList = unifiedRows.some((r) => r.id === pendingJumpId);
 
-    if (inPending) {
+    if (inList) {
       const idx = shown.findIndex((r) => r.id === pendingJumpId);
       if (idx < 0) {
-        if (source !== 'all' || q !== '') {
+        if (statusTab !== 'all' || source !== 'all' || q !== '') {
+          setStatusTab('all');
           setSource('all');
           setQ('');
         } else {
@@ -883,33 +872,8 @@ export default function PendingMaterials(
       const targetId = pendingJumpId;
       setPendingJumpId(null);
       c.onConsumeInitialMaterial?.();
-      setHighlightedRow({ id: targetId, section: 'pending' });
+      setHighlightedRowId(targetId);
       scrollMaterialRowIntoView('pending', targetId);
-      return;
-    }
-
-    if (inGenerated) {
-      const idx = shownGenerated.findIndex((r) => r.id === pendingJumpId);
-      if (idx < 0) {
-        if (genSource !== 'all' || genQ !== '') {
-          setGenSource('all');
-          setGenQ('');
-        } else {
-          setPendingJumpId(null);
-          c.onConsumeInitialMaterial?.();
-        }
-        return;
-      }
-      const targetPage = Math.floor(idx / generatedPage.pageSize) + 1;
-      if (generatedPage.page !== targetPage) {
-        generatedPage.goTo(targetPage);
-        return;
-      }
-      const targetId = pendingJumpId;
-      setPendingJumpId(null);
-      c.onConsumeInitialMaterial?.();
-      setHighlightedRow({ id: targetId, section: 'generated' });
-      scrollMaterialRowIntoView('generated', targetId);
       return;
     }
 
@@ -919,21 +883,16 @@ export default function PendingMaterials(
     pendingJumpId,
     materialsLoading,
     materials.length,
-    pendingRows,
-    generatedRows,
+    unifiedRows,
     shown,
-    shownGenerated,
+    statusTab,
     source,
     q,
-    genSource,
-    genQ,
     pageState.page,
     pageState.pageSize,
-    generatedPage.page,
-    generatedPage.pageSize,
   ]);
 
-  function renderMaterialRow(r: Row, section: 'pending' | 'generated') {
+  function renderMaterialRow(r: Row) {
     const a = authors.find((item) => item.id === r.author_id);
     const d = r.discovery || {};
     const viral = describeViral(r, d);
@@ -942,7 +901,8 @@ export default function PendingMaterials(
     const transcript = transcriptLabel(r);
     const leadCount = Number(r.lead_count ?? r.collected_comments ?? 0);
     const isRowBusy = rowActionBusy?.id === r.id;
-    const isHighlighted = highlightedRow?.id === r.id && highlightedRow?.section === section;
+    const isHighlighted = highlightedRowId === r.id;
+    const hasGenerated = isGeneratedMaterial(r);
     const isManual = isManualMaterial(r);
     const platName = sourcePlatform(r);
     const missingFans = authorMissingFollowers(a, platName);
@@ -966,8 +926,8 @@ export default function PendingMaterials(
 
     return (
       <tr
-        key={`${section}-${r.id}`}
-        data-material-section={section}
+        key={r.id}
+        data-material-section="pending"
         data-material-id={r.id}
         className={rowClasses}
       >
@@ -1073,9 +1033,6 @@ export default function PendingMaterials(
                   )
                 )}
                 <Badge value={r.status} />
-                {section === 'pending' && matDrafts.length > 0 && (
-                  <span className="badge good">已生成 {matDrafts.length} 篇</span>
-                )}
               </div>
             </div>
           </div>
@@ -1085,7 +1042,7 @@ export default function PendingMaterials(
             <strong>{r.collector_name || '—'}</strong>
           </td>
         )}
-        {section === 'generated' ? (
+        {hasGenerated ? (
           <td className="generated-drafts-cell">
             <div className="generated-drafts-head">
               <strong>{matDrafts.length > 0 ? `已生成 ${matDrafts.length} 篇文案` : '已生成文案'}</strong>
@@ -1296,7 +1253,7 @@ export default function PendingMaterials(
                   </small>
                 )}
 
-                {section === 'generated' && matDrafts[0] && c.can('drafts') && !inlineTask?.draftId && (
+                {hasGenerated && matDrafts[0] && c.can('drafts') && !inlineTask?.draftId && (
                   <button
                     type="button"
                     className="text-button"
@@ -1305,7 +1262,7 @@ export default function PendingMaterials(
                     去审稿查看
                   </button>
                 )}
-                {section === 'pending' && !r.read_only && (
+                {!hasGenerated && !r.read_only && (
                   <button
                     type="button"
                     className="text-button"
@@ -1381,7 +1338,7 @@ export default function PendingMaterials(
     <>
       <Card
         title="待处理素材"
-        subtitle={`共 ${pendingRows.length} 条准备复写的素材 · 可直接调用写手改写、查看客户线索或移回选题库`}
+        subtitle={`共 ${unifiedRows.length} 条素材（待生成 ${pendingOnlyCount} 条 · 已生成文案 ${generatedCount} 条）· 可直接调用写手改写、查看已生成文案或查看客户线索`}
         action={
           <div className="button-row">
             <button type="button" onClick={() => c.go('materials')}>
@@ -1394,15 +1351,28 @@ export default function PendingMaterials(
         }
       >
         <div className="toolbar topic-toolbar">
-          <div className="muted">在「选题库」点击右侧「选为对标素材」即可将想要复写的素材集中收纳到这里处理。</div>
+          <div className="tabs">
+            <button type="button" className={statusTab === 'all' ? 'active' : ''} onClick={() => setStatusTab('all')}>
+              全部（{unifiedRows.length}）
+            </button>
+            <button type="button" className={statusTab === 'pending' ? 'active' : ''} onClick={() => setStatusTab('pending')}>
+              待生成（{pendingOnlyCount}）
+            </button>
+            <button type="button" className={statusTab === 'generated' ? 'active' : ''} onClick={() => setStatusTab('generated')}>
+              已生成文案（{generatedCount}）
+            </button>
+          </div>
           <div className="button-row">
             <select aria-label="素材来源" value={source} onChange={(e) => setSource(e.target.value)}>
               <option value="all">全部平台来源</option>
-              {['抖音', '小红书', '视频号', ...Array.from(new Set(pendingRows.map(sourcePlatform))).filter((p) => !['抖音', '小红书', '视频号'].includes(p))].map((p) => (
+              {['抖音', '小红书', '视频号', ...Array.from(new Set(unifiedRows.map(sourcePlatform))).filter((p) => !['抖音', '小红书', '视频号'].includes(p))].map((p) => (
                 <option key={p} value={p}>{p}</option>
               ))}
             </select>
             <select aria-label="列表排序" value={sort} onChange={(e) => setSort(e.target.value)}>
+              <option value="default">默认排序（待生成优先）</option>
+              <option value="latest_draft">按最新生成时间倒序</option>
+              <option value="draft_count">按生成篇数倒序</option>
               <option value="collected">按采集时间倒序</option>
               <option value="transcript_sync">是否同步逐字稿按时间倒序</option>
               <option value="likes">按点赞排序</option>
@@ -1415,7 +1385,7 @@ export default function PendingMaterials(
               <Search size={15} />
               <input
                 aria-label="搜索待处理素材"
-                placeholder={isAdmin ? '搜标题、文案、博主或获取人' : '搜标题、文案或博主'}
+                placeholder={isAdmin ? '搜素材、稿件、博主或获取人' : '搜素材、已生成稿件或博主'}
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
               />
@@ -1429,7 +1399,7 @@ export default function PendingMaterials(
         {processingTranscripts && (
           <CartoonLoading compact text="部分素材的逐字稿正在后台提取与同步，行内进度条实时更新状态，请稍等…" />
         )}
-        {materialsError && !pendingRows.length && (
+        {materialsError && !unifiedRows.length && (
           <div className="button-row">
             <p className="error-text" role="alert">待处理素材读取失败：{materialsError}</p>
             <button type="button" onClick={reloadMaterials}>重新加载</button>
@@ -1445,17 +1415,33 @@ export default function PendingMaterials(
                 <tr>
                   <th>素材 / 来源博主</th>
                   {isAdmin && <th>获取人</th>}
-                  <th>采集时间</th>
+                  <th>文案与采集时间</th>
                   <th>互动数据</th>
                   <th>爆款指标</th>
                   <th>操作</th>
                 </tr>
               </thead>
               <tbody>
-                {pageState.items.map((r) => renderMaterialRow(r, 'pending'))}
+                {pageState.items.map((r) => renderMaterialRow(r))}
               </tbody>
             </table>
           </div>
+        ) : unifiedRows.length > 0 ? (
+          <Empty
+            title="当前筛选条件下暂无素材"
+            body="可切换筛选标签或清空搜索词查看全部待处理素材。"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setStatusTab('all');
+                setSource('all');
+                setQ('');
+              }}
+            >
+              重置筛选
+            </button>
+          </Empty>
         ) : (
           <Empty
             title="暂无待处理素材"
@@ -1467,68 +1453,6 @@ export default function PendingMaterials(
           </Empty>
         )}
         <Pagination label="待处理素材" state={pageState} />
-      </Card>
-
-      <Card
-        className="generated-materials-card"
-        title="已生成文案素材"
-        subtitle={`共 ${generatedRows.length} 条已生成文案的素材 · 不影响继续调用写手再次生成新文案`}
-      >
-        <div className="toolbar topic-toolbar">
-          <div className="muted">调用写手并生成文案后的素材会自动汇总在此，点击已生成稿件可直达审稿页，也可继续点击「调用写手」多角度复写。</div>
-          <div className="button-row">
-            <select aria-label="已生成素材来源" value={genSource} onChange={(e) => setGenSource(e.target.value)}>
-              <option value="all">全部平台来源</option>
-              {['抖音', '小红书', '视频号', ...Array.from(new Set(generatedRows.map(sourcePlatform))).filter((p) => !['抖音', '小红书', '视频号'].includes(p))].map((p) => (
-                <option key={p} value={p}>{p}</option>
-              ))}
-            </select>
-            <select aria-label="已生成素材排序" value={genSort} onChange={(e) => setGenSort(e.target.value)}>
-              <option value="latest_draft">按最新生成时间倒序</option>
-              <option value="draft_count">按生成篇数倒序</option>
-              <option value="collected">按采集时间倒序</option>
-              <option value="likes">按点赞排序</option>
-              <option value="multiplier">按爆款指标</option>
-            </select>
-            <div className="search-box">
-              <Search size={15} />
-              <input
-                aria-label="搜索已生成文案素材"
-                placeholder="搜素材标题、已生成稿件或博主"
-                value={genQ}
-                onChange={(e) => setGenQ(e.target.value)}
-              />
-            </div>
-          </div>
-        </div>
-
-        {materialsLoading && !materials.length ? (
-          <p className="muted" style={{ padding: '16px 0' }}>正在同步已生成文案素材…</p>
-        ) : shownGenerated.length ? (
-          <div className="table-scroll">
-            <table className="topics-table">
-              <thead>
-                <tr>
-                  <th>素材 / 来源博主</th>
-                  {isAdmin && <th>获取人</th>}
-                  <th>已生成文案</th>
-                  <th>互动数据</th>
-                  <th>爆款指标</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {generatedPage.items.map((r) => renderMaterialRow(r, 'generated'))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <Empty
-            title="暂无已生成文案素材"
-            body="在上方「待处理素材」中点击「调用写手」并生成文案后，对应素材会自动展示在这里，并支持继续生成新文案。"
-          />
-        )}
-        <Pagination label="已生成文案素材" state={generatedPage} />
       </Card>
 
       {leadsMaterial && (
