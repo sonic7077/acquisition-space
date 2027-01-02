@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import ssl
 import stat
 from tempfile import TemporaryDirectory
@@ -204,8 +205,57 @@ class Poll:
 
 
 AUDIO_POLL = Poll('POST', '/audio_task_state', 3, 10, 300)
+AUDIO_CHUNK_POLL = Poll('POST', '/audio_task_state', 3, 10, 180)
+AUDIO_CHUNK_RETRY_POLL = Poll('POST', '/audio_task_state', 3, 10, 240)
+CHANJING_TTS_CHUNK_CHARS = 420
 VIDEO_POLL = Poll('GET', '/video', 5, 15, 1200)
 FILE_POLL = Poll('GET', '/common/file_detail', 3, 10, 90)
+
+
+def _split_chanjing_chunks(text: str, max_chars: int = CHANJING_TTS_CHUNK_CHARS) -> list[str]:
+    """Split long narration text into sentence-aligned chunks for Chanjing /create_audio_task.
+
+    Sending 800-3000+ char scripts in a single cloned-voice /create_audio_task call frequently
+    stalls in Chanjing's long-task queue (`status=1`) past the 300s poll deadline. Splitting at
+    sentence boundaries (~300-420 chars per chunk) keeps each synthesis fast (~10-30s) and
+    isolates retries to individual chunks.
+    """
+    cleaned = str(text or '').strip()
+    if not cleaned or len(cleaned) <= max_chars:
+        return [cleaned] if cleaned else []
+    raw_sentences = [s.strip() for s in re.split(r'(?<=[。！？!?；;\n])', cleaned) if s.strip()]
+    sentences: list[str] = []
+    for sent in raw_sentences:
+        if len(sent) <= max_chars:
+            sentences.append(sent)
+            continue
+        sub_parts = [p.strip() for p in re.split(r'(?<=[，,、：:])', sent) if p.strip()]
+        cur = ''
+        for part in sub_parts:
+            if len(part) > max_chars:
+                if cur:
+                    sentences.append(cur)
+                    cur = ''
+                for i in range(0, len(part), max_chars):
+                    sentences.append(part[i:i + max_chars])
+            elif cur and len(cur) + len(part) > max_chars:
+                sentences.append(cur)
+                cur = part
+            else:
+                cur += part
+        if cur:
+            sentences.append(cur)
+    chunks: list[str] = []
+    buf = ''
+    for sent in sentences:
+        if buf and len(buf) + len(sent) > max_chars:
+            chunks.append(buf)
+            buf = sent
+        else:
+            buf += sent
+    if buf:
+        chunks.append(buf)
+    return chunks or [cleaned]
 
 
 def transient_transport(error):
@@ -560,9 +610,125 @@ class ChanjingClient:
             raise ChanjingError('禅境未返回新建定制音色 ID', **cmeta)
         return str(voice_id).strip()
 
+    def _synthesize_single_audio_segment(
+        self,
+        work: Path,
+        segment_text: str,
+        voice_id: str,
+        *,
+        speed: float,
+        is_custom_openapi: bool,
+        ckpt_path: Path,
+        wav_target: Path,
+        on_stage=None,
+    ) -> tuple[dict, float]:
+        audio_payload = {
+            'audio_man': voice_id,
+            'speed': speed,
+            'pitch': 0 if is_custom_openapi else 1,
+            'text': {'text': segment_text, 'plain_text': segment_text},
+        }
+        req_sig = hashlib.sha256(f'{voice_id}|{speed}|{segment_text}'.encode('utf-8')).hexdigest()[:24]
+        resumed_task_id = ''
+        if ckpt_path.is_file():
+            try:
+                ckpt = json.loads(ckpt_path.read_text(encoding='utf-8'))
+                if isinstance(ckpt, dict) and ckpt.get('sig') == req_sig and nonempty_text(ckpt.get('task_id')):
+                    resumed_task_id = str(ckpt['task_id']).strip()
+            except (OSError, ValueError):
+                resumed_task_id = ''
+
+        audio = None
+        if resumed_task_id:
+            if on_stage:
+                on_stage('poll')
+            try:
+                audio, _ = self._poll(AUDIO_POLL, resumed_task_id, self._audio_ready, json={'task_id': resumed_task_id})
+            except ChanjingError:
+                try:
+                    ckpt_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                audio = None
+
+        if audio is None:
+            # Submit and poll; if Chanjing leaves a task stuck in `status=1` past the first poll window,
+            # resubmit once with a fresh task_id rather than failing the whole video immediately.
+            poll_specs = (AUDIO_CHUNK_POLL, AUDIO_CHUNK_RETRY_POLL)
+            last_exc: ChanjingError | None = None
+            for attempt_idx, poll_spec in enumerate(poll_specs):
+                data, meta = self._call('POST', '/create_audio_task', json=audio_payload)
+                audio_task_id = object_data(data, '/create_audio_task').get('task_id')
+                if not nonempty_text(audio_task_id):
+                    raise ChanjingError('禅境音频服务未返回语音任务 ID', **meta)
+                try:
+                    ckpt_path.write_text(
+                        json.dumps({'task_id': str(audio_task_id).strip(), 'sig': req_sig}, ensure_ascii=False),
+                        encoding='utf-8',
+                    )
+                except OSError:
+                    pass
+                if on_stage:
+                    on_stage('poll')
+                try:
+                    audio, _ = self._poll(poll_spec, audio_task_id, self._audio_ready, json={'task_id': audio_task_id})
+                    last_exc = None
+                    break
+                except ChanjingError as exc:
+                    last_exc = exc
+                    is_stuck_pending = (
+                        '轮询超时' in str(exc)
+                        and exc.details.get('status') in (None, 0, 1)
+                    )
+                    try:
+                        ckpt_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    if not is_stuck_pending or attempt_idx + 1 >= len(poll_specs):
+                        raise
+            if audio is None and last_exc is not None:
+                raise last_exc
+
+        audio_url = self._verify_url(audio['full']['url'])
+        audio_duration = duration(audio['full'].get('duration'), AUDIO_POLL.path)
+        if on_stage:
+            on_stage('download')
+        self._probe('audio', audio_url, wav_target)
+        actual_duration = self._ensure_pcm_wav_duration(wav_target, audio_duration)
+        try:
+            ckpt_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return audio, actual_duration
+
+    @staticmethod
+    def _captions_for_segment(audio: dict, seconds: float, *, fallback_text: str = '') -> list[tuple[float, float, str]]:
+        captions = caption_rows(audio.get('subtitles'), seconds)
+        if not captions and nonempty_text(fallback_text):
+            segments = [s.strip() for s in re.split(r'(?<=[。！？!?；;\n])', fallback_text.strip()) if s.strip()]
+            if not segments:
+                segments = [fallback_text.strip()]
+            weights = [max(1, len(s)) for s in segments]
+            total_w = sum(weights) or 1
+            cursor = 0.0
+            captions = []
+            for idx, (seg, w) in enumerate(zip(segments, weights)):
+                end = seconds if idx == len(segments) - 1 else round(cursor + seconds * w / total_w, 4)
+                if end <= cursor:
+                    end = min(seconds, round(cursor + 0.05, 4))
+                if end > cursor:
+                    captions.append((round(cursor, 4), end, seg))
+                    cursor = end
+        return captions
+
     def synthesize_narration(self, work, text, *, voice_id='', voice_source=0, gender=None,
                              speed=NARRATION_SPEED, on_progress=None):
-        """Synthesize standalone WAV narration + captions.json via Chanjing OpenAPI TTS."""
+        """Synthesize standalone WAV narration + captions.json via Chanjing OpenAPI TTS.
+
+        Long scripts (> 420 chars) are automatically split into sentence-aligned chunks,
+        synthesized independently with per-chunk resume & stuck-task recovery, and stitched
+        into a single gapless 24kHz mono PCM16 WAV with merged captions.
+        """
         cleaned = str(text or '').strip()
         if not nonempty_text(cleaned):
             raise ChanjingError('请输入语音合成文案')
@@ -586,66 +752,137 @@ class ChanjingClient:
         if on_progress:
             on_progress(20)
         is_custom_openapi = chosen_id.startswith('C-')
-        audio_payload = {
-            'audio_man': voice['id'],
-            'speed': speed,
-            'pitch': 0 if is_custom_openapi else 1,
-            'text': {'text': cleaned, 'plain_text': cleaned},
-        }
-        req_sig = hashlib.sha256(f"{voice['id']}|{speed}|{cleaned}".encode('utf-8')).hexdigest()[:24]
-        ckpt_path = work / 'chanjing_audio_task.json'
-        resumed_task_id = ''
-        if ckpt_path.is_file():
-            try:
-                ckpt = json.loads(ckpt_path.read_text(encoding='utf-8'))
-                if isinstance(ckpt, dict) and ckpt.get('sig') == req_sig and nonempty_text(ckpt.get('task_id')):
-                    resumed_task_id = str(ckpt['task_id']).strip()
-            except (OSError, ValueError):
-                resumed_task_id = ''
+        chunks = _split_chanjing_chunks(cleaned, max_chars=CHANJING_TTS_CHUNK_CHARS)
 
-        audio = None
-        if resumed_task_id:
+        # Short single-chunk path preserves the exact `chanjing_audio_task.json` checkpoint contract
+        if len(chunks) == 1:
+            wav_path = work / 'narration.wav'
+            ckpt_path = work / 'chanjing_audio_task.json'
+
+            def _single_stage(st: str):
+                if on_progress:
+                    on_progress(45 if st == 'poll' else 75)
+
+            audio, actual_duration = self._synthesize_single_audio_segment(
+                work,
+                cleaned,
+                voice['id'],
+                speed=speed,
+                is_custom_openapi=is_custom_openapi,
+                ckpt_path=ckpt_path,
+                wav_target=wav_path,
+                on_stage=_single_stage,
+            )
+            self._save_captions(work, audio, actual_duration, fallback_text=cleaned)
             if on_progress:
-                on_progress(45)
-            try:
-                audio, _ = self._poll(AUDIO_POLL, resumed_task_id, self._audio_ready, json={'task_id': resumed_task_id})
-            except ChanjingError:
+                on_progress(100)
+            return actual_duration
+
+        # Multi-chunk path for long scripts (> 420 chars): synthesize chunk-by-chunk & stitch PCM16 WAV
+        import wave
+        from scripts.pyav_media import convert_audio_to_wav
+
+        full_sig = hashlib.sha256(f"{voice['id']}|{speed}|{cleaned}".encode('utf-8')).hexdigest()[:16]
+        chunk_dir = work / '.chanjing-chunks'
+        chunk_dir.mkdir(parents=True, exist_ok=True)
+        target_rate = 24000
+        pause_sec = 0.18
+        pause_frames = b'\x00\x00' * int(round(target_rate * pause_sec))
+
+        merged_captions: list[list] = []
+        chunk_wav_paths: list[Path] = []
+        cursor_sec = 0.0
+        total_chunks = len(chunks)
+
+        for idx, seg_text in enumerate(chunks):
+            seg_wav = chunk_dir / f'{full_sig}-{idx:03d}.wav'
+            seg_norm = chunk_dir / f'{full_sig}-{idx:03d}.24k.wav'
+            seg_caps_file = chunk_dir / f'{full_sig}-{idx:03d}.caps.json'
+            seg_ckpt = chunk_dir / f'{full_sig}-{idx:03d}.task.json'
+
+            seg_caps: list[tuple[float, float, str]] = []
+            seg_dur = 0.0
+            if seg_norm.is_file() and seg_norm.stat().st_size > 44 and seg_caps_file.is_file():
                 try:
-                    ckpt_path.unlink(missing_ok=True)
+                    with wave.open(str(seg_norm), 'rb') as wf:
+                        if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == target_rate and wf.getnframes() > 0:
+                            seg_dur = wf.getnframes() / float(target_rate)
+                            raw_caps = json.loads(seg_caps_file.read_text(encoding='utf-8'))
+                            if isinstance(raw_caps, list):
+                                seg_caps = [(float(c[0]), float(c[1]), str(c[2])) for c in raw_caps if len(c) >= 3]
+                except Exception:
+                    seg_dur = 0.0
+
+            if seg_dur <= 0.0:
+                def _chunk_stage(st: str, ci: int = idx):
+                    if on_progress:
+                        base_p = 20 + int((ci / total_chunks) * 68)
+                        step_p = int((0.45 if st == 'poll' else 0.85) * (68 / total_chunks))
+                        on_progress(min(92, base_p + step_p))
+
+                audio, raw_dur = self._synthesize_single_audio_segment(
+                    work,
+                    seg_text,
+                    voice['id'],
+                    speed=speed,
+                    is_custom_openapi=is_custom_openapi,
+                    ckpt_path=seg_ckpt,
+                    wav_target=seg_wav,
+                    on_stage=_chunk_stage,
+                )
+                # Normalize every chunk to uniform 24kHz mono PCM16 so wave concat is seamless
+                need_convert = True
+                try:
+                    with wave.open(str(seg_wav), 'rb') as wf:
+                        if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == target_rate and wf.getnframes() > 0:
+                            need_convert = False
+                            seg_dur = wf.getnframes() / float(target_rate)
+                except Exception:
+                    need_convert = True
+                if need_convert:
+                    convert_audio_to_wav(seg_wav, seg_norm, sample_rate=target_rate, channels=1)
+                    with wave.open(str(seg_norm), 'rb') as wf:
+                        seg_dur = wf.getnframes() / float(target_rate)
+                else:
+                    shutil.copy2(seg_wav, seg_norm)
+                if seg_dur <= 0.0:
+                    seg_dur = float(raw_dur)
+                seg_caps = self._captions_for_segment(audio, seg_dur, fallback_text=seg_text)
+                try:
+                    seg_caps_file.write_text(json.dumps(seg_caps, ensure_ascii=False), encoding='utf-8')
                 except OSError:
                     pass
-                audio = None
 
-        if audio is None:
-            data, meta = self._call('POST', '/create_audio_task', json=audio_payload)
-            audio_task_id = object_data(data, '/create_audio_task').get('task_id')
-            if not nonempty_text(audio_task_id):
-                raise ChanjingError('禅境音频服务未返回语音任务 ID', **meta)
-            try:
-                ckpt_path.write_text(
-                    json.dumps({'task_id': str(audio_task_id).strip(), 'sig': req_sig}, ensure_ascii=False),
-                    encoding='utf-8',
-                )
-            except OSError:
-                pass
+            if idx > 0:
+                cursor_sec += pause_sec
+            for st_s, ed_s, txt_s in seg_caps:
+                merged_captions.append([round(cursor_sec + st_s, 4), round(cursor_sec + ed_s, 4), txt_s])
+            cursor_sec += seg_dur
+            chunk_wav_paths.append(seg_norm)
             if on_progress:
-                on_progress(45)
-            audio, _ = self._poll(AUDIO_POLL, audio_task_id, self._audio_ready, json={'task_id': audio_task_id})
-        audio_url = self._verify_url(audio['full']['url'])
-        audio_duration = duration(audio['full'].get('duration'), AUDIO_POLL.path)
-        if on_progress:
-            on_progress(75)
+                on_progress(min(94, 20 + int(((idx + 1) / total_chunks) * 72)))
+
         wav_path = work / 'narration.wav'
-        self._probe('audio', audio_url, wav_path)
-        actual_duration = self._ensure_pcm_wav_duration(wav_path, audio_duration)
-        self._save_captions(work, audio, actual_duration, fallback_text=cleaned)
-        try:
-            ckpt_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        with TemporaryDirectory(prefix='.chanjing-stitch-', dir=work) as scratch:
+            pending_wav = Path(scratch) / 'narration.wav'
+            with wave.open(str(pending_wav), 'wb') as out_wf:
+                out_wf.setparams((1, 2, target_rate, 0, 'NONE', 'not compressed'))
+                for idx, cpath in enumerate(chunk_wav_paths):
+                    if idx > 0:
+                        out_wf.writeframes(pause_frames)
+                    with wave.open(str(cpath), 'rb') as in_wf:
+                        out_wf.writeframes(in_wf.readframes(in_wf.getnframes()))
+            pending_wav.replace(wav_path)
+            pending_caps = Path(scratch) / 'captions.json'
+            pending_caps.write_text(json.dumps(merged_captions, ensure_ascii=False), encoding='utf-8')
+            pending_caps.replace(work / 'captions.json')
+
+        with wave.open(str(wav_path), 'rb') as final_wf:
+            actual_total = final_wf.getnframes() / float(final_wf.getframerate() or target_rate)
+        shutil.rmtree(chunk_dir, ignore_errors=True)
         if on_progress:
             on_progress(100)
-        return actual_duration
+        return actual_total
 
     def _safe(self, value):
         if not isinstance(value, str):
@@ -849,6 +1086,10 @@ class ChanjingClient:
             if ready:
                 return data, round(self._clock() - start, 3)
             delay = min(delay * 2, rule.max_delay)
+        if rule.path == '/audio_task_state':
+            raise ChanjingError('禅境语音合成轮询超时（上游长时间处于合成中），已停止；建议重试或改选 MiniMax 音频', **last)
+        if rule.path == '/common/file_detail':
+            raise ChanjingError('禅境素材上传校验轮询超时，已停止', **last)
         raise ChanjingError('数字人任务轮询超时，已停止', **last)
 
     @staticmethod

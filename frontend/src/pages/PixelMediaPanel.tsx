@@ -1041,7 +1041,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     if (supportsClientTimeline) {
       payload.append("render_mode", useCloudOnly ? "cloud_only" : "auto");
     }
-    if (isFramevideo || (supportsTransition && transition)) {
+    if (isFramevideo) {
       payload.append("packaging_mode", packagingMode);
       payload.append("enable_keypoint_callouts", packagingMode === "enhanced" && enableKeypointCallouts ? "true" : "false");
       payload.append("enable_loudnorm_lufs16", packagingMode === "enhanced" && enableLoudnormLufs16 ? "true" : "false");
@@ -2295,7 +2295,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       {isFramevideo && <p id="pixel-framevideo-notice" className="muted">
         提交后，当前稿件将由所选音频服务合成配音并驱动数字人生成视频，可能消耗数字人时长额度。
       </p>}
-      {(isFramevideo || (supportsTransition && transition)) && (
+      {isFramevideo && (
         <fieldset
           style={{
             margin: "8px 0",

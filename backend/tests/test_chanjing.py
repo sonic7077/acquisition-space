@@ -630,3 +630,72 @@ def test_probe_audio_accepts_all_valid_containers_and_rejects_html_or_json():
         with pytest.raises(ChanjingError, match='媒体格式') as caught:
             service._probe('audio', 'https://res.chanjing.cc/bad.mp3')
         assert caught.value.details.get('content_type') == 'text/html'
+
+
+def test_synthesize_narration_chunks_long_script_and_recovers_stuck_status1_chunk(tmp_path):
+    import io
+    import wave
+
+    # Build a valid 24kHz mono PCM16 WAV clip (1.0s)
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as wf:
+        wf.setparams((1, 2, 24000, 0, 'NONE', 'not compressed'))
+        wf.writeframes(b'\x10\x00' * 24000)
+    wav_bytes = buf.getvalue()
+
+    clock = Clock()
+    created_texts: list[str] = []
+    task_seq = 0
+    stuck_once_done = False
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal task_seq, stuck_once_done
+        if request.url.host == 'res.chanjing.cc':
+            return httpx.Response(
+                200,
+                stream=httpx.ByteStream(wav_bytes),
+                headers={'content-type': 'audio/wav', 'content-length': str(len(wav_bytes))},
+            )
+        path = request.url.path.removeprefix('/open/v1')
+        if path == '/access_token':
+            return httpx.Response(200, json={'code': 0, 'data': {'access_token': 'tok-chunk', 'expire_in': int(clock.now()) + 7200}})
+        if path == '/create_audio_task':
+            body = json.loads(request.content)
+            created_texts.append(body['text']['plain_text'])
+            task_seq += 1
+            return httpx.Response(200, json={'code': 0, 'data': {'task_id': f'chunk-task-{task_seq}'}})
+        if path == '/audio_task_state':
+            tid = json.loads(request.content)['task_id']
+            # Simulate chunk #2 stalling forever in status=1 on its 1st attempt -> must auto-resubmit once and succeed!
+            if tid == 'chunk-task-2' and not stuck_once_done:
+                return httpx.Response(200, json={'code': 0, 'data': {'id': tid, 'status': 1}})
+            if tid == 'chunk-task-3':
+                stuck_once_done = True
+            return httpx.Response(200, json={'code': 0, 'data': {
+                'id': tid,
+                'status': 9,
+                'full': {'url': f'https://res.chanjing.cc/{tid}.wav', 'duration': 1.0},
+            }})
+        raise AssertionError(path)
+
+    # ~1050 chars -> splits into 3 sentence-aligned chunks (<= 420 chars each)
+    long_script = '。'.join([f'第{i}步先核对新生儿少儿医保、百万医疗险、意外险和重疾险的投保顺序与等待期细节' for i in range(1, 28)]) + '。'
+    assert len(long_script) > 900
+
+    work = tmp_path / 'long_chanjing_work'
+    with ChanjingClient('test-id', 'test-secret', clock=clock.now, wall_clock=clock.now,
+                        sleep=clock.sleep, transport=httpx.MockTransport(handle)) as service:
+        dur = service.synthesize_narration(work, long_script, voice_id='C-Audio-zhw-test')
+
+    # 3 chunks + 1 automatic recovery resubmit of stuck chunk #2 = 4 create calls
+    assert len(created_texts) == 4
+    assert all(len(t) <= 420 for t in created_texts)
+    assert created_texts[1] == created_texts[2]  # chunk #2 retried identically
+    # 3 chunks * 1.0s + 2 * 0.18s pause = 3.36s
+    assert 3.2 <= dur <= 3.6
+    assert (work / 'narration.wav').is_file()
+    caps = json.loads((work / 'captions.json').read_text(encoding='utf-8'))
+    assert len(caps) >= 20
+    assert caps[0][0] == 0.0 and caps[-1][1] >= 3.2
+    assert not (work / '.chanjing-chunks').exists()
+
