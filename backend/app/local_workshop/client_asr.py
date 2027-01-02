@@ -80,11 +80,13 @@ def build_local_asr_transcribe_plan(
                 {
                     "pack_id": pid,
                     "version": str(art.get("version") or pinfo.get("latest_version") or "1.0.0"),
+                    "platform_key": str(art.get("platform") or platform_key or "noarch"),
+                    "sha256": str(art["sha256"]),
+                    "size_bytes": int(art.get("size_bytes") or 0),
                     "download_path": str(
                         art.get("download_path")
                         or f"/internal/agents/plugin-packs/{pid}/{pinfo.get('latest_version', '1.0.0')}/{art.get('platform', 'noarch')}"
                     ),
-                    "expected_sha256": str(art["sha256"]),
                     "required": req,
                 }
             )
@@ -105,6 +107,7 @@ def build_local_asr_transcribe_plan(
             "step_id": "whisper_asr",
             "op": "asr.transcribe",
             "params": {
+                "audio_file": asr_input,
                 "input_file": asr_input,
                 "language": str(language or "zh").strip() or "zh",
             },
@@ -150,24 +153,33 @@ def try_client_transcribe_media(
     staged_name = f"media{ext}"
     staged_path = staging_dir / staged_name
     try:
+        import hashlib
         import shutil
 
         shutil.copy2(media_path, staged_path)
+        sha256 = hashlib.sha256(staged_path.read_bytes()).hexdigest()
+        size_bytes = staged_path.stat().st_size
+        asset_id = f"asr_staging__{token}__{staged_name}"
+        asset_token = f"$ASSET:{asset_id}"
         job_id = f"asr-{token}"
         action_id = f"asr-{token}-{uid()[:6]}"
         plan = build_local_asr_transcribe_plan(
             data_dir=app.state.data_dir,
             job_id=job_id,
-            input_file_ref="@media:asr_input",
+            input_file_ref=asset_token,
             language=language,
             is_video=is_video,
             platform_key=client_info["platform_key"],
         )
         media_refs = [
             {
-                "asset_id": f"asr_staging__{token}__{staged_name}",
+                "token": asset_token,
+                "asset_id": asset_id,
                 "filename": staged_name,
-                "placeholder": "@media:asr_input",
+                "sha256": sha256,
+                "size_bytes": size_bytes,
+                "bytes": size_bytes,
+                "download_path": f"/internal/agents/assets/{asset_id}",
             }
         ]
         with app.state.Session() as db:
@@ -197,6 +209,13 @@ def try_client_transcribe_media(
             if st == "succeeded":
                 payload = res.get("payload") if isinstance(res.get("payload"), dict) else {}
                 text = str(payload.get("transcript_text") or payload.get("text") or "").strip()
+                if not text and isinstance(payload.get("outputs"), list):
+                    for out_item in payload["outputs"]:
+                        if isinstance(out_item, dict) and out_item.get("modality") == "text":
+                            cand = str(out_item.get("text") or "").strip()
+                            if cand and not cand.startswith("【本机音频抽取已完成】"):
+                                text = cand
+                                break
                 segments = payload.get("segments") if isinstance(payload.get("segments"), list) else []
                 words = payload.get("words") if isinstance(payload.get("words"), list) else []
                 if text or segments or words:

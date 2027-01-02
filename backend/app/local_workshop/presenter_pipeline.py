@@ -11,6 +11,7 @@ by reusing the already-generated raw footage (`presenter-source.mp4`).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -19,6 +20,37 @@ from typing import Any
 
 from .packs import load_pack_catalog
 from .signed_plugins.web_engine_rules import extract_keypoint_callouts
+
+
+def _sha256_file_if_exists(path: Path) -> tuple[str, int]:
+    if not path.is_file():
+        return "", 0
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
+def _build_timeline_media_ref(work_dir: Path, pm_id: str, filename: str) -> tuple[str, dict[str, Any]]:
+    asset_id = f"timeline_bundle__{pm_id}__{filename}"
+    token = f"$ASSET:{asset_id}"
+    sha256, size_bytes = _sha256_file_if_exists(work_dir / filename)
+    ref: dict[str, Any] = {
+        "token": token,
+        "asset_id": asset_id,
+        "filename": filename,
+        "sha256": sha256,
+        "size_bytes": size_bytes,
+        "bytes": size_bytes,
+        "download_path": f"/internal/agents/assets/{asset_id}",
+    }
+    return token, ref
 
 
 def normalize_packaging_mode(raw: str | None, *, default: str = "enhanced") -> str:
@@ -65,15 +97,10 @@ def build_presenter_dispatch_payload(
     dur_est = float(duration_sec or max(6.0, min(180.0, len(str(body or "")) / 4.2)))
     callouts = extract_keypoint_callouts(body, dur_est, explicit_callouts=explicit_callouts) if opts.get("keypoint_callouts") else []
 
-    media_refs: list[dict[str, Any]] = [
-        {
-            "asset_id": f"timeline_bundle__{pm_id}__presenter-source.mp4",
-            "filename": "presenter-source.mp4",
-            "placeholder": "@media:presenter_source",
-        }
-    ]
+    presenter_token, presenter_ref = _build_timeline_media_ref(work_dir, pm_id, "presenter-source.mp4")
+    media_refs: list[dict[str, Any]] = [presenter_ref]
     step_params: dict[str, Any] = {
-        "input_file": "@media:presenter_source",
+        "input_file": presenter_token,
         "packaging_mode": mode,
         "enhance_options": opts,
         "title": str(title or "").strip()[:42],
@@ -89,25 +116,15 @@ def build_presenter_dispatch_payload(
     # Attach separate narration audio if present
     for audio_name in ("narration.mp3", "narration.m4a", "narration.wav"):
         if (work_dir / audio_name).is_file():
-            media_refs.append(
-                {
-                    "asset_id": f"timeline_bundle__{pm_id}__{audio_name}",
-                    "filename": audio_name,
-                    "placeholder": "@media:narration_audio",
-                }
-            )
-            step_params["narration_file"] = "@media:narration_audio"
+            narr_token, narr_ref = _build_timeline_media_ref(work_dir, pm_id, audio_name)
+            media_refs.append(narr_ref)
+            step_params["narration_file"] = narr_token
             break
 
     if has_explainer_transition and (work_dir / "explainer-source.mp4").is_file():
-        media_refs.append(
-            {
-                "asset_id": f"timeline_bundle__{pm_id}__explainer-source.mp4",
-                "filename": "explainer-source.mp4",
-                "placeholder": "@media:explainer_source",
-            }
-        )
-        step_params["explainer_file"] = "@media:explainer_source"
+        expl_token, expl_ref = _build_timeline_media_ref(work_dir, pm_id, "explainer-source.mp4")
+        media_refs.append(expl_ref)
+        step_params["explainer_file"] = expl_token
 
     catalog = load_pack_catalog(data_dir)
     ensure_packs: list[dict[str, Any]] = []
@@ -120,8 +137,10 @@ def build_presenter_dispatch_payload(
                 {
                     "pack_id": pid,
                     "version": str(art.get("version") or pinfo.get("latest_version") or "1.0.0"),
+                    "platform_key": str(art.get("platform") or platform_key or "noarch"),
+                    "sha256": str(art["sha256"]),
+                    "size_bytes": int(art.get("size_bytes") or 0),
                     "download_path": str(art.get("download_path") or f"/internal/agents/plugin-packs/{pid}/{pinfo.get('latest_version', '1.0.0')}/{art.get('platform', 'noarch')}"),
-                    "expected_sha256": str(art["sha256"]),
                     "required": required,
                 }
             )

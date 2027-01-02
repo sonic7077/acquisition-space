@@ -482,3 +482,283 @@ def test_ai_refine_interpreter_and_flat_brand_palette_injection(tmp_path: Path):
         plan_data = json.loads(plan_member.read().decode("utf-8"))
         assert plan_data["brand_palette"]["primary"] == "#C8442C"
         assert plan_data["brand_palette"]["dark"] is False
+
+
+# ---------------------------------------------------------------------------
+# 6. Thick-client presenter / ASR / social-card protocol alignment regressions
+# ---------------------------------------------------------------------------
+
+def test_presenter_dispatch_uses_asset_tokens_sha256_and_resolves_on_agent(tmp_path: Path):
+    import hashlib
+    from backend.app.local_workshop.packs import packs_root, save_pack_catalog
+
+    work = tmp_path / "pm-proto-01"
+    work.mkdir()
+    src_bytes = b"fake-presenter-video-bytes"
+    narr_bytes = b"fake-narration-wav-bytes"
+    expl_bytes = b"fake-explainer-video-bytes"
+    (work / "presenter-source.mp4").write_bytes(src_bytes)
+    (work / "narration.wav").write_bytes(narr_bytes)
+    (work / "explainer-source.mp4").write_bytes(expl_bytes)
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    proot = packs_root(data_dir)
+    (proot / "pack-media-core-1.0.0-windows_x64.tar.gz").write_bytes(b"core-archive")
+    (proot / "pack-fonts-cjk-1.0.0-noarch.tar.gz").write_bytes(b"fonts-archive")
+    save_pack_catalog(
+        data_dir,
+        {
+            "packs": {
+                "pack-media-core": {
+                    "latest_version": "1.0.0",
+                    "artifacts": {
+                        "windows_x64": {
+                            "version": "1.0.0",
+                            "platform": "windows_x64",
+                            "relative_path": "pack-media-core-1.0.0-windows_x64.tar.gz",
+                            "sha256": "a" * 64,
+                            "size_bytes": 12345,
+                            "download_path": "/internal/agents/plugin-packs/pack-media-core/1.0.0/windows_x64",
+                        }
+                    },
+                },
+                "pack-fonts-cjk": {
+                    "latest_version": "1.0.0",
+                    "artifacts": {
+                        "noarch": {
+                            "version": "1.0.0",
+                            "platform": "noarch",
+                            "relative_path": "pack-fonts-cjk-1.0.0-noarch.tar.gz",
+                            "sha256": "b" * 64,
+                            "size_bytes": 54321,
+                            "download_path": "/internal/agents/plugin-packs/pack-fonts-cjk/1.0.0/noarch",
+                        }
+                    },
+                },
+            }
+        },
+    )
+
+    plan, refs = build_presenter_dispatch_payload(
+        data_dir=data_dir,
+        job_id="pm-proto-01",
+        pm_id="pm-proto-01",
+        work_dir=work,
+        title="个人养老金急用时能取吗",
+        body="家里急用钱，个人养老金账户里有余额，能马上取出来吗？",
+        aspect_ratio="16:9",
+        has_explainer_transition=True,
+        platform_key="windows_x64",
+    )
+
+    step_params = plan["steps"][0]["params"]
+    assert step_params["input_file"] == "$ASSET:timeline_bundle__pm-proto-01__presenter-source.mp4"
+    assert step_params["narration_file"] == "$ASSET:timeline_bundle__pm-proto-01__narration.wav"
+    assert step_params["explainer_file"] == "$ASSET:timeline_bundle__pm-proto-01__explainer-source.mp4"
+
+    ref_by_name = {r["filename"]: r for r in refs}
+    assert ref_by_name["presenter-source.mp4"]["token"] == step_params["input_file"]
+    assert ref_by_name["presenter-source.mp4"]["sha256"] == hashlib.sha256(src_bytes).hexdigest()
+    assert ref_by_name["presenter-source.mp4"]["size_bytes"] == len(src_bytes)
+    assert ref_by_name["presenter-source.mp4"]["download_path"] == "/internal/agents/assets/timeline_bundle__pm-proto-01__presenter-source.mp4"
+
+    # ensure_packs must use `sha256` (matching SkillRunner.run_plan)
+    assert len(plan["ensure_packs"]) == 2
+    assert {p["pack_id"]: p["sha256"] for p in plan["ensure_packs"]} == {
+        "pack-media-core": "a" * 64,
+        "pack-fonts-cjk": "b" * 64,
+    }
+
+    # Verify VcatAgentRunner._resolve_media_for_mcp resolves BOTH $ASSET tokens and legacy placeholder aliases
+    agent = VcatAgentRunner.__new__(VcatAgentRunner)
+    downloaded: list[str] = []
+
+    def _fake_download(action_id: str, ref: dict) -> str:
+        downloaded.append(str(ref["asset_id"]))
+        return str(work / str(ref["filename"]))
+
+    agent._stream_download_asset = _fake_download
+    resolved = agent._resolve_media_for_mcp("act-1", {"plan": plan}, refs)
+    r_params = resolved["plan"]["steps"][0]["params"]
+    assert r_params["input_file"] == str(work / "presenter-source.mp4")
+    assert r_params["narration_file"] == str(work / "narration.wav")
+    assert r_params["explainer_file"] == str(work / "explainer-source.mp4")
+    assert len(downloaded) == 3
+
+    # Legacy placeholder fallback
+    downloaded.clear()
+    legacy_resolved = agent._resolve_media_for_mcp(
+        "act-2",
+        {"plan": {"steps": [{"params": {"input_file": "@media:presenter_source"}}]}},
+        [{"asset_id": "timeline_bundle__pm-proto-01__presenter-source.mp4", "filename": "presenter-source.mp4", "placeholder": "@media:presenter_source"}],
+    )
+    assert legacy_resolved["plan"]["steps"][0]["params"]["input_file"] == str(work / "presenter-source.mp4")
+    assert downloaded == ["timeline_bundle__pm-proto-01__presenter-source.mp4"]
+
+
+def test_dispatch_presenter_surfaces_error_message_and_standard_cloud_upload(tmp_path: Path, monkeypatch):
+    import pytest
+    from backend.app.db import AgentCommand
+    from backend.app.pixel_media import RenderError, _dispatch_presenter_to_thick_client
+    from backend.app.local_workshop import service as ws_service
+
+    work = tmp_path / "pixel-media" / "pm-err-01"
+    work.mkdir(parents=True)
+    (work / "presenter-source.mp4").write_bytes(b"raw-video")
+
+    captured: dict = {}
+
+    class _FakeDB:
+        def __init__(self, cmd_row):
+            self._cmd = cmd_row
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def get(self, model, key):
+            if model is AgentCommand:
+                return self._cmd
+            return None
+
+        def commit(self):
+            pass
+
+    cmd_row = SimpleNamespace(
+        id="cmd-1",
+        status="failed",
+        progress_json={"detail": "本机执行步骤 (1/1): media.presenter_package"},
+        result_json={"ok": False, "status": "FAILED", "error_message": "数字人/口播底片文件不存在: @media:presenter_source"},
+    )
+
+    def _fake_enqueue(app, db, *, node_id, action_id, tool_name, arguments, media_refs=None):
+        captured["arguments"] = arguments
+        captured["media_refs"] = media_refs
+        return cmd_row
+
+    monkeypatch.setattr(ws_service, "enqueue_agent_workshop_command", _fake_enqueue)
+    fake_app = SimpleNamespace(state=SimpleNamespace(data_dir=tmp_path, Session=lambda: _FakeDB(cmd_row)))
+    client_info = {"node_id": "node-1", "node_name": "测试节点", "node_info": {"platform_key": "windows_x64"}}
+
+    with pytest.raises(RenderError) as exc_info:
+        _dispatch_presenter_to_thick_client(
+            fake_app,
+            work,
+            {"title": "测试", "body": "正文内容", "aspect_ratio": "16:9", "packaging_mode": "enhanced"},
+            lambda _s, _p: None,
+            client_info=client_info,
+        )
+    # Must surface actual error_message instead of generic fallback
+    assert "数字人/口播底片文件不存在: @media:presenter_source" in str(exc_info.value)
+
+    # Verify standard cloud_upload format expected by vcat_agent._upload_workshop_artifacts
+    cu = captured["arguments"]["cloud_upload"]
+    assert cu["enabled"] is True
+    assert set(cu["targets"].keys()) == {"video", "portrait", "landscape", "contact_sheet"}
+    assert cu["targets"]["video"]["server_path"] == "/internal/agents/pixel-media/pm-err-01/artifact/video"
+
+    # When status is succeeded but video.mp4 was never uploaded back, must fail explicitly instead of silently succeeding
+    cmd_row.status = "succeeded"
+    cmd_row.result_json = {"ok": True, "status": "SUCCEEDED", "payload": {"metrics": {}}}
+    with pytest.raises(RenderError) as missing_exc:
+        _dispatch_presenter_to_thick_client(
+            fake_app,
+            work,
+            {"title": "测试", "body": "正文内容", "aspect_ratio": "16:9", "packaging_mode": "enhanced"},
+            lambda _s, _p: None,
+            client_info=client_info,
+        )
+    assert "video.mp4" in str(missing_exc.value)
+
+
+def test_agent_upload_workshop_artifacts_supports_upload_by_filename_and_roles(tmp_path: Path):
+    card1 = tmp_path / "card-01.png"
+    card2 = tmp_path / "card-02.png"
+    card1.write_bytes(b"\x89PNG-card1")
+    card2.write_bytes(b"\x89PNG-card2")
+
+    put_calls: list[tuple[str, bytes]] = []
+
+    class _FakeResp:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"ok": True}
+
+    class _FakeClient:
+        def put(self, url, *, content, headers, timeout=None):
+            put_calls.append((url, content))
+            return _FakeResp()
+
+    agent = VcatAgentRunner.__new__(VcatAgentRunner)
+    agent._server_client = _FakeClient()
+    agent.server_url = "https://example.invalid"
+    agent._srv_headers = lambda: {}
+    agent._report_progress = lambda *a, **k: None
+
+    run_res = {
+        "outputs": [
+            {"filename": "card-01.png", "local_path": str(card1), "mime_type": "image/png"},
+            {"filename": "card-02.png", "local_path": str(card2), "mime_type": "image/png"},
+        ],
+        "metrics": {},
+    }
+    uploaded = agent._upload_workshop_artifacts(
+        "act-sc-1",
+        run_res,
+        {
+            "enabled": True,
+            "upload_base": "/internal/agents/social-cards/job-1/artifact",
+            "upload_by_filename": True,
+        },
+    )
+    assert set(uploaded.keys()) == {"card-01.png", "card-02.png"}
+    assert [u for u, _ in put_calls] == [
+        "/internal/agents/social-cards/job-1/artifact/card-01.png",
+        "/internal/agents/social-cards/job-1/artifact/card-02.png",
+    ]
+
+
+def test_client_asr_plan_emits_sha256_and_audio_file(tmp_path: Path):
+    from backend.app.local_workshop.client_asr import build_local_asr_transcribe_plan
+    from backend.app.local_workshop.packs import packs_root, save_pack_catalog
+
+    proot = packs_root(tmp_path)
+    (proot / "pack-media-core-1.0.0-macos_arm64.tar.gz").write_bytes(b"core-archive")
+    save_pack_catalog(
+        tmp_path,
+        {
+            "packs": {
+                "pack-media-core": {
+                    "latest_version": "1.0.0",
+                    "artifacts": {
+                        "macos_arm64": {
+                            "version": "1.0.0",
+                            "platform": "macos_arm64",
+                            "relative_path": "pack-media-core-1.0.0-macos_arm64.tar.gz",
+                            "sha256": "c" * 64,
+                            "size_bytes": 1000,
+                            "download_path": "/internal/agents/plugin-packs/pack-media-core/1.0.0/macos_arm64",
+                        }
+                    },
+                }
+            }
+        },
+    )
+    plan = build_local_asr_transcribe_plan(
+        data_dir=tmp_path,
+        job_id="asr-1",
+        input_file_ref="$ASSET:asr_staging__tok123__media.wav",
+        is_video=False,
+        platform_key="macos_arm64",
+    )
+    assert plan["ensure_packs"][0]["sha256"] == "c" * 64
+    assert plan["steps"][0]["params"]["audio_file"] == "$ASSET:asr_staging__tok123__media.wav"
+    assert plan["steps"][0]["params"]["input_file"] == "$ASSET:asr_staging__tok123__media.wav"

@@ -2862,7 +2862,7 @@ class SkillRunner:
                             pack_id=pid,
                             version=pver,
                             download_path=str(pspec["download_path"]),
-                            expected_sha256=str(pspec.get("sha256") or ""),
+                            expected_sha256=str(pspec.get("sha256") or pspec.get("expected_sha256") or ""),
                             download_fn=download_pack_fn,
                             progress_cb=lambda dl, tot, msg, bp=base_pct: progress_cb(
                                 "installing_packs",
@@ -3971,7 +3971,7 @@ class SkillRunner:
         output_dir: Path,
         cancel_ev: threading.Event,
     ) -> dict[str, Any]:
-        audio_path = Path(str(params.get("audio_file") or ""))
+        audio_path = Path(str(params.get("audio_file") or params.get("input_file") or ""))
         if not audio_path.is_file():
             raise RuntimeError(f"待转写音频文件不存在: {audio_path}")
         duration_sec = _read_wav_duration_sec(audio_path)
