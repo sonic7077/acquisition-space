@@ -114,3 +114,72 @@ def test_director_llm_does_not_disable_thinking_for_non_reasoning_gpt_models(env
     assert len(seen_payloads) == 1
     assert 'thinking' not in seen_payloads[0]
     assert seen_payloads[0].get('stream') is True
+
+
+def test_validate_custom_beats_js_allows_svg_ns_and_fs_var_but_blocks_real_hazards():
+    valid_js = (
+        "(function () {\n"
+        "  // process each beat and check required fields\n"
+        "  window.Beats = function (api) {\n"
+        "    const fs = 28;\n"
+        "    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');\n"
+        "    svg.setAttribute('data-size', String(fs));\n"
+        "    return { render(t) { svg.style.opacity = String(Math.min(1, t)); } };\n"
+        "  };\n"
+        "})();"
+    )
+    ok, reason = video_director.validate_custom_beats_js(valid_js)
+    assert ok, reason
+
+    for bad_snippet in (
+        "const x = fetch('/secret');",
+        "const env = process.env.SECRET;",
+        "const mod = require('fs');",
+        "const s = fs.readFileSync('/etc/passwd');",
+        "const u = 'https://evil.example/a.js';",
+    ):
+        bad_js = valid_js.replace("const fs = 28;", bad_snippet)
+        bad_ok, _ = video_director.validate_custom_beats_js(bad_js)
+        assert not bad_ok, f'Expected rejection for: {bad_snippet}'
+
+
+def test_author_lanshu_beats_js_retries_once_after_validation_failure(env):
+    app, client, _, _ = env
+    assert client.put('/api/settings', json={'model': {
+        'enabled': True,
+        'base_url': 'https://api.apikey.fan/v1',
+        'model': 'gpt-6.3-astra',
+        'api_key': 'sk-dir',
+    }}).is_success
+
+    good_js = (
+        "(function () {\n"
+        "  window.Beats = function (api) {\n"
+        "    const fs = 26;\n"
+        "    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');\n"
+        "    svg.setAttribute('data-fs', String(fs));\n"
+        "    return { render(t) { svg.style.opacity = String(Math.min(1, Math.max(0, t))); } };\n"
+        "  };\n"
+        "})();"
+    )
+    calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content.decode('utf-8')))
+        content = "window.Beats = function(){};" if len(calls) == 1 else good_js
+        return httpx.Response(200, json={
+            'choices': [{'finish_reason': 'stop', 'message': {'content': content}}],
+        }, request=request)
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    code = video_director.author_lanshu_beats_js(
+        app,
+        title='快60了养老险断缴',
+        variant='notebook',
+        storyboard={'beats': [{'start': 0.0, 'end': 5.0, 'layout': 'note', 'text': '先查年限'}]},
+        captions=[[0.0, 5.0, '先查年限']],
+    )
+    assert code is not None and 'window.Beats' in code
+    assert len(calls) == 2
+    assert '第 2 次纠偏重试' in calls[1]['messages'][0]['content']
+

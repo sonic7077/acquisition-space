@@ -2548,9 +2548,20 @@ class VcatAgentRunner:
                     if self._server_client is not None:
                         resp = self._server_client.put(url, content=fpath.read_bytes(), headers=headers, timeout=300.0)
                     else:
-                        with httpx.Client(timeout=httpx.Timeout(connect=15.0, read=300.0, write=300.0, pool=15.0)) as hc:
-                            with fpath.open("rb") as fh:
-                                resp = hc.put(url, content=fh, headers=headers)
+                        resp = None
+                        for up_attempt in range(3):
+                            try:
+                                with httpx.Client(
+                                    timeout=httpx.Timeout(connect=20.0, read=300.0, write=300.0, pool=20.0),
+                                    trust_env=False,
+                                ) as hc:
+                                    with fpath.open("rb") as fh:
+                                        resp = hc.put(url, content=fh, headers=headers)
+                                break
+                            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
+                                if up_attempt >= 2:
+                                    raise
+                                time.sleep(1.5 * (up_attempt + 1))
                     _raise_for_status(resp)
                     payload = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
                     uploaded[fname] = {
@@ -2615,9 +2626,20 @@ class VcatAgentRunner:
                 if self._server_client is not None:
                     resp = self._server_client.put(url, content=fpath.read_bytes(), headers=headers, timeout=300.0)
                 else:
-                    with httpx.Client(timeout=httpx.Timeout(connect=15.0, read=300.0, write=300.0, pool=15.0)) as hc:
-                        with fpath.open("rb") as fh:
-                            resp = hc.put(url, content=fh, headers=headers)
+                    resp = None
+                    for up_attempt in range(3):
+                        try:
+                            with httpx.Client(
+                                timeout=httpx.Timeout(connect=20.0, read=300.0, write=300.0, pool=20.0),
+                                trust_env=False,
+                            ) as hc:
+                                with fpath.open("rb") as fh:
+                                    resp = hc.put(url, content=fh, headers=headers)
+                            break
+                        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
+                            if up_attempt >= 2:
+                                raise
+                            time.sleep(1.5 * (up_attempt + 1))
                 _raise_for_status(resp)
                 payload = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
                 uploaded[role] = {
@@ -2629,9 +2651,20 @@ class VcatAgentRunner:
             elif put_url.startswith(("http://", "https://")):
                 extra_headers = dict(spec.get("headers") or {})
                 extra_headers.setdefault("Content-Type", ctype)
-                with httpx.Client(timeout=httpx.Timeout(connect=15.0, read=300.0, write=300.0, pool=15.0)) as hc:
-                    with fpath.open("rb") as fh:
-                        resp = hc.put(put_url, content=fh, headers=extra_headers)
+                resp = None
+                for up_attempt in range(3):
+                    try:
+                        with httpx.Client(
+                            timeout=httpx.Timeout(connect=20.0, read=300.0, write=300.0, pool=20.0),
+                            trust_env=False,
+                        ) as hc:
+                            with fpath.open("rb") as fh:
+                                resp = hc.put(put_url, content=fh, headers=extra_headers)
+                        break
+                    except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
+                        if up_attempt >= 2:
+                            raise
+                        time.sleep(1.5 * (up_attempt + 1))
                 _raise_for_status(resp)
                 uploaded[role] = {
                     "ok": True,
@@ -3856,39 +3889,52 @@ class VcatAgentRunner:
                         )
                         last_report = now_m
 
-        try:
-            req_headers = {**self._srv_headers(), "X-Supports-Oss-Redirect": "1"}
-            redirect_url: str | None = None
-            if self._server_client is not None:
-                with self._server_client.stream("GET", path, headers=req_headers, params=params) as resp:
-                    if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
-                        redirect_url = resp.headers["location"]
-                    else:
-                        _consume_stream(resp)
-            else:
-                with httpx.Client(base_url=self.server_url, timeout=httpx.Timeout(30.0, read=120.0), follow_redirects=False, trust_env=False) as c:
-                    with c.stream("GET", path, headers=req_headers, params=params) as resp:
+        for dl_attempt in range(3):
+            downloaded = 0
+            h = hashlib.sha256()
+            try:
+                req_headers = {**self._srv_headers(), "X-Supports-Oss-Redirect": "1"}
+                redirect_url: str | None = None
+                if self._server_client is not None:
+                    with self._server_client.stream("GET", path, headers=req_headers, params=params) as resp:
                         if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
                             redirect_url = resp.headers["location"]
                         else:
                             _consume_stream(resp)
-            if redirect_url:
-                self._validate_external_url(redirect_url)
-                with httpx.Client(timeout=httpx.Timeout(30.0, read=180.0), follow_redirects=True, trust_env=False) as oss_c:
-                    with oss_c.stream("GET", redirect_url) as oss_resp:
-                        _consume_stream(oss_resp)
-            digest = h.hexdigest()
-            if expected and digest != expected:
-                raise ValueError(f"媒体文件校验失败(SHA-256不匹配): {asset_id}")
-            part_path.replace(target)
-            return str(target)
-        except Exception:
-            try:
-                if part_path.exists():
-                    part_path.unlink()
-            except OSError:
-                pass
-            raise
+                else:
+                    with httpx.Client(base_url=self.server_url, timeout=httpx.Timeout(30.0, read=240.0), follow_redirects=False, trust_env=False) as c:
+                        with c.stream("GET", path, headers=req_headers, params=params) as resp:
+                            if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                                redirect_url = resp.headers["location"]
+                            else:
+                                _consume_stream(resp)
+                if redirect_url:
+                    self._validate_external_url(redirect_url)
+                    with httpx.Client(timeout=httpx.Timeout(30.0, read=240.0), follow_redirects=True, trust_env=False) as oss_c:
+                        with oss_c.stream("GET", redirect_url) as oss_resp:
+                            _consume_stream(oss_resp)
+                digest = h.hexdigest()
+                if expected and digest != expected:
+                    raise ValueError(f"媒体文件校验失败(SHA-256不匹配): {asset_id}")
+                part_path.replace(target)
+                return str(target)
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
+                try:
+                    if part_path.exists():
+                        part_path.unlink()
+                except OSError:
+                    pass
+                if dl_attempt >= 2:
+                    raise
+                time.sleep(1.5 * (dl_attempt + 1))
+            except Exception:
+                try:
+                    if part_path.exists():
+                        part_path.unlink()
+                except OSError:
+                    pass
+                raise
+        raise RuntimeError(f"下载服务端素材失败: {asset_id}")
 
     @staticmethod
     def _validate_external_url(url: str) -> None:

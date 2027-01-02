@@ -676,3 +676,59 @@ def test_disabled_author_is_skipped_during_search_and_resumes_when_restored(setu
 
     mats2 = client.get('/api/records/materials').json()
     assert {'aweme-active-1', 'aweme-blocked-1'}.issubset({m['platform_id'] for m in mats2})
+
+
+def test_repeat_keyword_search_respects_comment_limit_without_overflow_or_extra_calls(setup):
+    from backend.app.integrations.collection import run_collection_job
+
+    app, client, ip, _ = setup
+    assert client.put('/api/settings', json={'collection': {'enabled': True, 'api_key': 'tk-test', 'daily_budget': 100}}).is_success
+
+    comment_fetch_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal comment_fetch_count
+        if request.url.path.endswith('fetch_general_search_v1'):
+            v = video('aweme-tax-1', 800)
+            v['desc'] = '税优健康险避坑指南'
+            v['statistics']['comment_count'] = 120
+            v['author'] = {'uid': 'u-tax-1', 'sec_uid': 'sec-tax-1', 'nickname': '保险测试号', 'follower_count': 2000}
+            return httpx.Response(200, json={'code': 200, 'data': {'data': [{'aweme_info': v}], 'has_more': 0}})
+        if request.url.path.endswith('fetch_video_comments'):
+            comment_fetch_count += 1
+            # Simulate hot-sort shifting between runs so cid IDs differ on every call
+            base = (comment_fetch_count - 1) * 100
+            entries = [
+                {
+                    'cid': f'c-{base + i}',
+                    'text': f'税优健康险怎么买 第{base + i}条',
+                    'digg_count': 5,
+                    'create_time': 1760000000 + i,
+                    'user': {'uid': f'u-{base + i}', 'nickname': f'网友{base + i}'},
+                }
+                for i in range(20)
+            ]
+            return httpx.Response(200, json={'code': 200, 'data': {'comments': entries, 'has_more': 1, 'cursor': 20, 'total': 120}})
+        return httpx.Response(404)
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+
+    # First search: collects 20 comments (comment_limit=20)
+    j1 = client.post('/api/collection/search', json=options(
+        ip['id'], keywords='税优健康险', max_videos=5, per_word_limit=5, comment_limit=20, enrich_authors=False,
+    )).json()
+    run_collection_job(app, j1['id'])
+    assert comment_fetch_count == 1
+
+    # Second search hitting the same video with comment_limit=20 MUST NOT re-fetch comments or inflate leads > 20!
+    j2 = client.post('/api/collection/search', json=options(
+        ip['id'], keywords='税优健康险', max_videos=5, per_word_limit=5, comment_limit=20, enrich_authors=False,
+    )).json()
+    run_collection_job(app, j2['id'])
+    assert comment_fetch_count == 1
+
+    mats = client.get('/api/records/materials').json()
+    assert len(mats) == 1
+    assert mats[0]['lead_count'] == 20
+    assert mats[0]['collected_comments'] == 20
+

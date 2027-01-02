@@ -6181,6 +6181,8 @@ class SkillRunner:
 
         explainer_raw = str(params.get("explainer_file") or "").strip()
         explainer_file = Path(explainer_raw).expanduser() if explainer_raw else None
+        if explainer_raw and (explainer_file is None or not explainer_file.is_file()):
+            raise RuntimeError(f"未找到动画底片文件（{explainer_raw}），已中止合成以避免退化为纯数字人")
         if explainer_file is not None and not explainer_file.is_file():
             explainer_file = None
 
@@ -6215,42 +6217,51 @@ class SkillRunner:
         work_dir.mkdir(parents=True, exist_ok=True)
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        # Optional transition splice: opening presenter + explainer + closing presenter
+        # Optional transition composite: keep full explainer animation visible + overlay presenter PiP badge.
+        # Never silently fall back to digital-human-only if explainer_file was requested!
         base_video = in_file
-        if explainer_file is not None:
+        is_explainer_transition = explainer_file is not None
+        if is_explainer_transition and explainer_file is not None:
             if progress_cb:
-                progress_cb("rendering", 46, "本机正在拼接数字人转场镜头...")
-            intro_cut = min(2.5, max(0.8, duration_sec * 0.2))
+                progress_cb("rendering", 46, "本机正在合成动画主体与数字人画中画转场...")
             spliced_mp4 = work_dir / "spliced.mp4"
+            expl_probe = self._op_media_probe({"input_file": str(explainer_file)})
+            expl_dur = float(expl_probe.get("duration_sec") or duration_sec)
+            if expl_dur > 0.1:
+                duration_sec = expl_dur
+            badge_w = max(140, (int(round(w * 0.18)) // 2) * 2)
+            margin_px = max(16, int(round(min(w, h) * 0.03)))
+            story_w = max(320, ((w - badge_w - margin_px * 2) // 2) * 2)
             sp_res = self._run_ffmpeg(
                 [
                     "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
-                    "-i", str(in_file),
                     "-i", str(explainer_file),
+                    "-i", str(in_file),
                     "-filter_complex",
                     (
-                        f"[0:v]trim=0:{intro_cut:.2f},setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,"
-                        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#111827,fps={fps},format=yuv420p[v0];"
-                        f"[1:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
-                        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#111827,fps={fps},format=yuv420p[v1];"
-                        f"[v0][v1]concat=n=2:v=1:a=0[vout]"
+                        f"[0:v]scale={story_w}:{h}:force_original_aspect_ratio=decrease,setsar=1,"
+                        f"pad={w}:{h}:{margin_px}:(oh-ih)/2:color=#FFFFFF,fps={fps},format=yuv420p[story];"
+                        f"[1:v]crop='min(iw,ih)':'min(iw,ih)':(iw-ow)/2:(ih-oh)*0.22,"
+                        f"scale={badge_w}:{badge_w},setsar=1,fps={fps},format=yuv420p[pip];"
+                        f"[story][pip]overlay=W-w-{margin_px}:{margin_px}:shortest=1[vout]"
                     ),
                     "-map", "[vout]",
                     "-map", "0:a?",
-                    "-c:v", "libx264", "-preset", "ultrafast" if fast_ffmpeg else "veryfast", "-crf", "22",
+                    "-c:v", "libx264", "-preset", "ultrafast" if fast_ffmpeg else "veryfast", "-crf", "20",
                     "-c:a", "aac", "-b:a", "128k", "-shortest",
                     str(spliced_mp4),
                 ],
                 ffmpeg_bin=ffmpeg_bin,
                 pack_dir=pack_dir,
                 cancel_ev=cancel_ev,
-                timeout=300,
+                timeout=360,
             )
-            if sp_res.returncode == 0 and spliced_mp4.is_file() and spliced_mp4.stat().st_size > 0:
-                base_video = spliced_mp4
-                sp_probe = self._op_media_probe({"input_file": str(base_video)})
-                if sp_probe.get("duration_sec"):
-                    duration_sec = float(sp_probe["duration_sec"])
+            if sp_res.returncode != 0 or not spliced_mp4.is_file() or spliced_mp4.stat().st_size <= 0:
+                raise RuntimeError(f"本机动画与数字人转场合成失败: {(sp_res.stderr or '')[-360:]}")
+            base_video = spliced_mp4
+            sp_probe = self._op_media_probe({"input_file": str(base_video)})
+            if sp_probe.get("duration_sec"):
+                duration_sec = float(sp_probe["duration_sec"])
 
         # Measure input LUFS before normalization (enhanced mode)
         audio_source = narration_file or base_video
@@ -6267,11 +6278,12 @@ class SkillRunner:
                 f"本机正在绘制数字人后期图层（{'增强包装模式' if mode == 'enhanced' else '经典兼容模式'}）...",
             )
 
-        # 1. Static Header Overlay PNG (classic + enhanced)
+        # For explainer+presenter transitions, keep the explainer's own typography/subtitles unobstructed
+        # instead of stamping FrameVideo's white top header banner, callout boxes, and duplicate subtitles.
         header_png = work_dir / "header_overlay.png"
         ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(ov)
-        if title:
+        if title and not is_explainer_transition:
             pad_x = 32 if w <= 720 else 48
             top_y = 34 if w <= 720 else 28
             box_h = 84 if w <= 720 else 74
@@ -6291,34 +6303,35 @@ class SkillRunner:
         # Mode watermark subtle pill on classic vs enhanced (small non-intrusive badge if requested)
         ov.save(header_png, "PNG")
 
-        # 2. Timed Subtitle PNGs (auto-segmented from body or provided captions)
+        # 2. Timed Subtitle PNGs (auto-segmented from body or provided captions; skip for explainer transition)
         captions_in = params.get("captions") if isinstance(params.get("captions"), list) else []
         caption_cues: list[dict[str, Any]] = []
-        if captions_in:
-            for item in captions_in[:20]:
-                if isinstance(item, dict) and str(item.get("text") or "").strip():
-                    caption_cues.append({
-                        "text": str(item["text"]).strip()[:36],
-                        "start_sec": max(0.0, float(item.get("start_sec") or 0.0)),
-                        "end_sec": min(duration_sec, float(item.get("end_sec") or duration_sec)),
-                    })
-        elif body:
-            sents = [s.strip() for s in re.split(r"[。！？!?\n;；]+", body) if s.strip()][:12]
-            if sents:
-                total_len = sum(len(s) for s in sents) or 1
-                cur_t = 0.0
-                for s in sents:
-                    seg = duration_sec * (len(s) / total_len)
-                    caption_cues.append({
-                        "text": s[:24] + ("…" if len(s) > 24 else ""),
-                        "start_sec": round(cur_t, 2),
-                        "end_sec": round(min(duration_sec, cur_t + seg), 2),
-                    })
-                    cur_t += seg
+        if not is_explainer_transition:
+            if captions_in:
+                for item in captions_in[:20]:
+                    if isinstance(item, dict) and str(item.get("text") or "").strip():
+                        caption_cues.append({
+                            "text": str(item["text"]).strip()[:36],
+                            "start_sec": max(0.0, float(item.get("start_sec") or 0.0)),
+                            "end_sec": min(duration_sec, float(item.get("end_sec") or duration_sec)),
+                        })
+            elif body:
+                sents = [s.strip() for s in re.split(r"[。！？!?\n;；]+", body) if s.strip()][:12]
+                if sents:
+                    total_len = sum(len(s) for s in sents) or 1
+                    cur_t = 0.0
+                    for s in sents:
+                        seg = duration_sec * (len(s) / total_len)
+                        caption_cues.append({
+                            "text": s[:24] + ("…" if len(s) > 24 else ""),
+                            "start_sec": round(cur_t, 2),
+                            "end_sec": round(min(duration_sec, cur_t + seg), 2),
+                        })
+                        cur_t += seg
 
-        # 3. Enhanced Keypoint Callouts (lanshu-presenter Route 2)
+        # 3. Enhanced Keypoint Callouts (lanshu-presenter Route 2; skip for explainer transition)
         callouts_list: list[dict[str, Any]] = []
-        if use_callouts:
+        if use_callouts and not is_explainer_transition:
             raw_callouts = params.get("callouts")
             if isinstance(raw_callouts, list) and raw_callouts:
                 for idx, c in enumerate(raw_callouts[:5]):

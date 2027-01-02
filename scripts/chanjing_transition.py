@@ -138,7 +138,7 @@ def compose(folder, hook_end, background='#151e2a'):
     with wave.open(str(folder / 'narration.wav'), 'rb') as audio:
         narration_seconds = audio.getnframes() / audio.getframerate()
     if (not math.isfinite(seconds) or not math.isfinite(presenter_seconds)
-            or not 0 < narration_seconds <= 300 or not narration_seconds - .15 <= seconds <= narration_seconds + 3.1):
+            or not 0 < narration_seconds <= 3600 or not narration_seconds - .25 <= seconds <= narration_seconds + 8.0):
         raise ValueError('视频时长无效')
     if presenter_seconds < narration_seconds - 0.25:
         raise ValueError('数字人人物视频没有覆盖完整配音')

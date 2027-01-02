@@ -492,6 +492,37 @@ def _offline_whisper_words(
     return None
 
 
+# IMPORTANT: Never pass the opening sentences of the script as Whisper `initial_prompt`!
+# Whisper treats `initial_prompt` as preceding text already spoken before t=0 and suppresses
+# transcribing the opening 10–35 seconds of the audio (causing ~15% match rate on ~40s clips).
+_WHISPER_SIMPLIFIED_ZH_HINT = "以下是简体中文普通话知识讲解录音，请完整逐字转写。"
+
+_TRAD_TO_SIMP_TABLE = str.maketrans(
+    "醫療險條藥續買萬錢這為會學專規劃養老歲繳費賬戶給與對說點網個們時後無應進過還從讓開關區發實體檢門診報銷賠額單據護長間題標寫記畫圖線範圍產種價總計算經紀問答請關註體現際確證銀國機構業號項結節靶向惡性腫瘤術院復雜難題預留餘額",
+    "医疗险条药续买万钱这为会学专规划养老岁缴费账户给与对说点网个们时后无应进过还从让开关区发实体检门诊报销赔额单据护长间题标写记画图线范围产种价总计算经纪问答请关注体现际确证银国机构业号项结节靶向恶性肿瘤术院复杂难题预留余额",
+)
+_DIGIT_TO_ZH_TABLE = str.maketrans("0123456789", "零一二三四五六七八九")
+
+
+def _normalize_zh_align_chars(text: str) -> list[str]:
+    """Normalize Simplified/Traditional Chinese & Arabic/Chinese numerals for robust Whisper alignment."""
+    s = str(text or "").translate(_TRAD_TO_SIMP_TABLE)
+
+    def _num_to_zh(m: re.Match[str]) -> str:
+        raw = m.group(0)
+        if len(raw) == 2:
+            tens, ones = int(raw[0]), int(raw[1])
+            d = "零一二三四五六七八九"
+            if tens == 1:
+                return "十" if ones == 0 else f"十{d[ones]}"
+            return f"{d[tens]}十" if ones == 0 else f"{d[tens]}十{d[ones]}"
+        return raw.translate(_DIGIT_TO_ZH_TABLE)
+
+    s = re.sub(r"\d+", _num_to_zh, s)
+    s = s.replace("两", "二").replace("俩", "二")
+    return [ch.lower() for ch in s if ch.isalnum()]
+
+
 def align_cues_with_whisper_words_detailed(
     cues: list[dict],
     whisper_words: list[list],
@@ -505,7 +536,7 @@ def align_cues_with_whisper_words_detailed(
         return cues, False, 0.0
 
     def _norm_chars(text: str) -> list[str]:
-        return [ch.lower() for ch in str(text or "") if ch.isalnum()]
+        return _normalize_zh_align_chars(text)
 
     heard_chars: list[str] = []
     heard_starts: list[float] = []
@@ -911,7 +942,7 @@ def ingest_custom_audio_and_srt(
                 out_wav,
                 audio_dur,
                 work_dir=work_dir,
-                initial_prompt="".join(draft_clauses[:8])[:200],
+                initial_prompt=_WHISPER_SIMPLIFIED_ZH_HINT,
             )
             if should_align
             else None
@@ -1075,12 +1106,11 @@ def captions_to_timing(
     )
     alignment_warning: str = str(custom_meta.get("alignment_warning") or "")
     if should_align:
-        prompt_hint = "".join(c["text"] for c in refined_cues[:8])[:200]
         whisper_words = _offline_whisper_words(
             out_wav,
             audio_dur,
             work_dir=eff_work,
-            initial_prompt=prompt_hint,
+            initial_prompt=_WHISPER_SIMPLIFIED_ZH_HINT,
         )
         if whisper_words:
             aligned_cues, ok, ratio = align_cues_with_whisper_words_detailed(refined_cues, whisper_words, audio_dur)

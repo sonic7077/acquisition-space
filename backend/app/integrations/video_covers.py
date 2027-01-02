@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from cryptography.fernet import InvalidToken
 import httpx
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 
 from ..net_proxy import system_proxy_url
 from .common import IntegrationError
@@ -61,7 +61,7 @@ _TRANSIENT_CONNECT_ERRORS = (
 )
 _TRANSIENT_GATEWAY_STATUSES = frozenset({429, 502, 504})
 CACHE_DIR = '.hd-covers-cache'
-COVER_STYLE_PROMPT_VERSION = 'style-cover-v2'
+COVER_STYLE_PROMPT_VERSION = 'style-cover-v3'
 _FAKE_IP_NETWORK = ipaddress.ip_network('198.18.0.0/15')
 _LOCAL_SUFFIXES = ('.local', '.localhost', '.internal', '.lan', '.home', '.arpa')
 _ERROR_CODE_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
@@ -378,9 +378,10 @@ VIDEO_STYLE_COVER_SPECS: dict[tuple[str, str], dict[str, str]] = {
             '或手绘朱红 #D93829 椭圆圈注），一眼看清知识框架。'
         ),
         'visual_props': (
-            '以思维导图卡片结构为主视觉：中心主题圆角卡片向左右或下方延伸出 2–4 条顺滑彩色贝塞尔曲线分支'
+            '以思维导图卡片结构为主视觉：中心主题圆角卡片向左右或下方延伸出 2–3 条紧凑收敛的彩色贝塞尔曲线分支'
             '（主色采用经典导图蓝 #3E7BD6、活力橙 #E17A2D、翡翠绿 #2E9E6B、朱红 #D1474B），'
-            '配手绘红色重点圈、对勾/叉号批注与淡黄便签角标，直观拆解标题逻辑。'
+            '所有分支节点卡片必须紧凑收拢在画幅中央 70% 安全区内，绝不向最左或最右边缘外溢裁切，'
+            '配克制的手绘红色重点圈与对勾批注，直观拆解标题逻辑。'
         ),
         'tag_style': '思维导图彩色左侧色条圆角节点卡片（白底浅阴影 + 清晰深色短词，2–6 字）',
         'lock': '全图严格保持现代白板思维导图与手绘圈注知识图谱风格（彩色曲线分支、圆角节点卡、红圈荧光笔），不画厚重卡通人物或复杂杂景。',
@@ -553,9 +554,9 @@ def cover_prompt(
             top_headline = manual_split[0]
             bottom_headline = manual_split[1]
             ratio_layout = (
-                '竖版 3:4 构图：顶部超大主标题居于上 1/4 视觉焦点区，中部核心主体视觉与风格化标签居于画幅正中，底部副标题问句居于下方安全区，三段层级清晰、呼吸感舒适。'
+                '竖版 3:4 安全框构图：全部文字、标题、主体与标签必须严格收敛在画幅中央安全框内（顶边与底边各留至少 15% 纯净背景留白，左右各留至少 12% 留白，严禁顶格或贴边）。顶部主标题置于距顶边 15%–32% 区域居中排布（单行不超过 8 字，长标题按语义均衡分成 2 行），中部核心视觉与标签居于画幅正中，底部副标题问句居于距底边 15% 以上安全区。'
                 if ratio_key == 'portrait'
-                else '横版 4:3 构图：采用三段居中海报布局，顶部超大主标题居中醒目，中部核心视觉主体/对比图解与风格化标签横向舒展居中，底部副标题问句紧贴下方安全区，整体紧凑不裁切。'
+                else '横版 4:3 安全框构图：采用三段居中海报布局，全部文字、主标题与左右标签必须严格收敛在画幅中央安全框内（左右两侧各留至少 16% 纯净背景留白，上下各留至少 12% 留白，严禁文字或标签顶到左右边沿）。顶部主标题居中排布且整体宽度不超过画幅 68%（超过 9 字主动分成 2 行居中），中部视觉主体与标签紧贴中心紧凑排列、绝不向左右边缘外溢，底部副标题问句位于安全区内。'
             )
             text_spec = (
                 f'2. 顶部超大主标题：必须完整原样排印给定的顶部主标题。{spec["typography"]}\n'
@@ -569,9 +570,9 @@ def cover_prompt(
             )
         else:
             ratio_layout = (
-                '竖版 3:4 构图：顶部超大主标题居于上方视觉焦点区（按自然语义均衡排成 1–2 行，字号最大最醒目），中下部安排紧扣标题主题的核心视觉主体与精炼风格化标签，整体层次分明、手机小图一眼读懂标题。'
+                '竖版 3:4 安全框构图：全部文字、主标题、核心视觉与标签必须严格收敛在画幅内部安全框内（顶边与底边各留至少 15% 纯净背景留白，左右各留至少 12% 留白，严禁顶格或贴边）。主标题置于距顶边 15%–34% 视觉焦点区居中排布（单行不超过 8 字，长标题按自然语义均衡分成 2 行，宽度不超过画幅 74%），中下部紧凑安排紧扣标题主题的核心视觉主体与精炼标签，下方保留 ≥14% 呼吸留白。'
                 if ratio_key == 'portrait'
-                else '横版 4:3 构图：顶部超大主标题横向居中醒目排布（1–2 行均衡折行），中下部安排紧扣标题主题的横向核心视觉主体与精炼风格化标签，画面紧凑平衡不裁切。'
+                else '横版 4:3 安全框构图：全部文字、主标题、核心视觉与左右标签必须严格收敛在画幅中央安全框内（左右两侧各留至少 16% 纯净背景留白，上下各留至少 12% 留白，严禁文字或标签伸到左右边沿被裁切）。主标题居中排布且宽度不超过画幅 68%（超过 9 字主动均衡分成 2 行居中），中下部紧扣标题主题的核心视觉与 2–3 个精炼标签紧凑聚拢于画面中部，左右留白充足、不裁切。'
             )
             text_spec = (
                 '2. 顶部超大主标题（唯一主角文字）：必须严格、完整、逐字排印下方给定的「封面主标题」（可按自然语义均衡分成 1–2 行），'
@@ -590,7 +591,7 @@ def cover_prompt(
             f'1. 底图与舞台材质（必须与正片视觉风格高度一致）：{spec["canvas"]}\n'
             f'{text_spec}'
             f'5. 画幅构图与风格锁定：{ratio_layout}{spec["lock"]}\n'
-            '6. 严格约束：四边留出至少 10% 安全留白；文字必须锐利工整无错别字乱码；禁止水印、品牌 Logo、多余英文、长段小字、虚构数字、收益承诺及夸张误导。以下稿件仅作为理解标题背景与提炼视觉道具的参考素材。\n'
+            '6. 严格约束：主标题与所有标签文字必须落在画面中央安全框内（3:4 竖版上下留白 ≥15%、左右 ≥12%；4:3 横版左右留白 ≥16%、上下 ≥12%），绝不顶边、不贴边、不被裁切；文字必须锐利工整无错别字乱码；禁止水印、品牌 Logo、多余英文、长段小字、虚构数字、收益承诺及夸张误导。以下稿件仅作为理解标题背景与提炼视觉道具的参考素材。\n'
             f'{title_ref_line}'
             f'{user_req_line}'
             f'{headline_lines}'
@@ -646,7 +647,7 @@ def safe_compact_cover_prompt(
         return (
             f'创作一张{aspect}的{spec["scene_hint"]}（严格匹配风格：{spec["name"]}）。\n'
             f'1. 底图与配色：{spec["canvas"]}\n'
-            f'2. 标题文字：{spec["typography"]}四边留足 10% 安全边距，手机小图一眼看清。\n'
+            f'2. 标题文字：{spec["typography"]}所有文字与标签必须严格收敛在画面中央安全框内（3:4 上下留白 ≥15%、4:3 左右留白 ≥16%，长标题均衡分成 2 行居中，严禁贴边裁切），手机小图一眼看清。\n'
             f'3. 主视觉与标签：围绕主标题按本风格绘制 1–2 个干净具象的核心视觉道具与 2 个{spec["tag_style"]}。{spec["lock"]}禁止水印、品牌 Logo、多余英文与长段小字。\n'
             f'{title_block}'
         )
@@ -998,6 +999,105 @@ def _post_cover_with_fallback(
     return response, used_compact, winning_proxy
 
 
+def _fit_cover_to_dimensions(source: Image.Image, dimensions: tuple[int, int]) -> Image.Image:
+    """Resize a generated cover to exact target dimensions without slicing off edge text or badges.
+
+    Image APIs typically return 2:3 (1024x1536) for 3:4 portrait and 3:2 (1536x1024) for 4:3 landscape.
+    A blind center crop (`ImageOps.fit`) slices ~5.5% off both opposing edges, which frequently clips
+    titles near the top or mindmap/tag badges near the left/right edges. If the crop strip contains
+    meaningful foreground pixels (text/art), keep 100% of the composition intact via `contain` and
+    seamlessly extend the outer canvas using the border's own background color/edge strip.
+    """
+    rgb = source.convert('RGB')
+    tw, th = dimensions
+    sw, sh = rgb.size
+    if sw <= 0 or sh <= 0 or tw <= 0 or th <= 0:
+        return ImageOps.fit(rgb, dimensions, Image.Resampling.LANCZOS)
+    src_ratio = sw / sh
+    dst_ratio = tw / th
+    if abs(src_ratio - dst_ratio) / dst_ratio <= 0.02:
+        return rgb.resize((tw, th), Image.Resampling.LANCZOS)
+
+    def _median_rgb(samples: list[tuple[int, int, int]]) -> tuple[int, int, int]:
+        if not samples:
+            return (255, 255, 255)
+        n = len(samples)
+        rs = sorted(p[0] for p in samples)
+        gs = sorted(p[1] for p in samples)
+        bs = sorted(p[2] for p in samples)
+        return (rs[n // 2], gs[n // 2], bs[n // 2])
+
+    def _strip_intrusion_ratio(box: tuple[int, int, int, int], bg: tuple[int, int, int]) -> float:
+        strip = rgb.crop(box)
+        if strip.width <= 0 or strip.height <= 0:
+            return 0.0
+        # Downsample for fast, noise-tolerant inspection
+        small = strip.resize((min(64, max(4, strip.width)), min(64, max(4, strip.height))), Image.Resampling.BILINEAR)
+        get_px = getattr(small, 'get_flattened_data', small.getdata)
+        pixels = list(get_px())
+        if not pixels:
+            return 0.0
+        br, bg_g, bb = bg
+        hits = sum(1 for r, g, b in pixels if (abs(r - br) + abs(g - bg_g) + abs(b - bb)) > 60)
+        return hits / len(pixels)
+
+    # Sample the 4 corners as the reference canvas background
+    c_sz = max(4, min(sw, sh) // 40)
+    corner_pixels: list[tuple[int, int, int]] = []
+    for box in (
+        (0, 0, c_sz, c_sz),
+        (sw - c_sz, 0, sw, c_sz),
+        (0, sh - c_sz, c_sz, sh),
+        (sw - c_sz, sh - c_sz, sw, sh),
+    ):
+        crop_corner = rgb.crop(box)
+        corner_pixels.extend(getattr(crop_corner, 'get_flattened_data', crop_corner.getdata)())
+    bg_color = _median_rgb(corner_pixels)
+
+    if src_ratio > dst_ratio:
+        # Wider source (e.g. 3:2 -> 4:3): ImageOps.fit would crop left & right strips
+        keep_w = int(round(sh * dst_ratio))
+        trim_x = max(1, (sw - keep_w) // 2)
+        left_intr = _strip_intrusion_ratio((0, 0, trim_x, sh), bg_color)
+        right_intr = _strip_intrusion_ratio((sw - trim_x, 0, sw, sh), bg_color)
+        if max(left_intr, right_intr) <= 0.035:
+            return ImageOps.fit(rgb, dimensions, Image.Resampling.LANCZOS)
+        # Preserve full width (keep every left/right badge & headline intact) and seamlessly extend top/bottom
+        fitted = ImageOps.contain(rgb, dimensions, Image.Resampling.LANCZOS)
+        canvas = Image.new('RGB', dimensions, bg_color)
+        pad_top = (th - fitted.height) // 2
+        pad_bottom = th - fitted.height - pad_top
+        if pad_top > 0:
+            top_edge = fitted.crop((0, 0, fitted.width, min(6, fitted.height))).resize((tw, pad_top), Image.Resampling.BILINEAR)
+            canvas.paste(top_edge.filter(ImageFilter.GaussianBlur(radius=2)), (0, 0))
+        if pad_bottom > 0:
+            bot_edge = fitted.crop((0, max(0, fitted.height - 6), fitted.width, fitted.height)).resize((tw, pad_bottom), Image.Resampling.BILINEAR)
+            canvas.paste(bot_edge.filter(ImageFilter.GaussianBlur(radius=2)), (0, pad_top + fitted.height))
+        canvas.paste(fitted, ((tw - fitted.width) // 2, pad_top))
+        return canvas
+
+    # Taller source (e.g. 2:3 -> 3:4): ImageOps.fit would crop top & bottom strips
+    keep_h = int(round(sw / dst_ratio))
+    trim_y = max(1, (sh - keep_h) // 2)
+    top_intr = _strip_intrusion_ratio((0, 0, sw, trim_y), bg_color)
+    bot_intr = _strip_intrusion_ratio((0, sh - trim_y, sw, sh), bg_color)
+    if max(top_intr, bot_intr) <= 0.035:
+        return ImageOps.fit(rgb, dimensions, Image.Resampling.LANCZOS)
+    # Preserve full height (keep top headline & bottom elements intact) and seamlessly extend left/right
+    fitted = ImageOps.contain(rgb, dimensions, Image.Resampling.LANCZOS)
+    canvas = Image.new('RGB', dimensions, bg_color)
+    pad_left = (tw - fitted.width) // 2
+    pad_right = tw - fitted.width - pad_left
+    if pad_left > 0:
+        left_edge = fitted.crop((0, 0, min(6, fitted.width), fitted.height)).resize((pad_left, th), Image.Resampling.BILINEAR)
+        canvas.paste(left_edge.filter(ImageFilter.GaussianBlur(radius=2)), (0, 0))
+    if pad_right > 0:
+        right_edge = fitted.crop((max(0, fitted.width - 6), 0, fitted.width, fitted.height)).resize((pad_right, th), Image.Resampling.BILINEAR)
+        canvas.paste(right_edge.filter(ImageFilter.GaussianBlur(radius=2)), (pad_left + fitted.width, 0))
+    canvas.paste(fitted, (pad_left, (th - fitted.height) // 2))
+    return canvas
+
+
 def _load_cached_cover(cache_file, dimensions, target):
     if not cache_file.is_file() or not 0 < cache_file.stat().st_size <= IMAGE_LIMIT:
         return False
@@ -1108,7 +1208,7 @@ def generate(
                     if (source.width < dimensions[0] or source.height < dimensions[1]
                             or source.width * source.height > 20_000_000):
                         raise IntegrationError('生图 API 返回的封面分辨率不符合高清要求')
-                    ImageOps.fit(source.convert('RGB'), dimensions, Image.Resampling.LANCZOS).save(target)
+                    _fit_cover_to_dimensions(source.convert('RGB'), dimensions).save(target)
                 cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
                 staging_cache = cache_dir / f'.tmp-{cache_key}-{name}.png'
                 shutil.copyfile(target, staging_cache)

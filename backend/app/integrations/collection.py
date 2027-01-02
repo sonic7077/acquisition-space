@@ -418,23 +418,50 @@ class Collector:
             raise IntegrationError('素材权限已变更，停止补采评论')
         return row
 
-    def comments(self, material, pages, *, max_comments: int | None = None):
+    def comments(self, material, pages, *, max_comments: int | None = None, cap_total_leads: int | None = None):
         if pages <= 0 or (max_comments is not None and max_comments <= 0):
             return
         state, seen = {}, set()
         platform = next((k for k, v in platforms.PLATFORMS.items() if v == material.get('platform')), 'douyin')
         fetched_total = 0
         for page in range(pages):
+            existing_cids: set[str] = set()
+            existing_live_count = 0
             with self.app.state.Session() as db:
-                self.comment_material(db, material['id'])
+                row_check = self.comment_material(db, material['id'])
+                if cap_total_leads is not None:
+                    for lr in db.scalars(select(Record).where(
+                        Record.kind == 'leads',
+                        Record.ip_id == row_check.ip_id,
+                        Record.owner_id == row_check.owner_id,
+                    )):
+                        lp = lr.payload or {}
+                        if lp.get('deleted_at') or lp.get('material_id') != material['id']:
+                            continue
+                        existing_live_count += 1
+                        if lp.get('platform_comment_id'):
+                            existing_cids.add(str(lp['platform_comment_id']))
+            if cap_total_leads is not None and existing_live_count >= cap_total_leads:
+                break
             remaining_need = (max_comments - fetched_total) if max_comments is not None else 20
+            if cap_total_leads is not None:
+                remaining_need = min(remaining_need, max(0, cap_total_leads - existing_live_count))
             if remaining_need <= 0:
                 break
             entries, more, nxt = platforms.comments(
                 self.request, platform, material, state, count=min(20, max(1, remaining_need))
             )
             truncated = False
-            if max_comments is not None and len(entries) > remaining_need:
+            if cap_total_leads is not None:
+                # Preserve existing comments and only admit up to `remaining_need` new unique comments
+                new_entries = [c for c in entries if c.get('id') and str(c['id']) not in existing_cids]
+                dup_entries = [c for c in entries if c.get('id') and str(c['id']) in existing_cids]
+                if len(new_entries) > remaining_need:
+                    new_entries = new_entries[:remaining_need]
+                    truncated = True
+                    more = True
+                entries = dup_entries + new_entries
+            elif max_comments is not None and len(entries) > remaining_need:
                 entries = entries[:remaining_need]
                 truncated = True
                 more = True
@@ -456,15 +483,23 @@ class Collector:
                         'source_type': 'platform_comment', 'contactable': False, **analyze_comment(text), 'likes': c['likes'],
                         'published_at': c['time'], 'collected_at': now(), 'comment_scope': 'first_level',
                         **{k: c[k] for k in ('parent_comment_id', 'reply_count') if c.get(k) is not None}})
-                count = sum(r.payload.get('material_id') == material['id'] for r in db.scalars(select(Record).where(Record.kind == 'leads', Record.ip_id == row.ip_id, Record.owner_id == row.owner_id)))
+                count = sum(
+                    1
+                    for r in db.scalars(select(Record).where(Record.kind == 'leads', Record.ip_id == row.ip_id, Record.owner_id == row.owner_id))
+                    if not (r.payload or {}).get('deleted_at') and (r.payload or {}).get('material_id') == material['id']
+                )
                 fetched_total += len(entries)
-                reached_limit = (max_comments is not None and fetched_total >= max_comments) or (page + 1 == pages)
+                reached_limit = (
+                    (max_comments is not None and fetched_total >= max_comments)
+                    or (cap_total_leads is not None and count >= cap_total_leads)
+                    or (page + 1 == pages)
+                )
                 row.payload = {**row.payload, 'collected_comments': count, 'comments_fetched_at': now(),
                                'comments_status': 'range_complete' if (more and (reached_limit or truncated)) else 'completed',
                                'comments_error': None, 'comments_has_more': more}
                 db.commit()
             self.tick('comments', len(entries))
-            if not more or (max_comments is not None and fetched_total >= max_comments):
+            if not more or (max_comments is not None and fetched_total >= max_comments) or (cap_total_leads is not None and count >= cap_total_leads):
                 break
             token = str(nxt.get('cursor'))
             if nxt.get('cursor') is None or token in seen or nxt.get('cursor') == state.get('cursor', 0):
@@ -754,6 +789,27 @@ class Collector:
                         m_save['comments_has_more'] = False
                         m_save['comments_fetched_at'] = now()
                     row = upsert(db, 'materials', self.run['ip_id'], self.run['owner_id'], m_save['platform_id'], m_save)
+                    # Check already-collected live leads for this material so re-discovering an existing work
+                    # across searches neither burns redundant comment API quota nor exceeds `comment_limit_val`.
+                    existing_leads_count = 0
+                    if eff_comment_pages > 0 and init_comment_status == 'pending' and comment_limit_val is not None:
+                        existing_leads_count = sum(
+                            1
+                            for lr in db.scalars(select(Record).where(
+                                Record.kind == 'leads',
+                                Record.ip_id == row.ip_id,
+                                Record.owner_id == row.owner_id,
+                            ))
+                            if not (lr.payload or {}).get('deleted_at') and (lr.payload or {}).get('material_id') == row.id
+                        )
+                        if existing_leads_count >= comment_limit_val:
+                            init_comment_status = 'range_complete' if row.payload.get('comments_has_more') else 'completed'
+                            row.payload = {
+                                **row.payload,
+                                'collected_comments': existing_leads_count,
+                                'comments_status': init_comment_status,
+                                'comments_error': None,
+                            }
                     # Transcripts are no longer auto-queued during topic-library search;
                     # they are extracted on-demand step-by-step when calling a writer in Pending Materials.
                     material = as_record(row)
@@ -768,14 +824,24 @@ class Collector:
                     authors=len(authors),
                     processed=len(candidates),
                     skipped_by_filter=skipped_by_filter,
-                    progress=f"{platforms.PLATFORMS[platform]} · {keyword}：第 {page} 页{round_tag}，{'仅入库作品' if eff_comment_pages == 0 else '自动采集评论'}",
+                    progress=f"{platforms.PLATFORMS[platform]} · {keyword}：第 {page} 页{round_tag}，{'仅入库作品' if eff_comment_pages == 0 else ('已有足够评论，跳过重复采评' if init_comment_status != 'pending' and existing_leads_count > 0 else '自动采集评论')}",
                 )
                 # Enrich Douyin / Xiaohongshu author profiles right away when real followers aren't already present.
                 if platform in ('douyin', 'xiaohongshu') and author_row is not None:
                     enrich_author_now(authors.get(author_row.id))
                 if eff_comment_pages > 0 and init_comment_status == 'pending':
                     try:
-                        self.comments(material, eff_comment_pages, max_comments=comment_limit_val)
+                        need_more = (comment_limit_val - existing_leads_count) if comment_limit_val is not None else None
+                        need_pages = (
+                            min(5, max(1, (need_more + 19) // 20))
+                            if need_more is not None else eff_comment_pages
+                        )
+                        self.comments(
+                            material,
+                            need_pages,
+                            max_comments=need_more,
+                            cap_total_leads=comment_limit_val,
+                        )
                     except (IntegrationError, httpx.HTTPError) as exc:
                         error = str(exc) if isinstance(exc, IntegrationError) else '评论请求连接失败或超时，未自动重试'
                         with self.app.state.Session() as db:

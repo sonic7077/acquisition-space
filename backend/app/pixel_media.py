@@ -2888,15 +2888,12 @@ def recover_transition(work, payload, stage, credentials, *, app=None):
 
 
 def compose_transition(work, payload, stage, *, app=None):
-    if app is not None and str(payload.get('render_mode') or 'auto') != 'cloud_only' and payload.get('requested_by'):
-        with app.state.Session() as db:
-            req_user = db.get(User, payload['requested_by'])
-            client_info = _find_online_timeline_client_info(db, req_user, required_op='media.presenter_package')
-        if client_info:
-            _dispatch_presenter_to_thick_client(
-                app, work, payload, stage, client_info=client_info, has_explainer_transition=True
-            )
-            return
+    # Explainer + digital-human transition (`markmap` / `pixel` / `lanshu` / `flat` + `使用数字人转场`)
+    # MUST preserve the full explainer animation canvas and composite the presenter as a
+    # split-column -> circular corner badge via `scripts/chanjing_transition.py`.
+    # Do NOT dispatch to the thick client's `media.presenter_package`, which is designed for
+    # standalone FrameVideo digital-human packaging (top white header + callouts) and on
+    # older/mismatched clients silently drops `explainer-source.mp4` into digital-human-only output.
     captions = json.loads((work / 'captions.json').read_text(encoding='utf-8'))
     hook_end = max(0.8, min(5, captions[0][1]))
     stage('rendering', 90)
@@ -4166,8 +4163,11 @@ def direct_video_inputs(app, work, payload, stage):
                         owner_persona=payload.get('owner_persona'),
                         calibration_context=calibration_context,
                     )
-                    if not custom_js or not validate_custom_beats_js(custom_js)[0]:
-                        raise RenderError('蓝书精修动效未生成或脚本校验失败，已停止生成')
+                    if not custom_js:
+                        raise RenderError('蓝书精修动效脚本未生成或多次校验未通过，可重试或切换「标准智能编排」')
+                    ok_js, js_reason = validate_custom_beats_js(custom_js)
+                    if not ok_js:
+                        raise RenderError(f'蓝书精修动效脚本校验失败（{js_reason}），已停止生成')
                     custom_file.write_text(custom_js, encoding='utf-8')
             if payload.get('scheme') == 'markmap' and not _verified_markmap_plan(work):
                 raise RenderError('导图未通过预览和时间轴校验，请重新编排')

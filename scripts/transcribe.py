@@ -84,6 +84,7 @@ def transcribe_words(
                 language=language,
                 beam_size=max(1, int(beam_size)),
                 word_timestamps=True,
+                condition_on_previous_text=False,
                 initial_prompt=prompt or None,
             )
             for seg in segs:

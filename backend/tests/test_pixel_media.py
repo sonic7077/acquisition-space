@@ -664,3 +664,51 @@ def test_multi_version_compare_switch_and_script_duration_estimate(env, monkeypa
     assert v3.is_success, v3.text
     assert v3.json()['status'] == 'queued'
 
+
+def test_compose_transition_preserves_markmap_explainer_via_chanjing_transition(tmp_path, monkeypatch):
+    from backend.app import pixel_media
+
+    work = tmp_path / 'job_mm_trans'
+    work.mkdir()
+    (work / 'captions.json').write_text(json.dumps([[0.0, 3.2, '个人养老金急用时能取吗']]), encoding='utf-8')
+
+    dispatched_thick = []
+    ran_cmds = []
+    monkeypatch.setattr(pixel_media, '_dispatch_presenter_to_thick_client', lambda *a, **k: dispatched_thick.append((a, k)))
+    monkeypatch.setattr(pixel_media, 'run_command', lambda cmd, *a, **k: ran_cmds.append(cmd))
+
+    stages = []
+    pixel_media.compose_transition(
+        work,
+        {'scheme': 'markmap', 'variant': 'mindmap', 'render_mode': 'auto', 'requested_by': 'u1'},
+        lambda st, pct: stages.append((st, pct)),
+        app=object(),
+    )
+    assert dispatched_thick == []
+    assert len(ran_cmds) == 1
+    assert 'chanjing_transition.py' in str(ran_cmds[0][1])
+    assert ran_cmds[0][-1] == '#ffffff'
+
+    # Also verify executor _op_presenter_package refuses missing explainer_file instead of silently producing digital-human-only
+    import sys as _sys
+    exec_dir = str((pixel_media.ROOT / 'executor').resolve())
+    if exec_dir not in _sys.path:
+        _sys.path.insert(0, exec_dir)
+    import skill_runtime as sr
+    import threading
+
+    pm = sr.PluginManager(tmp_path / 'state')
+    assets = sr.LocalAssetRegistry(tmp_path / 'state')
+    runner = sr.SkillRunner(tmp_path / 'state', pm, assets)
+    fake_in = tmp_path / 'presenter.mp4'
+    fake_in.write_bytes(b'ftypmp42')
+    with pytest.raises(RuntimeError, match='未找到动画底片文件'):
+        runner._op_presenter_package(
+            'job_missing_expl',
+            {'input_file': str(fake_in), 'explainer_file': str(tmp_path / 'missing-explainer.mp4')},
+            tmp_path / 'scratch',
+            tmp_path / 'out',
+            threading.Event(),
+        )
+
+

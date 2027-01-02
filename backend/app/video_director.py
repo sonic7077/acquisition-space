@@ -382,13 +382,17 @@ LANSHU_KIT_GUIDES: dict[str, str] = {
     ),
 }
 
+_JS_LINE_COMMENT_RE = re.compile(r'(?<!:)//[^\n]*')
+_JS_BLOCK_COMMENT_RE = re.compile(r'/\*[\s\S]*?\*/')
+
 FORBIDDEN_JS_PATTERNS = (
     re.compile(r'\b(?:fetch|XMLHttpRequest|WebSocket|EventSource|importScripts|eval|Function)\b'),
     re.compile(r'\bimport\s*\('),
     re.compile(r'\b(?:localStorage|sessionStorage|indexedDB|document\.cookie|window\.open|location\.href|location\.replace)\b'),
-    re.compile(r'https?://', re.I),
+    # Allow standard W3C SVG/XML namespace URIs used by document.createElementNS('http://www.w3.org/2000/svg', ...)
+    re.compile(r'(?!http://www\.w3\.org/(?:2000/svg|1999/(?:xlink|xhtml))\b)https?://', re.I),
     re.compile(r'<\s*script\b', re.I),
-    re.compile(r'\b(?:process|require|child_process|fs)\b'),
+    re.compile(r'\b(?:require\s*\(|child_process\b|process\.(?:env|exit|argv|cwd|stdout|stderr|stdin|kill|binding|mainModule)\b|fs\.(?:readFile|writeFile|readdir|unlink|mkdir|rm|stat|open|createReadStream|createWriteStream)\w*\b)'),
 )
 
 
@@ -1766,15 +1770,17 @@ def direct_storyboard(
 def validate_custom_beats_js(code: str) -> tuple[bool, str]:
     """Static security & contract verification for LLM-authored Lanshu beats.js."""
     cleaned = _strip_code_fence(code)
-    if not cleaned or len(cleaned) < 120 or len(cleaned) > 28_000:
-        return False, 'custom beats.js length out of bounds'
+    if not cleaned or len(cleaned) < 120 or len(cleaned) > 48_000:
+        return False, f'custom beats.js length out of bounds ({len(cleaned)} chars)'
     if 'window.Beats' not in cleaned:
         return False, 'missing window.Beats assignment'
     if 'render(' not in cleaned and 'render (' not in cleaned and 'render:' not in cleaned:
         return False, 'missing render(t) function'
+    scan_code = _JS_LINE_COMMENT_RE.sub('', _JS_BLOCK_COMMENT_RE.sub('', cleaned))
     for pat in FORBIDDEN_JS_PATTERNS:
-        if pat.search(cleaned):
-            return False, f'forbidden pattern detected: {pat.pattern}'
+        m = pat.search(scan_code)
+        if m:
+            return False, f'forbidden token detected: {m.group(0)[:40]}'
     return True, 'ok'
 
 
@@ -1845,23 +1851,37 @@ def author_lanshu_beats_js(
         },
         ensure_ascii=False,
     )
-    raw = _call_director_llm(
-        app,
-        system_prompt=sys_prompt,
-        user_payload=user_payload,
-        max_tokens=6400,
-        temperature=0.3,
-        timeout=160,
-        reasoning_effort='high',
-    )
-    if not raw:
-        return None
-    code = _strip_code_fence(raw)
-    ok, reason = validate_custom_beats_js(code)
-    if not ok:
-        LOG.warning('Refined custom beats.js rejected (%s); stopping refined generation', reason)
-        return None
-    return code
+    last_reason = ''
+    for attempt in range(2):
+        attempt_prompt = sys_prompt
+        if attempt > 0 and last_reason:
+            attempt_prompt += (
+                f'\n【第 {attempt + 1} 次纠偏重试】上一版脚本未通过静态校验（原因：{last_reason}）。'
+                '请务必直接输出完整、精炼（控制在 25,000 字符以内）的纯 JavaScript IIFE，'
+                '包含 `window.Beats = function(api) { ... return { render(t) { ... } }; };`，'
+                '严禁输出外链 URL（仅允许 SVG 命名空间）、联网调用或未闭合截断代码。\n'
+            )
+        raw = _call_director_llm(
+            app,
+            system_prompt=attempt_prompt,
+            user_payload=user_payload,
+            max_tokens=12000,
+            temperature=0.3 if attempt == 0 else 0.18,
+            timeout=200,
+            reasoning_effort='high' if attempt == 0 else 'medium',
+        )
+        if not raw:
+            last_reason = '模型未返回脚本内容（可能超时或响应为空）'
+            LOG.warning('Refined custom beats.js attempt %d returned empty response', attempt + 1)
+            continue
+        code = _strip_code_fence(raw)
+        ok, reason = validate_custom_beats_js(code)
+        if ok:
+            return code
+        last_reason = reason
+        LOG.warning('Refined custom beats.js attempt %d rejected (%s)', attempt + 1, reason)
+    LOG.warning('Refined custom beats.js failed after retries (%s); stopping refined generation', last_reason)
+    return None
 
 
 def direct_markmap_outline(

@@ -623,3 +623,38 @@ def test_cover_regenerate_and_calibration_style_switch_pass_selected_style(env, 
     assert len(seen_cover_calls) == 3
     assert '平涂矢量' in seen_cover_calls[2][1] and '#F0C25C' in seen_cover_calls[2][1]
     assert '红果夜城' not in seen_cover_calls[2][1]
+
+
+def test_fit_cover_to_dimensions_preserves_edge_badges_without_slicing():
+    from PIL import Image, ImageDraw
+    from backend.app.integrations.video_covers import _fit_cover_to_dimensions
+
+    # 3:2 (1536x1024) source with bright red badge near the right edge -> fitting to 4:3 (1200x900)
+    # MUST NOT slice off the red badge near x=1500.
+    wide = Image.new('RGB', (1536, 1024), (250, 251, 253))
+    draw = ImageDraw.Draw(wide)
+    draw.rectangle([1440, 380, 1528, 640], fill=(220, 40, 40))
+    fitted_43 = _fit_cover_to_dimensions(wide, (1200, 900))
+    assert fitted_43.size == (1200, 900)
+    # Check that red badge pixels are still present near the right side of the 4:3 output
+    right_zone = fitted_43.crop((1100, 300, 1200, 600))
+    red_hits = sum(
+        1 for r, g, b in getattr(right_zone, 'get_flattened_data', right_zone.getdata)()
+        if r > 180 and g < 90 and b < 90
+    )
+    assert red_hits > 100
+
+    # 2:3 (1024x1536) source with dark title near top edge -> fitting to 3:4 (900x1200)
+    # MUST NOT slice off the top title band.
+    tall = Image.new('RGB', (1024, 1536), (250, 251, 253))
+    draw_t = ImageDraw.Draw(tall)
+    draw_t.rectangle([120, 12, 900, 95], fill=(20, 25, 35))
+    fitted_34 = _fit_cover_to_dimensions(tall, (900, 1200))
+    assert fitted_34.size == (900, 1200)
+    top_zone = fitted_34.crop((100, 0, 800, 100))
+    dark_hits = sum(
+        1 for r, g, b in getattr(top_zone, 'get_flattened_data', top_zone.getdata)()
+        if r < 60 and g < 60 and b < 60
+    )
+    assert dark_hits > 200
+

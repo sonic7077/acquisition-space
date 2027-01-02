@@ -730,4 +730,51 @@ def test_markmap_pruner_and_best_effort_qa_contract():
     assert valid_preview_report({**base, "vlm_qa_passed": False, "qa_best_effort": True, "auto_repaired": True})
 
 
+def test_markmap_whisper_alignment_normalizes_traditional_and_numerals_without_script_prompt(tmp_path, monkeypatch):
+    from scripts import markmap_runtime
+
+    # 1. Traditional Chinese & Arabic numerals must align cleanly against Simplified Chinese script
+    cues = [
+        {"start": 0.0, "end": 3.0, "text": "家庭医疗险看哪三条底线"},
+        {"start": 3.0, "end": 7.0, "text": "六十岁后续保和院外买药都要核对"},
+    ]
+    whisper_words = [
+        [0.0, 0.9, "家庭"], [0.9, 1.8, "醫療險"], [1.8, 2.5, "看哪3條"], [2.5, 3.1, "底線"],
+        [3.2, 4.1, "60歲後"], [4.1, 5.0, "續保和"], [5.0, 6.0, "院外買藥"], [6.0, 6.9, "都要核對"],
+    ]
+    aligned, ok, ratio = markmap_runtime.align_cues_with_whisper_words_detailed(cues, whisper_words, 7.2)
+    assert ok is True
+    assert ratio >= 0.90
+    assert aligned[0]["start"] <= 0.2
+    assert aligned[1]["end"] >= 6.5
+
+    # 2. prepare_markmap_video_inputs MUST pass generic simplified-Chinese hint, NEVER verbatim opening script
+    seen_prompts: list[str] = []
+
+    def fake_whisper(wav, dur, *, work_dir=None, initial_prompt=""):
+        seen_prompts.append(initial_prompt)
+        return whisper_words
+
+    monkeypatch.setattr(markmap_runtime, "_offline_whisper_words", fake_whisper)
+    import wave
+    nar = tmp_path / "narration.wav"
+    with wave.open(str(nar), "wb") as wf:
+        wf.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wf.writeframes(b"\x00\x00" * (16000 * 7))
+    video_dir = tmp_path / "video"
+    audio_dir = tmp_path / "audio"
+    markmap_runtime.captions_to_timing(
+        [[0.0, 3.0, "家庭医疗险看哪三条底线"], [3.0, 7.0, "六十岁后续保和院外买药都要核对"]],
+        nar,
+        video_dir,
+        audio_dir,
+        use_whisper=True,
+        work_dir=tmp_path,
+    )
+    assert len(seen_prompts) == 1
+    assert "家庭医疗险" not in seen_prompts[0]
+    assert "简体中文" in seen_prompts[0]
+
+
+
 
