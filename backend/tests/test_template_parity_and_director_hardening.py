@@ -315,11 +315,14 @@ def test_unified_templates_expand_1_to_1_with_legacy_schemes(tmp_path: Path, mon
             ordered_groups.append(g)
     assert ordered_groups == ["像素风", "信息图", "思维导图", "平涂矢量", "数字人口播", "本机快速合片"]
 
-    # Every Server-engine video template MUST attach its real Server MP4 demo URL AND cached poster_url
+    # Every Server-engine video template MUST attach its real Server MP4 demo URL, top-level cover AND cached poster_url
     for t in video_tpls:
         eng = t.get("engine_scheme")
         if eng in ("pixel", "lanshu", "markmap", "flat"):
             dd = t.get("default_demo") or {}
+            cov = dd.get("cover") or {}
+            assert cov.get("modality") == "image"
+            assert str(cov.get("asset_url") or "").startswith(f"/api/assets/pixel/demos/{eng}/{t['default_variant']}/poster")
             outs = dd.get("outputs") or []
             assert outs and outs[0]["modality"] == "video"
             assert outs[0]["asset_url"].startswith(f"/api/assets/pixel/demos/{eng}/{t['default_variant']}")

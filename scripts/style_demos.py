@@ -789,6 +789,10 @@ def ensure_style_demo(
                 meta_tmp = demo_dir / f'.tmp-{variant}.meta.json'
                 meta_tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding='utf-8')
                 meta_tmp.replace(meta_path)
+                try:
+                    ensure_style_demo_poster(data_dir, scheme, variant, mp4_path=target)
+                except Exception as exc:
+                    LOG.debug('Pre-generating style demo poster for %s/%s skipped: %s', scheme, variant, exc)
                 return target
     return None
 
@@ -901,6 +905,12 @@ def ensure_all_style_demos_async(
             )
             for scheme, variant in targets:
                 if not force and is_demo_fresh(data_path, scheme, variant):
+                    try:
+                        mp4_p = _demo_paths(data_path, scheme, variant)[0]
+                        if mp4_p.is_file():
+                            ensure_style_demo_poster(data_path, scheme, variant, mp4_path=mp4_p)
+                    except Exception:
+                        pass
                     continue
                 with _WARM_LOCK:
                     _WARM_STATE[key] = {'current': f'{scheme}/{variant}', 'updated_at': _now_iso()}

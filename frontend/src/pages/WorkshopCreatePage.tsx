@@ -171,16 +171,21 @@ function defaultPresetsForTemplate(tpl: Row | null, allPresets: Row[]): string[]
   return matched.slice(0, 2).map((p) => String(p.id));
 }
 
-function getDemoCover(tpl: Row | null): { kind: "image" | "video" | "text"; url?: string; title?: string; text?: string } {
+function getDemoCover(tpl: Row | null): { kind: "image" | "text"; url?: string; isVideo?: boolean; title?: string; text?: string } {
   const demo = tpl?.default_demo;
   const outs: Row[] = Array.isArray(demo?.outputs) ? demo.outputs : [];
-  const img = outs.find((o) => o.modality === "image" && o.asset_url);
-  if (img) return { kind: "image", url: String(img.asset_url), title: String(img.title || demo?.title || "") };
   const vid = outs.find((o) => o.modality === "video" && o.asset_url);
-  if (vid) return { kind: "video", url: String(vid.asset_url), title: String(vid.title || demo?.title || "") };
+  const img = outs.find((o) => o.modality === "image" && o.asset_url);
+  const isVideo = Boolean(vid) || Boolean(tpl && primaryOutputLabel(tpl) === "视频");
+  const dedicatedCover = String(demo?.cover?.asset_url || "").trim();
+  if (dedicatedCover) return { kind: "image", url: dedicatedCover, isVideo, title: String(demo?.title || "") };
+  const posterUrl = String(vid?.poster_url || vid?.thumb_url || "").trim();
+  if (posterUrl) return { kind: "image", url: posterUrl, isVideo: true, title: String(vid?.title || demo?.title || "") };
+  if (img) return { kind: "image", url: String(img.asset_url), isVideo, title: String(img.title || demo?.title || "") };
   const txt = outs.find((o) => o.text);
   return {
     kind: "text",
+    isVideo,
     title: String(demo?.title || cleanTemplateName(tpl?.name)),
     text: String(txt?.text || tpl?.description || "精选内容创作模板"),
   };
@@ -1308,8 +1313,6 @@ function cleanTemplateDesc(tpl: Row | null | undefined): string {
                 >
                   {selectedCover.kind === "image" && selectedCover.url ? (
                     <img src={selectedCover.url} alt={cleanTemplateName(selectedTemplate.name)} />
-                  ) : selectedCover.kind === "video" && selectedCover.url ? (
-                    <video src={selectedCover.url} muted playsInline preload="metadata" />
                   ) : (
                     <div className="wc-text-cover">
                       <span className="wc-text-cover-title">{selectedCover.title}</span>

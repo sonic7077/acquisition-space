@@ -27,7 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 
 from ..db import AgentCommand, ExecutorNode, Record, User, live_record, now, uid
-from .demos import ensure_default_demos, get_skill_demos, upsert_manual_demo
+from .demos import ensure_default_demos, ensure_skill_demos_covers, get_skill_demos, upsert_manual_demo
 from .overlays import (
     CUSTOMER_SKILL_KIND,
     empty_overlay,
@@ -1744,6 +1744,14 @@ def _build_server_style_video_demo(
         "summary": summary,
         "source_type": "server_style_demo",
         "is_default": True,
+        "cover": {
+            "modality": "image",
+            "filename": f"{scheme}_{variant}.poster.jpg",
+            "storage_mode": "local_server",
+            "asset_url": poster_url,
+            "mime_type": "image/jpeg",
+            "source": "server_style_poster",
+        },
         "outputs": [
             {
                 "modality": "video",
@@ -2068,7 +2076,11 @@ def _list_unified_templates(app, db, user: User, modality: str) -> list[dict[str
             continue
         if not _matches_modality(cs):
             continue
-        own_demos = get_skill_demos(db, cs["id"], data_dir=app.state.data_dir)
+        own_demos = (
+            ensure_skill_demos_covers(app.state.data_dir, db, user.id, cs["id"])
+            if db is not None
+            else get_skill_demos(db, cs["id"], data_dir=app.state.data_dir)
+        )
         demos = own_demos or demo_map.get(str(cs.get("parent_skill_id") or ""), [])
         default_demo = next((d for d in demos if d.get("is_default")), demos[0] if demos else None)
         out.insert(0, {
@@ -2191,7 +2203,11 @@ def register_media_tree_routes(app, get_db, current, audit):
         my_templates = []
         for cs in list_visible_customer_skills(db, user, resolve_any_workshop_skill):
             if str(cs.get("owner_id") or "") == user.id or user.role == "admin":
-                own_demos = get_skill_demos(db, cs["id"], data_dir=app.state.data_dir)
+                own_demos = (
+            ensure_skill_demos_covers(app.state.data_dir, db, user.id, cs["id"])
+            if db is not None
+            else get_skill_demos(db, cs["id"], data_dir=app.state.data_dir)
+        )
                 parent_demos = get_skill_demos(db, str(cs.get("parent_skill_id") or ""), data_dir=app.state.data_dir)
                 demos = own_demos or parent_demos
                 default_demo = next((d for d in demos if d.get("is_default")), demos[0] if demos else None)

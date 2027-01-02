@@ -27,14 +27,17 @@ from .demo_storage import (
     S3CompatibleOssDemoStorage,
     compress_demo_image_bytes,
     compress_demo_video_bytes,
+    extract_demo_video_cover_bytes,
     get_demo_storage,
     get_workshop_cos_client,
     register_platform_storage_manager,
 )
 from .demos import (
+    backfill_missing_demo_covers,
     commit_presigned_demo,
     delete_skill_demo,
     ensure_default_demos,
+    ensure_skill_demos_covers,
     get_skill_demos,
     resolve_demo_asset_path,
     set_default_demo,
@@ -314,6 +317,7 @@ class CommitDemoUploadInput(BaseModel):
     input_modality: str = Field(default="text", max_length=24)
     output_text: str = Field(default="", max_length=12000)
     uploaded_objects: list[dict[str, Any]] = Field(default_factory=list)
+    cover_object: dict[str, Any] | None = None
     recommended_options: dict[str, Any] = Field(default_factory=dict)
     replace_existing: bool = False
     demo_id: str | None = Field(default=None, max_length=64)
@@ -464,12 +468,12 @@ def register_local_workshop(app, get_db, current, audit):
         raw_customer_skills = list_visible_customer_skills(db, user, resolve_any_workshop_skill)
         customer_skills: list[dict[str, Any]] = []
         for cs in raw_customer_skills:
-            own_demos = get_skill_demos(db, cs["id"], data_dir=app.state.data_dir)
+            own_demos = ensure_skill_demos_covers(app.state.data_dir, db, user.id, cs["id"])
             if own_demos:
                 customer_skills.append(_attach_demos_to_skill(cs, own_demos, inherited=False))
             else:
-                parent_demos = demo_map.get(cs.get("parent_skill_id") or "") or get_skill_demos(
-                    db, str(cs.get("parent_skill_id") or ""), data_dir=app.state.data_dir
+                parent_demos = demo_map.get(cs.get("parent_skill_id") or "") or ensure_skill_demos_covers(
+                    app.state.data_dir, db, user.id, str(cs.get("parent_skill_id") or "")
                 )
                 customer_skills.append(_attach_demos_to_skill(cs, parent_demos, inherited=True))
 
@@ -552,13 +556,17 @@ def register_local_workshop(app, get_db, current, audit):
     def workshop_bootstrap_demos(data: BootstrapDemosInput, user: User = Depends(require_admin), db=Depends(get_db)):
         studio_skills = list_studio_skills(db, only_published=False)
         all_targets = [*PILOT_SKILLS, *studio_skills]
+        bf_before = backfill_missing_demo_covers(app.state.data_dir, db, allow_remote_cos_fetch=True)
         demo_map = ensure_default_demos(app.state.data_dir, db, user.id, all_targets, force=bool(data.force))
-        audit(db, user, "workshop.demos.bootstrap", f"skills={len(demo_map)}:force={data.force}")
+        bf_after = backfill_missing_demo_covers(app.state.data_dir, db, allow_remote_cos_fetch=True)
+        covers_backfilled = bf_before["updated_demos"] + bf_after["updated_demos"]
+        audit(db, user, "workshop.demos.bootstrap", f"skills={len(demo_map)}:force={data.force}:covers={covers_backfilled}")
         db.commit()
         return {
             "ok": True,
             "skill_count": len(demo_map),
             "demo_count": sum(len(v) for v in demo_map.values()),
+            "covers_backfilled": covers_backfilled,
             "demos_by_skill": demo_map,
         }
 
@@ -631,7 +639,30 @@ def register_local_workshop(app, get_db, current, audit):
             mod = "image"
         final_name = f"u-{uid()[:10]}{comp['ext']}"
         stored = storage.put_bytes(str(claims["raw_sid"]), final_name, comp["bytes"], content_type=comp["mime_type"])
-        return {
+        extracted_cover: dict[str, Any] | None = None
+        if is_video:
+            cov_comp = extract_demo_video_cover_bytes(comp["bytes"], final_name)
+            if cov_comp is not None:
+                cov_name = f"{Path(final_name).stem}-cover{cov_comp['ext']}"
+                cov_stored = storage.put_bytes(
+                    str(claims["raw_sid"]),
+                    cov_name,
+                    cov_comp["bytes"],
+                    content_type=cov_comp["mime_type"],
+                )
+                extracted_cover = {
+                    "modality": "image",
+                    "filename": cov_stored["filename"],
+                    "object_key": cov_stored["object_key"],
+                    "storage_mode": cov_stored["storage_mode"],
+                    "asset_url": cov_stored["asset_url"],
+                    "mime_type": cov_comp["mime_type"],
+                    "width": cov_comp.get("width"),
+                    "height": cov_comp.get("height"),
+                    "size_bytes": cov_comp["size_bytes"],
+                    "source": "auto_video_frame",
+                }
+        resp_body: dict[str, Any] = {
             "ok": True,
             "modality": mod,
             "title": Path(orig_name).stem[:60],
@@ -648,6 +679,10 @@ def register_local_workshop(app, get_db, current, audit):
             "saved_percent": comp["saved_percent"],
             "clipped_from_sec": comp.get("clipped_from_sec"),
         }
+        if extracted_cover is not None:
+            resp_body["cover"] = extracted_cover
+            resp_body["poster_url"] = extracted_cover["asset_url"]
+        return resp_body
 
     @app.post("/api/admin/local-workshop/demos/{skill_id}/commit-upload")
     def workshop_commit_demo_upload(
@@ -668,6 +703,7 @@ def register_local_workshop(app, get_db, current, audit):
             input_modality=data.input_modality,
             output_text=data.output_text,
             uploaded_objects=data.uploaded_objects,
+            cover_object=data.cover_object,
             recommended_options=data.recommended_options,
             replace_existing=data.replace_existing,
             demo_id=data.demo_id,
@@ -740,6 +776,7 @@ def register_local_workshop(app, get_db, current, audit):
         demo_id: str = Form(default=""),
         source_type: str = Form(default="manual_upload"),
         files: list[UploadFile] = File(default=[]),
+        cover_file: UploadFile | None = File(default=None),
         user: User = Depends(require_admin),
         db=Depends(get_db),
     ):
@@ -748,6 +785,11 @@ def register_local_workshop(app, get_db, current, audit):
             raw = await f.read()
             if raw:
                 uploaded.append((f.filename or "demo.png", raw, f.content_type or ""))
+        cover_tuple: tuple[str, bytes, str] | None = None
+        if cover_file is not None:
+            cov_raw = await cover_file.read()
+            if cov_raw:
+                cover_tuple = (cover_file.filename or "cover.png", cov_raw, cover_file.content_type or "")
         try:
             rec_opts = json.loads(recommended_options_json or "{}")
             if not isinstance(rec_opts, dict):
@@ -766,6 +808,7 @@ def register_local_workshop(app, get_db, current, audit):
             input_modality=input_modality,
             output_text=output_text,
             uploaded_files=uploaded,
+            cover_file=cover_tuple,
             recommended_options=rec_opts,
             replace_existing=str(replace_existing).lower() in ("1", "true", "yes"),
             demo_id=demo_id.strip() or None,
