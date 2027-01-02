@@ -1636,6 +1636,44 @@ def on_workshop_job_settled(app, db, *, job_id: str, tree_node_id: str, job_payl
         )
 
 
+def summarize_draft_tree(db, draft_id: str, draft_version: int, modality: str) -> dict[str, Any]:
+    """Return lightweight read-only stats of a draft's media version tree for default studio tab selection."""
+    rows = db.scalars(
+        select(Record).where(
+            Record.kind == TREE_NODE_KIND,
+            Record.payload["draft_id"].as_string() == str(draft_id),
+        )
+    ).all()
+    node_count = 0
+    active_count = 0
+    latest_at = ""
+    for r in rows:
+        if not live_record(r, TREE_NODE_KIND):
+            continue
+        p = r.payload or {}
+        if int(p.get("draft_version") or 1) != int(draft_version):
+            continue
+        if str(p.get("modality") or "") != str(modality):
+            continue
+        node_count += 1
+        demo_status = str(p.get("demo_status") or "").lower()
+        exports = p.get("final_exports") if isinstance(p.get("final_exports"), list) else []
+        export_active = any(
+            isinstance(ex, dict) and str(ex.get("status") or "").lower() in ("queued", "preparing", "running", "dispatched")
+            for ex in exports
+        )
+        if demo_status in ("queued", "preparing", "running", "dispatched") or export_active:
+            active_count += 1
+        ts = str(r.updated_at or r.created_at or p.get("created_at") or "")
+        if ts > latest_at:
+            latest_at = ts
+    return {
+        "node_count": node_count,
+        "active_count": active_count,
+        "latest_at": latest_at or None,
+    }
+
+
 def _list_draft_tree_nodes(db, draft_id: str, draft_version: int, modality: str) -> list[dict[str, Any]]:
     rows = db.scalars(
         select(Record).where(Record.kind == TREE_NODE_KIND).order_by(Record.created_at.asc())

@@ -712,6 +712,14 @@ export default function App() {
     localNodeState.localProbe?.node_id,
     localNodeState.localProbe?.server_url,
   ]);
+  useEffect(() => {
+    const onOpenDeploy = () => {
+      setExecOpen(false);
+      setDeployOpen(true);
+    };
+    window.addEventListener("acq:open-agent-deploy", onOpenDeploy);
+    return () => window.removeEventListener("acq:open-agent-deploy", onOpenDeploy);
+  }, []);
   const handleManualRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);

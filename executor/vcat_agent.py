@@ -41,7 +41,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-AGENT_VERSION = "3.11.2"
+AGENT_VERSION = "3.11.3"
 
 _VCAT_READONLY_TOOL_PREFIXES = (
     "vcat_list_",

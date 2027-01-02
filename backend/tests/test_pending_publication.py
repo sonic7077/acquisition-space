@@ -788,3 +788,95 @@ def test_draft_title_syncs_cover_and_pending_content_exposes_failed_media_jobs(e
     assert '生图模型连接超时' in t_item['media_job']['error']
 
 
+def test_pending_content_exposes_operator_accounts_for_drafts_jobs_and_media(env):
+    from sqlalchemy import select
+    from backend.app.db import User
+
+    app, client, ip, users = env
+    with app.state.Session.begin() as db:
+        leader_u = db.scalar(select(User).where(User.username == 'leader'))
+        admin_u = db.scalar(select(User).where(User.username == 'admin'))
+        assert leader_u is not None and admin_u is not None
+        leader_id, leader_username, leader_name = leader_u.id, leader_u.username, leader_u.name
+        admin_id, admin_username, admin_name = admin_u.id, admin_u.username, admin_u.name
+
+    parent = users['leader'].post('/api/drafts', json={
+        'ip_id': ip['id'],
+        'title': '操作账号归属验证母稿',
+        'body': '测试待发布任务列表中的操作账号字段。',
+    }).json()
+    assert users['leader'].post(f"/api/drafts/{parent['id']}/approve", json={'version': 1}).is_success
+
+    # Simulate a child derivative owned by leader and a pixel media job triggered by admin,
+    # plus a failed derivative generation job triggered by admin.
+    with app.state.Session.begin() as db:
+        child = Record(
+            id='child-op-test',
+            kind='drafts',
+            ip_id=ip['id'],
+            owner_id=leader_id,
+            payload={
+                'title': '操作账号验证子稿',
+                'body': '口播正文内容。',
+                'skill': 'original-video-writer',
+                'version': 1,
+                'status': 'approved',
+                'approved_version': 1,
+                'approved_at': '2027-01-02T10:00:00+08:00',
+                'approved_by': leader_id,
+                'parent_draft_id': parent['id'],
+                'parent_version': 1,
+                'publish_derivative': True,
+            },
+        )
+        mjob = Record(
+            id='pm-op-test',
+            kind='pixel_media_jobs',
+            ip_id=ip['id'],
+            owner_id=leader_id,
+            payload={
+                'draft_id': 'child-op-test',
+                'version': 1,
+                'status': 'failed',
+                'progress': 30,
+                'error': '测试媒体失败',
+                'requested_by': admin_id,
+            },
+        )
+        pub_job = Record(
+            id='job-op-test',
+            kind='jobs',
+            ip_id=ip['id'],
+            owner_id=admin_id,
+            payload={
+                'status': 'failed',
+                'error': '测试衍生失败',
+                'context': {
+                    'parent_draft_id': parent['id'],
+                    'parent_version': 1,
+                    'skill': 'gzh-writer',
+                    'publish_derivative': True,
+                },
+            },
+        )
+        db.add_all([child, mjob, pub_job])
+
+    listing = client.get('/api/assets/pending-content').json()
+    item = next(x for x in listing if x['id'] == parent['id'])
+    assert item['owner_username'] == leader_username
+    assert item['owner_name'] == leader_name
+    assert item['operator_username'] == leader_username
+    assert item['approved_by_username'] == leader_username
+
+    assert len(item['jobs']) == 1
+    assert item['jobs'][0]['operator_username'] == admin_username
+    assert item['jobs'][0]['operator_name'] == admin_name
+
+    assert len(item['children']) == 1
+    ch = item['children'][0]
+    assert ch['owner_username'] == leader_username
+    assert ch['media_job']['operator_username'] == admin_username
+    assert ch['media_job']['operator_name'] == admin_name
+
+
+

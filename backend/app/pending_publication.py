@@ -80,7 +80,16 @@ def parents_with_current_approved_children(approved_drafts: list[Record]) -> set
     }
 
 
-def job_fields(job):
+def _user_brief(user_id: str | None, users_by_id: dict[str, User] | None) -> tuple[str | None, str | None]:
+    if not user_id or not users_by_id:
+        return None, None
+    u = users_by_id.get(str(user_id))
+    if not u:
+        return None, None
+    return u.username, u.name
+
+
+def job_fields(job, users_by_id: dict[str, User] | None = None):
     p = job.payload
     status = p['status']
     default_progress = 100 if status == 'completed' else (20 if status == 'running' else (5 if status == 'queued' else 0))
@@ -88,6 +97,7 @@ def job_fields(job):
         '已完成' if status == 'completed'
         else ('正在调用模型生成内容' if status == 'running' else ('排队等待执行' if status == 'queued' else '生成失败'))
     )
+    op_username, op_name = _user_brief(job.owner_id, users_by_id)
     return {
         'id': job.id,
         'skill': p['context']['skill'],
@@ -97,6 +107,9 @@ def job_fields(job):
         'started_at': p.get('started_at'),
         'created_at': job.created_at,
         'error': p.get('error'),
+        'operator_id': job.owner_id,
+        'operator_username': op_username,
+        'operator_name': op_name,
     }
 
 
@@ -245,8 +258,20 @@ PIXEL_STAGE_LABELS = {
 }
 
 
-def media_job_summary(job: Record) -> dict | None:
+def media_job_summary(job: Record, users_by_id: dict[str, User] | None = None) -> dict | None:
     p = job.payload or {}
+    op_id = p.get('requested_by') or job.owner_id
+    op_username, op_name = _user_brief(op_id, users_by_id)
+
+    def _with_operator(out: dict) -> dict:
+        if op_id:
+            out['operator_id'] = op_id
+        if op_username:
+            out['operator_username'] = op_username
+        if op_name:
+            out['operator_name'] = op_name
+        return out
+
     if job.kind == 'baoyu_graphic_sessions':
         active_skill = str(p.get('active_skill') or 'baoyu-xhs-images')
         if active_skill == 'baoyu-infographic':
@@ -263,20 +288,20 @@ def media_job_summary(job: Record) -> dict | None:
             st = str(sec.get('status') or '')
             if st in AI_MEDIA_ACTIVE_STATUSES:
                 pct = max(5, min(99, int(sec.get('progress') or 5)))
-                return {
+                return _with_operator({
                     'id': job.id,
                     'kind': job.kind,
                     'status': st,
                     'active': True,
                     'progress': pct,
                     'stage': str(sec.get('stage') or f'正在生成{labels[key]}'),
-                }
+                })
         for key in order:
             sec = p.get(key)
             if not isinstance(sec, dict):
                 continue
             if str(sec.get('status') or '') == 'failed':
-                return {
+                return _with_operator({
                     'id': job.id,
                     'kind': job.kind,
                     'status': 'failed',
@@ -284,20 +309,20 @@ def media_job_summary(job: Record) -> dict | None:
                     'progress': max(0, min(100, int(sec.get('progress') or 0))),
                     'stage': f'{labels[key]}生成失败',
                     'error': str(sec.get('error') or '生成失败，请点击查看并重试')[:200],
-                }
+                })
         for key in order:
             sec = p.get(key)
             if not isinstance(sec, dict):
                 continue
             if str(sec.get('status') or '') == 'ready':
-                return {
+                return _with_operator({
                     'id': job.id,
                     'kind': job.kind,
                     'status': 'ready',
                     'active': False,
                     'progress': 100,
                     'stage': f'{labels[key]}已生成，待确认关联',
-                }
+                })
         return None
 
     status = str(p.get('status') or '')
@@ -321,7 +346,7 @@ def media_job_summary(job: Record) -> dict | None:
         }
         if failed:
             out['error'] = str(p.get('error') or '生成失败，请点击查看并重试')[:200]
-        return out
+        return _with_operator(out)
     active = status in AI_MEDIA_ACTIVE_STATUSES
     ready = status == 'ready'
     failed = status == 'failed'
@@ -368,7 +393,7 @@ def media_job_summary(job: Record) -> dict | None:
     }
     if failed:
         out['error'] = str(p.get('error') or '生成失败，请点击查看并重试')[:200]
-    return out
+    return _with_operator(out)
 
 
 def draft_fields(
@@ -384,6 +409,7 @@ def draft_fields(
     published_draft_ids=None,
     published_versions=None,
     suppressed_parent_ids=None,
+    users_by_id=None,
 ):
     fields = ('title', 'body', 'cover', 'publish_copy', 'skill', 'version', 'status',
               'approved_version', 'approved_at', 'parent_draft_id', 'parent_version',
@@ -405,7 +431,19 @@ def draft_fields(
         and row.id in suppressed_parent_ids
     )
     needs_media = bool(is_approved and not is_published and not has_media and not suppressed_parent)
+    owner_username, owner_name = _user_brief(row.owner_id, users_by_id)
+    approved_by_id = row.payload.get('approved_by')
+    approved_by_username, approved_by_name = _user_brief(approved_by_id, users_by_id)
+    operator_username = owner_username or approved_by_username
+    operator_name = owner_name or approved_by_name
     return {**{key: row.payload.get(key) for key in fields}, 'id': row.id, 'ip_id': row.ip_id,
+            'owner_id': row.owner_id,
+            'owner_username': owner_username,
+            'owner_name': owner_name,
+            'approved_by_username': approved_by_username,
+            'approved_by_name': approved_by_name,
+            'operator_username': operator_username,
+            'operator_name': operator_name,
             'updated_at': row.updated_at,
             'read_only': not can_record(db, user, row, write=True), 'media_status': status,
             'has_video': status == 'generated' or 'video' in types,
@@ -458,8 +496,7 @@ def register(app, get_db, current, audit, review_image_fields):
                 p = asset.payload
                 if p.get('source_type') != 'ai_generated' and app.state.ops_service._asset_record_available(asset):
                     media_types.setdefault((p.get('draft_id'), p.get('draft_version')), set()).add(p['type'])
-        media_jobs: dict[tuple[str, int], dict] = {}
-        seen_latest_by_kind: set[tuple[str, int, str]] = set()
+        media_job_rows: list[Record] = []
         for mrow in db.scalars(
             select(Record)
             .where(Record.kind.in_(MEDIA_JOB_KINDS))
@@ -475,11 +512,41 @@ def register(app, get_db, current, audit, review_image_fields):
             # Skip cancelled jobs when finding the latest meaningful job per kind
             if str(mp.get('status') or '') == 'cancelled':
                 continue
+            media_job_rows.append(mrow)
+
+        pub_job_rows = [job for job in publication_jobs(db) if can_record(db, user, job)]
+
+        user_ids: set[str] = set()
+        for row in drafts:
+            if row.owner_id:
+                user_ids.add(str(row.owner_id))
+            if (row.payload or {}).get('approved_by'):
+                user_ids.add(str(row.payload['approved_by']))
+        for mrow in media_job_rows:
+            if mrow.owner_id:
+                user_ids.add(str(mrow.owner_id))
+            if (mrow.payload or {}).get('requested_by'):
+                user_ids.add(str(mrow.payload['requested_by']))
+        for job in pub_job_rows:
+            if job.owner_id:
+                user_ids.add(str(job.owner_id))
+        users_by_id: dict[str, User] = (
+            {u.id: u for u in db.scalars(select(User).where(User.id.in_(list(user_ids))))}
+            if user_ids
+            else {}
+        )
+
+        media_jobs: dict[tuple[str, int], dict] = {}
+        seen_latest_by_kind: set[tuple[str, int, str]] = set()
+        for mrow in media_job_rows:
+            mp = mrow.payload or {}
+            d_id = mp.get('draft_id')
+            d_ver = mp.get('version')
             kind_key = (str(d_id), int(d_ver), mrow.kind)
             if kind_key in seen_latest_by_kind:
                 continue
             seen_latest_by_kind.add(kind_key)
-            summary = media_job_summary(mrow)
+            summary = media_job_summary(mrow, users_by_id)
             if not summary:
                 continue
             mkey = (str(d_id), int(d_ver))
@@ -504,6 +571,7 @@ def register(app, get_db, current, audit, review_image_fields):
                 published_draft_ids,
                 published_versions,
                 suppressed_parent_ids,
+                users_by_id,
             )
 
         parents = {row.id: build_item(row) for row in approved_drafts}
@@ -536,16 +604,14 @@ def register(app, get_db, current, audit, review_image_fields):
                 if grandchildren:
                     source['children'].extend(grandchildren)
         queued = {}
-        for job in publication_jobs(db):
-            if not can_record(db, user, job):
-                continue
+        for job in pub_job_rows:
             ctx = job.payload['context']
             parent = parents.get(ctx['parent_draft_id'])
             if parent and ctx['parent_version'] == parent['version']:
                 queued.setdefault(parent['id'], {})[ctx['skill']] = job
         for parent in parents.values():
             # Completed results are represented by the independently visible draft.
-            parent['jobs'] = [job_fields(job) for job in queued.get(parent['id'], {}).values()
+            parent['jobs'] = [job_fields(job, users_by_id) for job in queued.get(parent['id'], {}).values()
                               if job.payload['status'] != 'completed']
             children = parent.setdefault('children', [])
             children.sort(

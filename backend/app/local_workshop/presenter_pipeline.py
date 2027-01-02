@@ -13,13 +13,102 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 import shutil
 import time
 from typing import Any
+import wave
 
 from .packs import load_pack_catalog
 from .signed_plugins.web_engine_rules import extract_keypoint_callouts
+
+
+def _load_captions_from_work_dir(work_dir: Path) -> list[dict[str, Any]]:
+    """Load real TTS sentence-level timestamps from `work_dir/captions.json` if present."""
+    cap_path = work_dir / "captions.json"
+    if not cap_path.is_file():
+        return []
+    try:
+        rows = json.loads(cap_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        start_val: Any = None
+        end_val: Any = None
+        text_val: Any = ""
+        if isinstance(row, (list, tuple)) and len(row) >= 3:
+            start_val, end_val, text_val = row[0], row[1], row[2]
+        elif isinstance(row, dict):
+            start_val = row.get("start_sec") if row.get("start_sec") is not None else row.get("start")
+            end_val = row.get("end_sec") if row.get("end_sec") is not None else row.get("end")
+            text_val = row.get("text") or ""
+        try:
+            s = float(start_val)
+            e = float(end_val)
+        except (TypeError, ValueError):
+            continue
+        txt = str(text_val or "").strip()
+        if not txt or not math.isfinite(s) or not math.isfinite(e) or e <= s:
+            continue
+        out.append({"start_sec": round(max(0.0, s), 2), "end_sec": round(e, 2), "text": txt})
+    out.sort(key=lambda item: (item["start_sec"], item["end_sec"]))
+    return out
+
+
+def _probe_wav_duration_sec(wav_path: Path | None) -> float | None:
+    if wav_path is None or not wav_path.is_file() or wav_path.suffix.lower() != ".wav":
+        return None
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            rate = wf.getframerate()
+            frames = wf.getnframes()
+            if rate > 0 and frames > 0:
+                dur = frames / float(rate)
+                if math.isfinite(dur) and dur > 0.5:
+                    return dur
+    except (OSError, wave.Error, EOFError):
+        return None
+    return None
+
+
+def _resolve_real_duration_sec(
+    *,
+    explicit_duration_sec: float | None,
+    work_dir: Path | None,
+    narration_file: Path | None = None,
+    captions: list[dict[str, Any]] | None = None,
+    body: str = "",
+) -> float:
+    if explicit_duration_sec is not None:
+        try:
+            val = float(explicit_duration_sec)
+            if math.isfinite(val) and val > 0.5:
+                return val
+        except (TypeError, ValueError):
+            pass
+    wav_dur = _probe_wav_duration_sec(narration_file)
+    if wav_dur is None and work_dir is not None:
+        wav_dur = _probe_wav_duration_sec(work_dir / "narration.wav")
+    if wav_dur is not None:
+        return wav_dur
+    if isinstance(captions, list) and captions:
+        ends: list[float] = []
+        for item in captions:
+            if isinstance(item, dict):
+                raw_e = item.get("end_sec") if item.get("end_sec") is not None else item.get("end")
+                try:
+                    ev = float(raw_e)
+                    if math.isfinite(ev) and ev > 0.5:
+                        ends.append(ev)
+                except (TypeError, ValueError):
+                    pass
+        if ends:
+            return max(ends)
+    return max(6.0, min(180.0, len(str(body or "")) / 4.2))
 
 
 def _sha256_file_if_exists(path: Path) -> tuple[str, int]:
@@ -94,7 +183,15 @@ def build_presenter_dispatch_payload(
     """Compile a thick-client Execution Plan + media_refs for `media.presenter_package`."""
     mode = normalize_packaging_mode(packaging_mode)
     opts = enhance_options if isinstance(enhance_options, dict) else normalize_enhance_options(mode)
-    dur_est = float(duration_sec or max(6.0, min(180.0, len(str(body or "")) / 4.2)))
+    effective_captions = (
+        captions if (isinstance(captions, list) and captions) else _load_captions_from_work_dir(work_dir)
+    )
+    dur_est = _resolve_real_duration_sec(
+        explicit_duration_sec=duration_sec,
+        work_dir=work_dir,
+        captions=effective_captions,
+        body=body,
+    )
     callouts = extract_keypoint_callouts(body, dur_est, explicit_callouts=explicit_callouts) if opts.get("keypoint_callouts") else []
 
     presenter_token, presenter_ref = _build_timeline_media_ref(work_dir, pm_id, "presenter-source.mp4")
@@ -110,8 +207,8 @@ def build_presenter_dispatch_payload(
         "duration_sec": round(dur_est, 2),
         "callouts": callouts,
     }
-    if isinstance(captions, list) and captions:
-        step_params["captions"] = captions
+    if effective_captions:
+        step_params["captions"] = effective_captions
 
     # Attach separate narration audio if present
     for audio_name in ("narration.mp3", "narration.m4a", "narration.wav"):
@@ -190,7 +287,15 @@ def run_local_presenter_package(
 
     mode = normalize_packaging_mode(packaging_mode)
     opts = enhance_options if isinstance(enhance_options, dict) else normalize_enhance_options(mode)
-    dur_est = float(duration_sec or max(6.0, min(180.0, len(str(body or "")) / 4.2)))
+    src_work_dir = narration_file.parent if (narration_file is not None and narration_file.is_file()) else input_file.parent
+    effective_captions = _load_captions_from_work_dir(src_work_dir)
+    dur_est = _resolve_real_duration_sec(
+        explicit_duration_sec=duration_sec,
+        work_dir=src_work_dir,
+        narration_file=narration_file,
+        captions=effective_captions,
+        body=body,
+    )
     callouts = extract_keypoint_callouts(body, dur_est, explicit_callouts=explicit_callouts) if opts.get("keypoint_callouts") else []
 
     pm = sr.PluginManager(state_dir)
@@ -208,6 +313,8 @@ def run_local_presenter_package(
         "duration_sec": round(dur_est, 2),
         "callouts": callouts,
     }
+    if effective_captions:
+        step_params["captions"] = effective_captions
     if narration_file is not None and narration_file.is_file():
         step_params["narration_file"] = str(narration_file)
     if explainer_file is not None and explainer_file.is_file():

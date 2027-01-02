@@ -1422,11 +1422,13 @@ def register(app, get_db, current, audit):
 
     @app.get('/api/assets/cards/{draft_id}/status')
     def social_card_status(draft_id: str, version: int, user=Depends(current), db=Depends(get_db)):
+        from .local_workshop.media_tree import summarize_draft_tree
         draft = _require_draft(db, user, draft_id, version=version)
         job = _latest_social_card_job(db, draft_id, version)
         base_title = str(draft.payload.get('title') or draft.payload.get('cover') or '').strip()
         return {
             'job': _social_card_job_view(job),
+            'tree_summary': summarize_draft_tree(db, draft_id, version, 'card'),
             'default_cover_title': base_title,
             'default_short_title': social_cards.shorten_title_for_square(base_title),
             'has_existing_photo': bool(_find_existing_photo_row(app, db, draft_id, version)),

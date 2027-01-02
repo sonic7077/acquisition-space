@@ -1,5 +1,5 @@
 import { CheckCircle2, Clock, Columns2, Download, ExternalLink, FileText, Film, Loader2, Paperclip, Pause, Play, Plus, RefreshCw, RotateCcw, SlidersHorizontal, Volume2, X } from "lucide-react";
-import { useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react";
 import { api, post, type Row } from "../api";
 import AdaptiveSelect from "../components/AdaptiveSelect";
 import ChanjingAudioPlayer, { preloadChanjingPreview } from "../components/ChanjingAudioPlayer";
@@ -238,14 +238,54 @@ type PronunciationCalibration = {
   glossary?: { term: string; reading: string; minimax_rule?: string; tip: string }[];
   minimax_tone_rules?: string[];
 };
+type TreeSummary = {
+  node_count: number;
+  active_count: number;
+  latest_at?: string | null;
+};
 type JobState = {
   job: PixelJob | null;
   previous?: PixelJob;
   versions?: PixelJob[];
+  tree_summary?: TreeSummary;
   script_chars?: number;
   estimated_duration_sec?: number;
   pronunciation_calibration?: PronunciationCalibration;
 };
+
+function decideInitialVideoStudioMode(result: JobState): "unified" | "classic" {
+  const j = result.job;
+  const vers = Array.isArray(result.versions) ? result.versions : [];
+  const classicActive = Boolean(j && j.status in stage);
+  const classicRecoverable = Boolean(j?.recoverable);
+  const classicVersionCount = Math.max(
+    vers.length,
+    j && (j.status === "ready" || j.status === "attached") ? 1 : 0,
+  );
+  const classicHasData =
+    classicActive || classicRecoverable || classicVersionCount > 0 || Boolean(j && j.status === "failed");
+  const classicLatestAt = String(
+    j?.updated_at || j?.created_at || vers[vers.length - 1]?.updated_at || vers[vers.length - 1]?.created_at || "",
+  );
+  const treeNodeCount = Number(result.tree_summary?.node_count || 0);
+  const treeActiveCount = Number(result.tree_summary?.active_count || 0);
+  const treeLatestAt = String(result.tree_summary?.latest_at || "");
+
+  if (treeActiveCount > 0 && !classicActive) return "unified";
+  if (classicActive && treeActiveCount === 0) return "classic";
+  if (classicActive && treeActiveCount > 0) {
+    return classicLatestAt > treeLatestAt ? "classic" : "unified";
+  }
+  if (classicRecoverable && (treeNodeCount === 0 || classicLatestAt >= treeLatestAt)) {
+    return "classic";
+  }
+  if (treeNodeCount > 0 && !classicHasData) return "unified";
+  if (classicHasData && treeNodeCount === 0) return "classic";
+  if (classicHasData && treeNodeCount > 0) {
+    return classicLatestAt > treeLatestAt ? "classic" : "unified";
+  }
+  return "unified";
+}
 
 function formatEtaRange(minMinutes: number, maxMinutes: number): string {
   const fmt = (v: number) => (v % 1 === 0 ? String(v) : v.toFixed(1).replace(/\.0$/, ""));
@@ -375,6 +415,14 @@ type PixelConfig = {
     node_name: string;
     platform_key?: string;
     engines?: string[];
+  } | null;
+  client_timeline_status?: {
+    online: boolean;
+    reason?: "online" | "no_paired_node" | "nodes_offline" | "missing_capability";
+    paired_count?: number;
+    offline_node_names?: string[];
+    node_name?: string;
+    message?: string;
   } | null;
   runtime_setup?: RuntimeSetup;
   transition_available?: boolean;
@@ -523,6 +571,14 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const [config, setConfig] = useState<PixelConfig>();
   const [job, setJob] = useState<PixelJob | null>();
   const [videoStudioMode, setVideoStudioMode] = useState<"unified" | "classic">("unified");
+  const [initialModeResolved, setInitialModeResolved] = useState(false);
+  const [treeStats, setTreeStats] = useState<{ nodeCount: number; activeCount: number }>({ nodeCount: 0, activeCount: 0 });
+  const userToggledVideoModeRef = useRef(false);
+  const handleTreeStatsChange = useCallback((stats: { nodeCount: number; activeCount: number }) => {
+    setTreeStats((prev) =>
+      prev.nodeCount === stats.nodeCount && prev.activeCount === stats.activeCount ? prev : stats,
+    );
+  }, []);
   const [previous, setPrevious] = useState<PixelJob>();
   const [versions, setVersions] = useState<PixelJob[]>([]);
   const [selectedVersionId, setSelectedVersionId] = useState("");
@@ -585,6 +641,9 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
   const formRef = useRef<HTMLFormElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [clientPromptOpen, setClientPromptOpen] = useState(false);
+  const [clientCheckBusy, setClientCheckBusy] = useState(false);
+  const [clientCheckHint, setClientCheckHint] = useState("");
   const [dismissedFailedJobId, setDismissedFailedJobId] = useState("");
   const [loadError, setLoadError] = useState("");
   const [reload, setReload] = useState(0);
@@ -717,6 +776,16 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       setPrevious(result.previous);
       const nextVersions = Array.isArray(result.versions) ? result.versions : [];
       setVersions(nextVersions);
+      if (result.tree_summary) {
+        setTreeStats({
+          nodeCount: Number(result.tree_summary.node_count || 0),
+          activeCount: Number(result.tree_summary.active_count || 0),
+        });
+      }
+      if (!userToggledVideoModeRef.current) {
+        setVideoStudioMode(decideInitialVideoStudioMode(result));
+      }
+      setInitialModeResolved(true);
       setScriptChars(Number(result.script_chars || 0));
       setEstimatedAudioSec(Number(result.estimated_duration_sec || 0));
       if (result.job && (result.job.status === "ready" || result.job.status === "attached")) {
@@ -775,7 +844,10 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
             : ratios,
       );
     }).catch(failure => {
-      if (!controller.signal.aborted) setLoadError(getError(failure));
+      if (!controller.signal.aborted) {
+        setLoadError(getError(failure));
+        setInitialModeResolved(true);
+      }
     });
     return () => controller.abort();
   }, [query, reload]);
@@ -952,13 +1024,13 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     };
   }, [active, query]);
 
-  async function generate(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function submitGenerate(forceCloudOnly = false) {
     if (busy || needsDirector || !config?.enabled || active || !canGenerateWithVoice
         || !canGenerateWithPerson || variant.available === false) return;
     setError("");
     setDismissedFailedJobId("");
     setBusy(true);
+    const useCloudOnly = forceCloudOnly || cloudOnlyRender;
     const payload = new FormData();
     payload.append("draft_id", draftId);
     payload.append("version", String(version));
@@ -967,7 +1039,7 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     payload.append("aspect_ratio", "16:9");
     const supportsClientTimeline = scheme.id === "flat" || scheme.id === "markmap" || scheme.id === "lanshu" || scheme.id === "pixel" || scheme.id === "framevideo";
     if (supportsClientTimeline) {
-      payload.append("render_mode", cloudOnlyRender ? "cloud_only" : "auto");
+      payload.append("render_mode", useCloudOnly ? "cloud_only" : "auto");
     }
     if (isFramevideo || (supportsTransition && transition)) {
       payload.append("packaging_mode", packagingMode);
@@ -1019,9 +1091,67 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
       setAuthorized(false);
       setSelectedCovers(coverRatios);
     } catch (failure) {
-      setError(getError(failure));
+      const msg = getError(failure);
+      if (!useCloudOnly && (msg.includes("尚未配对本机执行端") || msg.includes("未检测到在线本机执行端") || msg.includes("当前离线或未就绪"))) {
+        setClientCheckHint(msg);
+        setClientPromptOpen(true);
+      } else {
+        setError(msg);
+      }
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function generate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || needsDirector || !config?.enabled || active || !canGenerateWithVoice
+        || !canGenerateWithPerson || variant.available === false) return;
+    const requiresLocalClient = ["flat", "markmap", "lanshu", "pixel"].includes(scheme.id) && !cloudOnlyRender;
+    if (requiresLocalClient && !config?.client_timeline_node?.online) {
+      setClientCheckBusy(true);
+      setClientCheckHint("");
+      try {
+        const latest = await api<PixelConfig>("/assets/pixel/config");
+        setConfig(latest);
+        if (latest.client_timeline_node?.online) {
+          setClientCheckBusy(false);
+          await submitGenerate(false);
+          return;
+        }
+      } catch {
+        // Fall through to modal prompt with cached config state
+      } finally {
+        setClientCheckBusy(false);
+      }
+      setClientPromptOpen(true);
+      return;
+    }
+    await submitGenerate(false);
+  }
+
+  async function recheckLocalClient(autoProceed = false) {
+    setClientCheckBusy(true);
+    setClientCheckHint("");
+    try {
+      const latest = await api<PixelConfig>("/assets/pixel/config");
+      setConfig(latest);
+      if (latest.client_timeline_node?.online) {
+        setClientPromptOpen(false);
+        setClientCheckHint("");
+        if (autoProceed) {
+          await submitGenerate(false);
+        }
+        return;
+      }
+      setClientCheckHint(
+        latest.client_timeline_status?.message
+          || "仍未检测到在线本机执行端，请确认客户端已启动并完成配对后再试。",
+      );
+    } catch {
+      setClientCheckHint("刷新客户端状态失败，请稍后重试。");
+    } finally {
+      setClientCheckBusy(false);
     }
   }
 
@@ -1277,7 +1407,19 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
     }
   };
 
-  const effectiveVideoMode = active || job?.recoverable ? "classic" : videoStudioMode;
+  const effectiveVideoMode = videoStudioMode;
+  const classicVersionCount = Math.max(
+    versions.length,
+    job && (job.status === "ready" || job.status === "attached") ? 1 : 0,
+  );
+  const unifiedTabSuffix = treeStats.activeCount > 0
+    ? (treeStats.nodeCount > 0 ? ` · ${treeStats.nodeCount}版 · 生成中` : " · 生成中")
+    : (treeStats.nodeCount > 0 ? ` · ${treeStats.nodeCount}版` : "");
+  const classicTabParts: string[] = [];
+  if (classicVersionCount > 0) classicTabParts.push(`${classicVersionCount}版`);
+  if (active) classicTabParts.push("生成中");
+  else if (job?.recoverable) classicTabParts.push("可恢复");
+  const classicTabSuffix = classicTabParts.length > 0 ? ` · ${classicTabParts.join(" · ")}` : "";
 
   return <section ref={sectionRef} className="pixel-media" aria-label="根据文案生成视频">
     <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 10 }}>
@@ -1288,28 +1430,39 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           role="tab"
           aria-selected={effectiveVideoMode === "unified"}
           className={`ums-seg-btn${effectiveVideoMode === "unified" ? " is-active" : ""}`}
-          onClick={() => setVideoStudioMode("unified")}
+          onClick={() => {
+            userToggledVideoModeRef.current = true;
+            setInitialModeResolved(true);
+            setVideoStudioMode("unified");
+          }}
         >
-          ⚡ 统一工作台（版本树 · 0 AI 换肤 · 多端正片）
+          ⚡ 统一工作台（版本树 · 0 AI 换肤 · 多端正片）{unifiedTabSuffix}
         </button>
         <button
           type="button"
           role="tab"
           aria-selected={effectiveVideoMode === "classic"}
           className={`ums-seg-btn${effectiveVideoMode === "classic" ? " is-active" : ""}`}
-          onClick={() => setVideoStudioMode("classic")}
+          onClick={() => {
+            userToggledVideoModeRef.current = true;
+            setInitialModeResolved(true);
+            setVideoStudioMode("classic");
+          }}
         >
-          经典配音 / 数字人视频
+          经典配音 / 数字人视频{classicTabSuffix}
         </button>
       </div>
     </div>
-    {effectiveVideoMode === "unified" ? (
+    {!initialModeResolved && !loadError ? (
+      <CartoonLoading compact text="正在加载短视频工作台，请稍等…" />
+    ) : effectiveVideoMode === "unified" ? (
       <UnifiedMediaStudioPanel
         draftId={draftId}
         version={version}
         modality="video"
         run={run}
         onAttached={onAttached}
+        onTreeStatsChange={handleTreeStatsChange}
       />
     ) : (<>
     {!accessReady && !loadError && <CartoonLoading compact text="正在读取生成配置，请稍等…" />}
@@ -2230,17 +2383,31 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           <span style={{ color: config.client_timeline_node?.online ? "#166534" : "#92400e", fontWeight: 500 }}>
             {config.client_timeline_node?.online
               ? `⚡ 本机执行端「${config.client_timeline_node.node_name}」在线：使用本机算力加速渲染（已关闭自动回落服务器，如需过渡请手动勾选右侧开关）`
-              : "⚠️ 未检测到在线本机执行端：已关闭自动回落服务器渲染以保护线上稳定，请先启动本机执行端（如需临时过渡可手动勾选右侧开关）"}
+              : config.client_timeline_status?.reason === "no_paired_node"
+                ? "⚠️ 当前账号尚未配对本机执行端：已关闭自动回落服务器渲染，请先连接客户端（如需临时过渡可勾选右侧开关）"
+                : `⚠️ 未检测到在线本机执行端${config.client_timeline_status?.offline_node_names?.length ? `（已绑定 ${config.client_timeline_status.offline_node_names.join("、")} 离线）` : ""}：请先启动本机执行端（如需临时过渡可勾选右侧开关）`}
           </span>
-          <label className="check-row" style={{ margin: 0, color: config.client_timeline_node?.online ? "#166534" : "#92400e" }}>
-            <input
-              type="checkbox"
-              checked={cloudOnlyRender}
-              disabled={busy}
-              onChange={(event) => setCloudOnlyRender(event.target.checked)}
-            />
-            本次仅使用云端渲染（过渡）
-          </label>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            {!config.client_timeline_node?.online && (
+              <button
+                type="button"
+                className="text-button"
+                style={{ fontSize: 12, padding: "2px 6px", color: "#b45309", fontWeight: 600 }}
+                onClick={() => window.dispatchEvent(new CustomEvent("acq:open-agent-deploy"))}
+              >
+                去连接客户端
+              </button>
+            )}
+            <label className="check-row" style={{ margin: 0, color: config.client_timeline_node?.online ? "#166534" : "#92400e" }}>
+              <input
+                type="checkbox"
+                checked={cloudOnlyRender}
+                disabled={busy}
+                onChange={(event) => setCloudOnlyRender(event.target.checked)}
+              />
+              本次仅使用云端渲染（过渡）
+            </label>
+          </div>
         </div>
       )}
       <div className="pixel-media-actions">
@@ -2248,17 +2415,120 @@ export default function PixelMediaPanel({ draftId, version, run, onAttached, onO
           setEditing(false);
         }}>取消</button>}
         <button className="primary" type="submit"
-          disabled={busy || needsDirector || !canGenerateWithVoice || !canGenerateWithPerson || variant.available === false}>
+          disabled={busy || clientCheckBusy || needsDirector || !canGenerateWithVoice || !canGenerateWithPerson || variant.available === false}>
           {busy
             ? "正在提交…"
-            : versions.length > 0
-              ? `生成第 ${versions.length + 1} 版用于对比`
-              : job
-                ? "提交重新生成"
-                : coverRatios.length ? "生成视频和封面" : "生成视频"}
+            : clientCheckBusy
+              ? "检测客户端状态…"
+              : versions.length > 0
+                ? `生成第 ${versions.length + 1} 版用于对比`
+                : job
+                  ? "提交重新生成"
+                  : coverRatios.length ? "生成视频和封面" : "生成视频"}
         </button>
       </div>
     </form>}
+    {clientPromptOpen && (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="需要连接本机执行端"
+        style={{
+          position: "fixed",
+          inset: 0,
+          zIndex: 1200,
+          background: "rgba(15, 23, 42, 0.45)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          padding: 16,
+        }}
+        onClick={() => {
+          if (!clientCheckBusy) setClientPromptOpen(false);
+        }}
+      >
+        <div
+          style={{
+            width: "100%",
+            maxWidth: 460,
+            background: "#ffffff",
+            borderRadius: 12,
+            padding: "20px 22px",
+            boxShadow: "0 20px 45px rgba(15, 23, 42, 0.24)",
+            border: "1px solid #e2e8f0",
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+            <strong style={{ fontSize: 16, color: "#0f172a" }}>请先连接本机执行端</strong>
+            <button
+              type="button"
+              className="text-button"
+              disabled={clientCheckBusy}
+              onClick={() => setClientPromptOpen(false)}
+              aria-label="关闭提示"
+            >
+              关闭
+            </button>
+          </div>
+          <p style={{ margin: "0 0 10px", fontSize: 13.5, lineHeight: 1.6, color: "#334155" }}>
+            {config?.client_timeline_status?.reason === "no_paired_node"
+              ? "当前账号尚未配对任何本机执行端。为保护线上服务器稳定，视频渲染已默认走本机客户端加速（不自动回落服务器），请先下载并配对本机执行端。"
+              : config?.client_timeline_status?.reason === "missing_capability"
+                ? `已配对的本机执行端（${(config.client_timeline_status.offline_node_names || []).join("、") || "本机节点"}）版本过旧或暂不支持当前视频渲染能力，请先升级客户端后重试。`
+                : `已配对的本机执行端${config?.client_timeline_status?.offline_node_names?.length ? `（${config.client_timeline_status.offline_node_names.join("、")}）` : ""}当前离线或未就绪。请先在电脑上启动「获客空间执行端」，再点击下方刷新检测。`}
+          </p>
+          {clientCheckHint && (
+            <p
+              role="alert"
+              style={{
+                margin: "0 0 12px",
+                padding: "8px 10px",
+                borderRadius: 8,
+                background: "#fffbeb",
+                border: "1px solid #fde68a",
+                color: "#92400e",
+                fontSize: 12.5,
+                lineHeight: 1.5,
+              }}
+            >
+              {clientCheckHint}
+            </p>
+          )}
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "flex-end", marginTop: 14 }}>
+            <button
+              type="button"
+              disabled={clientCheckBusy || busy}
+              onClick={() => {
+                setClientPromptOpen(false);
+                setCloudOnlyRender(true);
+                void submitGenerate(true);
+              }}
+            >
+              本次改用云端渲染继续
+            </button>
+            <button
+              type="button"
+              disabled={clientCheckBusy || busy}
+              onClick={() => void recheckLocalClient(true)}
+            >
+              {clientCheckBusy ? "检测中…" : "已启动，刷新并继续"}
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={clientCheckBusy}
+              onClick={() => {
+                setClientPromptOpen(false);
+                window.dispatchEvent(new CustomEvent("acq:open-agent-deploy"));
+              }}
+            >
+              {config?.client_timeline_status?.reason === "no_paired_node" ? "立即配对 / 下载客户端" : "查看客户端连接指引"}
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
     {demoOpen && demoUrl && <StyleDemo
       title={ANIMATION_SCHEME_IDS.has(scheme.id) ? `${variant.name} Demo` : `${scheme.name} · ${variant.name} Demo`}
       src={demoUrl}

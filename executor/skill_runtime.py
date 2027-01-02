@@ -1419,6 +1419,102 @@ def detect_host_capabilities(state_dir: Path, plugin_mgr: PluginManager) -> dict
     }
 
 
+def _normalize_presenter_callouts(
+    raw_callouts: list[Any],
+    *,
+    actual_duration_sec: float,
+    planned_duration_sec: float | None = None,
+    max_items: int = 5,
+) -> list[dict[str, Any]]:
+    """Normalize keypoint callouts to fit strictly inside `actual_duration_sec`.
+
+    When upstream callouts were computed against an estimated duration longer than the
+    probed media duration (e.g. `len(body)/4.2` vs real audio length), proportionally
+    rescale timestamps before clamping so ending summary cards remain visible instead of
+    collapsing into invalid `start_sec >= end_sec` windows.
+    """
+    dur = float(actual_duration_sec or 0.0)
+    if not math.isfinite(dur) or dur < 0.8 or not isinstance(raw_callouts, list):
+        return []
+
+    parsed: list[dict[str, Any]] = []
+    for idx, c in enumerate(raw_callouts[:max_items]):
+        if not isinstance(c, dict):
+            continue
+        lbl = str(c.get("label") or c.get("text") or "").strip()[:24]
+        if not lbl:
+            continue
+        try:
+            raw_t0 = float(c.get("start_sec") if c.get("start_sec") is not None else idx * 2.5)
+        except (TypeError, ValueError):
+            raw_t0 = idx * 2.5
+        try:
+            raw_t1 = float(c.get("end_sec") if c.get("end_sec") is not None else (raw_t0 + 2.5))
+        except (TypeError, ValueError):
+            raw_t1 = raw_t0 + 2.5
+        if not math.isfinite(raw_t0):
+            raw_t0 = idx * 2.5
+        raw_t0 = max(0.0, raw_t0)
+        if not math.isfinite(raw_t1) or raw_t1 <= raw_t0:
+            raw_t1 = raw_t0 + 2.4
+        parsed.append({
+            "id": str(c.get("id") or f"kp_{idx + 1}"),
+            "tag": str(c.get("tag") or "核心要点").strip()[:10],
+            "label": lbl,
+            "t0": raw_t0,
+            "t1": raw_t1,
+        })
+
+    if not parsed:
+        return []
+
+    safe_end_limit = max(0.5, dur - 0.15) if dur >= 1.5 else max(0.4, dur - 0.05)
+    max_end = max(item["t1"] for item in parsed)
+    ref_dur = max_end
+    if planned_duration_sec is not None:
+        try:
+            p_val = float(planned_duration_sec)
+            if math.isfinite(p_val) and p_val > 0.5:
+                ref_dur = max(p_val, max_end)
+        except (TypeError, ValueError):
+            pass
+
+    scale = 1.0
+    if max_end > safe_end_limit and ref_dur > 0.0:
+        scale = safe_end_limit / ref_dur
+
+    min_card_dur = min(1.2, max(0.4, safe_end_limit * 0.25))
+    min_gap = 0.15
+    normalized: list[dict[str, Any]] = []
+    prev_end = 0.0
+
+    for item in parsed:
+        scaled_t0 = item["t0"] * scale
+        scaled_t1 = item["t1"] * scale
+        desired_dur = max(min_card_dur, scaled_t1 - scaled_t0)
+
+        floor_t0 = max(0.1, prev_end + min_gap) if prev_end > 0.0 else 0.1
+        t0 = max(floor_t0, scaled_t0)
+        if t0 + min_card_dur > safe_end_limit:
+            t0 = max(floor_t0, safe_end_limit - min_card_dur)
+        t1 = min(safe_end_limit, t0 + desired_dur)
+
+        t0_r = round(t0, 2)
+        t1_r = round(t1, 2)
+        if t1_r <= t0_r or (t1_r - t0_r) < 0.3 or t1_r > dur:
+            continue
+        normalized.append({
+            "id": item["id"],
+            "tag": item["tag"],
+            "label": item["label"],
+            "start_sec": t0_r,
+            "end_sec": t1_r,
+        })
+        prev_end = t1_r
+
+    return normalized
+
+
 def _load_cjk_font(size: int, plugin_mgr: PluginManager):
     from PIL import ImageFont
 
@@ -6344,11 +6440,14 @@ class SkillRunner:
         if captions_in:
             for item in captions_in[:20]:
                 if isinstance(item, dict) and str(item.get("text") or "").strip():
-                    caption_cues.append({
-                        "text": str(item["text"]).strip()[:36],
-                        "start_sec": max(0.0, float(item.get("start_sec") or 0.0)),
-                        "end_sec": min(duration_sec, float(item.get("end_sec") or duration_sec)),
-                    })
+                    c_start = max(0.0, float(item.get("start_sec") or 0.0))
+                    c_end = min(duration_sec, float(item.get("end_sec") or duration_sec))
+                    if c_end > c_start + 0.05:
+                        caption_cues.append({
+                            "text": str(item["text"]).strip()[:36],
+                            "start_sec": round(c_start, 2),
+                            "end_sec": round(c_end, 2),
+                        })
         elif body:
             sents = [s.strip() for s in re.split(r"[。！？!?\n;；]+", body) if s.strip()][:12]
             if sents:
@@ -6368,34 +6467,38 @@ class SkillRunner:
         if use_callouts:
             raw_callouts = params.get("callouts")
             if isinstance(raw_callouts, list) and raw_callouts:
-                for idx, c in enumerate(raw_callouts[:5]):
-                    if not isinstance(c, dict):
-                        continue
-                    lbl = str(c.get("label") or c.get("text") or "").strip()[:24]
-                    if not lbl:
-                        continue
-                    t0 = max(0.1, float(c.get("start_sec") if c.get("start_sec") is not None else idx * 2.5))
-                    t1 = min(duration_sec, float(c.get("end_sec") if c.get("end_sec") is not None else (t0 + 2.5)))
-                    if t1 <= t0:
-                        t1 = min(duration_sec, t0 + 2.0)
-                    callouts_list.append({
-                        "id": str(c.get("id") or f"kp_{idx + 1}"),
-                        "tag": str(c.get("tag") or "核心要点").strip()[:10],
-                        "label": lbl,
-                        "start_sec": round(t0, 2),
-                        "end_sec": round(t1, 2),
-                    })
+                planned_dur_raw = params.get("duration_sec")
+                planned_dur = None
+                try:
+                    if planned_dur_raw is not None and float(planned_dur_raw) > 0.5:
+                        planned_dur = float(planned_dur_raw)
+                except (TypeError, ValueError):
+                    planned_dur = None
+                callouts_list = _normalize_presenter_callouts(
+                    raw_callouts,
+                    actual_duration_sec=duration_sec,
+                    planned_duration_sec=planned_dur,
+                    max_items=5,
+                )
             elif caption_cues:
                 # Auto-derive up to 3 callout cards from captions
                 step_n = max(1, len(caption_cues) // 3)
-                for c_idx, cue in enumerate(caption_cues[::step_n][:3]):
-                    callouts_list.append({
+                derived = [
+                    {
                         "id": f"kp_{c_idx + 1}",
                         "tag": "核心要点" if c_idx else "开篇重点",
                         "label": cue["text"][:18],
-                        "start_sec": round(cue["start_sec"], 2),
-                        "end_sec": round(min(duration_sec, max(cue["start_sec"] + 1.8, cue["end_sec"])), 2),
-                    })
+                        "start_sec": cue["start_sec"],
+                        "end_sec": max(cue["start_sec"] + 1.8, cue["end_sec"]),
+                    }
+                    for c_idx, cue in enumerate(caption_cues[::step_n][:3])
+                ]
+                callouts_list = _normalize_presenter_callouts(
+                    derived,
+                    actual_duration_sec=duration_sec,
+                    planned_duration_sec=duration_sec,
+                    max_items=3,
+                )
 
         # Render subtitle & callout PNG overlays
         extra_inputs: list[str] = ["-i", str(header_png)]
