@@ -20,7 +20,7 @@ class SearchInput(BaseModel):
     platforms: list[Literal['douyin', 'xiaohongshu', 'wechat_channels']] = Field(default=['douyin', 'xiaohongshu'], min_length=1, max_length=3)
     keywords: str = Field(min_length=1, max_length=300)
     pages: int = Field(default=1, ge=1, le=5)
-    max_videos: int = Field(default=5, ge=1, le=20)
+    max_videos: int = Field(default=5, ge=1, le=100)
     per_word_limit: int = Field(default=10, ge=1, le=20)
     comment_pages: int = Field(default=1, ge=0, le=5)
     comment_limit: int | None = Field(default=None, ge=0, le=100)

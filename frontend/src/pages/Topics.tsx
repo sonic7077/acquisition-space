@@ -74,11 +74,11 @@ const LIMIT_FIELDS = [
   },
   {
     key: 'max_videos',
-    label: '每平台最多采集作品数',
+    label: '每词每平台最多采集作品数',
     min: 1,
     max: 20,
     initial: 5,
-    tip: '控制本次在每个平台总共最多入库的作品数量（1–20 条，默认 5 条）。输入多个关键词时，系统自动均分名额并跨词去重。',
+    tip: '控制每个关键词在每个平台最多新入库的独立作品数（1–20 条，默认 5 条）。输入 N 个关键词时按每个关键词独立配额（合计最多 N × 该数量 条），且前词已入库的作品会自动纳入后续关键词的排除名单、顺延抓取新作品。',
   },
   {
     key: 'comment_limit',
@@ -788,14 +788,15 @@ export default function Topics(
       return null;
     }
     setShowLimitErrors(false);
-    const perWord = Math.max(1, Math.min(maxVideos, Math.ceil(maxVideos / Math.max(1, terms.length))));
+    const perWord = maxVideos;
+    const totalPerPlatform = Math.min(100, perWord * Math.max(1, terms.length));
     const skipPrefilter = onlyDouyinV3;
     return {
       platforms,
       keywords: kwString,
       pages,
       per_word_limit: perWord,
-      max_videos: maxVideos,
+      max_videos: totalPerPlatform,
       comment_pages: effectiveCommentPages,
       comment_limit: commentLimit,
       enrich_authors: true,
@@ -1275,7 +1276,9 @@ export default function Topics(
               <span className="muted" style={{ fontSize: 12 }}>
                 当前默认：{sortType === '0' ? '综合排序' : sortType === '1' ? '最多点赞' : sortType === '2' ? '最新发布' : sortType === 'comment' ? '最多评论' : '最多收藏'}
                 {' · '}{durationFilter === 'all' ? '不限时长' : durationFilter === 'short' ? '1分钟以内' : durationFilter === 'medium' ? '1–5分钟' : '5分钟以上'}
-                {' · '}每词 {limits.pages} 页 · {limits.max_videos} 作品 · {limits.comment_limit} 评论
+                {' · '}每词 {limits.pages} 页 · 每词 {limits.max_videos} 作品
+                {currentKeywordTerms.length > 1 ? `（共最多 ${limits.max_videos * currentKeywordTerms.length} 条/平台）` : ''}
+                {' · '}{limits.comment_limit} 评论
               </span>
             )}
           </div>

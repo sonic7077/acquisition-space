@@ -753,7 +753,15 @@ class Collector:
             eff_comment_pages = max(0, int(opts.get('comment_pages', 1)))
         for platform in selected:
             platform_materials = {}
-            seen_results = {}
+            # Cross-keyword exclusion sets for this platform:
+            # Once an earlier keyword admits/displays a work, it is added here and excluded
+            # from all subsequent keywords so each later keyword backfills its own fresh quota.
+            admitted_raw_ids: dict[str, dict] = {}
+            admitted_platform_ids: dict[str, dict] = {}
+            # Permanently invalid hits for this run (expired by publish time or disabled author).
+            # Soft-filtered low-fan candidates are NOT placed here so later keywords can still
+            # evaluate them if an earlier keyword did not admit them.
+            hard_excluded_raw_ids: set[str] = set()
             attempts = 0
             _, cutoff_days = platforms.resolve_publish_time(platform, opts.get('publish_time', 'platform_default'))
             if platform == 'douyin' and opts.get('douyin_search_mode') == 'low_fan_v3' and cutoff_days is None:
@@ -765,6 +773,16 @@ class Collector:
             can_relax_low_fan = bool(opts.get('low_fan_only')) and not (
                 platform == 'douyin' and str(opts.get('douyin_search_mode') or '') == 'low_fan_v3'
             )
+
+            def record_excluded_admitted_hit(cached: dict, keyword: str, kw_stat: dict) -> None:
+                kw_stat['deduped'] += 1
+                with self.app.state.Session() as db:
+                    upsert(db, 'materials', self.run['ip_id'], self.run['owner_id'], cached['platform_id'], {'platform': cached['platform'], 'keyword': keyword})
+                    if cached.get('author_id'):
+                        author = db.get(Record, cached['author_id'])
+                        if author:
+                            upsert(db, 'authors', self.run['ip_id'], self.run['owner_id'], author.payload['platform_id'], {'platform': cached['platform'], 'keyword': keyword})
+                    db.commit()
 
             def admit_material_item(keyword: str, kw_stat: dict, page: int, raw_id: str, m: dict, a: dict | None, *, round_tag: str = '') -> None:
                 init_comment_status = 'skipped' if eff_comment_pages == 0 else (
@@ -817,7 +835,9 @@ class Collector:
                     platform_materials[row.id] = material
                     kw_stat['admitted'] += 1
                     if raw_id:
-                        seen_results[raw_id] = material
+                        admitted_raw_ids[raw_id] = material
+                    if m_save.get('platform_id'):
+                        admitted_platform_ids[str(m_save['platform_id'])] = material
                     db.commit()
                 self.progress(
                     materials=len(candidates),
@@ -855,6 +875,7 @@ class Collector:
                 word_attempts = 0
                 kw_plat_admitted = 0
                 deferred_low_fan: list[dict] = []
+                kw_seen_raw_ids: set[str] = set()
                 state, seen = {}, set()
                 for page in range(1, max_pages + 1):
                     try:
@@ -872,20 +893,19 @@ class Collector:
                         kw_stat['skipped_by_persona'] += persona_dropped
                         items = persona_items
                         for raw in items:
-                            # Dedupe repeated search hits before the paid Channels detail request.
+                            # Exclude works already admitted/displayed by earlier keywords BEFORE paid detail/profile/comment calls
+                            # so subsequent keywords skip duplicates and backfill their own fresh per-keyword quota.
                             raw_id = str(raw.get('aweme_id') or raw.get('itemId') or raw.get('id') or raw.get('note_id') or raw.get('exportId') or '')
-                            if raw_id and raw_id in seen_results:
-                                cached = seen_results[raw_id]
-                                if cached:
-                                    kw_stat['deduped'] += 1
-                                    with self.app.state.Session() as db:
-                                        upsert(db, 'materials', self.run['ip_id'], self.run['owner_id'], cached['platform_id'], {'platform': cached['platform'], 'keyword': keyword})
-                                        if cached.get('author_id'):
-                                            author = db.get(Record, cached['author_id'])
-                                            if author:
-                                                upsert(db, 'authors', self.run['ip_id'], self.run['owner_id'], author.payload['platform_id'], {'platform': cached['platform'], 'keyword': keyword})
-                                        db.commit()
-                                continue
+                            if raw_id:
+                                if raw_id in admitted_raw_ids:
+                                    record_excluded_admitted_hit(admitted_raw_ids[raw_id], keyword, kw_stat)
+                                    continue
+                                if raw_id in admitted_platform_ids:
+                                    record_excluded_admitted_hit(admitted_platform_ids[raw_id], keyword, kw_stat)
+                                    continue
+                                if raw_id in hard_excluded_raw_ids or raw_id in kw_seen_raw_ids:
+                                    continue
+                                kw_seen_raw_ids.add(raw_id)
                             item_cutoff_ts = cutoff_ts
                             if item_cutoff_ts is None and (
                                 (platform == 'douyin' and raw.get('_v3_item'))
@@ -900,18 +920,16 @@ class Collector:
                                     skipped_by_time += 1
                                     kw_stat['skipped_by_time'] += 1
                                     if raw_id:
-                                        seen_results[raw_id] = None
+                                        hard_excluded_raw_ids.add(raw_id)
                                     continue
                             raw_uid, raw_sec_uid, raw_author_name = self._raw_author_identity(platform, raw)
                             if is_disabled_author(platform, uid=raw_uid, sec_uid=raw_sec_uid, name=raw_author_name):
                                 if raw_id:
-                                    seen_results[raw_id] = None
+                                    hard_excluded_raw_ids.add(raw_id)
                                 continue
                             if not platforms.raw_passes_prefilter(platform, raw, opts):
                                 skipped_by_filter += 1
                                 kw_stat['skipped_by_filter'] += 1
-                                if raw_id:
-                                    seen_results[raw_id] = None
                                 if can_relax_low_fan:
                                     deferred_low_fan.append({
                                         'raw': raw,
@@ -932,11 +950,18 @@ class Collector:
                             if platform == 'wechat_channels':
                                 attempts += 1
                                 word_attempts += 1
-                            if raw_id:
-                                seen_results[raw_id] = None
                             try:
                                 m, a = platforms.normalize(self.request, platform, raw)
                                 if not m or not m.get('platform_id'):
+                                    continue
+                                norm_pid = str(m['platform_id'])
+                                if norm_pid in admitted_platform_ids:
+                                    if platform == 'wechat_channels':
+                                        attempts = max(0, attempts - 1)
+                                        word_attempts = max(0, word_attempts - 1)
+                                    if raw_id:
+                                        admitted_raw_ids[raw_id] = admitted_platform_ids[norm_pid]
+                                    record_excluded_admitted_hit(admitted_platform_ids[norm_pid], keyword, kw_stat)
                                     continue
                                 if a and is_disabled_author(
                                     platform,
@@ -944,11 +969,15 @@ class Collector:
                                     sec_uid=str(a.get('sec_uid') or ''),
                                     name=str(a.get('title') or ''),
                                 ):
+                                    if raw_id:
+                                        hard_excluded_raw_ids.add(raw_id)
                                     if platform == 'wechat_channels':
                                         attempts = max(0, attempts - 1)
                                         word_attempts = max(0, word_attempts - 1)
                                     continue
                                 if item_cutoff_ts is not None and m.get('published_at') and m['published_at'] < item_cutoff_ts:
+                                    if raw_id:
+                                        hard_excluded_raw_ids.add(raw_id)
                                     skipped_by_time += 1
                                     kw_stat['skipped_by_time'] += 1
                                     continue
@@ -1056,6 +1085,13 @@ class Collector:
                                 continue
                             if len(platform_materials) >= opts['max_videos'] or kw_plat_admitted >= per_word_cap:
                                 break
+                            e_rid = str(entry.get('raw_id') or '')
+                            if e_rid and (e_rid in admitted_raw_ids or e_rid in admitted_platform_ids):
+                                cached_m = admitted_raw_ids.get(e_rid) or admitted_platform_ids.get(e_rid)
+                                if cached_m:
+                                    record_excluded_admitted_hit(cached_m, keyword, kw_stat)
+                                entry['invalid'] = True
+                                continue
                             try:
                                 if entry['m'] is None:
                                     if not platforms.raw_passes_prefilter(platform, entry['raw'], round_opts):
@@ -1067,6 +1103,13 @@ class Collector:
                                     m, a = platforms.normalize(self.request, platform, entry['raw'])
                                     entry['m'], entry['a'] = m, a
                                     if not m or not m.get('platform_id'):
+                                        entry['invalid'] = True
+                                        continue
+                                    e_pid = str(m['platform_id'])
+                                    if e_pid in admitted_platform_ids:
+                                        if e_rid:
+                                            admitted_raw_ids[e_rid] = admitted_platform_ids[e_pid]
+                                        record_excluded_admitted_hit(admitted_platform_ids[e_pid], keyword, kw_stat)
                                         entry['invalid'] = True
                                         continue
                                     if a and is_disabled_author(

@@ -732,3 +732,66 @@ def test_repeat_keyword_search_respects_comment_limit_without_overflow_or_extra_
     assert mats[0]['lead_count'] == 20
     assert mats[0]['collected_comments'] == 20
 
+
+def test_multi_keyword_per_word_quota_excludes_previous_admitted_and_backfills(setup):
+    from backend.app.integrations.collection import run_collection_job
+
+    app, client, ip, _ = setup
+    assert client.put('/api/settings', json={'collection': {'enabled': True, 'api_key': 'tk-test', 'daily_budget': 100}}).is_success
+
+    def make_aweme(aid: str, title: str, likes: int = 800, comments: int = 30, followers: int = 2000):
+        v = video(aid, likes)
+        v['desc'] = title
+        v['statistics']['comment_count'] = comments
+        v['author'] = {'uid': f'u-{aid}', 'sec_uid': f'sec-{aid}', 'nickname': f'博主-{aid}', 'follower_count': followers}
+        return {'aweme_info': v}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith('fetch_general_search_v1'):
+            kw = json.loads(request.content)['keyword']
+            if kw == '税优健康险':
+                # 5 strict works (k1_1..k1_5) + 1 soft-filtered work (soft_shared, 350 likes < 500)
+                items = [make_aweme(f'k1_{i}', f'税优健康险实操攻略第{i}篇') for i in range(1, 6)]
+                items.append(make_aweme('soft_shared', '税优健康险与税优险避坑对比', likes=350, comments=12))
+                return httpx.Response(200, json={'code': 200, 'data': {'data': items, 'has_more': 0}})
+            if kw == '税优险避坑':
+                # Overlaps k1_1..k1_4 from keyword 1 (MUST be excluded!), plus 5 fresh works k2_1..k2_5
+                items = [make_aweme(f'k1_{i}', f'税优险避坑攻略第{i}篇') for i in range(1, 5)]
+                items += [make_aweme(f'k2_{i}', f'税优险避坑细节第{i}篇') for i in range(1, 6)]
+                return httpx.Response(200, json={'code': 200, 'data': {'data': items, 'has_more': 0}})
+            if kw == '税优健康险推荐吗':
+                # Overlaps k1_1..k1_5 & k2_1..k2_5 (all 10 MUST be excluded!), plus 5 fresh works k3_1..k3_5
+                items = [make_aweme(f'k1_{i}', f'税优健康险推荐吗第{i}篇') for i in range(1, 6)]
+                items += [make_aweme(f'k2_{i}', f'税优健康险推荐吗备选{i}') for i in range(1, 6)]
+                items += [make_aweme(f'k3_{i}', f'税优健康险推荐吗深度{i}') for i in range(1, 6)]
+                return httpx.Response(200, json={'code': 200, 'data': {'data': items, 'has_more': 0}})
+        return httpx.Response(404)
+
+    app.state.integration_transport = httpx.MockTransport(handler)
+    # 3 keywords × 5 per keyword = 15 total per platform
+    resp = client.post('/api/collection/search', json=options(
+        ip['id'],
+        keywords='税优健康险，税优险避坑，税优健康险推荐吗',
+        pages=1,
+        per_word_limit=5,
+        max_videos=15,
+        comment_limit=0,
+        low_fan_only=True,
+        enrich_authors=False,
+    ))
+    assert resp.status_code == 200, resp.text
+    run_collection_job(app, resp.json()['id'])
+
+    mats = client.get('/api/records/materials').json()
+    pids = {m['platform_id'] for m in mats}
+    expected = {f'k1_{i}' for i in range(1, 6)} | {f'k2_{i}' for i in range(1, 6)} | {f'k3_{i}' for i in range(1, 6)}
+    assert pids == expected
+    assert len(mats) == 15
+
+    run = client.get('/api/collection/runs').json()[0]
+    by_kw = {s['keyword']: s for s in (run.get('keyword_stats') or [])}
+    assert by_kw['税优健康险']['admitted'] == 5 and by_kw['税优健康险']['deduped'] == 0
+    assert by_kw['税优险避坑']['admitted'] == 5 and by_kw['税优险避坑']['deduped'] == 4
+    assert by_kw['税优健康险推荐吗']['admitted'] == 5 and by_kw['税优健康险推荐吗']['deduped'] == 10
+
+
