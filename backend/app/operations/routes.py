@@ -145,6 +145,12 @@ class PublishDraftInput(BaseModel):
 class RepublishAttemptInput(BaseModel):
     mode: str | None = None
     schedule_owner: str | None = None
+    title: str | None = Field(default=None, max_length=120)
+    publish_copy: str | None = Field(default=None, max_length=1000)
+    tags: list[str] | None = None
+    comment: str | None = Field(default=None, max_length=500)
+    platform_options: dict | None = None
+    planned_at: str | None = None
 
 
 class DraftReplyInput(BaseModel):
@@ -652,6 +658,12 @@ def register_operations(app, authenticated_user):
             attempt_id,
             mode=data.mode if data else None,
             schedule_owner=data.schedule_owner if data else None,
+            title=data.title if data else None,
+            publish_copy=data.publish_copy if data else None,
+            tags=data.tags if data else None,
+            comment=data.comment if data else None,
+            platform_options=data.platform_options if data else None,
+            planned_at=data.planned_at if data else None,
         )
 
     @app.post("/api/ops/publish-tasks/{attempt_id}/confirm-published")

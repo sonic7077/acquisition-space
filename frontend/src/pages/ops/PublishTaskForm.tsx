@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, post } from "../../api";
 import { Field, Modal, Notice, getError } from "../../components/ui";
 import LocalNodeDeployBanner from "../../components/LocalNodeDeployBanner";
@@ -7,8 +7,12 @@ import { useAccountHealth } from "../../components/AccountHealthContext";
 import { type Ctx, useRows } from "../../context";
 import { publishDraftLabel } from "../publishDraftLabel";
 import PublishOptionsFields, {
+  beijingDateTimeAfter,
   buildMergedPlatformOptions,
+  defaultStructuredOptionsForPlatform,
   parseTagsInput,
+  sanitizeChannelsShortTitle,
+  validateChannelsShortTitle,
   type ScheduleContentInfo,
 } from "../../components/PublishOptionsFields";
 
@@ -50,7 +54,9 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
   const [accountId, setAccountId] = useState("");
   const [manualAccount, setManualAccount] = useState("");
   const [action, setAction] = useState("auto_publish");
-  const [plannedTime, setPlannedTime] = useState(initialTime);
+  const [plannedTime, setPlannedTime] = useState(() => initialTime || beijingDateTimeAfter(1));
+  const [timeConfirmed, setTimeConfirmed] = useState(Boolean(initialTime));
+  const plannedInputRef = useRef<HTMLInputElement | null>(null);
   const [contentType, setContentType] = useState<"video" | "pics" | "wechat_draft">("video");
   const [tagsText, setTagsText] = useState("");
   const [commentText, setCommentText] = useState("");
@@ -156,7 +162,28 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
     } else {
       setContentType("video");
     }
+    const defs = defaultStructuredOptionsForPlatform(platform);
+    if (Object.keys(defs).length > 0) {
+      setStructuredOptions((prev) => {
+        const next = { ...prev };
+        let changed = false;
+        for (const [k, v] of Object.entries(defs)) {
+          if (next[k] === undefined || next[k] === "") {
+            next[k] = v;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
   }, [draftId, platform, skill]);
+
+  useEffect(() => {
+    if (!immediate && !plannedTime) {
+      setPlannedTime(beijingDateTimeAfter(1));
+      setTimeConfirmed(false);
+    }
+  }, [immediate, plannedTime]);
 
   useEffect(() => {
     if (!draftId) return;
@@ -199,6 +226,14 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
     } else {
       setContentType("video");
     }
+    if (platform === "视频号" && info.title) {
+      const cleanedShort = sanitizeChannelsShortTitle(info.title);
+      if (cleanedShort) {
+        setStructuredOptions((prev) =>
+          prev.CAT_shortTitle ? prev : { ...prev, CAT_shortTitle: cleanedShort },
+        );
+      }
+    }
   }, [draftId, content?.content, platform, skill]);
 
   useEffect(() => {
@@ -226,8 +261,15 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
     if (!canCreate) return;
     const plannedAt = immediate ? new Date().toISOString() : plannedTime + "+08:00";
     if (!immediate && new Date(plannedAt).getTime() <= Date.now()) {
-      setSaveError("计划时间需晚于当前时间");
+      setSaveError("计划时间需晚于当前时间，可点击时间右侧「+1分钟」重新设置");
       return;
+    }
+    if (!manual && platform === "视频号") {
+      const stErr = validateChannelsShortTitle(String(structuredOptions.CAT_shortTitle || ""));
+      if (stErr) {
+        setSaveError(`视频号短标题格式有误：${stErr}`);
+        return;
+      }
     }
     const wechatOpts: Record<string, any> = {};
     if (wechat) {
@@ -325,7 +367,7 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
             setPlatform(nextPlat);
             setAccountId("");
             setManualAccount("");
-            setStructuredOptions({});
+            setStructuredOptions(defaultStructuredOptionsForPlatform(nextPlat, content?.content?.title || ""));
             if (nextPlat === "公众号") {
               setContentType("wechat_draft");
               setAction("immediate_draft");
@@ -474,7 +516,15 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
         )}
         <Field label="执行方式">
           <select value={effectiveAction} disabled={saving || forcedManual} onChange={(e) => {
-            setAction(e.target.value);
+            const nextAct = e.target.value;
+            setAction(nextAct);
+            if (nextAct === "auto_publish") {
+              const curMs = plannedTime ? new Date(plannedTime + "+08:00").getTime() : 0;
+              if (!curMs || curMs <= Date.now() + 30_000) {
+                setPlannedTime(beijingDateTimeAfter(1));
+                setTimeConfirmed(false);
+              }
+            }
             setSaveError("");
           }}>
             {forcedManual ? (
@@ -499,21 +549,79 @@ export default function PublishTaskForm({ c, close, onCreated, initialDraftId = 
           </select>
         </Field>
         {!immediate && <Field label="计划时间（北京时间）">
-          <input type="datetime-local" required value={plannedTime} disabled={saving}
-            onChange={e => { setPlannedTime(e.target.value); setSaveError(""); }} />
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <input
+              ref={plannedInputRef}
+              type="datetime-local"
+              required
+              value={plannedTime}
+              disabled={saving}
+              style={{ flex: 1, minWidth: 210 }}
+              onChange={(e) => {
+                setPlannedTime(e.target.value);
+                setTimeConfirmed(false);
+                setSaveError("");
+              }}
+            />
+            <button
+              type="button"
+              disabled={saving}
+              style={{ whiteSpace: "nowrap" }}
+              onClick={() => {
+                setPlannedTime(beijingDateTimeAfter(1));
+                setTimeConfirmed(true);
+                setSaveError("");
+                plannedInputRef.current?.blur();
+              }}
+            >
+              1分钟后
+            </button>
+            <button
+              type="button"
+              className={timeConfirmed ? "" : "primary"}
+              disabled={saving || !plannedTime}
+              style={{ whiteSpace: "nowrap" }}
+              onClick={() => {
+                const chosenMs = plannedTime ? new Date(plannedTime + "+08:00").getTime() : 0;
+                if (!chosenMs || chosenMs <= Date.now()) {
+                  setPlannedTime(beijingDateTimeAfter(1));
+                  setTimeConfirmed(true);
+                  setSaveError("");
+                } else {
+                  setTimeConfirmed(true);
+                  setSaveError("");
+                }
+                plannedInputRef.current?.blur();
+              }}
+            >
+              {timeConfirmed ? "已确认时间" : "确认时间"}
+            </button>
+          </div>
+          {formal && !wechat && timeConfirmed && plannedTime && (
+            <small style={{ display: "block", marginTop: 4, color: "#0f766e" }}>
+              ✓ 已确认计划时间：{plannedTime.replace("T", " ")}（北京时间）
+            </small>
+          )}
         </Field>}
-        <Notice>{forcedManual && platform !== "朋友圈"
-          ? `${platform}暂不支持自动图文发布，已自动切换为人工发布（如需自动图文发布，可将平台切换为「小红书」或「抖音」）。`
-          : manual ? "创建后可在发布任务查看正文和媒体。请在平台发表后登记凭证。"
-          : wechat
-            ? (formal
-              ? "服务端将在计划时间通过微信官方 API 自动上传封面与正文插图，并提交正式发表（freepublish），完成后自动回填文章链接。"
-              : immediate
-                ? "创建后服务端将立即通过微信官方 API 推送图文到公众号草稿箱（含封面与正文插图）；认证号可在发布任务中一键转正式发表。"
-                : "服务端将在计划时间自动把图文推送到公众号草稿箱（含封面与正文插图）。")
-          : immediate ? "创建后，后台会推送草稿箱。"
-          : !formal ? "到计划时间推送草稿箱。"
-          : "服务器按配置提前推送草稿，到计划时间执行正式发布。"}</Notice>
+        {(() => {
+          const noticeText =
+            forcedManual && platform !== "朋友圈"
+              ? `${platform}暂不支持自动图文发布，已自动切换为人工发布（如需自动图文发布，可将平台切换为「小红书」或「抖音」）。`
+              : manual
+                ? "创建后可在发布任务查看正文和媒体。请在平台发表后登记凭证。"
+                : wechat
+                  ? (formal
+                    ? "服务端将在计划时间通过微信官方 API 自动上传封面与正文插图，并提交正式发表（freepublish），完成后自动回填文章链接。"
+                    : immediate
+                      ? "创建后服务端将立即通过微信官方 API 推送图文到公众号草稿箱（含封面与正文插图）；认证号可在发布任务中一键转正式发表。"
+                      : "服务端将在计划时间自动把图文推送到公众号草稿箱（含封面与正文插图）。")
+                  : immediate
+                    ? "创建后，后台会推送草稿箱。"
+                    : !formal
+                      ? "到计划时间推送草稿箱。"
+                      : "";
+          return noticeText ? <Notice>{noticeText}</Notice> : null;
+        })()}
         {saveError && <p className="error-text" role="alert">{saveError}</p>}
         <div className="modal-actions">
           <button className="primary" disabled={!canCreate}>{saving ? "创建中…" : "创建发布任务"}</button>

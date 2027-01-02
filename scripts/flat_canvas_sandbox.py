@@ -20,13 +20,34 @@ MAX_SCENE_CHARS = 48_000
 
 _FENCE_RE = re.compile(r"^\s*```(?:javascript|js)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
 
+_JS_COMMENT_OR_STRING_RE = re.compile(
+    r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`|//[^\n]*|/\*[\s\S]*?\*/"
+)
+
+
+def _strip_js_comments_keep_strings(code: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if tok.startswith("//") or tok.startswith("/*"):
+            return " "
+        return tok
+    return _JS_COMMENT_OR_STRING_RE.sub(_repl, code)
+
+
 _FORBIDDEN_CANVAS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bfetch\s*\(", re.I), "禁止网络请求 fetch"),
     (re.compile(r"\bXMLHttpRequest\b|\bWebSocket\b|\bEventSource\b|\bsendBeacon\b"), "禁止网络通信对象"),
     (re.compile(r"https?://", re.I), "禁止外链 URL"),
     (re.compile(r"\bdocument\b"), "禁止直接操作 DOM/document"),
     (re.compile(r"\blocation\b|\bnavigator\b|\blocalStorage\b|\bsessionStorage\b|\bindexedDB\b|\bcookie\b"), "禁止访问浏览器环境与存储"),
-    (re.compile(r"\bglobalThis\b|\bself\b|\bparent\b|\btop\b|\bopener\b|\bframes\b"), "禁止访问顶层全局对象"),
+    (re.compile(r"\bglobalThis\b|\bopener\b"), "禁止访问顶层全局对象"),
+    (
+        re.compile(
+            r"(?<![.\w$])(?:self|parent|top|frames)\s*"
+            r"(?:\.\s*(?:window|document|location|top|parent|self|frames|opener|eval|Function|fetch|localStorage|sessionStorage|cookie|postMessage)\b|\[\s*['\"])"
+        ),
+        "禁止访问顶层全局对象",
+    ),
     (re.compile(r"\bwindow\s*\.\s*(?!FlatCanvasScene\b)[A-Za-z_$]"), "window 仅允许赋值 window.FlatCanvasScene"),
     (re.compile(r"\bwindow\s*\["), "禁止通过索引访问 window"),
     (re.compile(r"\beval\s*\(|\bnew\s+Function\b|\bFunction\s*\("), "禁止动态执行代码 eval/Function"),
@@ -58,8 +79,9 @@ def validate_flat_canvas_js(code: str, *, check_node_syntax: bool = True) -> tup
         return False, "缺少 window.FlatCanvasScene = function(api) { ... } 入口定义"
     if not re.search(r"\brender\s*(\(|:)", cleaned) and "=>" not in cleaned:
         return False, "缺少 render(t) 渲染函数"
+    scan_target = _strip_js_comments_keep_strings(cleaned)
     for pat, reason in _FORBIDDEN_CANVAS_PATTERNS:
-        if pat.search(cleaned):
+        if pat.search(scan_target):
             return False, f"安全与确定性校验未通过：{reason}"
 
     if check_node_syntax:

@@ -3612,3 +3612,112 @@ def test_publish_missing_remote_task_auto_settle_superseded_and_cancel_tolerance
                 assert db.get(PublishTarget, att24["target_id"]).status == "REJECTED"
     finally:
         mcp_srv.shutdown()
+
+
+def test_private_defaults_channels_short_title_validation_and_failed_schedule_unlock(tmp_path):
+    from backend.app.operations.service import VcatOperationsService
+
+    # 1. Default visibility/privacy options for Douyin & XiaoHongShu must default to 1 (仅自己可见)
+    dy_field = VcatOperationsService._PLATFORM_PUBLISH_PROFILES["Douyin"]["high_freq_fields"][0]
+    xhs_field = VcatOperationsService._PLATFORM_PUBLISH_PROFILES["XiaoHongShu"]["high_freq_fields"][0]
+    assert dy_field["name"] == "visibility_type" and dy_field["default"] == 1
+    assert xhs_field["name"] == "privacy_type" and xhs_field["default"] == 1
+
+    # 2. Channels short title validator & sanitizer
+    assert VcatOperationsService.validate_channels_short_title("爸妈摔一跤，哪张保单能赔") is not None
+    assert VcatOperationsService.validate_channels_short_title("太短了") is not None
+    assert VcatOperationsService.validate_channels_short_title("超过十六个字的视频号短标题一定会报错") is not None
+    cleaned = VcatOperationsService.sanitize_channels_short_title("爸妈摔一跤，哪张保单能赔？")
+    assert cleaned == "爸妈摔一跤 哪张保单能赔"
+    assert VcatOperationsService.validate_channels_short_title(cleaned) is None
+
+    # 3. End-to-end: Channels failed task -> in-place republish with edited CAT_shortTitle + superseded failed schedule unlock
+    app, admin, _member, ip, draft, _vid, _cov, _sched = _setup_workspace(tmp_path)
+    mcp_srv, mcp_url, mcp_state = start_mock_mcp_server()
+    try:
+        with start_paired_agent(app, admin, mcp_url, tmp_path / "agent_ch") as (_runner, node_id):
+            accs = {
+                a["vendor_uid"]: a
+                for a in admin.post("/api/ops/accounts/sync", json={"node_id": node_id}).json()["accounts"]
+            }
+            ch_id = accs["ch_001"]["id"]
+            assert admin.post(f"/api/ops/accounts/{ch_id}/bind", json={"ip_id": ip["id"]}).status_code == 200
+
+            future_at = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat()
+            # Invalid CAT_shortTitle with Chinese comma must be rejected immediately with 422
+            bad_req = admin.post("/api/schedules", json={
+                "draft_id": draft["id"],
+                "platform": "视频号",
+                "account_id": ch_id,
+                "mode": "publish",
+                "schedule_mode": "auto_publish",
+                "schedule_owner": "server",
+                "planned_at": future_at,
+                "platform_options": {"CAT_shortTitle": "爸妈摔一跤，哪张保单能赔"},
+            })
+            assert bad_req.status_code == 422, bad_req.text
+            assert "不支持的字符" in bad_req.text
+
+            # Valid CAT_shortTitle succeeds
+            ok_req = admin.post("/api/schedules", json={
+                "draft_id": draft["id"],
+                "platform": "视频号",
+                "account_id": ch_id,
+                "mode": "publish",
+                "schedule_mode": "auto_publish",
+                "schedule_owner": "server",
+                "planned_at": future_at,
+                "platform_options": {"CAT_shortTitle": "爸妈摔一跤 哪张保单能赔"},
+            })
+            assert ok_req.status_code == 200, ok_req.text
+
+            # Simulate terminal REJECTED on that attempt
+            tasks = admin.get("/api/ops/publish-tasks").json()
+            ch_task = next(t for t in tasks if t["account_id"] == ch_id)
+            assert ch_task["platform_options"]["CAT_shortTitle"] == "爸妈摔一跤 哪张保单能赔"
+            with app.state.Session() as db:
+                att = db.get(PublishAttempt, ch_task["id"])
+                tgt = db.get(PublishTarget, att.target_id)
+                att.state = "REJECTED"
+                att.error_message = "视频号短标题需6-16字，且仅包含 UI 支持的字符"
+                tgt.status = "REJECTED"
+                db.commit()
+
+            # In-place republish with edited short title + title + tags works cleanly!
+            mcp_state.next_publish_status = "published"
+            rep = admin.post(f"/api/ops/publish-tasks/{ch_task['id']}/republish", json={
+                "schedule_owner": "server",
+                "title": "爸妈摔一跤 查哪张保单",
+                "publish_copy": "更新后的发布简述 #意外险",
+                "tags": ["意外险", "百万医疗"],
+                "platform_options": {"CAT_shortTitle": "爸妈摔一跤 查哪张保单"},
+            })
+            assert rep.status_code == 200, rep.text
+            rep_data = rep.json()
+            assert rep_data["title"] == "爸妈摔一跤 查哪张保单"
+            assert rep_data["platform_options"]["CAT_shortTitle"] == "爸妈摔一跤 查哪张保单"
+            assert rep_data["tags"] == ["意外险", "百万医疗"]
+
+            # Mark new attempt REJECTED too, then creating a brand-new schedule for SAME (draft, account)
+            # must supersede the failed schedule instead of throwing 409!
+            with app.state.Session() as db:
+                att2 = db.get(PublishAttempt, rep_data["id"])
+                tgt2 = db.get(PublishTarget, att2.target_id)
+                att2.state = "REJECTED"
+                tgt2.status = "REJECTED"
+                db.commit()
+
+            re_sched = admin.post("/api/schedules", json={
+                "draft_id": draft["id"],
+                "platform": "视频号",
+                "account_id": ch_id,
+                "mode": "publish",
+                "schedule_mode": "auto_publish",
+                "schedule_owner": "server",
+                "planned_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+                "platform_options": {"CAT_shortTitle": "意外险与百万医疗险对比"},
+            })
+            assert re_sched.status_code == 200, re_sched.text
+    finally:
+        mcp_srv.shutdown()
+

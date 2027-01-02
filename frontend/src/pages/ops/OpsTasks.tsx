@@ -19,6 +19,13 @@ import { useAccountHealth } from "../../components/AccountHealthContext";
 import { Badge, Card, Empty, Field, Modal, Notice, STATE, fmt, getError, safeHttpUrl } from "../../components/ui";
 import { type Ctx, useRows } from "../../context";
 import PublishTaskForm from "./PublishTaskForm";
+import PublishOptionsFields, {
+  beijingDateTimeAfter,
+  buildMergedPlatformOptions,
+  parseTagsInput,
+  sanitizeChannelsShortTitle,
+  validateChannelsShortTitle,
+} from "../../components/PublishOptionsFields";
 
 const PLATFORM_CODES: Record<string, string> = {
   抖音: "Douyin",
@@ -27,6 +34,14 @@ const PLATFORM_CODES: Record<string, string> = {
   哔哩哔哩: "Bili",
   B站: "Bili",
   公众号: "GongZhongHao",
+};
+
+const PLATFORM_LABELS: Record<string, string> = {
+  Douyin: "抖音",
+  XiaoHongShu: "小红书",
+  Channels: "视频号",
+  Bili: "哔哩哔哩",
+  GongZhongHao: "公众号",
 };
 
 const FAILED_STATES = ["REJECTED", "RETRYABLE_FAILED", "MISSED"];
@@ -83,6 +98,15 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
     [promoteTarget, setPromoteTarget] = useState<Row | null>(null),
     [promoteError, setPromoteError] = useState(""),
     [wechatModal, setWechatModal] = useState<Row | null>(null),
+    [editRepublishTarget, setEditRepublishTarget] = useState<Row | null>(null),
+    [editTitle, setEditTitle] = useState(""),
+    [editCopy, setEditCopy] = useState(""),
+    [editTagsText, setEditTagsText] = useState(""),
+    [editCommentText, setEditCommentText] = useState(""),
+    [editStructuredOptions, setEditStructuredOptions] = useState<Record<string, any>>({}),
+    [editPlannedTime, setEditPlannedTime] = useState(""),
+    [editSaving, setEditSaving] = useState(false),
+    [editError, setEditError] = useState(""),
     [feedback, setFeedback] = useState<FeedbackState>(null),
     [reconciling, setReconciling] = useState(false);
 
@@ -266,9 +290,82 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
     });
   }
 
+  function openEditRepublish(t: Row) {
+    const platCode = String(t.platform || "");
+    const rawOpts: Record<string, any> = { ...(t.platform_options || {}) };
+    if (platCode === "Channels" && !String(rawOpts.CAT_shortTitle || "").trim()) {
+      const autoCleaned = sanitizeChannelsShortTitle(String(t.title || ""));
+      rawOpts.CAT_shortTitle = autoCleaned || String(t.title || "").slice(0, 16);
+    }
+    setEditRepublishTarget(t);
+    setEditTitle(String(t.title || ""));
+    setEditCopy(String(t.publish_copy || ""));
+    setEditTagsText(Array.isArray(t.tags) ? t.tags.join(" ") : "");
+    setEditCommentText(String(t.comment || ""));
+    setEditStructuredOptions(rawOpts);
+    setEditPlannedTime(beijingDateTimeAfter(1));
+    setEditError("");
+  }
+
+  async function submitEditRepublish(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!editRepublishTarget || editSaving) return;
+    const platCode = String(editRepublishTarget.platform || "");
+    if (platCode === "Channels") {
+      const stErr = validateChannelsShortTitle(String(editStructuredOptions.CAT_shortTitle || ""));
+      if (stErr) {
+        setEditError(`视频号短标题格式有误：${stErr}`);
+        return;
+      }
+    }
+    const mergedOpts = buildMergedPlatformOptions(editStructuredOptions, "");
+    if (!mergedOpts.ok) {
+      setEditError(mergedOpts.error);
+      return;
+    }
+    const tags = parseTagsInput(editTagsText);
+    const plannedAt = editPlannedTime ? `${editPlannedTime}+08:00` : undefined;
+    setEditSaving(true);
+    setEditError("");
+    try {
+      await c.run(async () => {
+        try {
+          const res = await post(`/ops/publish-tasks/${editRepublishTarget.id}/republish`, {
+            schedule_owner: "server",
+            title: editTitle.trim() || undefined,
+            ...(platCode !== "GongZhongHao" ? { publish_copy: editCopy.trim() } : {}),
+            tags,
+            comment: editCommentText.trim(),
+            platform_options: mergedOpts.value,
+            ...(plannedAt ? { planned_at: plannedAt } : {}),
+          });
+          setEditRepublishTarget(null);
+          reportAttemptResult(res);
+          load();
+          return res;
+        } catch (error) {
+          setEditError(getError(error));
+          throw error;
+        }
+      }, "已更新发布参数并提交再次发布");
+    } finally {
+      setEditSaving(false);
+    }
+  }
+
   async function republish(t: Row) {
+    const errText = `${t.error_message || ""} ${t.verification_detail || ""}`;
+    if (String(t.platform || "") === "Channels") {
+      const curShort = String(t.platform_options?.CAT_shortTitle || "");
+      const stErr = validateChannelsShortTitle(curShort || String(t.title || ""));
+      if (stErr || errText.includes("短标题")) {
+        openEditRepublish(t);
+        setEditError(`请先修正视频号短标题后再重发：${stErr || errText.trim()}`);
+        return;
+      }
+    }
     await c.run(async () => {
-      const res = await post(`/ops/publish-tasks/${t.id}/republish`, {});
+      const res = await post(`/ops/publish-tasks/${t.id}/republish`, { schedule_owner: "server" });
       reportAttemptResult(res);
       load();
       return res;
@@ -327,10 +424,10 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                 <button
                   type="button"
                   className="text-button"
-                  onClick={() => c.go("drafts", feedback.task!.draft_id)}
+                  onClick={() => openEditRepublish(feedback.task!)}
                 >
                   <FileEdit size={14} />
-                  修改文字
+                  修改发布内容
                 </button>
                 <button
                   type="button"
@@ -557,10 +654,10 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                             <>
                               <button
                                 className="text-button"
-                                onClick={() => c.go("drafts", t.draft_id)}
+                                onClick={() => openEditRepublish(t)}
                               >
                                 <FileEdit size={14} />
-                                修改文字
+                                修改发布内容
                               </button>
                               <button
                                 className="text-button"
@@ -652,9 +749,9 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
                               确认群发链接
                             </button>
                           )}
-                          {!["PUBLISHED", "CANCELLED", "REJECTED"].includes(t.state) &&
+                          {!["PUBLISHED", "CANCELLED"].includes(t.state) &&
                             (t.can_operate_node !== false ||
-                              ["QUEUED", "WAITING_CLIENT_ONLINE", "RETRYABLE_FAILED", "MISSED", "DRAFT_PUSHED"].includes(t.state)) && (
+                              ["QUEUED", "WAITING_CLIENT_ONLINE", "RETRYABLE_FAILED", "REJECTED", "MISSED", "DRAFT_PUSHED"].includes(t.state)) && (
                             <button
                               className="text-button"
                               onClick={() =>
@@ -863,6 +960,108 @@ export default function OpsTasks(c: Ctx & { initialDraftId?: string; initialSche
             {promoteError && <p className="error-text" role="alert">{promoteError}</p>}
             <div className="modal-actions">
               <button className="primary">确认转正式发布</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {editRepublishTarget && (
+        <Modal
+          title={`修改发布内容并再次发布 · ${PLATFORM_LABELS[editRepublishTarget.platform] || editRepublishTarget.platform}`}
+          onClose={() => { if (!editSaving) setEditRepublishTarget(null); }}
+        >
+          {(editRepublishTarget.error_message || editRepublishTarget.verification_detail) && (
+            <div
+              role="alert"
+              style={{
+                marginBottom: 12,
+                padding: "10px 12px",
+                borderRadius: 8,
+                border: "1px solid #fecaca",
+                background: "#fef2f2",
+                color: "#991b1b",
+                fontSize: 13,
+              }}
+            >
+              <strong>上次失败原因：</strong>
+              {editRepublishTarget.error_message || editRepublishTarget.verification_detail}
+            </div>
+          )}
+          <form onSubmit={submitEditRepublish} aria-busy={editSaving}>
+            <Field label="发布标题">
+              <input
+                value={editTitle}
+                maxLength={120}
+                disabled={editSaving}
+                onChange={(e) => { setEditTitle(e.target.value); setEditError(""); }}
+              />
+            </Field>
+            {editRepublishTarget.platform !== "GongZhongHao" && (
+              <Field label="发布简述">
+                <textarea
+                  value={editCopy}
+                  rows={3}
+                  maxLength={1000}
+                  disabled={editSaving}
+                  onChange={(e) => { setEditCopy(e.target.value); setEditError(""); }}
+                />
+              </Field>
+            )}
+            <PublishOptionsFields
+              platform={PLATFORM_LABELS[editRepublishTarget.platform] || editRepublishTarget.platform}
+              contentType={(editRepublishTarget.content_type || "video") as "video" | "pics" | "wechat_draft"}
+              onContentTypeChange={() => {}}
+              tagsText={editTagsText}
+              onTagsTextChange={setEditTagsText}
+              commentText={editCommentText}
+              onCommentTextChange={setEditCommentText}
+              structuredOptions={editStructuredOptions}
+              onStructuredOptionsChange={(next) => { setEditStructuredOptions(next); setEditError(""); }}
+              disabled={editSaving}
+              hideContentType
+              autoApplyDefaults={false}
+              autoFocusShortTitle={
+                editRepublishTarget.platform === "Channels" &&
+                `${editRepublishTarget.error_message || ""} ${editRepublishTarget.verification_detail || ""}`.includes("短标题")
+              }
+              fallbackTitle={editTitle}
+            />
+            <Field label="计划时间（北京时间）">
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <input
+                  type="datetime-local"
+                  value={editPlannedTime}
+                  disabled={editSaving}
+                  style={{ flex: 1 }}
+                  onChange={(e) => { setEditPlannedTime(e.target.value); setEditError(""); }}
+                />
+                <button
+                  type="button"
+                  disabled={editSaving}
+                  style={{ whiteSpace: "nowrap" }}
+                  onClick={() => setEditPlannedTime(beijingDateTimeAfter(1))}
+                >
+                  1分钟后
+                </button>
+              </div>
+            </Field>
+            {editError && <p className="error-text" role="alert">{editError}</p>}
+            <div className="modal-actions" style={{ justifyContent: "space-between" }}>
+              <button
+                type="button"
+                className="text-button"
+                disabled={editSaving}
+                onClick={() => {
+                  const did = editRepublishTarget.draft_id;
+                  setEditRepublishTarget(null);
+                  c.go("assets", did);
+                }}
+              >
+                去待发布任务改素材 ↗
+              </button>
+              <button className="primary" disabled={editSaving}>
+                {editSaving ? "提交中…" : "保存并再次发布"}
+              </button>
             </div>
           </form>
         </Modal>

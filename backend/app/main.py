@@ -3308,6 +3308,13 @@ def create_app(data_dir=None):
                 raise HTTPException(422, '内容形态仅支持 video / pics / wechat_draft')
             if raw_content_type == 'pics' and platform not in ('抖音', '小红书'):
                 raise HTTPException(422, f'{platform}暂不支持图文(pics)形态，请选择视频形态')
+            if platform == '视频号':
+                options = service.normalize_channels_platform_options(
+                    'Channels',
+                    options,
+                    fallback_title=str(p.get('title') or ''),
+                    strict=True,
+                )
 
         assets = service.schedule_media(db, user, draft)
         video, cover, cover2 = assets.get('video'), assets.get('cover'), assets.get('cover2')
@@ -3326,6 +3333,31 @@ def create_app(data_dir=None):
             if (ep['draft_id'] == draft.id and ep['version'] == p['version'] and ep['platform'] == platform
                     and (ep.get('execution_mode') == 'manual') == manual
                     and same_account and ep['status'] not in ('cancelled', 'needs_review')):
+                # If the existing schedule's publish target ended in a terminal failure (e.g. REJECTED/FAILED/CANCELLED)
+                # with no published or in-flight attempt, supersede it cleanly instead of deadlocking with 409.
+                if ep.get('publish_task_id'):
+                    linked_target = db.scalar(select(PublishTarget).where(PublishTarget.schedule_id == existing.id))
+                    if linked_target is not None:
+                        linked_attempts = list(
+                            db.scalars(select(PublishAttempt).where(PublishAttempt.target_id == linked_target.id))
+                        )
+                        has_live_or_published = any(
+                            a.state in (
+                                'PUBLISHED', 'QUEUED', 'SUBMITTING', 'ACCEPTED', 'PUBLISHING',
+                                'REVIEWING', 'PLATFORM_SCHEDULED', 'UNKNOWN', 'DRAFT_PUSHED',
+                                'WAITING_CLIENT_ONLINE', 'WAITING_MEDIA_SOURCE_ONLINE',
+                            )
+                            for a in linked_attempts
+                        )
+                        if linked_attempts and not has_live_or_published:
+                            superseded = dict(ep)
+                            superseded['status'] = 'cancelled'
+                            existing.payload = superseded
+                            existing.updated_at = now()
+                            if linked_target.status != 'PUBLISHED':
+                                linked_target.status = 'CANCELLED'
+                                linked_target.updated_at = now()
+                            continue
                 if ep.get('publish_task_id') and (
                     (schedule_mode != 'immediate_draft' and datetime.fromisoformat(ep['planned_at']) != planned_utc)
                     or ep.get('execution_mode') != mode

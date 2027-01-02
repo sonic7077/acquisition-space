@@ -587,6 +587,8 @@ def _attempt_dict(att: PublishAttempt, target: PublishTarget | None = None, acc:
         "publish_copy": snap.get("desc") if target and target.platform != "GongZhongHao" else None,
         "image_count": len(snap.get("images") or []),
         "tags": snap.get("tags") or [],
+        "comment": snap.get("comment") or "",
+        "platform_options": snap.get("platform_options") or {},
         "attempt_no": att.attempt_no,
         "idempotency_key": att.idempotency_key,
         "state": att.state,
@@ -4454,10 +4456,11 @@ class VcatOperationsService:
                     "label": "可见范围",
                     "type": "select",
                     "value_type": "int",
+                    "default": 1,
                     "options": [
+                        {"value": 1, "label": "仅自己可见（私密）"},
                         {"value": 0, "label": "公开可见"},
                         {"value": 2, "label": "互关朋友可见"},
-                        {"value": 1, "label": "仅自己可见（私密）"},
                     ],
                 },
             ],
@@ -4474,9 +4477,10 @@ class VcatOperationsService:
                     "label": "公开 / 私密",
                     "type": "select",
                     "value_type": "int",
+                    "default": 1,
                     "options": [
-                        {"value": 0, "label": "公开可见"},
                         {"value": 1, "label": "仅自己可见（私密）"},
+                        {"value": 0, "label": "公开可见"},
                     ],
                 },
             ],
@@ -4493,7 +4497,7 @@ class VcatOperationsService:
                     "label": "短标题（视频号专属）",
                     "type": "text",
                     "maxLength": 16,
-                    "placeholder": "建议 6–16 字，用于朋友圈/分享卡片",
+                    "placeholder": "6–16字，仅支持中英文、数字、空格及《》“”:+- %（不支持逗号、问号）",
                 },
                 {
                     "name": "postFlag",
@@ -4506,7 +4510,7 @@ class VcatOperationsService:
                     ],
                 },
             ],
-            "notes": ["视频号以视频描述与短标题为主，支持第二封面 cover2；图文是否开放以本机发布端返回为准。"],
+            "notes": ["视频号短标题需 6–16 字，仅支持中英文、数字、空格及《》“”:+- %；支持第二封面 cover2。"],
         },
         "Bili": {
             "platform": "Bili",
@@ -4980,6 +4984,62 @@ class VcatOperationsService:
                 return ref
         return None
 
+    _CHANNELS_SHORT_TITLE_ALLOWED = re.compile(r"^[A-Za-z0-9\u4e00-\u9fff《》“”:+\-% ]+$")
+    _CHANNELS_SHORT_TITLE_DISALLOWED = re.compile(r"[^A-Za-z0-9\u4e00-\u9fff《》“”:+\-% ]+")
+
+    @classmethod
+    def sanitize_channels_short_title(cls, raw: str) -> str:
+        s = str(raw or "").strip()
+        if not s:
+            return ""
+        s = s.replace("：", ":").replace("—", "-").replace("–", "-")
+        s = cls._CHANNELS_SHORT_TITLE_DISALLOWED.sub(" ", s)
+        s = re.sub(r"\s+", " ", s).strip()
+        if len(s) > 16:
+            s = s[:16].rstrip()
+        return s
+
+    @classmethod
+    def validate_channels_short_title(cls, raw: Any) -> str | None:
+        s = str(raw or "").strip()
+        if not s:
+            return "视频号短标题需 6–16 字，请填写合规短标题"
+        if len(s) < 6 or len(s) > 16:
+            return f"视频号短标题需 6–16 字（当前 {len(s)} 字）"
+        if not cls._CHANNELS_SHORT_TITLE_ALLOWED.match(s):
+            bad_chars: list[str] = []
+            for ch in s:
+                if not cls._CHANNELS_SHORT_TITLE_ALLOWED.match(ch) and ch not in bad_chars:
+                    bad_chars.append(ch)
+            shown = "".join(f"「{c}」" for c in bad_chars[:6])
+            return f"视频号短标题包含不支持的字符：{shown}；仅支持中英文、数字、空格及《》“”:+- %"
+        return None
+
+    @classmethod
+    def normalize_channels_platform_options(
+        cls,
+        platform_code: str,
+        options: dict[str, Any] | None,
+        *,
+        fallback_title: str = "",
+        strict: bool = True,
+    ) -> dict[str, Any]:
+        opts = dict(options or {}) if isinstance(options, dict) else {}
+        if platform_code != "Channels":
+            return opts
+        raw_st = opts.get("CAT_shortTitle")
+        if raw_st is not None and str(raw_st).strip():
+            cleaned_in = str(raw_st).strip()
+            err = cls.validate_channels_short_title(cleaned_in)
+            if err and strict:
+                raise HTTPException(422, err)
+            opts["CAT_shortTitle"] = cleaned_in
+            return opts
+        auto_st = cls.sanitize_channels_short_title(fallback_title)
+        if auto_st and cls.validate_channels_short_title(auto_st) is None:
+            opts["CAT_shortTitle"] = auto_st
+        return opts
+
     @staticmethod
     def _clean_tags(tags: Any) -> list[str]:
         if not tags:
@@ -5245,6 +5305,15 @@ class VcatOperationsService:
         use_cover2 = cover2_asset if (resolved_content_type == "video" and acc.platform in ("Douyin", "Channels")) else None
         use_images = image_assets if resolved_content_type in ("pics", "wechat_draft") else []
 
+        merged_opts = dict(platform_options) if isinstance(platform_options, dict) else {}
+        if acc.platform == "Channels":
+            merged_opts = self.normalize_channels_platform_options(
+                acc.platform,
+                merged_opts,
+                fallback_title=str(draft.payload.get("title") or ""),
+                strict=True,
+            )
+
         snapshot: dict[str, Any] = {
             "content_type": resolved_content_type,
             "title": draft.payload.get("title", ""),
@@ -5273,7 +5342,7 @@ class VcatOperationsService:
             "images": [self._asset_snapshot_meta(img) for img in use_images],
             "tags": clean_tags,
             "comment": clean_comment,
-            "platform_options": platform_options or {},
+            "platform_options": merged_opts,
             **(
                 {
                     "wechat_layout": (
@@ -7301,6 +7370,12 @@ class VcatOperationsService:
         *,
         mode: str | None = None,
         schedule_owner: str | None = None,
+        title: str | None = None,
+        publish_copy: str | None = None,
+        tags: list[str] | None = None,
+        comment: str | None = None,
+        platform_options: dict[str, Any] | None = None,
+        planned_at: str | None = None,
     ) -> dict[str, Any]:
         if mode is not None and mode not in ("draft", "publish"):
             raise HTTPException(422, "执行模式仅支持 draft 或 publish")
@@ -7424,7 +7499,16 @@ class VcatOperationsService:
             else:
                 next_mode = mode or target.execution_mode
             next_owner = schedule_owner or target.schedule_owner
-            planned_utc = target.planned_at_utc
+            if planned_at is not None and str(planned_at).strip():
+                try:
+                    parsed_planned = datetime.fromisoformat(str(planned_at).strip())
+                    if parsed_planned.tzinfo is None:
+                        parsed_planned = parsed_planned.replace(tzinfo=timezone(timedelta(hours=8)))
+                    planned_utc = parsed_planned.astimezone(timezone.utc).isoformat()
+                except ValueError:
+                    raise HTTPException(422, "计划时间格式无效")
+            else:
+                planned_utc = target.planned_at_utc
             if next_owner == "server" and planned_utc < now():
                 planned_utc = now()
             self._check_daily_limit(db, acc.id, planned_utc, exclude_attempt_id=src.id)
@@ -7434,17 +7518,48 @@ class VcatOperationsService:
             c2_meta = self._asset_snapshot_meta(cover2_asset)
             img_metas = [self._asset_snapshot_meta(img) for img in image_assets]
 
+            effective_title = (
+                str(title).strip()[:120]
+                if title is not None and str(title).strip()
+                else str(draft.payload.get("title") or old_snap.get("title") or "")
+            )
+            if publish_copy is not None:
+                effective_desc = str(publish_copy).strip()[:1000]
+            elif target.platform == "GongZhongHao":
+                effective_desc = draft.payload.get("body", "")
+            else:
+                effective_desc = (
+                    video_publish_copy(draft.payload)
+                    or (str(draft.payload.get("body") or "").strip()[:1000] if content_type == "pics" else "")
+                    or str(old_snap.get("desc") or "").strip()
+                )
+            effective_tags = (
+                self._clean_tags(tags)
+                if tags is not None
+                else list(old_snap.get("tags") or [])
+            )
+            effective_comment = (
+                self._clean_comment(comment)
+                if comment is not None
+                else old_snap.get("comment")
+            )
+            raw_next_opts = (
+                dict(platform_options)
+                if isinstance(platform_options, dict)
+                else dict(old_snap.get("platform_options") or {})
+            )
+            if target.platform == "Channels":
+                raw_next_opts = self.normalize_channels_platform_options(
+                    target.platform,
+                    raw_next_opts,
+                    fallback_title=effective_title,
+                    strict=True,
+                )
+
             fresh_snapshot = {
                 "content_type": content_type,
-                "title": draft.payload.get("title", ""),
-                "desc": (
-                    draft.payload.get("body", "")
-                    if target.platform == "GongZhongHao"
-                    else (
-                        video_publish_copy(draft.payload)
-                        or (str(draft.payload.get("body") or "").strip()[:1000] if content_type == "pics" else "")
-                    )
-                ),
+                "title": effective_title,
+                "desc": effective_desc,
                 "video_asset_id": v_meta["asset_id"] if v_meta else None,
                 "video_hash": v_meta["hash"] if v_meta else None,
                 "video_filename": v_meta["filename"] if v_meta else None,
@@ -7467,9 +7582,9 @@ class VcatOperationsService:
                 "cover2_owner_node_id": c2_meta["owner_node_id"] if c2_meta else None,
                 "cover2_bytes": c2_meta["bytes"] if c2_meta else None,
                 "images": [m for m in img_metas if m],
-                "tags": old_snap.get("tags") or [],
-                "comment": old_snap.get("comment"),
-                "platform_options": old_snap.get("platform_options") or {},
+                "tags": effective_tags,
+                "comment": effective_comment,
+                "platform_options": raw_next_opts,
             }
             fresh_hash = _publish_snapshot_hash(fresh_snapshot)
 
@@ -7487,21 +7602,21 @@ class VcatOperationsService:
             primary_asset_id = video_asset.id if video_asset else (image_assets[0].id if image_assets else None)
             if sched and sched.kind == "schedules":
                 sp = dict(sched.payload or {})
-                changed = (
-                    sp.get("status") == "needs_review"
-                    or sp.get("version") != cur_ver
-                    or sp.get("title") != draft.payload.get("title", "")
-                    or (primary_asset_id and sp.get("asset_id") != primary_asset_id)
-                )
-                if changed:
-                    if sp.get("status") == "needs_review":
-                        sp["status"] = "planned"
-                    sp["version"] = cur_ver
-                    sp["title"] = draft.payload.get("title", "")
-                    if primary_asset_id:
-                        sp["asset_id"] = primary_asset_id
-                    sched.payload = sp
-                    sched.updated_at = now()
+                snap_sp = dict(sp.get("snapshot") or {})
+                snap_sp["publish_copy"] = effective_desc
+                snap_sp["platform_options"] = raw_next_opts
+                sp["snapshot"] = snap_sp
+                sp["tags"] = effective_tags
+                sp["comment"] = effective_comment
+                sp["planned_at"] = planned_utc
+                if sp.get("status") == "needs_review":
+                    sp["status"] = "planned"
+                sp["version"] = cur_ver
+                sp["title"] = effective_title
+                if primary_asset_id:
+                    sp["asset_id"] = primary_asset_id
+                sched.payload = sp
+                sched.updated_at = now()
 
             max_no = max(
                 (a.attempt_no for a in db.scalars(select(PublishAttempt).where(PublishAttempt.target_id == target.id))),
@@ -7542,13 +7657,19 @@ class VcatOperationsService:
             self._require_live_publish_schedule(db, target)
             if att.state == "CANCELLED":
                 return _attempt_dict(att, target, acc)
-            if att.state in ("QUEUED", "WAITING_CLIENT_ONLINE", "RETRYABLE_FAILED", "MISSED", "DRAFT_PUSHED"):
+            if att.state in ("QUEUED", "WAITING_CLIENT_ONLINE", "RETRYABLE_FAILED", "REJECTED", "MISSED", "DRAFT_PUSHED"):
                 now_iso = now()
                 att.state = "CANCELLED"
                 att.verification_status = "cancelled"
                 att.verification_detail = "任务已取消"
                 if target.status != "PUBLISHED" and not self._has_newer_live_attempt(db, target.id, att):
                     target.status = "CANCELLED"
+                    sched = db.get(Record, target.schedule_id)
+                    if sched and sched.kind == "schedules" and (sched.payload or {}).get("status") != "published":
+                        sp = dict(sched.payload or {})
+                        sp["status"] = "cancelled"
+                        sched.payload = sp
+                        sched.updated_at = now_iso
                 att.updated_at = now_iso
                 db.commit()
                 return _attempt_dict(att, target, acc)

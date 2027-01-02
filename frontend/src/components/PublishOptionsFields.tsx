@@ -46,6 +46,58 @@ export type ScheduleContentInfo = {
   } | null;
 };
 
+export const CHANNELS_SHORT_TITLE_ALLOWED_RE = /^[A-Za-z0-9\u4e00-\u9fff《》“”:+\-% ]+$/;
+const CHANNELS_SHORT_TITLE_DISALLOWED_RE = /[^A-Za-z0-9\u4e00-\u9fff《》“”:+\-% ]+/g;
+
+export function sanitizeChannelsShortTitle(raw: string): string {
+  const normalized = String(raw || "")
+    .trim()
+    .replace(/：/g, ":")
+    .replace(/[—–]/g, "-")
+    .replace(CHANNELS_SHORT_TITLE_DISALLOWED_RE, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const chars = Array.from(normalized);
+  return chars.length > 16 ? chars.slice(0, 16).join("").trim() : normalized;
+}
+
+export function validateChannelsShortTitle(raw: string): string | null {
+  const s = String(raw || "").trim();
+  const len = Array.from(s).length;
+  if (!s) return "视频号短标题需 6–16 字，请填写合规短标题";
+  if (len < 6 || len > 16) return `视频号短标题需 6–16 字（当前 ${len} 字）`;
+  if (!CHANNELS_SHORT_TITLE_ALLOWED_RE.test(s)) {
+    const bad: string[] = [];
+    for (const ch of Array.from(s)) {
+      if (!CHANNELS_SHORT_TITLE_ALLOWED_RE.test(ch) && !bad.includes(ch)) bad.push(ch);
+    }
+    const shown = bad.slice(0, 6).map((c) => `「${c}」`).join("");
+    return `包含视频号不支持的字符：${shown}；仅支持中英文、数字、空格及《》“”:+- %`;
+  }
+  return null;
+}
+
+export function defaultStructuredOptionsForPlatform(platform: string, fallbackTitle = ""): Record<string, any> {
+  const code = PLATFORM_CODE_MAP[platform] || platform;
+  if (code === "Douyin") return { visibility_type: 1 };
+  if (code === "XiaoHongShu") return { privacy_type: 1 };
+  if (code === "Channels") {
+    const cleaned = sanitizeChannelsShortTitle(fallbackTitle);
+    return cleaned ? { CAT_shortTitle: cleaned } : {};
+  }
+  return {};
+}
+
+export function beijingDateTimeAfter(minutes: number): string {
+  const nowMs = Date.now();
+  const nowSec = new Date(nowMs).getSeconds();
+  const effMinutes = minutes === 1 && nowSec >= 45 ? 2 : minutes;
+  const targetMs = nowMs + effMinutes * 60_000;
+  const bj = new Date(targetMs + 8 * 3600_000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${bj.getUTCFullYear()}-${pad(bj.getUTCMonth() + 1)}-${pad(bj.getUTCDate())}T${pad(bj.getUTCHours())}:${pad(bj.getUTCMinutes())}`;
+}
+
 export function parseTagsInput(raw: string): string[] {
   const parts = raw
     .split(/[\n,，、\s]+/)
@@ -113,6 +165,10 @@ type Props = {
   onExtraJsonTextChange?: (next: string) => void;
   extraWechatDrafts?: Array<{ id: string; title: string; skill?: string }>;
   disabled?: boolean;
+  hideContentType?: boolean;
+  autoApplyDefaults?: boolean;
+  autoFocusShortTitle?: boolean;
+  fallbackTitle?: string;
 };
 
 export default function PublishOptionsFields({
@@ -128,6 +184,10 @@ export default function PublishOptionsFields({
   onStructuredOptionsChange,
   extraWechatDrafts = [],
   disabled = false,
+  hideContentType = false,
+  autoApplyDefaults = true,
+  autoFocusShortTitle = false,
+  fallbackTitle = "",
 }: Props) {
   const [schema, setSchema] = useState<Row | null>(null);
   const [loading, setLoading] = useState(false);
@@ -146,6 +206,28 @@ export default function PublishOptionsFields({
   useEffect(() => {
     fetchSchema(false);
   }, [platCode]);
+
+  useEffect(() => {
+    if (!autoApplyDefaults || wechat) return;
+    const fields: Row[] = schema?.high_freq_fields || [];
+    const patch: Record<string, any> = {};
+    for (const f of fields) {
+      const fname = String(f.name || "");
+      if (!fname) continue;
+      if (f.default !== undefined && (structuredOptions[fname] === undefined || structuredOptions[fname] === "")) {
+        patch[fname] = f.default;
+      }
+    }
+    if (platCode === "Douyin" && structuredOptions.visibility_type === undefined) {
+      patch.visibility_type = 1;
+    }
+    if (platCode === "XiaoHongShu" && structuredOptions.privacy_type === undefined) {
+      patch.privacy_type = 1;
+    }
+    if (Object.keys(patch).length > 0) {
+      onStructuredOptionsChange({ ...structuredOptions, ...patch });
+    }
+  }, [schema, platCode, autoApplyDefaults, wechat]);
 
   const defaultTypes = wechat
     ? ["wechat_draft"]
@@ -369,7 +451,7 @@ export default function PublishOptionsFields({
   return (
     <div style={{ display: "grid", gap: 10, marginBottom: 12 }}>
       {/* Layer 1: Common fields */}
-      <Field label="内容形态">
+      {!hideContentType && <Field label="内容形态">
         <div className="button-row" style={{ alignItems: "center" }}>
           {supportedTypes.includes("video") && (
             <button
@@ -402,7 +484,7 @@ export default function PublishOptionsFields({
             {loading ? "刷新参数…" : "刷新平台参数"}
           </button>
         </div>
-      </Field>
+      </Field>}
 
       {content && (
         <div className="schema-preview" style={{ padding: "8px 10px", fontSize: 13 }}>
@@ -493,7 +575,12 @@ export default function PublishOptionsFields({
           <strong style={{ fontSize: 13 }}>{platform}常用参数</strong>
           {highFreqFields.map((field: Row) => {
             const fname = String(field.name);
-            const val = structuredOptions[fname] ?? "";
+            const hasExplicitDefault = field.default !== undefined && field.default !== null;
+            const val = structuredOptions[fname] ?? (hasExplicitDefault ? field.default : "");
+            const isChannelsShortTitle = platCode === "Channels" && fname === "CAT_shortTitle";
+            const shortTitleStr = isChannelsShortTitle ? String(val || "") : "";
+            const shortTitleErr = isChannelsShortTitle ? validateChannelsShortTitle(shortTitleStr) : null;
+            const shortTitleLen = isChannelsShortTitle ? Array.from(shortTitleStr.trim()).length : 0;
             const setVal = (rawVal: string) => {
               const next = { ...structuredOptions };
               if (rawVal === "") {
@@ -507,7 +594,14 @@ export default function PublishOptionsFields({
               onStructuredOptionsChange(next);
             };
             return (
-              <Field key={fname} label={field.label || fname}>
+              <Field
+                key={fname}
+                label={
+                  isChannelsShortTitle
+                    ? `${field.label || fname}（必填，6–16字，当前 ${shortTitleLen}/16）`
+                    : (field.label || fname)
+                }
+              >
                 {field.type === "select" ? (
                   <select
                     aria-label={field.label || fname}
@@ -515,7 +609,7 @@ export default function PublishOptionsFields({
                     disabled={disabled}
                     onChange={(e) => setVal(e.target.value)}
                   >
-                    <option value="">默认（不传）</option>
+                    {!hasExplicitDefault && <option value="">默认（不传）</option>}
                     {(field.options || []).map((opt: Row) => (
                       <option key={String(opt.value)} value={String(opt.value)}>
                         {opt.label}
@@ -523,15 +617,49 @@ export default function PublishOptionsFields({
                     ))}
                   </select>
                 ) : (
-                  <input
-                    aria-label={field.label || fname}
-                    type={field.type === "number" ? "number" : "text"}
-                    value={String(val)}
-                    disabled={disabled}
-                    maxLength={field.maxLength || undefined}
-                    placeholder={field.placeholder || ""}
-                    onChange={(e) => setVal(e.target.value)}
-                  />
+                  <>
+                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                      <input
+                        aria-label={field.label || fname}
+                        type={field.type === "number" ? "number" : "text"}
+                        value={String(val)}
+                        disabled={disabled}
+                        autoFocus={isChannelsShortTitle && autoFocusShortTitle}
+                        maxLength={field.maxLength || undefined}
+                        placeholder={field.placeholder || ""}
+                        style={
+                          isChannelsShortTitle && shortTitleErr
+                            ? { flex: 1, borderColor: "#dc2626", background: "#fef2f2" }
+                            : { flex: 1 }
+                        }
+                        onChange={(e) => setVal(e.target.value)}
+                      />
+                      {isChannelsShortTitle && (
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          style={{ whiteSpace: "nowrap", fontSize: 12, padding: "6px 10px" }}
+                          onClick={() => {
+                            const seed = shortTitleStr.trim() || content?.title || fallbackTitle || "";
+                            setVal(sanitizeChannelsShortTitle(seed));
+                          }}
+                        >
+                          一键清洗
+                        </button>
+                      )}
+                    </div>
+                    {isChannelsShortTitle && (
+                      shortTitleErr ? (
+                        <small className="error-text" style={{ display: "block", marginTop: 4 }}>
+                          {shortTitleErr}
+                        </small>
+                      ) : (
+                        <small style={{ display: "block", marginTop: 4, color: "#0f766e" }}>
+                          ✓ 符合视频号短标题格式（{shortTitleLen}/16 字）
+                        </small>
+                      )
+                    )}
+                  </>
                 )}
               </Field>
             );
